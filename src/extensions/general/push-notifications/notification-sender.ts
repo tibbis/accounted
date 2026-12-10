@@ -354,7 +354,7 @@ async function logNotification(
     reference_id: referenceId,
     days_before: daysBefore,
     delivery_status: 'sent',
-    ...(companyId ? { company_id: companyId } : {}),
+    company_id: companyId,
   })
 }
 

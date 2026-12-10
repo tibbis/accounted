@@ -90,6 +90,7 @@ export async function resendSenderDomainVerdict(domain: string): Promise<SenderD
     if (!statuses) return 'unknown'
     return statuses.get(normalized) === 'verified' ? 'verified' : 'unverified'
   } catch {
+    // A failed domain list read is unknown, not unverified: callers must not send.
     return 'unknown'
   }
 }

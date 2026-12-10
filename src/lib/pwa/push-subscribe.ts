@@ -86,6 +86,7 @@ export async function getExistingPushSubscription(): Promise<PushSubscription | 
     if (!registration) return null
     return registration.pushManager.getSubscription()
   } catch {
+    // No registration, or the browser refused the probe: there is no subscription.
     return null
   }
 }
@@ -122,7 +123,9 @@ export async function subscribeToPush(vapidPublicKey: string): Promise<void> {
   try {
     await persistSubscription(subscription)
   } catch (error) {
-    await subscription.unsubscribe().catch(() => undefined)
+    await subscription.unsubscribe().catch(() => {
+      // Best effort: the persist error is what the caller sees.
+    })
     throw error
   }
 }
@@ -143,7 +146,9 @@ export async function unsubscribeFromPush(): Promise<void> {
   } catch (error) {
     // Server row is already gone. Re-persist so delivery keeps working and
     // the Konto switch can stay "on" after the caller restores UI state.
-    await persistSubscription(subscription).catch(() => undefined)
+    await persistSubscription(subscription).catch(() => {
+      // The server row is already gone; the thrown unsubscribe error is the one the caller sees.
+    })
     throw error
   }
 }

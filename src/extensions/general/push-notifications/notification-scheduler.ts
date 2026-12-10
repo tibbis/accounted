@@ -15,6 +15,8 @@ import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { NEEDS_DOC_SOURCE_TYPES } from '@/lib/worklist/types'
 import { NON_ISSUED_INVOICE_STATUSES_FILTER } from '@/lib/bookkeeping/matchable-statuses'
+import { filterOwedInvoices } from '@/lib/invoices/overdue'
+import { paymentUnderlagByEntry } from '@/lib/core/documents/payment-underlag'
 import { sendNotificationToUser, readNotificationSettings } from './notification-sender'
 import {
   createTaxDeadlinePayload,
@@ -117,16 +119,16 @@ export async function sendInvoiceNotifications(
   const daysAgo3Str = addDaysIso(todayStr, -3)
   const daysAgo7Str = addDaysIso(todayStr, -7)
 
-  const { data: invoices } = await supabase
-    .from('invoices')
-    .select(
-      'id, user_id, company_id, invoice_number, total, currency, due_date, customer:customers(name)',
-    )
-    // Proformas, delivery notes and quotes are never receivables: nothing is
-    // due on them, so they get no förfallo push.
-    .eq('document_type', 'invoice')
-    .in('status', ['sent', 'overdue'])
-    .in('due_date', [in3DaysStr, todayStr, daysAgo3Str, daysAgo7Str])
+  const { data: invoices } = await filterOwedInvoices(
+    supabase
+      .from('invoices')
+      .select(
+        'id, user_id, company_id, invoice_number, total, currency, due_date, customer:customers(name)',
+      )
+      // The owed filter keeps fakturor with money left. These four dates are
+      // the reminder moments (3 days ahead, due today, 3 and 7 days late).
+      .in('due_date', [in3DaysStr, todayStr, daysAgo3Str, daysAgo7Str]),
+  )
 
   if (!invoices || invoices.length === 0) {
     return { sent: 0, skipped: 0 }
@@ -257,68 +259,19 @@ export async function sendMissingUnderlagNotifications(
 
   const entriesWithDocs = new Set(attachments.map((a) => a.journal_entry_id))
 
-  // BFL 5 kap 7 § hänvisning: entries referenced by a supplier invoice whose
-  // document is retained and anchored to a journal entry count as covered
-  // (mirrors the verifikat_without_documents RPC): typically the payment
-  // verifikat, whose invoice document hangs on the registration verifikat.
-  const siRefs = await fetchAllRows<{
-    registration_journal_entry_id: string | null
-    payment_journal_entry_id: string | null
-    document: { journal_entry_id: string | null } | null
-  }>(({ from, to }) =>
-    supabase
-      .from('supplier_invoices')
-      .select(
-        'registration_journal_entry_id, payment_journal_entry_id, document:document_attachments(journal_entry_id)'
-      )
-      .not('document_id', 'is', null)
-      .order('id')
-      .range(from, to) as unknown as PromiseLike<{
-      data: {
-        registration_journal_entry_id: string | null
-        payment_journal_entry_id: string | null
-        document: { journal_entry_id: string | null } | null
-      }[] | null
-      error: { message: string } | null
-    }>
-  )
-
-  for (const si of siRefs) {
-    if (!si.document?.journal_entry_id) continue // unanchored: not underlag
-    if (si.registration_journal_entry_id) entriesWithDocs.add(si.registration_journal_entry_id)
-    if (si.payment_journal_entry_id) entriesWithDocs.add(si.payment_journal_entry_id)
+  // BFL 5 kap 7 § hänvisning: a payment verifikat is covered by the invoice's
+  // underlag (paymentUnderlagByEntry), including a file that hangs on the
+  // registration verifikat rather than on the payment itself.
+  const entryIdsByCompany = new Map<string, string[]>()
+  for (const entry of entries) {
+    if (!entry.company_id) continue
+    const ids = entryIdsByCompany.get(entry.company_id) ?? []
+    ids.push(entry.id)
+    entryIdsByCompany.set(entry.company_id, ids)
   }
-
-  const sipRefs = await fetchAllRows<{
-    journal_entry_id: string | null
-    supplier_invoice: {
-      document_id: string | null
-      document: { journal_entry_id: string | null } | null
-    } | null
-  }>(({ from, to }) =>
-    supabase
-      .from('supplier_invoice_payments')
-      .select(
-        'journal_entry_id, supplier_invoice:supplier_invoices(document_id, document:document_attachments(journal_entry_id))'
-      )
-      .not('journal_entry_id', 'is', null)
-      .order('id')
-      .range(from, to) as unknown as PromiseLike<{
-      data: {
-        journal_entry_id: string | null
-        supplier_invoice: {
-          document_id: string | null
-          document: { journal_entry_id: string | null } | null
-        } | null
-      }[] | null
-      error: { message: string } | null
-    }>
-  )
-
-  for (const sip of sipRefs) {
-    if (sip.journal_entry_id && sip.supplier_invoice?.document?.journal_entry_id) {
-      entriesWithDocs.add(sip.journal_entry_id)
-    }
+  for (const [companyId, ids] of entryIdsByCompany) {
+    const backing = await paymentUnderlagByEntry(supabase, companyId, ids)
+    for (const entryId of backing.keys()) entriesWithDocs.add(entryId)
   }
 
   // BFL 5 kap 7 § hänvisning, customer side (#2298): an entry an ISSUED

@@ -90,7 +90,7 @@ function makeSupabase(fx: TableFixture) {
     }
     Object.assign(builder, {
       select: (_cols?: string, opts?: { head?: boolean }) => {
-        if (table === 'transactions' && opts?.head) return countBuilder(fx.txCount ?? 0)
+        if (table === 'open_bank_rows' && opts?.head) return countBuilder(fx.txCount ?? 0)
         if (table === 'invoice_inbox_items' && opts?.head) return countBuilder(fx.inboxCount ?? 0)
         return builder
       },

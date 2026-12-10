@@ -36,7 +36,9 @@ import { getSenderForBrand, getBaseUrlForBrand } from '@/lib/email/brand-sender'
 import { resolveBrandForCompany } from '@/lib/branding/resolve'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { createLogger } from '@/lib/logger'
+import { whereInboxItemOpen } from '@/lib/documents/inbox-item-state'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { ID_READ_CHUNK } from '@/lib/supabase/read-in-slices'
 import { chunk } from '@/lib/utils'
 import { escapeHtml } from '@/lib/email/user-text'
 import { DIGEST_INBOX_PWA_TYPES, wasPushSuccessfullySent } from '@/lib/notifications/push-delivery'
@@ -57,13 +59,6 @@ const WINDOW_MS: Record<DigestFrequency, number> = {
  * The cron is daily, so anything measured in minutes is safely stale.
  */
 const STALE_CLAIM_MS = 15 * 60 * 1000
-
-/**
- * Max ids per PostgREST .in() filter: ids travel in the GET query string,
- * and an unchunked list 414s past proxy URL limits (same limit and
- * rationale as lib/worklist/categories.ts).
- */
-const IN_CLAUSE_CHUNK = 150
 
 export interface DigestCounts {
   newTransactions: number
@@ -89,14 +84,9 @@ interface OptedInRow {
 }
 
 /**
- * Count what arrived in the window and is still unhandled, using the same
- * anchors as the worklist counts (lib/worklist/categories.ts). Transactions:
- * created in the window, not yet booked (journal_entry_id anchor only; rows
- * junction-linked via samlingsverifikat are a rounding error a few hours
- * after import), not marked private, and not ignored. Inbox items: created
- * in the window and not yet terminal on any of the three markers
- * (supplier invoice created, booked directly, or matched to a transaction;
- * status stays 'received' in all three cases).
+ * Count what arrived in the window and is still unhandled. Bank rows: the
+ * open_bank_rows view (not ignored, not private, no live verifikat), created
+ * in the window. Inbox items: whereInboxItemOpen, created in the window.
  */
 export async function countNewToBook(
   supabase: SupabaseClient,
@@ -105,22 +95,17 @@ export async function countNewToBook(
 ): Promise<DigestCounts> {
   const [txHead, inboxHead] = await Promise.all([
     supabase
-      .from('transactions')
+      .from('open_bank_rows')
       .select('id', { count: 'exact', head: true })
       .eq('company_id', companyId)
-      .gte('created_at', sinceIso)
-      .is('journal_entry_id', null)
-      .not('is_business', 'is', false)
-      .eq('is_ignored', false),
-    supabase
-      .from('invoice_inbox_items')
-      .select('id', { count: 'exact', head: true })
-      .eq('company_id', companyId)
-      .gte('created_at', sinceIso)
-      .in('status', ['received', 'processing'])
-      .is('created_supplier_invoice_id', null)
-      .is('created_journal_entry_id', null)
-      .is('matched_transaction_id', null),
+      .gte('created_at', sinceIso),
+    whereInboxItemOpen(
+      supabase
+        .from('invoice_inbox_items')
+        .select('id', { count: 'exact', head: true })
+        .eq('company_id', companyId)
+        .gte('created_at', sinceIso),
+    ),
   ])
   if (txHead.error) throw new Error(`transactions count failed: ${txHead.error.message}`)
   if (inboxHead.error) throw new Error(`inbox count failed: ${inboxHead.error.message}`)
@@ -174,7 +159,7 @@ export async function runBookkeepingDigest(
 
   const userIds = optedIn.map((r) => r.user_id)
   const memberships: Array<{ user_id: string; company_id: string }> = []
-  for (const idChunk of chunk(userIds, IN_CLAUSE_CHUNK)) {
+  for (const idChunk of chunk(userIds, ID_READ_CHUNK)) {
     const page = await fetchAllRows<{ user_id: string; company_id: string }>(({ from, to }) =>
       supabase
         .from('company_members')
@@ -488,14 +473,14 @@ export function buildDigestEmail(input: {
     '',
     `Logga in för att bokföra: ${input.baseUrl}`,
     '',
-    `Du får det här mejlet för att du har slagit på ${cadenceLabel} i ${input.appName}. Stäng av under Inställningar > Aviseringar.`,
+    `Du får det här mejlet för att du har slagit på ${cadenceLabel} i ${input.appName}. Stäng av under Inställningar > Ditt konto.`,
   ].join('\n')
 
   const html = [
     `<p>${escapeHtml(intro)}</p>`,
     `<ul>${lines.map((l) => `<li>${escapeHtml(l)}</li>`).join('')}</ul>`,
     `<p><a href="${escapeHtml(input.baseUrl)}">Logga in för att bokföra</a></p>`,
-    `<p style="color:#6b7280;font-size:12px">Du får det här mejlet för att du har slagit på ${escapeHtml(cadenceLabel)} i ${escapeHtml(input.appName)}. Stäng av under Inställningar &gt; Aviseringar.</p>`,
+    `<p style="color:#6b7280;font-size:12px">Du får det här mejlet för att du har slagit på ${escapeHtml(cadenceLabel)} i ${escapeHtml(input.appName)}. Stäng av under Inställningar &gt; Ditt konto.</p>`,
   ].join('')
 
   return { subject, text, html }

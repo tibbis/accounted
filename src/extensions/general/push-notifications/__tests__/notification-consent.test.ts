@@ -153,6 +153,9 @@ function makeSupabaseStub(config: StubConfig): SupabaseClient {
         return chain
       },
       not: () => chain,
+      is: () => chain,
+      gte: () => chain,
+      gt: () => chain,
       order: () => chain,
       range: () => chain,
       limit: () => chain,

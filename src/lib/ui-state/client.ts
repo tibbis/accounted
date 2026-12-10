@@ -47,7 +47,9 @@ export function mergeUiStatePatch(
  * swallowed deliberately.
  */
 export function persistUiState(patch: Partial<UserUiState>): void {
-  void applyUiStatePatch(patch).catch(() => {})
+  void applyUiStatePatch(patch).catch(() => {
+    // Cosmetic preference: a lost write self-corrects on the next change.
+  })
 }
 
 /** Same write as persistUiState, but the caller can await and handle errors. */
@@ -56,7 +58,9 @@ export function applyUiStatePatch(patch: Partial<UserUiState>): Promise<Response
     USER_UI_STATE_SWR_KEY,
     (current: UserUiState | undefined) => mergeUiStatePatch(current, patch),
     { revalidate: false },
-  ).catch(() => {})
+  ).catch(() => {
+    // The optimistic cache write is cosmetic; the POST below is the saved copy.
+  })
   return fetch('/api/user/ui-state', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
