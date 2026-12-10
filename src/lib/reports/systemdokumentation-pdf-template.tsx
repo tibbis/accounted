@@ -233,6 +233,20 @@ export function SystemdokumentationPDF({ report }: SystemdokumentationPDFProps) 
               ))}
             </View>
           ) : null}
+          {report.verifikationsserier.receipts ? (
+            <View>
+              <Text style={styles.ruleTitle}>Egen serie för kvitton</Text>
+              <Bullet text={`Verifikat vars underlag är kvitton: serie ${report.verifikationsserier.receipts.series} ${report.verifikationsserier.receipts.series_label}`} />
+            </View>
+          ) : null}
+          {report.verifikationsserier.webshop_overrides.length ? (
+            <View>
+              <Text style={styles.ruleTitle}>Egen serie per webbutik och betalsätt</Text>
+              {report.verifikationsserier.webshop_overrides.map((o) => (
+                <Bullet key={`${o.store}-${o.payment_method}`} text={`${o.store}, ${o.payment_method}: serie ${o.series} ${o.series_label}`} />
+              ))}
+            </View>
+          ) : null}
           <Text style={styles.ruleTitle}>Nummer tilldelade under räkenskapsåret</Text>
           {report.verifikationsserier.sequences.length === 0 ? (
             <Text style={styles.sectionNote}>Inga verifikationsnummer har tilldelats ännu.</Text>

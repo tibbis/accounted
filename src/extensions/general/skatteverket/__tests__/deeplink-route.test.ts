@@ -56,6 +56,7 @@ import { NO_ANSWER } from './skv-no-answer-fixture'
 import type { ExtensionContext } from '@/lib/extensions/types'
 import { createMockRequest, createQueuedMockSupabase, parseJsonResponse, testRoutes } from '@/tests/helpers'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { extensionRegistry } from '@/lib/extensions/registry'
 import { POST as dispatch } from '@/app/api/extensions/ext/[...path]/route'
 
@@ -165,10 +166,16 @@ describe('POST /system-connection/deeplink', () => {
     expect(res.status).toBe(503)
   })
 
-  it('400 when the company has no org number', async () => {
+  it('400 SKV_ORG_NUMBER_MISSING when the company has no org number, saying where it is filled in: no link, no row', async () => {
     const res = await findRoute().handler(request(), makeContext({ orgNumber: null }))
     expect(res.status).toBe(400)
+    const body = await res.json()
+    const entry = getErrorEntry('SKV_ORG_NUMBER_MISSING')!
+    // The { error, code } shape the panels read from every Skatteverket refusal (handleSkvError).
+    expect(body).toEqual({ error: entry.message_sv, code: 'SKV_ORG_NUMBER_MISSING' })
+    expect(getErrorMessage(body)).toBe(entry.message_sv)
     expect(mockCreateDeepLink).not.toHaveBeenCalled()
+    expect(mockRecordProbeResult).not.toHaveBeenCalled()
   })
 
   it('422 with the way out when the number does not fit the form: no link, no row', async () => {
@@ -197,9 +204,10 @@ describe('POST /system-connection/deeplink', () => {
       { companyId: 'company-1', userId: 'user-1' },
       ['lasombud', 'moms_ombud'],
     )
-    // A new link is a new wait: a grant Skatteverket withdrew is awaited again.
+    // A new link is a new wait: a grant Skatteverket withdrew is awaited
+    // again. It is the company's opt-in, also after a Koppla från.
     expect(mockRecordProbeResult).toHaveBeenCalledWith(
-      expect.objectContaining({ companyId: 'company-1', orgNumber: '165560000000', createdBy: 'user-1', error: null, reopened: true })
+      expect.objectContaining({ companyId: 'company-1', orgNumber: '165560000000', createdBy: 'user-1', error: null, reopened: true, optIn: true })
     )
     // No grant state is asserted by minting a link.
     expect(mockRecordProbeResult.mock.calls[0][0]).not.toHaveProperty('lasombud')
@@ -447,6 +455,20 @@ describe('POST /system-connection/verify: the org-number claim', () => {
     const res = await verify()
     expect(res.status).toBe(200)
     expect(mockProbeCompanyGrants).toHaveBeenCalledWith('company-1', '165560000000', 'user-1')
+  })
+
+  it('400 SKV_ORG_NUMBER_MISSING when the company has no org number, saying where it is filled in: the register is never asked', async () => {
+    const res = await findRoute('/system-connection/verify').handler(
+      new Request('http://localhost/api/extensions/ext/skatteverket/system-connection/verify', { method: 'POST' }),
+      makeContext({ orgNumber: null }),
+    )
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    const entry = getErrorEntry('SKV_ORG_NUMBER_MISSING')!
+    expect(body).toEqual({ error: entry.message_sv, code: 'SKV_ORG_NUMBER_MISSING' })
+    expect(getErrorMessage(body)).toBe(entry.message_sv)
+    expect(mockStanding).not.toHaveBeenCalled()
+    expect(mockProbeCompanyGrants).not.toHaveBeenCalled()
   })
 })
 

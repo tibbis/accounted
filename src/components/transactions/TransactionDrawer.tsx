@@ -4,7 +4,7 @@ import { useEffect, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import useSWR from 'swr'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { ChevronDownIcon, XMarkIcon, type Icon } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
@@ -40,6 +40,12 @@ export interface DrawerAction {
   icon: Icon
   onSelect: () => void
   destructive?: boolean
+  /**
+   * Drawn as a button under the primary one, not as a quiet link: the match
+   * to an open invoice. On a phone the row's ⋯ menu is hidden and this panel
+   * is the only way to it, which a pale link hid.
+   */
+  prominent?: boolean
 }
 
 interface TransactionDrawerProps {
@@ -93,6 +99,7 @@ export function TransactionDrawer({
   onClose,
 }: TransactionDrawerProps) {
   const t = useTranslations('tx_inbox_card')
+  const locale = useLocale()
   const giroText = useGiroText()
   const isIncome = transaction.amount > 0
   // Pointer plus junction anchors: a row split over several verifikat has
@@ -132,6 +139,19 @@ export function TransactionDrawer({
   // rate (the bank's own on a SEK account, else the amounts' ratio: there
   // exchange_rate is the Riksbanken SEK rate), and the balance after.
   const orgNumber = transaction.counterparty_org_number ? formatOrgNumberDisplay(transaction.counterparty_org_number) : null
+  // A Stripe sale's two countries, by billing address and by card, each on
+  // its own line: they can differ, and the moms needs to see when they do.
+  const country = (code: string | null | undefined): string | null => {
+    if (!code) return null
+    try {
+      return `${new Intl.DisplayNames([locale], { type: 'region' }).of(code) ?? code} (${code})`
+    } catch {
+      // A code the runtime cannot name still shows, as the code itself.
+      return code
+    }
+  }
+  const billingCountry = country(transaction.billing_country)
+  const cardCountry = country(transaction.card_country)
   const instructed =
     transaction.instructed_amount != null && transaction.instructed_currency && transaction.instructed_currency !== transaction.currency
       ? { amount: transaction.instructed_amount, currency: transaction.instructed_currency }
@@ -220,8 +240,20 @@ export function TransactionDrawer({
             <Button onClick={(e) => onPrimary(e.currentTarget)} disabled={processing}>
               {primaryLabel}
             </Button>
+            {actions.some((a) => a.prominent) && (
+              <div className="flex flex-col items-start gap-1.5">
+                {actions
+                  .filter((a) => a.prominent)
+                  .map((a) => (
+                    <Button key={a.key} variant="outline" onClick={a.onSelect} disabled={processing}>
+                      <a.icon className="h-3.5 w-3.5" aria-hidden />
+                      {a.label}
+                    </Button>
+                  ))}
+              </div>
+            )}
             <div className="flex flex-col items-start gap-1 pt-1">
-              {actions.map((a) => (
+              {actions.filter((a) => !a.prominent).map((a) => (
                 <button
                   key={a.key}
                   type="button"
@@ -314,7 +346,7 @@ export function TransactionDrawer({
 
         {/* Only when there is a fact to show: a heading over nothing reads as
             something missing. */}
-        {(accountLabel || originalName || transaction.original_description || giroCounterparty || counterpartyIban || methodLabel || booked || skvCounterpartDate || isPreMigration || extra || orgNumber || instructed || balanceAfter || (transaction.currency !== 'SEK' && transaction.amount_sek != null)) && (
+        {(accountLabel || originalName || transaction.original_description || giroCounterparty || counterpartyIban || methodLabel || booked || skvCounterpartDate || isPreMigration || extra || orgNumber || billingCountry || cardCountry || transaction.stripe_managed_payments || instructed || balanceAfter || (transaction.currency !== 'SEK' && transaction.amount_sek != null)) && (
         <div className="px-5 py-3">
           <p className="mb-1.5 text-xs font-semibold text-muted-foreground">{t('drawer_details')}</p>
           <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1.5 text-xs">
@@ -338,6 +370,9 @@ export function TransactionDrawer({
               ? fact(t('drawer_amount_fx'), <span className="tabular-nums">{formatCurrency(transaction.amount_sek)}</span>)
               : null}
             {fact(t('drawer_org_number'), orgNumber)}
+            {fact(t('drawer_billing_country'), billingCountry)}
+            {fact(t('drawer_card_country'), cardCountry)}
+            {fact(t('drawer_sold_through'), transaction.stripe_managed_payments ? t('drawer_sold_through_managed_payments') : null)}
             {instructed
               ? fact(
                   t('drawer_instructed_amount'),

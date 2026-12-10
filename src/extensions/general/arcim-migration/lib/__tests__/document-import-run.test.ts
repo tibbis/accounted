@@ -12,9 +12,12 @@ import {
   documentImportRunStatus,
   documentImportRunStillCurrent,
   documentImportServerMayClaim,
+  documentImportServerMayStart,
   foldDocumentImportSlice,
+  MAX_FAILED_SAMPLES,
   markDocumentImportNeedsReconnect,
   parseDocumentImportRun,
+  queuedDocumentImportRun,
   readDocumentImportRun,
   recordDocumentImportNeedsReconnect,
   recordDocumentImportSlice,
@@ -34,6 +37,7 @@ function slice(overrides: Partial<ImportDocumentsResult> = {}): ImportDocumentsR
     lockedPeriods: [],
     dryRun: false,
     unmatchedSamples: [{ uploadId: 'file-9', voucher: 'A9', date: '2026-01-01', reason: 'no_verifikat' }],
+    failedSamples: [],
     total: 100,
     partial: true,
     nextCursor: 'file-40',
@@ -184,6 +188,73 @@ describe('foldDocumentImportSlice', () => {
     expect(second?.unreachableSources).toEqual([
       { source: 'supplier_invoice_files', scope: 'supplierinvoice', reason: 'permission', providerMessage: 'Saknar behörighet' },
     ])
+  })
+})
+
+describe('foldDocumentImportSlice: the files that could not be fetched', () => {
+  const failedFile = (i: number) => ({
+    uploadId: `file-${i}`,
+    kind: 'voucher' as const,
+    label: `A${i}`,
+    date: '2026-01-01',
+    journalEntryId: `je-${i}`,
+  })
+
+  it('names every failed file of the run, slice after slice, up to the cap', () => {
+    const first = foldDocumentImportSlice(
+      null,
+      slice({ failed: 2, failedSamples: [failedFile(1), failedFile(2)] }),
+      null,
+      't1',
+    )
+    const second = foldDocumentImportSlice(
+      first,
+      slice({ failed: 1, failedSamples: [failedFile(3)] }),
+      'file-40',
+      't2',
+    )
+
+    expect(second).toMatchObject({ failed: 3, failedSamples: [failedFile(1), failedFile(2), failedFile(3)] })
+
+    const many = Array.from({ length: MAX_FAILED_SAMPLES }, (_, i) => failedFile(100 + i))
+    const capped = foldDocumentImportSlice(
+      second,
+      slice({ failed: MAX_FAILED_SAMPLES, failedSamples: many }),
+      second?.nextCursor ?? null,
+      't3',
+    )
+    expect(capped?.failed).toBe(MAX_FAILED_SAMPLES + 3)
+    expect(capped?.failedSamples).toHaveLength(MAX_FAILED_SAMPLES)
+    expect(capped?.failedSamples?.slice(0, 3)).toEqual([failedFile(1), failedFile(2), failedFile(3)])
+  })
+
+  it('reads a summary stored before the names were kept, and carries it on', () => {
+    const stored = foldDocumentImportSlice(null, slice({ failed: 4 }), null, 't1')
+    const { failedSamples: _failedSamples, ...older } = stored as DocumentImportRunSummary
+
+    const parsed = parseDocumentImportRun(older)
+    expect(parsed).toEqual(older)
+    expect(parseDocumentImportRun({ ...older, failedSamples: 'A1' })).toBeNull()
+
+    const next = foldDocumentImportSlice(parsed, slice({ failed: 1, failedSamples: [failedFile(7)] }), 'file-40', 't2')
+    expect(next).toMatchObject({ failed: 5, failedSamples: [failedFile(7)] })
+  })
+
+  it('starts the names over with a run from the top: a retry lists only what is still missing', () => {
+    const before = foldDocumentImportSlice(
+      null,
+      slice({ partial: false, nextCursor: null, failed: 2, failedSamples: [failedFile(1), failedFile(2)] }),
+      null,
+      't1',
+    )
+    const retry = foldDocumentImportSlice(
+      before,
+      slice({ partial: false, nextCursor: null, failed: 1, failedSamples: [failedFile(2)] }),
+      null,
+      't2',
+    )
+
+    expect(retry).toMatchObject({ failed: 1, failedSamples: [failedFile(2)] })
   })
 })
 
@@ -558,5 +629,51 @@ describe('documentImportDrivenByServer', () => {
     expect(documentImportDrivenByServer(stoppedRun({ ...recent, serverRetryAt: '2026-11-01T11:15:00Z' }), DAY_LATER)).toBe(false)
     expect(documentImportDrivenByServer(stoppedRun({ ...recent, serverFailures: DOCUMENT_IMPORT_SERVER_MAX_FAILURES }), DAY_LATER)).toBe(false)
     expect(documentImportDrivenByServer(stoppedRun({ ...recent, needsReconnect: true }), DAY_LATER)).toBe(false)
+  })
+})
+
+describe('a run the server queued after a register job', () => {
+  const now = Date.parse('2026-12-01T12:00:00Z')
+  const at = (minutesAgo: number) => new Date(now - minutesAgo * 60_000).toISOString()
+  const queued = queuedDocumentImportRun('fortnox', 'consent-1', at(1))
+
+  it('is a summary with nothing counted, no cursor, driven by the server on the job\'s connection', () => {
+    expect(parseDocumentImportRun(queued)).toEqual(queued)
+    expect(queued).toMatchObject({
+      provider: 'fortnox', consentId: 'consent-1', driver: 'server', complete: false, scanned: 0, total: 0, nextCursor: null,
+    })
+  })
+
+  it('is the server\'s to take, from the top, and a tab is told the server has it', () => {
+    expect(documentImportServerMayClaim(queued, now)).toBe(true)
+    expect(documentImportDrivenByServer(queued, now)).toBe(true)
+    // After a failed first slice, at its retry time; the tab may start its own meanwhile.
+    const failedOnce = { ...queued, serverFailures: 1, serverRetryAt: at(-5) }
+    expect(documentImportServerMayClaim(failedOnce, now)).toBe(false)
+    expect(documentImportServerMayClaim(failedOnce, now + 6 * 60_000)).toBe(true)
+    expect(documentImportDrivenByServer(failedOnce, now)).toBe(false)
+  })
+
+  it('is told apart from a tab\'s unfinished run without a cursor, which the server never takes', () => {
+    const tabRun = { ...queued, driver: 'browser' as const, updatedAt: at(30) }
+    expect(documentImportServerMayClaim(tabRun, now)).toBe(false)
+    const refusedStart = { ...queued, driver: undefined, needsReconnect: true }
+    expect(documentImportServerMayClaim(refusedStart, now)).toBe(false)
+  })
+
+  describe('documentImportServerMayStart', () => {
+    const job = { created_at: at(40) }
+    const finished = { ...queued, complete: true, scanned: 12, total: 12 }
+
+    it('starts where no run was kept, or the kept run finished before the job began', () => {
+      expect(documentImportServerMayStart(null, job)).toBe(true)
+      expect(documentImportServerMayStart({ ...finished, startedAt: at(60 * 24) }, job)).toBe(true)
+    })
+
+    it('leaves a run kept since the job began, an unfinished one and one waiting for a reconnect', () => {
+      expect(documentImportServerMayStart({ ...finished, startedAt: at(20) }, job)).toBe(false)
+      expect(documentImportServerMayStart({ ...queued, startedAt: at(60 * 24) }, job)).toBe(false)
+      expect(documentImportServerMayStart({ ...queued, needsReconnect: true, startedAt: at(60 * 24) }, job)).toBe(false)
+    })
   })
 })

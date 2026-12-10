@@ -8,6 +8,8 @@
  *
  * The PDF and the iXBRL (XHTML) document are v1-only file routes
  * (lib/api/v1/report-file-route.ts): an MCP read never answers file bytes.
+ * gnubok_get_arsredovisning_files (./arsredovisning-files.ts) answers links
+ * to them, and to the signed and filed copies, for the user's browser.
  *
  * Existing hand-written MCP reads stay as they are and are not duplicated
  * here: gnubok_preview_arsredovisning (the content), gnubok_validate_arsredovisning
@@ -20,17 +22,28 @@
  * version to its signers (the MCP door stages it); each board member signs in
  * person, and their signature fills their slot. No door here signs.
  *
- * No MCP binding, on purpose:
- *   - arsredovisning.record-signature: it records that a named board member
- *     signed the legal document (evidence of a paper original or an
- *     e-signature); a person, not an agent, attests that;
- *   - arsredovisning.remove-signatory and arsredovisning.list-signatories:
- *     roster housekeeping, reachable over v1; the roster names are also in
- *     gnubok_preview_arsredovisning.
+ * No MCP binding, on purpose: arsredovisning.record-signature. It records
+ * that a named board member signed the legal document (evidence of a paper
+ * original or an e-signature); a person, not an agent, attests that.
  *
- * Deliberately NOT here: filing with Bolagsverket. The fastställelseintyg is
- * signed with BankID by a board member at Bolagsverket; that stays a
- * dashboard-only flow (the bolagsverket extension).
+ * An agent keeps the roster through proposals a person approves: adding a
+ * board member (gnubok_add_arsredovisning_signature) and removing one added
+ * by mistake or no longer on the board (gnubok_remove_arsredovisning_signature).
+ * One roster, shown and bound: the roster is the unbound pending slots when
+ * there are any, otherwise the slots of the version locked last, and the
+ * next lock binds exactly that list. The first change after a lock starts
+ * from the locked roster: the database copies it into unbound slots
+ * (migration 20261208205500). So adding one person keeps everyone the locked
+ * version had, and removing a person a locked version has bound takes them
+ * off the copy, never off the version. The change reaches the document when
+ * the roster is confirmed and a new version is locked; that version
+ * supersedes the previous one when it awaits signatures or is signed.
+ *
+ * Filing with Bolagsverket is arsredovisning.file (./arsredovisning-filing.ts):
+ * an agent stages it and the styrelseledamot or VD who signs the
+ * fastställelseintyg approves it in Accounted, through the bolagsverket extension's own filing
+ * path. They then sign the fastställelseintyg at Bolagsverket with BankID;
+ * no door does that for them.
  */
 import { z } from 'zod'
 import type { SignatureRequest } from '@/lib/bokslut/arsredovisning/signature-service'
@@ -45,9 +58,12 @@ import {
   signatoryShape,
   versionShape,
 } from '@/lib/bokslut/arsredovisning/workflow-schemas'
-import { k3IxbrlEnabled } from '@/lib/bokslut/ixbrl/k3-release'
+import { k3IxbrlReleased } from '@/lib/bokslut/ixbrl/k3-release'
+import { hasScope, type ApiKeyScope } from '@/lib/auth/api-keys'
+import { codedRefusal } from '@/lib/errors/refusal'
 import { defineOperation, type OperationOutcome } from './types'
 import { SigningRequestCreatedOut } from './signing-requests'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 /*
  * The services load on first use: this module sits in the operation
@@ -227,7 +243,7 @@ export const arsredovisningUpdateNarrative = defineOperation({
   docs: {
     summary: 'Edit the årsredovisning texts: förvaltningsberättelse, resultatdisposition, disclosure notes and K3 note texts.',
     description:
-      'Saves the narrative overrides for a räkenskapsår\'s årsredovisning, as the dashboard\'s text step does. Only the fields sent change; null clears a field back to the generated text. Covers the förvaltningsberättelse (description, important_events), the resultatdisposition text and proposed_dividend, the årsstämma date and decision, the ÅRL 5 kap. disclosures (long-term debt, ställda säkerheter, eventualförpliktelser), koncernförhållanden, a manual medelantal anställda, K3 note texts (note_overrides replaces the whole object), the K3 kassaflödesanalys omission, the K3 disclosure answers (disclosure_answers by requirement id: {applies, text, choice, confirmed}; read the open ones from the validation issues and the k3_disclosures of the report), the kind of each equity verifikat the ledger cannot classify (equity_movement_overrides by journal_entry_id) and whether the K3 equity specification is its own statement (equity_statement_separate). disclosure_answers and equity_movement_overrides merge: only the keys sent change and null removes one. For a K2 årsredovisning, fixed_asset_note_rows states the few rows of the anläggningstillgångar note that neither the anläggningsregister nor the ledger can tell apart, per balance sheet post and in whole kronor: omräkningsdifferenser (cost.omrakningsdifferenser, depreciation.omrakningsdifferenser) and where a nedskrivning booked on the post\'s write-down accounts outside the register came from or went (impairment.fusion, impairment.forsaljningar, impairment.omklassificeringar, impairment.omrakningsdifferenser). The rest of the note is derived: each asset in the register says how it was acquired (acquisition_type on the asset), which puts it on the Inköp, Rörelseförvärv, Fusion or Omklassificeringar row. The rows merge one by one: a row sent replaces that row, null removes a row, a post or all of them. A save clears the narrative confirmation in the compliance profile. Allowed after the period is closed; refused once a Bolagsverket submission is registrerad. Idempotent. Dry-runnable.',
+      'Saves the narrative overrides for a räkenskapsår\'s årsredovisning, as the dashboard\'s text step does. Only the fields sent change; null clears a field back to the generated text. Covers the förvaltningsberättelse (description, important_events), the resultatdisposition text and proposed_dividend, the årsstämma date and decision, the ÅRL 5 kap. disclosures (long-term debt, ställda säkerheter, eventualförpliktelser), koncernförhållanden, a manual medelantal anställda, K3 note texts (note_overrides replaces the whole object), the K3 kassaflödesanalys omission, the K3 disclosure answers (disclosure_answers by requirement id: {applies, text, choice, confirmed}; read the open ones from the validation issues and the k3_disclosures of the report; the text of fb.eget_kapital is an optional comment printed under the equity specification), the kind of each equity verifikat the ledger cannot classify (equity_movement_overrides by journal_entry_id; on a K3 årsredovisning also tackning_forlust for a transfer the report lists in equity_specification.current.loss_cover_transfers, which otherwise reads as booked; a K3 year refuses a kind its eget kapital matrix cannot show, with a warning) and whether the K3 equity specification is its own statement (equity_statement_separate). disclosure_answers and equity_movement_overrides merge: only the keys sent change and null removes one. For a K2 or a K3 årsredovisning, fixed_asset_note_rows states the few rows of the anläggningstillgångar note that neither the anläggningsregister nor the ledger can tell apart, per balance sheet post and in whole kronor: omräkningsdifferenser (cost.omrakningsdifferenser, depreciation.omrakningsdifferenser) and where a nedskrivning booked on the post\'s write-down accounts outside the register came from or went (impairment.fusion, impairment.forsaljningar, impairment.omklassificeringar, impairment.omrakningsdifferenser). The rest of the note is derived: each asset in the register says how it was acquired (acquisition_type on the asset), which puts it on the Inköp, Rörelseförvärv, Fusion or Omklassificeringar row. The rows merge one by one: a row sent replaces that row, null removes a row, a post or all of them. For a K3 årsredovisning whose comparison year came in as an SIE balance file (#IB, #UB and #RES, no verifikat), previous_year_equity_movements states the movements of that year\'s equity the file cannot show, per equity post (the concept, for example BalanseratResultat) and kind (utdelning, aktieagartillskott, nyemission, fondemission, ...), in whole kronor, an increase of the post positive. The year\'s result and the disposition of last year\'s result are read from the file; equity_specification.previous.balance_file.posts lists each post with what the file does not show of its change: unexplained_exact to the öre, and unexplained in whole kronor, which prints as Övriga förändringar until the post\'s stated rows sum to within less than a krona of unexplained_exact (the öre left are rounding, so less than a krona needs no rows). They merge row by row like fixed_asset_note_rows. A save clears the narrative confirmation in the compliance profile. Allowed after the period is closed; refused once a Bolagsverket submission is registrerad. Idempotent. Dry-runnable.',
     useWhen: 'Writing or correcting the texts of the årsredovisning before a version is frozen for signing.',
     doNotUseFor:
       'The compliance profile answers (PATCH .../arsredovisning/compliance), the figures (they come from the books), or freezing the document (POST .../arsredovisning/versions).',
@@ -238,8 +254,10 @@ export const arsredovisningUpdateNarrative = defineOperation({
       'Registered at Bolagsverket: 409 ARSREDOVISNING_REGISTERED.',
       'Saving clears narrative_confirmed: confirm again with PATCH .../compliance {"narrative_confirmed": true}.',
       'A disclosure_answers key must be a requirement id of the K3 disclosure matrix (for example not.handelser_efter_balansdagen); an unknown id is 400 VALIDATION_ERROR.',
-      'fixed_asset_note_rows: amounts are positive as the taxonomy names the row, so an omräkningsdifferens that lowers anskaffningsvärden is negative and one that lowers accumulated avskrivningar or nedskrivningar is positive. Every stated row must be booked: an impairment.* row is taken out of what the post\'s write-down accounts moved beyond the register, an omräkningsdifferens is what its anskaffnings- or avskrivningskonton moved beyond it. Each post with stated rows must tie to its books at the end of the year and at its start, or the document cannot be frozen. Anskaffningsvärden and avskrivningar that came by rörelseförvärv, fusion or omklassificering are not stated: set acquisition_type on the asset. Refused with 400 for a K3 year, whose note is the register\'s.',
-      'fixed_asset_note_rows omräkningsdifferenser carry forward: the amount stays in the post\'s opening balances every later year, because it is still on the post\'s accounts and the register does not hold it. When the asset is sold or scrapped, state the opposite amount that year to take it out.',
+      'A K2 year reads one disclosure answer: not.lan_ledande (lån till ledande befattningshavare, ÅRL 5 kap. 18 §), whose text prints as its own note when applies is true; applies true without text is an error that keeps the document from being frozen. A K2 year does not use the other disclosure_answers.',
+      'fixed_asset_note_rows: amounts are positive as the taxonomy names the row, so an omräkningsdifferens that lowers anskaffningsvärden is negative and one that lowers accumulated avskrivningar or nedskrivningar is positive. Every stated row must be booked: an impairment.* row is taken out of what the post\'s write-down accounts moved beyond the register, an omräkningsdifferens is what its anskaffnings- or avskrivningskonton moved beyond it. Each post with stated rows must tie to its books at the end of the year and at its start, or the document cannot be frozen. Anskaffningsvärden and avskrivningar that came by rörelseförvärv, fusion or omklassificering are not stated: set acquisition_type on the asset. The post BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten (1010-1019) exists only in a K3 year: stated on it for a K2 year, 400 VALIDATION_ERROR.',
+      'fixed_asset_note_rows omräkningsdifferenser carry forward: the amount stays in the post\'s opening balances every later year, because it is still on the post\'s accounts and the register does not hold it. When the asset is sold or scrapped, state the opposite amount that year to take it out. In a K3 year, one stated on KoncessionerPatentLicenserVarumarkenLiknandeRattigheter in a K2 year covers 1010-1019 too, which K3 reports as BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: it lands on the K3 post of the register\'s assets on those accounts that year when they were all on one of the two posts; when they were not, state on BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten the part on 1010-1019 of all K2 years\' rows on koncessioner together as k2.cost.omrakningsdifferenser and k2.depreciation.omrakningsdifferenser, positive as on the K2 rows; the part can exceed their total, or have the other sign, when the other koncessioner accounts moved the other way. Each row stands on its own: stated, it replaces the register\'s placement of its amounts for every K2 year, so it includes what the register placed, and the rest stays on koncessioner. A nonzero row when no K2 year stated an omräkningsdifferens on KoncessionerPatentLicenserVarumarkenLiknandeRattigheter blocks the document. A row that splits the amounts wrong blocks through each post\'s tie to its books or, when both posts still tie on value, gets a warning that gives the post\'s opening anskaffningsvärden, avskrivningar and nedskrivningar against the books. A row holds for the later years until a later year states it; 0 is a statement, and null removes the year\'s row so an earlier one holds again. Rows stored on BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten for a year now reported under K2 are not read.',
+      'previous_year_equity_movements: send every row of a post in one save. Each post sent must, once merged, have no rows left or rows whose sum is less than a krona from its unexplained_exact in equity_specification.previous.balance_file.posts (0 for a post not listed there), or the save is 400 VALIDATION_ERROR with details.rule does_not_tie. Refused with 400 for a K2 year (details.rule k3_only), for a comparison year not read from a balance file (not_balance_file) and for a decrease in a row K3\'s eget kapital matrix takes increases only in (matrix_refuses). The comparison year prints only when the specification is its own statement (equity_statement_separate).',
     ],
     example: {
       request: { description: 'Bolaget bedriver konsultverksamhet inom IT.', agm_date: '2027-05-20' },
@@ -265,7 +283,7 @@ export const arsredovisningUpdateNarrative = defineOperation({
       }
     }),
   output: NarrativeOut,
-  errorCodes: ['PERIOD_NOT_FOUND', 'ARSREDOVISNING_REGISTERED'],
+  errorCodes: ['PERIOD_NOT_FOUND', 'ARSREDOVISNING_REGISTERED', 'CONFLICT'],
   http: { method: 'POST', path: `${BASE}/narrative`, pathParams: { id: 'fiscal_period_id' } },
   mcp: {
     name: 'gnubok_update_arsredovisning_narrative',
@@ -273,7 +291,7 @@ export const arsredovisningUpdateNarrative = defineOperation({
     description:
       'Stage an edit of the årsredovisning texts: förvaltningsberättelse, resultatdisposition, AGM date and decision, ÅRL 5 kap. disclosures, K3 note texts and K3 disclosure answers. Only sent fields change; null resets to the generated text.',
     keywords: ['förvaltningsberättelse', 'årsredovisning text', 'resultatdisposition', 'noter', 'årsstämma', 'ställda säkerheter', 'eventualförpliktelser'],
-    stage: { pendingType: 'update_arsredovisning_narrative', title: () => 'Ändra årsredovisningens texter' },
+    stage: { pendingType: 'update_arsredovisning_narrative', title: () => stagedTitle('update_arsredovisning_narrative')`Ändra årsredovisningens texter` },
   },
   run: async (ctx, { fiscal_period_id, ...input }, { dryRun }) =>
     mapped(
@@ -329,7 +347,7 @@ export const arsredovisningUpdateCompliance = defineOperation({
     description:
       'Stage answers to the årsredovisning compliance questions (publikt bolag, moderföretag, revisionsberättelse, ...) or the narrative, K2-assessment and signer-roster confirmations. Unanswered stays null; false asserts the condition does not apply.',
     keywords: ['årsredovisning', 'k2', 'k3', 'bekräfta', 'undertecknare', 'revisionsberättelse', 'moderföretag'],
-    stage: { pendingType: 'update_arsredovisning_compliance', title: () => 'Ändra årsredovisningens kontrollfrågor' },
+    stage: { pendingType: 'update_arsredovisning_compliance', title: () => stagedTitle('update_arsredovisning_compliance')`Ändra årsredovisningens kontrollfrågor` },
   },
   run: async (ctx, { fiscal_period_id, ...input }, { dryRun }) =>
     mapped(
@@ -351,16 +369,18 @@ export const arsredovisningCreateVersion = defineOperation({
   docs: {
     summary: 'Freeze an immutable årsredovisning version: a draft snapshot, or the version that gets signed.',
     description:
-      'Builds the årsredovisning from a complete read of the books (refused while an SIE import is unfinished) and stores it as an immutable version with its content hash. action snapshot stores a draft; action finalize requires every signing-stage check to pass, marks the version ready_for_signature, supersedes an earlier ready or signed version and binds the signer roster to it. certificate_signer names who signs the fastställelseintyg. expected_content_hash (from a dry run) makes the call refuse when the content has changed since. Answers 201 with the version. Idempotent. Dry-runnable: the dry run answers the content hash and the validation counts.',
+      'Builds the årsredovisning from a complete read of the books (refused while an SIE import is unfinished) and stores it as an immutable version with its content hash. action snapshot stores a draft; action finalize requires every signing-stage check to pass, marks the version ready_for_signature, supersedes every earlier ready or signed version and binds the signer roster to it. certificate_signer names who signs the fastställelseintyg. expected_content_hash (from a dry run) makes the call refuse when the content has changed since. Answers 201 with the version. Idempotent. Dry-runnable: the dry run answers the content hash and the validation counts.',
     useWhen: 'The texts, compliance answers and signer roster are done and the document is to be signed (finalize), or a checkpoint of the draft is wanted (snapshot).',
     doNotUseFor:
-      'Filing with Bolagsverket (dashboard only, BankID), recording signatures (PATCH .../signatures/{signatureId}) or reading the document (GET .../arsredovisning/pdf).',
+      'Filing with Bolagsverket (gnubok_file_arsredovisning, approved by the styrelseledamot or VD who signs the fastställelseintyg), recording signatures (PATCH .../signatures/{signatureId}) or reading the document (GET .../arsredovisning/pdf).',
     pitfalls: [
       'Statements that do not tie, or (finalize) any signing-stage error, answer 409 ARSREDOVISNING_INCOMPLETE with the validation in details: run gnubok_validate_arsredovisning with stage signing first.',
       'finalize needs a confirmed signer roster (PATCH .../compliance {"signer_roster_confirmed": true}) and at least one signer.',
       'Content changed since the hash you pass: 409 ARSREDOVISNING_CONTENT_CHANGED; dry-run again and review.',
-      'A new finalize supersedes the previous ready_for_signature version; signatures recorded on it do not carry over.',
+      'A new finalize supersedes every earlier ready_for_signature or signed version; signatures recorded on them do not carry over.',
       'Refused while an SIE import is unfinished: complete or undo it first.',
+      'finalize of unchanged content answers the version out for signature (or signed) again. Content the same as an earlier version that was superseded or replaced answers 409 ARSREDOVISNING_CONTENT_MATCHES_EARLIER_VERSION and locks nothing: the confirmation times are part of the content, so confirm the signer roster again (PATCH .../compliance {"signer_roster_confirmed": true}), then finalize.',
+      'Content the same as a version filed or registered at Bolagsverket answers 409 ARSREDOVISNING_CONTENT_ALREADY_FILED and locks nothing: that version (details.version_number) is the one at Bolagsverket, and no new version is needed.',
     ],
     example: {
       request: { action: 'finalize', certificate_signer: { first_name: 'Anna', last_name: 'Andersson', role: 'Styrelseledamot' } },
@@ -392,7 +412,15 @@ export const arsredovisningCreateVersion = defineOperation({
     })
     .strict(),
   output: VersionOut,
-  errorCodes: ['PERIOD_NOT_FOUND', 'ARSREDOVISNING_INCOMPLETE', 'ARSREDOVISNING_CONTENT_CHANGED', 'CONFLICT'],
+  errorCodes: [
+    'PERIOD_NOT_FOUND',
+    'ARSREDOVISNING_INCOMPLETE',
+    'ARSREDOVISNING_CONTENT_CHANGED',
+    'ARSREDOVISNING_CONTENT_MATCHES_EARLIER_VERSION',
+    'ARSREDOVISNING_CONTENT_ALREADY_FILED',
+    'ARSREDOVISNING_VERSION_NOT_SIGNABLE',
+    'CONFLICT',
+  ],
   http: { method: 'POST', path: `${BASE}/versions`, pathParams: { id: 'fiscal_period_id' } },
   mcp: {
     name: 'gnubok_create_arsredovisning_version',
@@ -403,7 +431,7 @@ export const arsredovisningCreateVersion = defineOperation({
     stage: {
       pendingType: 'create_arsredovisning_version',
       title: (input) =>
-        input.action === 'finalize' ? 'Lås årsredovisningen för underskrift' : 'Spara en version av årsredovisningen',
+        input.action === 'finalize' ? stagedTitle('create_arsredovisning_version_finalize')`Lås årsredovisningen för underskrift` : stagedTitle('create_arsredovisning_version')`Spara en version av årsredovisningen`,
       // The approver approves the content the preview hashed: a commit after
       // the books or texts changed is refused instead of freezing unseen content.
       pinParams: (input, preview) => ({
@@ -435,7 +463,7 @@ export const arsredovisningListSignatories = defineOperation({
   docs: {
     summary: 'The årsredovisning signer roster and its signatures.',
     description:
-      'The current signer slots for the räkenskapsår: the unbound pending roster while one exists, otherwise the slots bound to the latest version with their status, signing date, method and evidence reference. The signature_id values are what PATCH and DELETE .../signatures/{signatureId} take; finalizing a version may create new slots bound to it. Read-only.',
+      'The signer roster of the räkenskapsår, which is the list the next finalize binds: the unbound pending slots when the roster has changed since the last lock (they hold everyone, also the signers the locked version had), otherwise the slots bound to the latest version with their status, signing date, method and evidence reference. The signature_id values are what PATCH and DELETE .../signatures/{signatureId} take; the first roster change after a lock, and finalizing a version, give the slots new ids. Read-only.',
     useWhen: 'Before adding a signer (avoid duplicates) or to find the slot to record a signature on after a version is finalized.',
     doNotUseFor: 'The report content (gnubok_preview_arsredovisning) or the version list (gnubok_list_arsredovisning_versions).',
     pitfalls: ['Declined slots are listed too; they do not appear in the document.'],
@@ -467,12 +495,14 @@ export const arsredovisningAddSignatory = defineOperation({
   docs: {
     summary: 'Add a board member or the VD to the årsredovisning signer roster.',
     description:
-      'Adds a pending signer slot (role and name) to the roster for the räkenskapsår. ÅRL 2 kap. 7 § requires every ordinarie styrelseledamot and the VD, if any, to sign. This records who is to sign; it signs nothing and involves no BankID. Any roster change clears the signer roster confirmation. Answers 201 with the slot. Idempotent. Dry-runnable.',
+      'Adds a pending signer slot (role and name) to the roster for the räkenskapsår. ÅRL 2 kap. 7 § requires every ordinarie styrelseledamot and the VD, if any, to sign. This records who is to sign; it signs nothing and involves no BankID. After a version has been locked, the first add starts the roster from the locked one, so the next finalize binds the locked version\'s signers and the one added. Any roster change clears the signer roster confirmation. Answers 201 with the slot. Idempotent. Dry-runnable.',
     useWhen: 'Setting up who signs, before finalizing a version (POST .../arsredovisning/versions action finalize).',
     doNotUseFor: 'Recording that someone signed (PATCH .../signatures/{signatureId}) or filing with Bolagsverket.',
     pitfalls: [
-      'The same role and name twice on the unbound roster answers 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS.',
-      'signer_name is the name as registered at Bolagsverket; a personnummer is refused (400).',
+      'A role and name already on the roster (GET .../signatures: the unbound slots, or the slots of the last locked version while nothing has changed since) answers 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS.',
+      'A signer added after a version was locked is bound by the next finalize, never by the version already locked: confirm the roster and finalize again.',
+      'An add that leaves the whole roster equal to the locked one, role and name to the letter (the one signer removed after the lock is added back, and nothing else changed), puts the period back on the locked version: the unbound slots are dropped, and the answer is 200 with that person\'s slot on the locked version. Any other add answers 201.',
+      'signer_name is the first and last name as registered at Bolagsverket; a single word or a personnummer is refused (400).',
       'Confirm the roster afterwards: PATCH .../compliance {"signer_roster_confirmed": true}.',
     ],
     example: {
@@ -492,7 +522,7 @@ export const arsredovisningAddSignatory = defineOperation({
     keywords: ['underskrift', 'undertecknare', 'styrelseledamot', 'vd', 'årsredovisning', 'skriva under'],
     stage: {
       pendingType: 'add_arsredovisning_signature',
-      title: (input) => `Lägg till undertecknare: ${String(input.signer_name)} (${String(input.role)})`,
+      title: (input) => stagedTitle('add_arsredovisning_signature')`Lägg till undertecknare: ${String(input.signer_name)} (${String(input.role)})`,
     },
   },
   run: async (ctx, { fiscal_period_id, ...input }, { dryRun }) =>
@@ -510,18 +540,21 @@ export const arsredovisningRecordSignature = defineOperation({
   docs: {
     summary: 'Record that a signer signed the frozen årsredovisning version, or declined.',
     description:
-      'status signed records the evidence of a signature made outside the product (a paper original or an advanced e-signature): the ready_for_signature version it is for, the method, where the original is kept (evidence_reference) and the signing time. status declined marks the slot declined. Only a pending slot of this period transitions, once. ÅRL requires each signer to date their signature; the date must fall between the version\'s finalization and today. Idempotent. Dry-runnable.',
+      'status signed records the evidence of a signature made outside the product (a paper original or an advanced e-signature): the ready_for_signature version it is for, the method, where the original is kept (evidence_reference) and the signing time. status declined marks the slot declined. Only a pending slot of this period that a version has bound transitions, once. ÅRL requires each signer to date their signature; the date must fall between the version\'s finalization and today. Idempotent. Dry-runnable.',
     useWhen: 'The board has signed the printed or e-signed document and the signatures are to be registered.',
     doNotUseFor: 'Adding signers (POST .../signatures), filing with Bolagsverket, or BankID signing in Accounted (POST .../versions/{versionId}/signing-request).',
     pitfalls: [
       'A version that is not ready_for_signature answers 409 ARSREDOVISNING_VERSION_NOT_SIGNABLE.',
       'A slot already signed or declined, bound to another version, or of another period answers 409 SIGNATURE_INVALID_TRANSITION.',
+      'A slot no version has bound (the roster changed after the last lock, or nothing is locked yet) answers 409 ARSREDOVISNING_SIGNER_ROSTER_CHANGED, for signed and declined alike: it is on the roster of the next finalize. Finalize a new version and record the signatures on its slots. To take someone off the roster, remove them (DELETE .../signatures/{signatureId}).',
       'A signed_at before finalization or in the future answers 400 ARSREDOVISNING_SIGNATURE_DATE_INVALID.',
       'evidence_reference is archive:<ref>, document:<id> or receipt:<ref>, not free text.',
       'Recorded signatures cannot be undone: finalize a new version instead.',
       'signing_method bankid answers 422 SIGNING_METHOD_RESERVED: it is set only when the board signs with BankID in Accounted. A BankID signature made in another service is advanced_e_signature.',
       'A slot covered by an open or partly signed BankID signing request answers 409 ARSREDOVISNING_SIGNING_TRACK_MIXED: a version is signed one way.',
+      'A board slot is recorded in the medium the version\'s other board slots were signed in: paper_original next to paper_original, advanced_e_signature next to advanced_e_signature. The other medium answers 409 ARSREDOVISNING_BOARD_MEDIUM_MIXED: an årsredovisning is either on paper or electronic (ÅRL 2 kap. 5 och 7 §§).',
       "A revisor's slot (the revisorspåteckning) is recorded only after every board slot of the version is signed (409 ARSREDOVISNING_PATECKNING_BEFORE_BOARD), in the board's medium: advanced_e_signature when the board signed electronically, paper_original when it signed on paper (409 ARSREDOVISNING_PATECKNING_MEDIUM_MIXED), and once the profile's auditor_opinion is answered (409 ARSREDOVISNING_PATECKNING_OPINION_MISSING). The opinion and auditor_firm_name are frozen on the slot as it is signed.",
+      'A version that a version locked later replaces answers 409 ARSREDOVISNING_VERSION_REPLACED: record the signature on the version in details.replaced_by_version_id.',
     ],
     example: {
       request: {
@@ -568,12 +601,15 @@ export const arsredovisningRecordSignature = defineOperation({
   errorCodes: [
     'ARSREDOVISNING_VERSION_NOT_SIGNABLE',
     'SIGNATURE_INVALID_TRANSITION',
+    'ARSREDOVISNING_SIGNER_ROSTER_CHANGED',
     'ARSREDOVISNING_SIGNATURE_DATE_INVALID',
     'SIGNING_METHOD_RESERVED',
     'ARSREDOVISNING_SIGNING_TRACK_MIXED',
+    'ARSREDOVISNING_BOARD_MEDIUM_MIXED',
     'ARSREDOVISNING_PATECKNING_BEFORE_BOARD',
     'ARSREDOVISNING_PATECKNING_MEDIUM_MIXED',
     'ARSREDOVISNING_PATECKNING_OPINION_MISSING',
+    'ARSREDOVISNING_VERSION_REPLACED',
   ],
   http: {
     method: 'PATCH',
@@ -630,6 +666,7 @@ export const arsredovisningRequestSignatures = defineOperation({
       'A name in the roster that differs from the signer\'s BankID name is refused at signing (SIGNING_NAME_MISMATCH): fix the name and lock a new version.',
       'Locking a new version cancels this request; signatures already made stay on the old version.',
       'SIGNING_CAPABILITY_BLOCKED: signing is part of the paid plan and the trial; the company has neither.',
+      'A version that a version locked later replaces answers 409 ARSREDOVISNING_VERSION_REPLACED: send the version in details.replaced_by_version_id.',
     ],
     example: {
       request: { signers: [{ signature_id: '7c1a…', email: 'anna@example.se' }] },
@@ -667,6 +704,7 @@ export const arsredovisningRequestSignatures = defineOperation({
     'SIGNING_SIGNERS_INVALID',
     'PERIOD_NOT_FOUND',
     'NOT_FOUND',
+    'ARSREDOVISNING_VERSION_REPLACED',
   ],
   http: {
     method: 'POST',
@@ -682,7 +720,7 @@ export const arsredovisningRequestSignatures = defineOperation({
     keywords: ['signera årsredovisning', 'styrelsen signerar', 'underskrift årsredovisning', 'bankid årsredovisning', 'skicka årsredovisning för underskrift'],
     stage: {
       pendingType: 'request_arsredovisning_signatures',
-      title: () => 'Skicka årsredovisningen till styrelsen för underskrift med BankID',
+      title: () => stagedTitle('request_arsredovisning_signatures')`Skicka årsredovisningen till styrelsen för underskrift med BankID`,
     },
   },
   run: async (ctx, input, { dryRun }) =>
@@ -701,6 +739,45 @@ export const arsredovisningRequestSignatures = defineOperation({
     ),
 })
 
+/**
+ * The MCP staging answer when nothing can be removed. The service answers
+ * ARSREDOVISNING_SIGNER_ROSTER_LOCKED for every signature_id that is not on
+ * the roster (v1 keeps that answer) and for the last signer on the roster
+ * whom the locked version has. So the agent is told what is known: which slots
+ * can be removed, where to find them, and that the person who signs instead
+ * is added before the last signer is removed. English without Swedish
+ * letters, so message_sv stays the registry's (isSwedishUserMessage).
+ */
+function removeSignatoryRefusal(
+  failure: { code: string },
+  input: Record<string, unknown>,
+  keyScopes?: readonly ApiKeyScope[],
+): Error | undefined {
+  if (failure.code !== 'ARSREDOVISNING_SIGNER_ROSTER_LOCKED') return undefined
+  const signatureId = String(input.signature_id)
+  const fiscalPeriodId = String(input.fiscal_period_id)
+  const canList = !keyScopes || hasScope([...keyScopes], 'reports:read')
+  const lastSigner =
+    'The last signer on the roster cannot be removed while the locked version has that person (they would still be on the roster): add the person who signs instead with gnubok_add_arsredovisning_signature first, then remove this one.'
+  return codedRefusal(
+    failure.code,
+    `No signer with signature_id ${signatureId} can be removed from the roster of fiscal period ${fiscalPeriodId}. ` +
+      'The id may be wrong, already removed, in another fiscal period, signed or declined while unbound, or bound to a version older than the last locked one; the person may be on a version filed or registered at Bolagsverket, which keeps its signers; or the person is the last signer on the roster and the locked version has them. ' +
+      (canList
+        ? 'gnubok_list_arsredovisning_signatories lists the roster the next lock binds, with the signature_id of each slot.'
+        : 'This key lacks the reports:read scope that gnubok_list_arsredovisning_signatories needs: ask the user to check the signer roster on the annual report page in Accounted.'),
+    canList
+      ? {
+          description: `List the roster, then stage the removal again with the signature_id of the person to remove. ${lastSigner}`,
+          tool: 'gnubok_list_arsredovisning_signatories',
+          args: { fiscal_period_id: fiscalPeriodId },
+        }
+      : {
+          description: `This key cannot list the slots (reports:read). Ask the user to check the signer roster on the annual report page in Accounted, or to reconnect the connector so its key carries reports:read. ${lastSigner}`,
+        },
+  )
+}
+
 export const arsredovisningRemoveSignatory = defineOperation({
   id: 'arsredovisning.remove-signatory',
   kind: 'write',
@@ -708,12 +785,19 @@ export const arsredovisningRemoveSignatory = defineOperation({
   risk: 'low',
   reversible: true,
   docs: {
-    summary: 'Remove a signer from the årsredovisning roster before a version binds it.',
+    summary: 'Remove a signer from the årsredovisning roster.',
     description:
-      'Deletes a pending signer slot that no version has bound yet. Slots bound to a finalized version stay (they are part of what gets signed): finalize a new version with the corrected roster instead. Any roster change clears the signer roster confirmation. Idempotent. Dry-runnable.',
-    useWhen: 'A signer was added by mistake or has left the board before the version is finalized.',
+      'Takes a signer off the roster the next finalize binds. signature_id is a slot GET .../signatures lists. An unbound pending slot is deleted. For a slot the last locked version has bound, the roster first starts from that locked roster (its signers are copied into unbound slots, unless the roster has already changed since the lock) and that person\'s copy is deleted. A slot a version has bound is never changed: the locked version keeps its signers, and the change reaches the document when the roster is confirmed (PATCH .../compliance {"signer_roster_confirmed": true}) and a new version is finalized. Any roster change clears the signer roster confirmation. Idempotent. Dry-runnable.',
+    useWhen: 'A signer was added by mistake or has left the board, before or after a version was finalized.',
     doNotUseFor: 'Declining a bound slot (PATCH .../signatures/{signatureId} {"status": "declined"}).',
-    pitfalls: ['A bound, signed or declined slot answers 409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED.', 'Takes no body.'],
+    pitfalls: [
+      'A signature_id that is not on the roster (unknown, already removed, of another period, signed or declined while unbound, or bound to a version older than the last locked one) answers 409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED. GET .../signatures lists the roster.',
+      'A signer of a version filed or registered at Bolagsverket (that version\'s slot, or the person\'s copy on a roster changed since) answers 409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED: the filed version keeps its signers. A signer added after the filing can still be removed.',
+      'The last signer on the roster cannot be removed while the last locked version has that person (409 ARSREDOVISNING_SIGNER_ROSTER_LOCKED): an empty roster reads as the locked one, so they would still be on it. Add the person who signs instead first (POST .../signatures), then remove this one.',
+      'The first change after a lock gives the slots new ids. The id of the locked slot still removes that person while they are on the roster; list the roster again for the new ids.',
+      'A removal that leaves the whole roster equal to the locked one, role and name to the letter (the one signer added after the lock is removed again, and nothing else changed), drops the unbound slots: GET .../signatures then answers the locked version\'s slots again.',
+      'Takes no body.',
+    ],
     example: { response: { data: { signature_id: '5b1c…', deleted: true }, meta: META } },
   },
   input: z.object({ fiscal_period_id: FISCAL_PERIOD_ID, signature_id: SIGNATURE_ID }),
@@ -723,6 +807,20 @@ export const arsredovisningRemoveSignatory = defineOperation({
     method: 'DELETE',
     path: `${BASE}/signatures/:signatureId`,
     pathParams: { id: 'fiscal_period_id', signatureId: 'signature_id' },
+  },
+  mcp: {
+    name: 'gnubok_remove_arsredovisning_signature',
+    title: 'Remove Annual Report Signer',
+    description:
+      'Stage removing a signer from the årsredovisning roster the next lock binds, also one a locked version has bound (that version keeps its slots). Confirm the roster and lock a new version for the change to count. Clears the roster confirmation.',
+    visibility: 'search',
+    keywords: ['ta bort undertecknare', 'undertecknare', 'styrelseledamot', 'avgått', 'årsredovisning', 'underskrift'],
+    stage: {
+      pendingType: 'remove_arsredovisning_signature',
+      title: (_input, preview) =>
+        stagedTitle('remove_arsredovisning_signature')`Ta bort undertecknare: ${String(preview?.signer_name ?? '')} (${String(preview?.role ?? '')})`,
+      refusal: removeSignatoryRefusal,
+    },
   },
   run: async (ctx, { fiscal_period_id, signature_id }, { dryRun }) =>
     (await workflow()).removeArsredovisningSignatory(ctx, fiscal_period_id, signature_id, { dryRun }),
@@ -746,10 +844,12 @@ export const arsredovisningValidateIxbrl = defineOperation({
     doNotUseFor:
       'The ÅRL/K2 completeness checks per stage (gnubok_validate_arsredovisning), or the document itself (GET .../arsredovisning/ixbrl, v1 only).',
     pitfalls: [
-      // K3 documents exist only behind NEXT_PUBLIC_K3_IXBRL_ENABLED (default off).
-      k3IxbrlEnabled()
+      // K3 documents exist behind NEXT_PUBLIC_K3_IXBRL_ENABLED (default off)
+      // or a company's own K3 switch (k3-release.ts). The docs are the same
+      // for every company, so they name the switch and do not read it.
+      k3IxbrlReleased()
         ? 'K2 and K3 aktiebolag: a K3 year is checked with the K3 rules (ACC-K3-*), and a K3 document built from fallbacks (equity from closing balances, the summary cash flow) does not pass.'
-        : 'K2 aktiebolag only: the iXBRL generator does not produce K3 documents.',
+        : 'K2 aktiebolag. A K3 year only for an aktiebolag that K3 is switched on for, until K3 opens for every company: it is then checked with the K3 rules (ACC-K3-*), and any other K3 year is refused. Direct filing of K3 is a separate gate and stays closed.',
       'A validation with issues still answers 200; read ok and error_count.',
       'An unknown version_id answers 404 NOT_FOUND.',
     ],

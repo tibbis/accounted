@@ -1,4 +1,4 @@
-import type { CustomerType, VatTreatment } from '@/types'
+import type { ArticleType, CustomerType, VatTreatment } from '@/types'
 import type { InvoiceVatOverride, InvoiceVatTreatmentOverride } from '@/lib/invoices/invoice-vat-override'
 import {
   countryPermitsReverseCharge,
@@ -9,7 +9,9 @@ import {
   vatNumberCountryPrefix,
 } from '@/lib/vat/country-codes'
 import { isValidSwedishVatNumber, normalizeVatNumber } from '@/lib/vat/vat-number'
+import { lineMayBeSuppliedAbroad, servicesSuppliedAbroadApply } from '@/lib/vat/services-supplied-abroad'
 import { isZeroRatedInvoiceTreatment } from '@/lib/bookkeeping/invoice-line-vat-treatment'
+import { isBasInterestIncomeAccount } from '@/lib/bookkeeping/result-account-ranges'
 
 export interface VatRateOption {
   rate: number
@@ -65,6 +67,8 @@ export function getAvailableVatRates(
   customerType: CustomerType,
   vatNumberValidated: boolean = false,
   country?: string | null,
+  /** customers.services_supplied_abroad: see servicesSuppliedAbroadApply. */
+  servicesSuppliedAbroad?: boolean | null,
 ): VatRateOption[] {
   // EU business with validated VAT → reverse charge, locked to 0%
   if (isReverseChargeCustomer(customerType, vatNumberValidated, country)) {
@@ -74,6 +78,12 @@ export function getAvailableVatRates(
   // Non-EU → export, locked to 0%
   if (customerType === 'non_eu_business') {
     return [{ rate: 0, label: '0% (export)', treatment: 'export' }]
+  }
+
+  // A private customer outside the EU buying 6 kap. 59 § services: supplied
+  // abroad (6 kap. 58 §), 0% by default like a business outside the EU.
+  if (servicesSuppliedAbroadApply(customerType, country, servicesSuppliedAbroad)) {
+    return [{ rate: 0, label: '0% (tjänst utomlands)', treatment: 'export' }]
   }
 
   // Swedish customers (or EU without validated VAT) can choose any rate
@@ -101,9 +111,61 @@ export function getArticleVatRateAdoptionSet(
   customerType: CustomerType,
   vatNumberValidated: boolean = false,
   country?: string | null,
+  servicesSuppliedAbroad?: boolean | null,
 ): ReadonlySet<number> {
-  const offered = getAvailableVatRates(customerType, vatNumberValidated, country)
+  const offered = getAvailableVatRates(customerType, vatNumberValidated, country, servicesSuppliedAbroad)
   return new Set(offered.length > 1 ? offered.map((r) => r.rate) : [])
+}
+
+/** What one line falls back to when it states no rate of its own. */
+export interface LineVatDefaults {
+  /** The rate of a line that states none (getVatRules().rate). */
+  defaultRate: number
+  /** The rates an article's stored rate may be taken from (getArticleVatRateAdoptionSet). */
+  adoptableRates: ReadonlySet<number>
+}
+
+/** The line facts that decide whether it can be a service supplied abroad (lineMayBeSuppliedAbroad). */
+export interface LineSupplyFacts {
+  /** The type of the line's article, vara or tjanst; null or absent for a line without one. */
+  article_type?: ArticleType | string | null
+  /** ROT, RUT or grön teknik on the line. */
+  deduction_type?: string | null
+}
+
+/**
+ * The rate defaults of one line to this customer. Services supplied abroad
+ * (ML 6 kap. 58-59 §§) cover the services 59 § lists: a line of a goods
+ * article or a ROT/RUT line (lineMayBeSuppliedAbroad) gets the customer's
+ * domestic defaults, a service line the customer's own. Every other customer
+ * gets the same defaults on every line.
+ */
+export function lineVatDefaults(
+  customer: Pick<VatTreatmentCustomer, 'customer_type' | 'vat_number_validated' | 'country' | 'services_supplied_abroad'>,
+  line: LineSupplyFacts,
+): LineVatDefaults {
+  const validated = customer.vat_number_validated ?? false
+  const abroad = customer.services_supplied_abroad === true && lineMayBeSuppliedAbroad(line)
+  return {
+    defaultRate: getVatRules(customer.customer_type, validated, customer.country, abroad).rate,
+    adoptableRates: getArticleVatRateAdoptionSet(customer.customer_type, validated, customer.country, abroad),
+  }
+}
+
+/**
+ * True when the customer's services are supplied abroad but this line cannot
+ * be (a goods article's line, a ROT/RUT line): the door that defaults the
+ * line's rate states lineVatDefaults().defaultRate on it, since the
+ * invoice-level default (0 %) is the services' one.
+ */
+export function lineLeavesServicesAbroad(
+  customer: Pick<VatTreatmentCustomer, 'customer_type' | 'country' | 'services_supplied_abroad'>,
+  line: LineSupplyFacts,
+): boolean {
+  return (
+    servicesSuppliedAbroadApply(customer.customer_type, customer.country, customer.services_supplied_abroad) &&
+    !lineMayBeSuppliedAbroad(line)
+  )
 }
 
 /**
@@ -143,13 +205,19 @@ export function getPermittedVatRates(
   customerType: CustomerType,
   vatNumberValidated: boolean = false,
   country?: string | null,
+  servicesSuppliedAbroad?: boolean | null,
 ): VatRateOption[] {
-  const offered = getAvailableVatRates(customerType, vatNumberValidated, country)
+  const offered = getAvailableVatRates(customerType, vatNumberValidated, country, servicesSuppliedAbroad)
 
-  const isForeignBusiness =
+  // A private customer whose services are supplied abroad keeps the Swedish
+  // rates too: a service 6 kap. 59 § does not list, or one used in Sweden
+  // (58 § andra stycket), carries Swedish VAT under the main rule (6 kap.
+  // 35 §), so the line states it.
+  const defaultsToZero =
     customerType === 'non_eu_business' ||
-    isReverseChargeCustomer(customerType, vatNumberValidated, country)
-  if (!isForeignBusiness) {
+    isReverseChargeCustomer(customerType, vatNumberValidated, country) ||
+    servicesSuppliedAbroadApply(customerType, country, servicesSuppliedAbroad)
+  if (!defaultsToZero) {
     return offered
   }
 
@@ -166,7 +234,8 @@ export function getPermittedVatRates(
 export interface VatRule {
   treatment: VatTreatment
   rate: number
-  momsRuta: string
+  /** null: no ruta at all (outside_scope: not a supply made in Sweden). */
+  momsRuta: string | null
   reverseChargeText?: string
 }
 
@@ -178,7 +247,34 @@ export interface VatRule {
  */
 export const EU_REVERSE_CHARGE_NOTICE =
   'Omvänd skattskyldighet / Reverse charge - VAT to be accounted for by the recipient as per Article 196, Council Directive 2006/112/EC'
-export const EXPORT_NOTICE_SV = 'Omsättning utanför EU, ML 10 kap.'
+/**
+ * A service to a business outside the EU (treatment export, ruta 40): under
+ * the main rule for services to a beskattningsbar person (ML 6 kap. 33 §) it is
+ * supplied where the buyer is established, so it is supplied abroad and
+ * carries no Swedish VAT. Not an exemption: 10 kap. does not apply.
+ */
+export const EXPORT_SERVICES_NOTICE_SV = 'Tjänst tillhandahållen utomlands, ej svensk moms, ML 6 kap. 33 §'
+/**
+ * A service ML 6 kap. 59 § lists, to a private customer outside the EU whose
+ * card says so (customers.services_supplied_abroad, treatment export, ruta
+ * 40): "De tjänster som anges i 59 § är tillhandahållna utomlands" when the
+ * buyer is not a beskattningsbar person and lives outside the EU (6 kap.
+ * 58 §). Not an exemption either: no ML 10 kap. reference. A private person
+ * is owed no faktura under ML 17 kap. 10 §, so the notice is the seller's
+ * statement of why the invoice carries no Swedish VAT.
+ */
+export const PRIVATE_SERVICES_ABROAD_NOTICE_SV = 'Tjänst tillhandahållen utomlands, ej svensk moms, ML 6 kap. 58-59 §§'
+/**
+ * Goods delivered to a place outside the EU (treatment export with a delivery
+ * country, ruta 36): exempt under ML 10 kap. 64 §, the reference ML 17 kap.
+ * 24 § p. 13 asks for on an exempt supply.
+ */
+export const EXPORT_GOODS_NOTICE_SV = 'Export, undantagen från skatteplikt, ML 10 kap. 64 §'
+/**
+ * The export notice invoices were stamped with before the two above. Stored
+ * invoices keep it, so the PDF still renders it in the document language.
+ */
+export const LEGACY_EXPORT_NOTICE_SV = 'Omsättning utanför EU, ML 10 kap.'
 /**
  * Unionsintern leverans av varor (ML 10 kap. 42 §): the exemption reference
  * ML 17 kap. 24 § requires, in the wording the swedish-invoice-compliance
@@ -196,6 +292,43 @@ export const EU_GOODS_SUPPLY_NOTICE =
  * renders it in the document language (localizeVatNotice).
  */
 export const DOMESTIC_REVERSE_CHARGE_NOTICE = 'Omvänd betalningsskyldighet, byggtjänster, ML 16 kap. 13 §'
+/**
+ * No Swedish VAT on an amount that is not a supply made in Sweden (treatment
+ * outside_scope). Today that is dröjsmålsränta on a räntefaktura: interest
+ * for a late payment is not consideration for a good or a service
+ * (ML 8 kap. 2-3 §§; Skatteverket, Handledning för mervärdesskatt, avsnitt
+ * 11: "Dröjsmålsränta ... ska inte inräknas i beskattningsunderlaget"), so it
+ * is neither taxed nor exempt and the momsdeklaration has no ruta for it. Not
+ * the exemption notice: nothing here is undantaget under ML 10 kap. Stored in
+ * Swedish; the PDF renders it in the document language (localizeVatNotice).
+ */
+export const OUTSIDE_SCOPE_NOTICE_SV = 'Utanför svensk mervärdesskatt: ingen omsättning i Sverige'
+
+/**
+ * The small-business exemption (momsbefrielse, ML 18 kap.): a supply within
+ * Sweden by a seller whose turnover stays within 18 kap. 4 § is exempt, and
+ * its invoice states no VAT (18 kap. 41 §). The invoice refers to the
+ * provision: ML 17 kap. 24 § p.13 for a full faktura, 28 § p.6 for a
+ * förenklad one ("uppgift om att leveransen är undantagen från skatteplikt
+ * enligt den bestämmelsen"). Stamped only on a sale to a buyer in Sweden
+ * (smallBusinessExemptionApplies). Stored in Swedish; the PDF renders it in
+ * the document language (localizeVatNotice).
+ */
+export const SMALL_BUSINESS_EXEMPTION_NOTICE_SV =
+  'Undantagen från skatteplikt enligt 18 kap. 4 § mervärdesskattelagen (2023:200)'
+
+/**
+ * Services supplied abroad to a private customer outside the EU (ML 6 kap.
+ * 58-59 §§): no Swedish VAT, booked as export on 3305, so the sale lands in
+ * ruta 40, where Skatteverket asks for services "som ska beskattas
+ * utomlands".
+ */
+const PRIVATE_SERVICES_ABROAD_RULE: VatRule = {
+  treatment: 'export',
+  rate: 0,
+  momsRuta: '40',
+  reverseChargeText: PRIVATE_SERVICES_ABROAD_NOTICE_SV,
+}
 
 /**
  * Determine VAT treatment based on customer type and VAT validation status.
@@ -205,6 +338,8 @@ export const DOMESTIC_REVERSE_CHARGE_NOTICE = 'Omvänd betalningsskyldighet, byg
  * - EU business with validated VAT and a country other than SE: 0% reverse charge, moms ruta 39
  * - EU business without validated VAT, or with country SE: 25% VAT, moms ruta 05
  * - Non-EU business: 0% export, moms ruta 40
+ * - Individual living outside the EU whose card states services supplied
+ *   abroad (ML 6 kap. 58-59 §§): 0% export, moms ruta 40
  *
  * Independent of the seller's VAT registration status. A non-momsregistrerad
  * seller who charges VAT still owes it under ML 16 kap. 23 § (faktureringsmoms),
@@ -214,9 +349,22 @@ export function getVatRules(
   customerType: CustomerType,
   vatNumberValidated: boolean = false,
   country?: string | null,
+  /** customers.services_supplied_abroad: see servicesSuppliedAbroadApply. */
+  servicesSuppliedAbroad?: boolean | null,
 ): VatRule {
   switch (customerType) {
     case 'individual':
+      // Services 6 kap. 59 § lists, to a private person outside the EU, are
+      // supplied abroad (6 kap. 58 §); every other service to a private
+      // person is supplied in Sweden (6 kap. 35 §).
+      if (servicesSuppliedAbroadApply(customerType, country, servicesSuppliedAbroad)) {
+        return PRIVATE_SERVICES_ABROAD_RULE
+      }
+      return {
+        treatment: 'standard_25',
+        rate: 25,
+        momsRuta: '05',
+      }
     case 'swedish_business':
       return {
         treatment: 'standard_25',
@@ -246,7 +394,7 @@ export function getVatRules(
         treatment: 'export',
         rate: 0,
         momsRuta: '40',
-        reverseChargeText: EXPORT_NOTICE_SV,
+        reverseChargeText: EXPORT_SERVICES_NOTICE_SV,
       }
 
     default:
@@ -288,16 +436,23 @@ export interface InvoiceVatHeader {
  * ruta. No priced lines at all (text-only document) charges nothing either
  * way: keep the customer's treatment rather than restamping it as domestic.
  *
- * A non-momsregistrerad seller books every sale as momsfri ('exempt').
+ * A non-momsregistrerad seller books every sale as momsfri ('exempt'). One
+ * under the small-business exemption (ML 18 kap.) books the same, and its
+ * invoice refers to the exemption where smallBusinessExemptionApplies says so.
  */
 export function deriveInvoiceVatHeader(
   /** getVatRules() for the customer as it is now. */
   vatRules: VatRule,
   lineVatRates: number[],
-  options: { vatRegistered: boolean },
+  options: {
+    vatRegistered: boolean
+    /** smallBusinessExemptionApplies for this invoice; read only when not registered. */
+    smallBusinessExemption?: boolean
+  },
 ): InvoiceVatHeader {
   if (!options.vatRegistered) {
-    return { vat_treatment: 'exempt', moms_ruta: null, reverse_charge_text: null }
+    const notice = options.smallBusinessExemption ? SMALL_BUSINESS_EXEMPTION_NOTICE_SV : null
+    return { vat_treatment: 'exempt', moms_ruta: null, reverse_charge_text: notice }
   }
   const isSpecialTreatment = isZeroRatedInvoiceTreatment(vatRules.treatment)
   const hasZeroRatedLine = lineVatRates.length === 0 || lineVatRates.includes(0)
@@ -351,6 +506,8 @@ export interface VatTreatmentCustomer {
   vat_number?: string | null
   vat_number_validated?: boolean | null
   country?: string | null
+  /** customers.services_supplied_abroad (ML 6 kap. 58-59 §§); absent reads as not chosen. */
+  services_supplied_abroad?: boolean | null
 }
 
 const REVERSE_CHARGE_BLOCKED_CODES: ReadonlySet<InvoiceVatWarningCode> = new Set([
@@ -517,10 +674,27 @@ export function requiresSwedishVatAcknowledgement(
 // The vocabulary (standard / export / reverse_charge / reverse_charge_domestic) lives in
 // ./invoice-vat-override so the request schemas share it without the rules.
 export {
-  INVOICE_VAT_TREATMENT_OVERRIDES,
   type InvoiceVatOverride,
   type InvoiceVatTreatmentOverride,
 } from '@/lib/invoices/invoice-vat-override'
+
+/**
+ * Why the lines of an outside_scope invoice cannot carry the treatment, or
+ * null. It says no Swedish VAT and no ruta, which holds today only for
+ * dröjsmålsränta: every priced line must book an interest-income account
+ * (isBasInterestIncomeAccount, e.g. 8313). A line without one would fall to a
+ * sales account that a ruta reads, and a sale of goods or services abroad is
+ * a case of its own (its ruta is not settled). `rows` are 1-based; the 0 %
+ * rate is the permitted-rate gate's.
+ */
+export function outsideScopeLineRefusal(
+  items: ReadonlyArray<{ line_type?: string | null; revenue_account?: string | null }>,
+): { rows: number[] } | null {
+  const rows = items.flatMap((item, index) =>
+    item.line_type === 'text' || (item.revenue_account && isBasInterestIncomeAccount(item.revenue_account)) ? [] : [index + 1],
+  )
+  return rows.length > 0 ? { rows } : null
+}
 
 export type InvoiceVatOverrideRefusalCode =
   /** export / reverse_charge without delivery_country, where the customer does not already get that treatment. */
@@ -552,7 +726,7 @@ const EXPORT_GOODS_RULE: VatRule = {
   treatment: 'export',
   rate: 0,
   momsRuta: '36',
-  reverseChargeText: EXPORT_NOTICE_SV,
+  reverseChargeText: EXPORT_GOODS_NOTICE_SV,
 }
 const EU_GOODS_RULE: VatRule = {
   treatment: 'reverse_charge',
@@ -565,6 +739,12 @@ const DOMESTIC_REVERSE_CHARGE_RULE: VatRule = {
   rate: 0,
   momsRuta: '41',
   reverseChargeText: DOMESTIC_REVERSE_CHARGE_NOTICE,
+}
+const OUTSIDE_SCOPE_RULE: VatRule = {
+  treatment: 'outside_scope',
+  rate: 0,
+  momsRuta: null,
+  reverseChargeText: OUTSIDE_SCOPE_NOTICE_SV,
 }
 
 /**
@@ -616,6 +796,10 @@ function impliedTreatmentForDelivery(country: string): InvoiceVatTreatmentOverri
  *    on a property in Sweden. Whether the buyer is a construction business
  *    and the supply a construction service is the seller's statement; no
  *    customer field can show it, so it is never implied.
+ *  - outside_scope: no Swedish VAT and no ruta, for an amount that is not a
+ *    supply made in Sweden (0 %, the line's own account). Today only
+ *    dröjsmålsränta on a räntefaktura, so never with a delivery_country and
+ *    never implied; the builder holds its lines to interest-income accounts.
  *
  * The seller's VAT registration is the caller's gate, as for getVatRules().
  */
@@ -624,8 +808,9 @@ export function resolveInvoiceVatRules(
   override?: InvoiceVatOverride | null,
 ): ResolvedInvoiceVatRules {
   const validated = customer.vat_number_validated ?? false
-  const customerRules = getVatRules(customer.customer_type, validated, customer.country)
-  const customerRates = getPermittedVatRates(customer.customer_type, validated, customer.country)
+  const abroad = customer.services_supplied_abroad
+  const customerRules = getVatRules(customer.customer_type, validated, customer.country, abroad)
+  const customerRates = getPermittedVatRates(customer.customer_type, validated, customer.country, abroad)
 
   const deliveryCountry = normalizeCountryCode(override?.delivery_country)
   const requested = override?.vat_treatment ?? null
@@ -669,6 +854,27 @@ export function resolveInvoiceVatRules(
       ok: true,
       rules: DOMESTIC_REVERSE_CHARGE_RULE,
       permittedRates: [{ rate: 0, label: '0% (omvänd betalningsskyldighet)', treatment: 'reverse_charge_domestic' }],
+      explainFromCustomer: false,
+    }
+  }
+
+  if (treatment === 'outside_scope') {
+    // Goods sold abroad (a delivery from outside the EU to a customer in
+    // another member state) would be the other case, but its ruta and who
+    // imports are not settled, so a goods delivery is refused here. Which
+    // lines may carry the treatment is the builder's check
+    // (outsideScopeLineRefusal), which sees the lines.
+    if (deliveryCountry) {
+      return {
+        ok: false,
+        code: 'INVOICE_VAT_TREATMENT_DELIVERY_COUNTRY_MISMATCH',
+        details: { ...base, required: 'no_delivery_country' },
+      }
+    }
+    return {
+      ok: true,
+      rules: OUTSIDE_SCOPE_RULE,
+      permittedRates: [{ rate: 0, label: '0% (utanför svensk moms)', treatment: 'outside_scope' }],
       explainFromCustomer: false,
     }
   }
@@ -747,6 +953,7 @@ export function getVatTreatmentLabel(treatment: VatTreatment): string {
     reverse_charge_domestic: 'Omvänd betalningsskyldighet, byggtjänster (0%)',
     export: 'Export (0%)',
     exempt: 'Momsfritt',
+    outside_scope: 'Utanför svensk moms',
   }
   return labels[treatment]
 }

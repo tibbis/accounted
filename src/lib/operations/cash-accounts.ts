@@ -30,6 +30,7 @@ import { CURRENCY_LEDGER_DEFAULTS } from '@/lib/cash-accounts/ledger-slots'
 import { accountNumberSchema } from '@/lib/invariants/zod'
 import type { OperationOutcome } from './types'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const Payee = z.object({
   bank_name: z.string().nullable(),
@@ -184,7 +185,10 @@ export const cashAccountsCreate = defineOperation({
     keywords: ['nytt bankkonto', 'lägg till bankkonto', 'sparkonto', 'valutakonto', 'manuellt bankkonto', 'kassakonto', 'företagskort', 'kreditkort', 'kortkonto'],
     stage: {
       pendingType: 'create_cash_account',
-      title: (input) => `${input.kind === 'card' ? 'Nytt företagskort' : 'Nytt bankkonto'}: ${String(input.name)}`,
+      title: (input) =>
+        input.kind === 'card'
+          ? stagedTitle('create_company_card')`Nytt företagskort: ${String(input.name)}`
+          : stagedTitle('create_cash_account')`Nytt bankkonto: ${String(input.name)}`,
     },
   },
   run: async (ctx, input, { dryRun }) => {
@@ -246,7 +250,7 @@ export const cashAccountsUpdate = defineOperation({
     description:
       'Stage an edit of a bank account: voucher_series, the payee details invoices print (bankgiro, IBAN, ...), name, invoice_payee, or enabled. Payee and enabled are owner/admin only. Ledger account: gnubok_change_bank_ledgers.',
     keywords: ['ändra bankkonto', 'bankgiro', 'betaluppgifter', 'verifikationsserie bankkonto', 'stäng av bankkonto'],
-    stage: { pendingType: 'update_cash_account', title: () => 'Ändra bankkonto' },
+    stage: { pendingType: 'update_cash_account', title: () => stagedTitle('update_cash_account')`Ändra bankkonto` },
   },
   run: async (ctx, { cash_account_id, ...changes }, { dryRun }) =>
     publicOutcome(await updateCashAccount(ctx, cash_account_id, changes, { dryRun })),
@@ -287,7 +291,7 @@ export const cashAccountsSetPrimary = defineOperation({
     description:
       'Stage making a bank account the company\'s primary (skattekonto counter leg, owner of transactions with no account). Must be an enabled SEK bank account 1920-1999. Only later bookings follow; owner/admin only.',
     keywords: ['primärt bankkonto', 'huvudkonto', 'gör primärt', 'byt huvudbankkonto'],
-    stage: { pendingType: 'set_primary_cash_account', title: () => 'Byt primärt bankkonto' },
+    stage: { pendingType: 'set_primary_cash_account', title: () => stagedTitle('set_primary_cash_account')`Byt primärt bankkonto` },
   },
   run: async (ctx, { cash_account_id }, { dryRun }) =>
     publicOutcome(await setPrimaryCashAccount(ctx, cash_account_id, { dryRun })),
@@ -335,7 +339,7 @@ export const cashAccountsSetPayeeDefault = defineOperation({
     keywords: ['betalningsmottagare', 'fakturans bankkonto', 'standardkonto faktura', 'betala till'],
     stage: {
       pendingType: 'set_invoice_payee_default',
-      title: (input) => `Betalkonto på fakturor i ${String(input.currency)}`,
+      title: (input) => stagedTitle('set_invoice_payee_default')`Betalkonto på fakturor i ${String(input.currency)}`,
     },
   },
   run: async (ctx, input, { dryRun }) => {
@@ -369,13 +373,15 @@ export const cashAccountsChangeLedgers = defineOperation({
   risk: 'medium',
   reversible: true,
   docs: {
-    summary: 'Change which 19xx ledger account bank-connected accounts book on from now on.',
+    summary: 'Change which 19xx ledger account bank accounts book on from now on.',
     description:
-      'Moves one or more accounts that one bank connection syncs (Enable Banking or Open Payments) to other 19xx ledger accounts, as the dashboard does under Inställningar > Kopplingar. Unbooked bank rows follow the account; posted verifikat stay on the old ledger account (move a balance with a voucher if needed). Another account of the connection on a requested ledger account swaps to the mover\'s old one. Owner/admin only. Dry-run first: the preview lists each move with booked and unbooked row counts.',
-    useWhen: 'A company migrated from another system books its bank on other 19xx accounts than the bank connection chose.',
-    doNotUseFor: 'Accounts typed in by hand or from SIE (no bank connection), or rebooking posted verifikat (gnubok_correct_entry).',
+      'Moves one or more accounts that one bank connection syncs (Enable Banking or Open Payments) to other 19xx ledger accounts, as the dashboard does under Inställningar > Kopplingar, or one account no connection holds (a payment service, a currency account, statement files) to another 1920-1999 account, as the dashboard does under Konton. The Stripe balance (the cash account the Stripe feed binds its rows to) may also move between 1686 and 1920-1999, as under Import och flytt > Stripe, and the feed follows it. Unbooked bank rows follow the account; posted verifikat stay on the old ledger account (move a balance with a voucher if needed). Another account of the connection on a requested ledger account swaps to the mover\'s old one. Owner/admin only. Dry-run first: the preview lists each move with booked and unbooked row counts.',
+    useWhen: 'A company books a bank account, a PayPal balance, a currency account or its Stripe balance on another account than the one it got.',
+    doNotUseFor: 'Clearing accounts other than the Stripe balance, tills and company cards (outside 1920-1999), or rebooking posted verifikat (gnubok_correct_entry).',
     pitfalls: [
-      'All accounts must be synced by one active bank connection: 400 VALIDATION_ERROR with details.reason several_connections or not_bank_connected; a connection not active answers BANK_LEDGER_CHANGE_NOT_ACTIVE.',
+      'Accounts named together must be synced by one active bank connection: 400 VALIDATION_ERROR with details.reason several_connections or not_bank_connected; a connection not active answers BANK_LEDGER_CHANGE_NOT_ACTIVE.',
+      'An account no bank connection holds is named alone (details.reason unconnected_account_alone) and answers connection_id null; a ledger account another row holds returns CASH_ACCOUNT_LEDGER_TAKEN.',
+      'The Stripe balance outside 1686 and 1920-1999 returns VALIDATION_ERROR with details.reason not_a_provider_balance_account; any other account outside 1920-1999 details.reason not_a_bank_account.',
       'A ledger account another bank account holds is refused with a sentence naming it; two moves to the same ledger account return BANK_SELECTION_LEDGER_CONFLICT.',
       'Owner or admin only: a member key gets 403 FORBIDDEN.',
     ],
@@ -419,26 +425,30 @@ export const cashAccountsChangeLedgers = defineOperation({
         .max(50),
     })
     .strict(),
-  output: z.object({ connection_id: z.string().uuid(), moves: z.array(LedgerMove) }),
+  output: z.object({
+    connection_id: z.string().uuid().nullable().describe('Null for an account no bank connection holds.'),
+    moves: z.array(LedgerMove),
+  }),
   errorCodes: [
     'CASH_ACCOUNT_NOT_FOUND',
     'FORBIDDEN',
     'VALIDATION_ERROR',
     'BANK_LEDGER_CHANGE_NOT_ACTIVE',
     'BANK_SELECTION_LEDGER_CONFLICT',
+    'CASH_ACCOUNT_LEDGER_TAKEN',
   ],
   http: { method: 'POST', path: '/api/v1/companies/:companyId/cash-accounts/change-ledgers' },
   mcp: {
     name: 'gnubok_change_bank_ledgers',
     title: 'Change Bank Ledger Accounts',
     description:
-      'Stage moving bank-connected accounts to other 19xx ledger accounts (e.g. back to the accounts used before a migration). Unbooked rows follow; posted verifikat stay. The preview counts both. Owner/admin only.',
+      'Stage moving bank accounts to other 19xx ledger accounts: those of one bank connection, or one unconnected account (PayPal, currency account). Unbooked rows follow; posted verifikat stay. The preview counts both. Owner/admin only.',
     keywords: ['byt bokföringskonto bank', 'ändra 19xx', 'bankkonto fel konto', 'bokföringskonto bankkoppling'],
     stage: {
       pendingType: 'change_bank_ledgers',
       title: (input) => {
         const n = Array.isArray(input.accounts) ? input.accounts.length : 0
-        return n === 1 ? 'Byt bokföringskonto på bankkonto' : `Byt bokföringskonto på ${n} bankkonton`
+        return n === 1 ? stagedTitle('change_bank_ledgers_one')`Byt bokföringskonto på bankkonto` : stagedTitle('change_bank_ledgers')`Byt bokföringskonto på ${n} bankkonton`
       },
     },
   },

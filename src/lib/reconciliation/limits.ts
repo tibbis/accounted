@@ -29,6 +29,40 @@ import { MAX_ROWS_PER_REQUEST } from '@/lib/lists/collect-pages'
 export const MAX_BANK_ROW_SPLIT = Math.floor((MAX_ROWS_PER_REQUEST - 1) / 2)
 
 /**
+ * Most bank rows one confirm-suggestions request names (the matcher's
+ * persisted verifikat proposals, confirmed in bulk): each is revalidated one
+ * after the other, so the route's time budget bounds it. A caller with more
+ * sends them in parts.
+ */
+export const MAX_CONFIRM_SUGGESTION_IDS = 500
+
+/**
+ * Most ROT/RUT begäran one bank row can carry beside the invoices of a batch
+ * match: a Bankgirot deposit with the customers' payments and Skatteverket's
+ * payout of the beslut it decided that day (MatchBatchSchema.rot_rut_payouts,
+ * match_batch_allocate's p_payout_lines, which refuses more).
+ */
+export const MAX_BATCH_ROT_RUT_PAYOUTS = 10
+
+/**
+ * Most lines one begäran's payout books in a batch match's samlingsverifikat
+ * (its 1513, öre and, under kontantmetoden, one försäljning and moms line per
+ * invoice and rate): match_batch_allocate refuses more per begäran
+ * (BATCH_ROT_RUT_TOO_MANY_LINES), and the planner refuses it on the dry run.
+ */
+export const MAX_BATCH_ROT_RUT_PAYOUT_LINES = 200
+
+/**
+ * Most pairs one links request names (the dashboard, v1 and MCP doors), and
+ * most links the proposals in one staged reconciliation_match take
+ * (lib/reconciliation/approval-batch.ts). An approval links its pairs one
+ * after another inside one request, which the platform stops at the route's
+ * maxDuration: an approval cut off there linked the first pairs and left the
+ * rest, so a batch must be one the approval finishes.
+ */
+export const MAX_LINK_REQUEST_PAIRS = 200
+
+/**
  * Most verifikat ids one links request may name across all its pairs: the
  * bound that 200 pairs of at most 50 verifikat gave before the split cap
  * rose, kept so a larger split does not make the whole request, and the
@@ -37,9 +71,8 @@ export const MAX_BANK_ROW_SPLIT = Math.floor((MAX_ROWS_PER_REQUEST - 1) / 2)
 export const MAX_LINK_REQUEST_ENTRIES = 10_000
 
 /**
- * Ids per PostgREST `.in()` read on these paths. Ids travel in the GET query
- * string, and a gateway with the stock 8 KB header buffer answers a long one
- * with 414 before PostgREST sees it (#2395); a split of MAX_BANK_ROW_SPLIT
- * verifikat is read in slices of this size.
+ * Ids per PostgREST `.in()` read on these paths: a split of
+ * MAX_BANK_ROW_SPLIT verifikat is read in slices of this size. Defined beside
+ * the slice loop in lib/supabase/read-in-slices.ts, its one home.
  */
-export const ID_READ_CHUNK = 100
+export { ID_READ_CHUNK } from '@/lib/supabase/read-in-slices'

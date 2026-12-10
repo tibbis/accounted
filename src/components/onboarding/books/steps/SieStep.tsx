@@ -4,7 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } fro
 import { useLocale, useTranslations } from 'next-intl'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { formatCurrency } from '@/lib/utils'
-import { SIEJobFailedError, waitForSIEJob } from '@/lib/import/sie-job-client'
+import { SIEJobFailedError, uploadSIEFile, waitForSIEJob } from '@/lib/import/sie-job-client'
 import { formatImportFailure } from '@/lib/import/import-failure'
 import { jobProgress, type JobPhase } from '../lib/job-progress'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
@@ -20,12 +20,14 @@ import { InkText } from '@/components/onboarding/journey/ink'
 import type { TheaterApi } from '../engines/theater-engine'
 import { Theater, type TheaterLine, type TheaterModelInput } from '../ui/Theater'
 import { Facts, Wait } from '../ui/Verdicts'
+import { BooksOnward } from '../ui/BooksOnward'
 import { InsightPanel } from '../ui/InsightPanel'
 import { CHANGE_LINK_CLASS, OptRow, OptRows, Sentence, Switch } from '../ui/Sentence'
 import {
   openProviderWindow, pointWindow, providerAccept, providerConnect, providerImportRegisters, providerSubmitToken, useProviderMessage,
 } from '../lib/provider'
 import type { BooksCtx } from '../context'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 
@@ -44,6 +46,8 @@ interface FileEntry {
   file: File
   status: 'parsing' | 'ready' | 'dup' | 'error'
   parsed?: ParsedFile
+  /** Where the upload put the file: parse and execute read it from there. */
+  storagePath?: string
   error?: string
   dupImportId?: string
 }
@@ -66,8 +70,8 @@ function yearsOf(files: FileEntry[]): string[] {
 }
 
 /**
- * Ladda upp SIE-filen: drop one or more SIE 4 files, the facts ink in, one
- * sentence says what will be read with Ändra behind it, then the theater
+ * Ladda upp SIE-filen: drop one or more SIE 4 files, the file's company inks
+ * in, one sentence says what will be read with Ändra behind it, then the theater
  * runs while the server writes, oldest year first. Unmapped accounts are
  * created from the file, no mapping page, no VAT review gate: momskoder
  * for revenue accounts are set on the genomlysning instead. Only a selected
@@ -95,6 +99,8 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
   const [prepared, setPrepared] = useState(0)
   const [jobPhase, setJobPhase] = useState<JobPhase | null>(null)
   const [written, setWritten] = useState(0)
+  // How many of the written verifikat are opening balances (one per file that carries one).
+  const [openingWritten, setOpeningWritten] = useState(0)
   const [fileIdx, setFileIdx] = useState(0)
   const [created, setCreated] = useState(0)
   const [importError, setImportError] = useState<string | null>(null)
@@ -114,14 +120,35 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
     const list = timers.current
     return () => list.forEach((id) => window.clearTimeout(id))
   }, [])
+  // The register job is followed while this step is on screen: leaving it
+  // ends the polling (the job runs on, and the Import page shows it).
+  const onScreen = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    onScreen.current = controller
+    return () => controller.abort()
+  }, [])
 
   const provName = useMemo(() => BRANCH_PROVIDERS.find((p) => p.id === regProvider)?.name ?? null, [regProvider])
   const sieFirst = SIE_FIRST_PROVIDERS.has(state.provider ?? '')
 
   /* ── parse ───────────────────────────────────────────────────────── */
   const parseOne = useCallback(async (file: File, id: string) => {
+    // The file goes to storage first and the server reads it by path, as on
+    // the Import page: posted as the request body, a file over the hosting
+    // gateway's 4.5 MB limit was refused before it reached the parse and the
+    // step said the server could not be reached.
+    let storagePath: string
+    try {
+      storagePath = await uploadSIEFile(file)
+    } catch (err) {
+      const error = err instanceof TypeError ? t('sie_network') : getErrorMessage(err, { locale })
+      setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'error', error } : f)))
+      return
+    }
     const fd = new FormData()
-    fd.append('file', file)
+    fd.append('storagePath', storagePath)
+    fd.append('filename', file.name)
     try {
       const res = await fetch('/api/import/sie/parse', { method: 'POST', body: fd })
       const data = await res.json()
@@ -133,11 +160,11 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
         return
       }
       const parsed: ParsedFile = { header: data.parsed.header, stats: data.parsed.stats, accounts: data.parsed.accounts, mappings: data.mappings, preview: data.preview }
-      setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'ready', parsed } : f)))
+      setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'ready', parsed, storagePath } : f)))
     } catch {
       setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'error', error: t('sie_network') } : f)))
     }
-  }, [t])
+  }, [t, locale])
 
   // The name rule is the one every SIE surface applies (sie-file-extensions.ts):
   // a file outside it gets its row and the reason at once instead of a parse
@@ -199,10 +226,10 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
   const facts = useMemo(() => {
     if (ready.length === 0) return []
     const list: { text: string; warn?: boolean }[] = []
+    // The sentence under the file says the years and the verifikat once;
+    // here stand whose file it is and what the sentence does not say.
     if (company) list.push({ text: company })
-    list.push({ text: t('fact_years', { count: nYears }) })
-    list.push({ text: t('fact_vouchers', { count: totalVouchers }) })
-    list.push(unmapped.length === 0 ? { text: t('fact_accounts_known', { count: totalAccounts }) } : { text: t('fact_accounts_new', { count: totalAccounts, created: unmapped.length }) })
+    if (unmapped.length > 0) list.push({ text: t('fact_accounts_new', { count: totalAccounts, created: unmapped.length }) })
     if (obsAccounts.length > 0) list.push({ text: t('fact_obs_to_2999', { accounts: obsAccounts.join(', ') }) })
     if (unresolved.length > 0) list.push({ text: t('accounts_outside_bas', { count: unresolved.length, accounts: unresolved.join(', ') }), warn: true })
     const fileOrgs = new Set<string>()
@@ -213,7 +240,7 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
       list.push({ text: tNotice('sie_org_mismatch', { fileOrg, companyOrg: f.parsed!.preview.companyOrgNumber ?? '?' }), warn: true })
     }
     return list
-  }, [ready.length, company, nYears, totalVouchers, totalAccounts, unmapped.length, obsAccounts, unresolved, orgMismatched, t, tNotice])
+  }, [ready.length, company, totalAccounts, unmapped.length, obsAccounts, unresolved, orgMismatched, t, tNotice])
 
   /* ── import ──────────────────────────────────────────────────────── */
   const lines: TheaterLine[] = [
@@ -250,6 +277,7 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
     setImportError(null)
     setTick(0)
     setWritten(0)
+    setOpeningWritten(0)
     setPrepared(0)
     setReg(null)
     setJobPhase('preparing')
@@ -296,7 +324,8 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
         const p = f.parsed!
         const mappings = resolveOnboardingMappings(p.mappings, p.accounts).mappings
         const fd = new FormData()
-        fd.append('file', f.file)
+        fd.append('storagePath', f.storagePath!)
+        fd.append('filename', f.file.name)
         fd.append('mappings', JSON.stringify(mappings))
         fd.append('options', JSON.stringify({
           createFiscalPeriod: true,
@@ -322,11 +351,15 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
               setTick(writtenSoFar + written)
               apiRef.current?.setFeedCap(Math.min(totalVouchers, writtenSoFar + written))
             })
-          : (res.ok ? data.result : data?.error?.details?.result)) as { success?: boolean; journalEntriesCreated?: number; errors?: string[] } | undefined
+          : (res.ok ? data.result : data?.error?.details?.result)) as { success?: boolean; journalEntriesCreated?: number; openingBalanceEntryId?: string | null; errors?: string[] } | undefined
+        // A company switch in another tab stopped the import before it
+        // started: the tab guard checks which company is active.
+        if (!res.ok) noteActiveCompanyChanged(data?.error?.code)
         if (!res.ok && !result) throw new Error(getErrorMessage(data))
         if (!result?.success) throw new Error(result?.errors?.length ? result.errors.join(' ') : getErrorMessage(data))
         writtenSoFar += result.journalEntriesCreated ?? 0
         setWritten(writtenSoFar)
+        if (result.openingBalanceEntryId) setOpeningWritten((count) => count + 1)
         setTick(writtenSoFar)
         for (const a of p.accounts) importedAccounts.push(a.number)
         void invalidateReferenceData(['ref:accounts', 'ref:fiscal-periods'])
@@ -381,7 +414,7 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
       const results = await providerImportRegisters(cId, ['customers', 'suppliers', 'salesInvoices', 'supplierInvoices'], (imported, total) => {
         const progress = total > 0 ? (imported / total) * 100 : 0
         setRegShown(progress < 20 ? 2 : progress < 40 ? 3 : progress < 90 ? 4 : 5)
-      })
+      }, onScreen.current?.signal)
       const counts = {
         customers: results.customers?.imported ?? 0,
         suppliers: results.suppliers?.imported ?? 0,
@@ -463,12 +496,20 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
   const showDrop = phase === 'drop'
   const regBusy = reg === 'running'
   const canContinue = phase === 'imported' && !importError && (reg === 'done' || reg === 'skipped')
+  // The sources arrangement: once the books are in, the step says so and its
+  // one way on stands right under the title, over the theater, in view
+  // without scrolling. The stage gives the height back (books.css, .is-done).
+  const doneView = flags.sourcesFlow === true && canContinue
 
   return (
-    <div className="bks-host">
+    <div className={doneView ? 'bks-host is-done' : 'bks-host'}>
       <div className="jny-qstep" style={{ textAlign: 'center' }}>
-        <h1 className="jny-qtitle"><InkText text={t('sie_title')} /></h1>
-        <p className="jny-qsub">{sieFirst ? t('sie_sub_first', { provider: provName ?? '' }) : t('sie_sub')}</p>
+        <h1 className="jny-qtitle"><InkText text={doneView ? t('sie_done_title') : t('sie_title')} /></h1>
+        {doneView ? (
+          <BooksOnward ctx={ctx} bringIntoView />
+        ) : (
+          <p className="jny-qsub">{sieFirst ? t('sie_sub_first', { provider: provName ?? '' }) : t('sie_sub')}</p>
+        )}
       </div>
 
       {showDrop ? (
@@ -546,6 +587,9 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
                 <Button variant="ghost" className="text-muted-foreground" onClick={() => { setFiles([]); setOptsOpen(false) }}>{t('sie_other_file')}</Button>
                 <Button variant="ghost" className="text-muted-foreground" onClick={() => inputRef.current?.click()}>{t('sie_add_file')}</Button>
               </>
+            ) : flags.hasBanking && !ctx.findings?.bank.connected ? (
+              // The file is not at hand: the bank need not wait for it, and the act comes back here after.
+              <Button variant="ghost" className="text-muted-foreground" onClick={() => dispatch({ type: 'BANK_FIRST', flags })}>{t('bank_first')}</Button>
             ) : null}
             {ready.length > 0 && !parsing ? (
               <Button size="lg" disabled={!orgConfirmed} onClick={() => void runImport()}>{t('sie_import', { count: nYears })}</Button>
@@ -564,6 +608,7 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
           progress={regBusy || reg === 'done' ? undefined : {
             phase: importError ? 'failed' : phase === 'imported' ? 'complete' : jobPhase ?? 'checking',
             written: tick,
+            opening: openingWritten,
             total: totalVouchers,
             prepared,
             file: { current: fileIdx + 1, total: ordered.length },
@@ -600,7 +645,7 @@ export function SieStep({ ctx }: { ctx: BooksCtx }) {
         </div>
       ) : null}
 
-      {phase === 'imported' ? (
+      {phase === 'imported' && !doneView ? (
         <div className="jny-qactions">
           {canContinue ? (
             <Button size="lg" onClick={() => dispatch({ type: 'AFTER_BOOKS', flags })}>

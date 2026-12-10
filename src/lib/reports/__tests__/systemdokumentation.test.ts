@@ -44,6 +44,7 @@ function facts(overrides: Partial<SystemdokumentationFacts> = {}): Systemdokumen
       { voucher_series: 'B', last_number: 12 },
       { voucher_series: 'A', last_number: 340 },
     ],
+    stripeBalanceLedger: '1686',
     cashAccounts: [
       { name: 'Företagskonto', ledger_account: '1930', voucher_series: null, source: 'enable_banking', enabled: true },
       { name: 'Sparkonto', ledger_account: '1940', voucher_series: 'F', source: 'manual', enabled: true },
@@ -91,6 +92,37 @@ describe('buildSystemdokumentation', () => {
     expect(byType.supplier_invoice_registered.series).toBe('A')
   })
 
+  it('lists every series a webshop store names for a payment method, under the company\'s name for it', () => {
+    const r = buildSystemdokumentation(
+      facts({
+        settings: { ...facts().settings!, voucher_series_labels: { T: 'Butik A Klarna' } },
+        webshopStores: [
+          {
+            platform: 'woocommerce',
+            store_scope: 'shop-b.se',
+            payment_method_account_map: {
+              swish: { mode: 'book', account: '1930' },
+              kco: { mode: 'book', account: '1515', voucher_series: 'O' },
+            },
+          },
+          {
+            platform: 'woocommerce',
+            store_scope: 'shop-a.se',
+            payment_method_account_map: {
+              kco: { mode: 'book', account: '1517', voucher_series: 'T' },
+              cod: { mode: 'invoice' },
+            },
+          },
+        ],
+      }),
+    )
+    expect(r.verifikationsserier.webshop_overrides).toEqual([
+      { store: 'shop-a.se', payment_method: 'kco', series: 'T', series_label: 'Butik A Klarna' },
+      { store: 'shop-b.se', payment_method: 'kco', series: 'O', series_label: 'Egen serie' },
+    ])
+    expect(buildSystemdokumentation(facts()).verifikationsserier.webshop_overrides).toEqual([])
+  })
+
   it('lists cash account series overrides for enabled accounts only, and the sequences of the year in series order', () => {
     const r = buildSystemdokumentation(facts())
     expect(r.verifikationsserier.cash_account_overrides).toEqual([{ account_name: 'Sparkonto', ledger_account: '1940', series: 'F', series_label: 'Kassa' }])
@@ -99,6 +131,14 @@ describe('buildSystemdokumentation', () => {
       { series: 'B', series_label: 'Kundfakturor', last_number: 12 },
     ])
     expect(r.verifikationsserier.ordning).toEqual([...VOUCHER_SERIES_RULES.ordning])
+  })
+
+  it('describes the receipts series when the company has one, and nothing when it is blank', () => {
+    expect(buildSystemdokumentation(facts({ receiptSeries: 'K' })).verifikationsserier.receipts).toEqual({ series: 'K', series_label: 'Löner' })
+    expect(buildSystemdokumentation(facts({ receiptSeries: 'R' })).verifikationsserier.receipts).toEqual({ series: 'R', series_label: 'Egen serie' })
+    expect(buildSystemdokumentation(facts()).verifikationsserier.receipts).toBeNull()
+    // The order the series is decided in names the receipts series between the bank account's own and the per-type map.
+    expect(VOUCHER_SERIES_RULES.ordning[2]).toContain('receipt_voucher_series')
   })
 
   it('marks delsystem and integrations active from connections and settings', () => {
@@ -162,6 +202,13 @@ describe('buildSystemdokumentation', () => {
     expect(stripe.description).toContain('aldrig båda')
     const automatic = r.behandlingsregler.find((x) => x.rubrik === 'Maskinell och automatisk bokföring')!
     expect(automatic.text).not.toContain('Stripe')
+  })
+
+  it('states the account the company chose for the Stripe balance, not 1686', () => {
+    const stripe = buildSystemdokumentation(facts({ stripeBalanceLedger: '1943' })).delsystem.find((d) => d.key === 'stripe')!
+    expect(stripe.kontering).toContain('Betalning: debet 1943')
+    expect(stripe.kontering).toContain('Utbetalning: debet 1930, kredit 1943')
+    expect(stripe.kontering).not.toContain('1686')
   })
 
   it('carries the shared behandlingsregler and the per-company rounding and lock settings', () => {

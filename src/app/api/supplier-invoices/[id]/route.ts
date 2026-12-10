@@ -6,6 +6,9 @@ import { deleteSupplierInvoice } from '@/lib/supplier-invoices/manage'
 import { updateSupplierInvoiceHeader } from '@/lib/supplier-invoices/update-header'
 import { sessionFailureResponse } from '@/lib/operations/session'
 import { unlinkablePaymentIds, type UnlinkablePaymentRow } from '@/lib/invoices/supplier-voucher-unlink'
+import { releasesItsUnderlag, releasesItsUnderlagNow } from '@/lib/supplier-invoices/released-underlag'
+import { readAttestHold } from '@/lib/supplier-invoices/attest-hold'
+import { SETTLED_SUPPLIER_INVOICE_STATUSES } from '@/lib/supplier-invoices/stages'
 
 export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   'supplier_invoice.get',
@@ -46,11 +49,41 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   const payments = (invoice.payments ?? []) as Array<UnlinkablePaymentRow & Record<string, unknown>>
   const unlinkable = new Set(await unlinkablePaymentIds(supabase, companyId, invoice, payments))
 
+  // A credited invoice's underlag can be registered again
+  // (released-underlag.ts): the page starts from the inbox item it came from,
+  // while that item still names this invoice. A hint: the conversion decides.
+  let registerAgainInboxItemId: string | null = null
+  if (releasesItsUnderlag(invoice) && (await releasesItsUnderlagNow(supabase, companyId, invoice))) {
+    const { data: item } = await supabase
+      .from('invoice_inbox_items')
+      .select('id')
+      .eq('company_id', companyId)
+      .eq('created_supplier_invoice_id', id)
+      .limit(1)
+      .maybeSingle()
+    registerAgainInboxItemId = (item as { id: string } | null)?.id ?? null
+  }
+
+  // What the attest policy holds back from payment (paymentWaitsForAttest,
+  // the payment file's attest_required), as the list says it per row: the
+  // page's bank-app code waits for the same attest. Null when the policy
+  // cannot be read: the page then offers no code.
+  let waitsForAttest: boolean | null = false
+  if (!SETTLED_SUPPLIER_INVOICE_STATUSES.has(invoice.status)) {
+    try {
+      waitsForAttest = (await readAttestHold(supabase, companyId, { strict: true }))(invoice)
+    } catch {
+      waitsForAttest = null
+    }
+  }
+
   return NextResponse.json({
     data: {
       ...invoice,
       payments: payments.map((p) => (unlinkable.has(p.id) ? { ...p, can_unlink_voucher: true } : p)),
       credited_original: creditedOriginal,
+      register_again_inbox_item_id: registerAgainInboxItemId,
+      waits_for_attest: waitsForAttest,
     },
   })
   },
@@ -79,7 +112,7 @@ export const PUT = withRouteContext<{ params: Promise<{ id: string }> }>(
     )
     if (!outcome.ok) return sessionFailureResponse(outcome, log, requestId)
     if (outcome.dryRun) return NextResponse.json({ data: outcome.preview })
-    return NextResponse.json({ data: outcome.data })
+    return NextResponse.json({ data: outcome.data, ...(outcome.warnings ? { warnings: outcome.warnings } : {}) })
   },
   { requireWrite: true },
 )

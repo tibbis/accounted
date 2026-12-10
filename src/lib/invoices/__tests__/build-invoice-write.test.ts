@@ -4,6 +4,7 @@ import { createQueuedMockSupabase, makeCustomer } from '@/tests/helpers'
 import { buildInvoiceWriteData, type InvoiceWriteInput } from '@/lib/invoices/build-invoice-write'
 import { encryptPersonnummer, decryptPersonnummer } from '@/lib/salary/personnummer'
 import { getAmountToPay } from '@/lib/bookkeeping/invoice-rounding'
+import { SMALL_BUSINESS_EXEMPTION_NOTICE_SV } from '@/lib/invoices/vat-rules'
 import type { Customer, InvoiceDocumentType } from '@/types'
 
 // Uses the REAL getVatRules / rot-rut-rules / personnummer helpers (only the
@@ -58,6 +59,28 @@ describe('buildInvoiceWriteData', () => {
       vat_rate: 25,
       vat_amount: 2500,
     })
+  })
+
+  it('stores amount_only on a product row, false when omitted and on a text row', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { vat_registered: true }, error: null }) // company_settings.vat_registered
+
+    const customer = makeCustomer({ customer_type: 'swedish_business' })
+    const result = await call(enqueue, supabase as unknown as SupabaseClient, customer, {
+      ...baseHeader,
+      items: [
+        { description: 'Fast pris', quantity: 1, unit: 'st', unit_price: 30000, vat_rate: 25, amount_only: true },
+        { description: 'Konsult', quantity: 2, unit: 'tim', unit_price: 1000, vat_rate: 25 },
+        { line_type: 'text', description: 'Enligt bilaga', quantity: 0, unit: '', unit_price: 0, amount_only: true },
+      ],
+    })
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.items.map((item) => item.amount_only)).toEqual([true, false, false])
+    // Stored as one unit at its price: totals and VAT as for any row.
+    expect(result.items[0]).toMatchObject({ quantity: 1, unit_price: 30000, line_total: 30000, vat_amount: 7500 })
+    expect(result.invoiceFields.subtotal).toBe(32000)
   })
 
   it('maps payment_link_url to a concrete trimmed value, null when absent', async () => {
@@ -144,6 +167,105 @@ describe('buildInvoiceWriteData', () => {
     expect(result.invoiceFields.total).toBe(1000)
     expect(result.invoiceFields.vat_treatment).toBe('exempt')
     expect(result.items[0].vat_rate).toBe(0)
+  })
+
+  describe('a company under the small-business exemption (ML 18 kap.)', () => {
+    function exempt() {
+      const mock = createQueuedMockSupabase()
+      mock.enqueue({ data: { vat_registered: false }, error: null }) // company_settings.vat_registered
+      mock.enqueue({ data: { vat_small_business_exemption: true }, error: null }) // momsbefriad
+      return mock
+    }
+
+    it('stamps the 18 kap. 4 § notice on a sale in Sweden and books it momsfri', async () => {
+      const { supabase, enqueue } = exempt()
+      const result = await call(enqueue, supabase as unknown as SupabaseClient, makeCustomer({ customer_type: 'swedish_business' }), {
+        ...baseHeader,
+        items: [{ description: 'Konsult', quantity: 1, unit: 'tim', unit_price: 1000, vat_rate: 25 }],
+      })
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.invoiceFields).toMatchObject({
+        vat_amount: 0,
+        vat_treatment: 'exempt',
+        moms_ruta: null,
+        reverse_charge_text: SMALL_BUSINESS_EXEMPTION_NOTICE_SV,
+      })
+    })
+
+    it('stamps nothing on a sale to a buyer abroad: the generic line stays', async () => {
+      const { supabase, enqueue } = exempt()
+      const customer = makeCustomer({ customer_type: 'eu_business', country: 'DE', vat_number: 'DE811234567', vat_number_validated: true })
+      const result = await call(enqueue, supabase as unknown as SupabaseClient, customer, {
+        ...baseHeader,
+        items: [{ description: 'Konsult', quantity: 1, unit: 'tim', unit_price: 1000 }],
+      })
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.invoiceFields).toMatchObject({
+        vat_amount: 0,
+        vat_treatment: 'exempt',
+        moms_ruta: null,
+        reverse_charge_text: null,
+      })
+    })
+
+    it('stamps nothing without the exemption: the generic line stays', async () => {
+      const { supabase, enqueue } = createQueuedMockSupabase()
+      enqueue({ data: { vat_registered: false }, error: null })
+      enqueue({ data: { vat_small_business_exemption: false }, error: null })
+      const result = await call(enqueue, supabase as unknown as SupabaseClient, makeCustomer({ customer_type: 'swedish_business' }), {
+        ...baseHeader,
+        items: [{ description: 'Konsult', quantity: 1, unit: 'tim', unit_price: 1000 }],
+      })
+
+      expect(result.ok && result.invoiceFields.reverse_charge_text).toBeNull()
+    })
+
+    it('refuses the write when the exemption cannot be read, rather than store an invoice without its notice', async () => {
+      const { supabase, enqueue } = createQueuedMockSupabase()
+      enqueue({ data: { vat_registered: false }, error: null })
+      enqueue({ data: null, error: { code: '08006', message: 'connection failure' } })
+      const result = await call(enqueue, supabase as unknown as SupabaseClient, makeCustomer({ customer_type: 'swedish_business' }), {
+        ...baseHeader,
+        items: [{ description: 'Konsult', quantity: 1, unit: 'tim', unit_price: 1000 }],
+      })
+
+      expect(result).toMatchObject({ ok: false, dbError: { code: '08006' } })
+    })
+
+    it('never reads the exemption for a delivery note, so a failed read cannot refuse it', async () => {
+      const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+      enqueue({ data: { vat_registered: false }, error: null })
+      const result = await call(
+        enqueue,
+        supabase as unknown as SupabaseClient,
+        makeCustomer({ customer_type: 'swedish_business' }),
+        { ...baseHeader, items: [{ description: 'Konsult', quantity: 1, unit: 'tim', unit_price: 1000 }] },
+        'delivery_note',
+      )
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.invoiceFields.reverse_charge_text).toBeNull()
+      expect(findCalls('company_settings', 'select').map((args) => args[0])).not.toContain('vat_small_business_exemption')
+    })
+
+    it('reads the exemption as off while its column is not in the database yet', async () => {
+      const { supabase, enqueue } = createQueuedMockSupabase()
+      enqueue({ data: { vat_registered: false }, error: null })
+      enqueue({ data: null, error: { code: '42703', message: 'column company_settings.vat_small_business_exemption does not exist' } })
+      const result = await call(enqueue, supabase as unknown as SupabaseClient, makeCustomer({ customer_type: 'swedish_business' }), {
+        ...baseHeader,
+        items: [{ description: 'Konsult', quantity: 1, unit: 'tim', unit_price: 1000 }],
+      })
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.invoiceFields).toMatchObject({ vat_treatment: 'exempt', reverse_charge_text: null })
+    })
   })
 
   it('rejects a VAT rate that is not a Swedish rate at all', async () => {
@@ -266,7 +388,8 @@ describe('buildInvoiceWriteData', () => {
     expect(result.invoiceFields.vat_amount).toBe(0)
     expect(result.invoiceFields.vat_treatment).toBe('export')
     expect(result.invoiceFields.moms_ruta).toBe('40')
-    expect(result.invoiceFields.reverse_charge_text).toContain('ML 10 kap')
+    // A service to a business outside the EU is supplied abroad (ML 6 kap. 33 §), not exempt.
+    expect(result.invoiceFields.reverse_charge_text).toContain('ML 6 kap. 33 §')
   })
 
   it('keeps the RC notation on a mixed invoice that still has zero-rated lines', async () => {

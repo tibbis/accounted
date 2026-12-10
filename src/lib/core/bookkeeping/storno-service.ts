@@ -14,6 +14,7 @@ import {
   releaseBankRowsOfReversedEntry,
 } from '@/lib/bookkeeping/engine'
 import { linkBusinessEventToDraft, type BusinessEventLink } from '@/lib/bookkeeping/business-event-link'
+import { isCashAccountBusy, retryWhileCashAccountBusy } from '@/lib/bookkeeping/cash-account-busy'
 import { buildStornoLines } from '@/lib/bookkeeping/line-side'
 import { storedLineValues } from '@/lib/bookkeeping/line-balance'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
@@ -29,11 +30,15 @@ import {
   movedStornoDescription,
 } from '@/lib/core/bookkeeping/storno-target'
 import { negatesOriginal } from '@/lib/core/bookkeeping/correction-shape'
+import { assertNoOwnCorrectionFlow } from '@/lib/core/bookkeeping/own-correction-flow'
 import { postedLineAsInput } from '@/lib/core/bookkeeping/posted-line-input'
 import { findKontantmetodCarry } from '@/lib/bookkeeping/kontantmetod-carry-guard'
 import { assertCorrectedImportVatBase } from '@/lib/bookkeeping/import-vat-base'
 import { assertCorrectionKeepsBankAccount } from '@/lib/core/bookkeeping/correction-bank-leg'
-import { relinkPaymentRowsToEntry } from '@/lib/core/bookkeeping/correction-payment-relink'
+import {
+  relinkPaymentRowsToEntry,
+  relinkBookedRecordsToEntry,
+} from '@/lib/core/bookkeeping/correction-payment-relink'
 import {
   correctionChainDepth,
   CORRECTION_CHAIN_GUARD_DEPTH,
@@ -50,11 +55,14 @@ import {
   JournalEntryNotBalancedError,
   JournalEntryNotFoundError,
   MeaninglessCorrectionError,
+  MonthlyRevaluationCorrectionRefusedError,
   NoOpenPeriodForDateError,
   TargetPeriodClosedError,
   TargetPeriodLockedError,
   UnattendedCommitLimitExceededError,
+  stornoCompareAndSetRefusal,
 } from '@/lib/bookkeeping/errors'
+import { isMonthEndRevaluationHalf } from '@/lib/bookkeeping/month-end-revaluation-shape'
 
 /**
  * True when every account's (debit − credit) sum across the proposed lines is
@@ -263,6 +271,27 @@ async function linkCorrectionDraft(
 type OriginalWithLines = JournalEntry & { lines?: JournalEntryLine[] | null }
 
 /**
+ * Half of a month end's currency revaluation pair (month-end-revaluation-shape.ts)
+ * is never corrected on its own, as a kundförlust or kvittning voucher is
+ * not: the two halves turn each other back across the month end, so the pair
+ * is undone only whole, by a storno of the half on its own date and the
+ * month end revalued again (MonthlyRevaluationCorrectionRefusedError). A
+ * corrected verifikat would be half of no pair, and past a lock its storno
+ * would be moved while the half stayed posted. Reads only for a
+ * currency_revaluation: its year, and for a verifikat of the shape the other
+ * half linked to it (hasMonthEndRevaluationPartner).
+ */
+async function refuseMonthEndRevaluationHalf(
+  supabase: SupabaseClient,
+  companyId: string,
+  original: Pick<JournalEntry, 'id' | 'source_type' | 'source_id' | 'entry_date' | 'fiscal_period_id'>,
+): Promise<void> {
+  if (await isMonthEndRevaluationHalf(supabase, companyId, original, 'load_month_end_revaluation_pair')) {
+    throw new MonthlyRevaluationCorrectionRefusedError(original.id)
+  }
+}
+
+/**
  * The fiscal period a corrected verifikat dated `date` lands in, classified
  * with the same two layers the DB triggers enforce (company lock date, then
  * the covering period's is_closed/locked_at), so a closed, locked or
@@ -377,6 +406,8 @@ export async function correctEntry(
   corrected: JournalEntry
   transactionRelinkError?: string
   documentRelinkError?: string
+  /** A payment row or a booked record (invoice, inbox item, utlägg) that stayed on the reversed original. */
+  recordRelinkError?: string
 }> {
   // Validate the corrected lines are balanced
   const balance = validateBalance(correctedLines)
@@ -420,6 +451,7 @@ export async function correctEntry(
   if (original.source_type === 'counterparty_setoff') {
     throw new SetoffVoucherLockedError()
   }
+  await refuseMonthEndRevaluationHalf(supabase, companyId, original)
 
   // A kontantmetod year-end carry (#3440) is never corrected in place: it is
   // stornoed on its own date and the cut-off is run again, which rebuilds it
@@ -466,6 +498,13 @@ export async function correctEntry(
     options?.inFirstOpenPeriodWhenLocked ? { inFirstOpenPeriodWhenLocked: true } : undefined,
   )
   const moved = stornoTarget.moved
+
+  // The year's opening balance, a booked payroll run's verifikat and a
+  // planenlig avskrivning are named by a register this rättelse would leave
+  // naming the struck verifikat: corrected through the register's own flow
+  // while that flow can act. Moved out of a locked year, none can, and this
+  // rättelse is the way (own-correction-flow.ts).
+  await assertNoOwnCorrectionFlow(supabase, companyId, original, stornoTarget)
 
   // Resolve where the corrected entry lands. Defaults to the original's own
   // date/period (a plain line-correction), or to the storno's when the storno
@@ -630,13 +669,19 @@ export async function correctEntry(
     }
   })
 
-  const { error: reversalLinesError } = await supabase
-    .from('journal_entry_lines')
-    .insert(reversalLineInserts)
+  // Refused with CASH_ACCOUNT_OPERATION_BUSY while another booking of the
+  // company is being numbered; a refused insert writes nothing, so it is
+  // tried again on the shared bounded waits (cash-account-busy.ts). So are
+  // the corrected lines and the compare-and-set below, which come after this
+  // storno holds its number.
+  const { error: reversalLinesError } = await retryWhileCashAccountBusy(
+    async () => await supabase.from('journal_entry_lines').insert(reversalLineInserts),
+    (outcome) => isCashAccountBusy(outcome.error),
+  )
 
   if (reversalLinesError) {
     await cancelEntry(supabase, companyId, userId, reversalEntry.id)
-    throw new BookkeepingDatabaseError('create_reversal_lines', reversalLinesError.message)
+    throw new BookkeepingDatabaseError('create_reversal_lines', reversalLinesError.message, reversalLinesError.code)
   }
 
   // Post the reversal entry: number, status and commit stamp together.
@@ -742,12 +787,16 @@ export async function correctEntry(
       ...line,
     }))
 
-    const { error: correctedLinesError } = await supabase
-      .from('journal_entry_lines')
-      .insert(correctedLineInserts)
+    const { error: correctedLinesError } = await retryWhileCashAccountBusy(
+      async () => await supabase.from('journal_entry_lines').insert(correctedLineInserts),
+      (outcome) => isCashAccountBusy(outcome.error),
+    )
 
     if (correctedLinesError) {
       await cancelEntry(supabase, companyId, userId, correctedEntry.id)
+      // Without the error code, as before: the storno is posted by now, and
+      // a retryable busy answer would be wrong if the catch below cannot
+      // cancel it (a retry is then refused by the standing storno).
       throw new BookkeepingDatabaseError('create_corrected_lines', correctedLinesError.message)
     }
 
@@ -773,21 +822,27 @@ export async function correctEntry(
   // A moved storno writes nothing to the original or its locked stretch (the
   // period-lock trigger refuses any write to a locked or closed year, and
   // what lies on or before the lock date stands as it was locked): the
-  // original keeps its status, bank rows, payment rows and underlag, and the
-  // chain is read from the new verifikat (reverses_id, correction_of_id).
+  // original keeps its status, bank rows, payment rows, the records it books
+  // and its underlag, and the chain is read from the new verifikat
+  // (reverses_id, correction_of_id).
   let transactionRelinkError: string | undefined
   let documentRelinkError: string | undefined
+  let recordRelinkError: string | undefined
   if (!moved) {
     // ===== Mark original as reversed (CAS guard: only if still 'posted') =====
-    const { data: updatedOriginal, error: casError } = await supabase
-      .from('journal_entries')
-      .update({
-        status: 'reversed',
-        reversed_by_id: reversalEntry.id,
-      })
-      .eq('id', originalEntryId)
-      .eq('status', 'posted')
-      .select('id')
+    const { data: updatedOriginal, error: casError } = await retryWhileCashAccountBusy(
+      async () =>
+        await supabase
+          .from('journal_entries')
+          .update({
+            status: 'reversed',
+            reversed_by_id: reversalEntry.id,
+          })
+          .eq('id', originalEntryId)
+          .eq('status', 'posted')
+          .select('id'),
+      (outcome) => isCashAccountBusy(outcome.error),
+    )
 
     if (casError || !updatedOriginal || updatedOriginal.length === 0) {
       // Concurrent reversal beat us: cancel both our entries, the reversal
@@ -796,8 +851,10 @@ export async function correctEntry(
       // netted to zero with no replacement, erasing the affärshändelse.
       const reversalCancelled = await cancelEntry(supabase, companyId, userId, reversalEntry.id)
       if (reversalCancelled) {
-        await cancelEntry(supabase, companyId, userId, correctedEntry!.id)
-        throw new EntryAlreadyReversedError()
+        // A replacement left posted (cancelEntry logs it) would be posted a
+        // second time by a retry: busy is answered only when both are gone.
+        const correctedCancelled = await cancelEntry(supabase, companyId, userId, correctedEntry!.id)
+        throw stornoCompareAndSetRefusal(casError, correctedCancelled)
       }
 
       // The cleanup door refuses a reversal the original points at, which is
@@ -847,7 +904,14 @@ export async function correctEntry(
     }
     // The invoice payment rows follow too, so the invoice reads as paid by the
     // verifikat that stands, not by the reversed original (PH 227).
-    await relinkPaymentRowsToEntry(supabase, companyId, original, correctedEntry!.id)
+    const paymentRowRelinkError = await relinkPaymentRowsToEntry(supabase, companyId, originalEntryId, correctedEntry!.id)
+    // So do the records the original books, each by its own verifikat
+    // pointer: the invoice, the inbox item it was booked from and the utlägg.
+    // The corrected verifikat books them now.
+    const bookedRecordRelinkError = await relinkBookedRecordsToEntry(supabase, companyId, originalEntryId, correctedEntry!.id)
+    // Surfaced on the result like the two relinks beside them, so a caller
+    // can warn instead of reporting a clean correction.
+    recordRelinkError = paymentRowRelinkError ?? bookedRecordRelinkError
     documentRelinkError = await relinkDocumentsToEntry(
       supabase,
       userId,
@@ -874,6 +938,7 @@ export async function correctEntry(
     corrected: finalCorrected as JournalEntry,
     ...(transactionRelinkError ? { transactionRelinkError } : {}),
     ...(documentRelinkError ? { documentRelinkError } : {}),
+    ...(recordRelinkError ? { recordRelinkError } : {}),
   }
 
   // Both new verifikat are posted vouchers like any other: announce each as
@@ -960,6 +1025,7 @@ export async function recordateEntry(
   if (original.source_type === 'counterparty_setoff') {
     throw new SetoffVoucherLockedError()
   }
+  await refuseMonthEndRevaluationHalf(supabase, companyId, original as JournalEntry)
   if (newDate === original.entry_date) {
     throw new MeaninglessCorrectionError('no_date_change')
   }

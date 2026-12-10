@@ -1,6 +1,7 @@
 /**
- * The K2 "Avskrivningar" note in the iXBRL document: each row (a kind of
- * asset and the period it is depreciated over) is a tuple of the taxonomy's
+ * The "Avskrivningar" note in the iXBRL document, K2 and K3 alike (each
+ * with its own registry): each row (a kind of asset and the period it is
+ * depreciated over) is a tuple of the taxonomy's
  * table of avskrivningsprinciper for the balance sheet post the assets are
  * booked on, as in Bolagsverket's example document 1 (se-gaap-ext
  * `Avskrivningsprincip…Tuple` with the members Benämning and
@@ -24,6 +25,11 @@ import { el, escapeText } from './xml'
  * the table "Byggnader": mark is not depreciated.
  */
 const TABLE_OF_POST: Record<string, { kind: 'Immateriell' | 'Materiell'; table: string }> = {
+  // K3 only: the K2 registry has no such table, so a K2 document never finds it.
+  BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: {
+    kind: 'Immateriell',
+    table: 'BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten',
+  },
   KoncessionerPatentLicenserVarumarkenLiknandeRattigheter: {
     kind: 'Immateriell',
     table: 'KoncessionerPatentLicenserVarumarkenLiknandeRattigheter',
@@ -53,15 +59,16 @@ export function depreciationPrincipleConcepts(
 
 /**
  * The note: its text lines as paragraphs, and its rows as one table where
- * the first row stood. A row whose post has no table in the taxonomy prints
- * untagged.
+ * the first row stood, each a piece of markup of its own (the table with
+ * the declarations of its tuples). A row whose post has no table in the
+ * taxonomy prints untagged.
  */
 export function renderDepreciationPrinciples(
   writer: FactWriter,
   registry: TaxonomyRegistry,
   body: string,
   rows: readonly DepreciationPrinciple[],
-): string {
+): string[] {
   const declarations: string[] = []
   const tableRows = rows.map((row) => {
     const concepts = depreciationPrincipleConcepts(registry, row.post)
@@ -97,5 +104,5 @@ export function renderDepreciationPrinciples(
     }
   }
   if (!tablePrinted) parts.push(table)
-  return parts.join('\n')
+  return parts
 }

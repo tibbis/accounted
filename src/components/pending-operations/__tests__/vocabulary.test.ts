@@ -86,6 +86,17 @@ describe('singleActionWarning', () => {
     }
   })
 
+  it('says payslips to a Kivra or Billo mailbox reach the employees there, and the email link the rest', () => {
+    for (const channel of ['kivra', 'billo']) {
+      const sentence = singleActionWarning('send_payslips', { salary_run_id: 'r-1', channel }, tSv)
+      expect(sentence).toContain('digitala brevlåda')
+      expect(sentence).toContain('säker länk')
+      expect(sentence).not.toMatch(/[\u2013\u2014]/)
+    }
+    expect(singleActionWarning('send_payslips', { salary_run_id: 'r-1' }, tSv)).toBe(svWarning('send_payslips'))
+    expect(singleActionWarning('send_payslips', { salary_run_id: 'r-1', channel: 'email' }, tSv)).toBe(svWarning('send_payslips'))
+  })
+
   it('ignores params for every other operation type', () => {
     expect(singleActionWarning('credit_invoice', { target: 'order' }, tSv)).toBe(svWarning('credit_invoice'))
     expect(singleActionWarning('unknown_type', { target: 'order' }, tSv)).toBe('')
@@ -176,6 +187,43 @@ describe('singleActionWarning: removing an inbox item', () => {
 
   it('leaves every other type deaf to a preview', () => {
     expect(singleActionWarning('delete_asset', { asset_id: 'a-1' }, tSv, { can_be_put_back: true })).toBe(svWarning('delete_asset'))
+  })
+})
+
+/**
+ * A send names the document it delivers: approving the send of a quote
+ * said "skickas fakturan", so the approver could not tell an offert from an
+ * invoice. The staged preview's document_kind picks the sentence.
+ */
+describe('singleActionWarning: sending a document', () => {
+  const params = { invoice_id: 'i-1' }
+
+  it('names a quote, a proforma and a credit note, in sv and en', () => {
+    const expected = {
+      sv: { quote: 'offerten', proforma: 'proformafakturan', credit_note: 'kreditfakturan' },
+      en: { quote: 'the quote', proforma: 'the proforma invoice', credit_note: 'the credit note' },
+    } as const
+    for (const lang of ['sv', 'en'] as const) {
+      const t = pendingTranslator(lang)
+      const invoiceSentence = ((lang === 'sv' ? sv : en).pending as unknown as Record<string, string>).warning_send_invoice
+      for (const [kind, noun] of Object.entries(expected[lang])) {
+        const sentence = singleActionWarning('send_invoice', params, t, { document_kind: kind })
+        expect(sentence, `${lang} ${kind}`).toContain(noun)
+        expect(sentence, `${lang} ${kind}`).not.toBe(invoiceSentence)
+      }
+    }
+  })
+
+  it('keeps the invoice sentence for an invoice, a row staged before the kind, and an unknown kind', () => {
+    for (const preview of [{ document_kind: 'invoice' }, {}, null, undefined, { document_kind: 'toString' }, { document_kind: 1 }]) {
+      expect(singleActionWarning('send_invoice', params, tSv, preview), JSON.stringify(preview)).toBe(svWarning('send_invoice'))
+    }
+  })
+
+  it('shows the same sentence on the Granskning row', () => {
+    const op = { operation_type: 'send_invoice', status: 'pending', risk_level: 'high', params, preview_data: { document_kind: 'quote' } }
+    expect(rowConsentSentence(op, tSv)).toBe(singleActionWarning('send_invoice', params, tSv, { document_kind: 'quote' }))
+    expect(rowConsentSentence(op, tSv)).toContain('offerten')
   })
 })
 
@@ -309,6 +357,17 @@ describe('complianceWarningOf', () => {
         preview_data: { compliance_warning: 'No underlag attached (document_attached: false). Restage with inbox_item_id.' },
       }),
     ).toEqual({ kind: 'missing_underlag' })
+  })
+
+  it("reads a salary payment's Swedish note on a paid or booked run as the warning the UI words in the viewer's language", () => {
+    // The staged note is this Swedish text (pinned in lib/operations/__tests__/salary-run-bank-payment.test.ts).
+    const note = sv.pending.warning_salary_unpaid
+    expect(
+      complianceWarningOf({ operation_type: 'prepare_salary_payment_orders', preview_data: { compliance_warning: note } }),
+    ).toEqual({ kind: 'salary_unpaid' })
+    // An approved run stages no note, and the review says nothing.
+    expect(complianceWarningOf({ operation_type: 'prepare_salary_payment_orders', preview_data: { total: 100 } })).toBeNull()
+    expect(looksSwedish(en.pending.warning_salary_unpaid)).toBe(false)
   })
 
   it('reads invoice VAT explanations from the Swedish vat_warnings, never the English compliance_warning', () => {
@@ -463,7 +522,7 @@ describe('a consent sentence for every high-tier operation (accounted#22)', () =
     }
   })
 
-  it('warns that a recurring schedule with auto_send emails every run, exactly when that raises it to high', () => {
+  it('warns that a recurring schedule with auto_send sends every run, exactly when that raises it to high', () => {
     for (const lang of ['sv', 'en'] as const) {
       const t = translator(lang)
       const expected = messages(lang).pending.warning_recurring_schedule_auto_send
@@ -472,12 +531,16 @@ describe('a consent sentence for every high-tier operation (accounted#22)', () =
         expect(getRiskLevel(type, { auto_send: true })).toBe('high')
         expect(singleActionWarning(type, { auto_send: true }, t)).toBe(expected)
         expect(rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'high', params: { auto_send: true } }, t)).toBe(expected)
-        // Without auto_send the schedule stays medium and its row shows nothing.
+        // Without auto_send the schedule stays medium: its row shows nothing,
+        // and the approval says what the schedule does, drafts only.
         expect(getRiskLevel(type, { auto_send: false })).toBe('medium')
-        expect(singleActionWarning(type, { auto_send: false }, t)).toBe('')
+        expect(rowConsentSentence({ operation_type: type, status: 'pending', risk_level: 'medium', params: { auto_send: false } }, t)).toBe('')
+        const own = messages(lang).pending[`warning_${type}`]
+        expect(own).toBeTruthy()
+        expect(singleActionWarning(type, { auto_send: false }, t)).toBe(own)
       }
     }
-    expect(messages('sv').pending.warning_recurring_schedule_auto_send).toContain('mejlas till kunden')
+    expect(messages('sv').pending.warning_recurring_schedule_auto_send).toContain('utfärdas och skickas till kunden')
   })
 })
 

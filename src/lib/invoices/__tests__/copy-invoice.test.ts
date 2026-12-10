@@ -36,6 +36,10 @@ describe('canCopyInvoice', () => {
     expect(canCopyInvoice(makeInvoice({ status: 'sent', document_type: 'proforma' }))).toBe(false)
     expect(canCopyInvoice(makeInvoice({ status: 'sent', is_self_billed: true }))).toBe(false)
   })
+
+  it('rejects a räntefaktura: a copy would charge the same interest again', () => {
+    expect(canCopyInvoice(makeInvoice({ status: 'paid', is_late_interest_invoice: true }))).toBe(false)
+  })
 })
 
 describe('buildInvoiceCopyInitial', () => {
@@ -106,6 +110,17 @@ describe('buildInvoiceCopyInitial', () => {
     expect(copy).not.toHaveProperty('journal_entry_id')
     expect(copy).not.toHaveProperty('status')
     expect(copy.domestic_reverse_charge).toBe(false)
+  })
+
+  it('keeps how a row prints: a fixed-price row stays amount only', () => {
+    const copy = buildInvoiceCopyInitial({
+      ...makeInvoice({ status: 'sent' }),
+      items: [
+        makeItem({ quantity: 1, unit_price: 30000, line_total: 30000, amount_only: true }),
+        makeItem({ id: 'item-2', sort_order: 1 }),
+      ],
+    })
+    expect(copy.items.map((item) => item.amount_only)).toEqual([true, false])
   })
 
   it('keeps a stated domestic reverse charge for construction services, and only that statement (crm#1007)', () => {

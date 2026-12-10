@@ -14,7 +14,13 @@ export const CAPABILITY = {
   bank_sync: 'bank_sync',
   /** Skatteverket filing/sync (VAT, AGI, skattekonto) via BankID. */
   skatteverket: 'skatteverket',
-  /** Outbound transactional email: invoices, reminders, payslips (Resend). Auth/account email is never gated. */
+  /**
+   * Outbound transactional email without a limit: invoices, credit notes,
+   * copies, reminders, payment confirmations, payslips (Resend). Every plan
+   * emails; without this key a company sends FREE_EMAILS_PER_MONTH a month
+   * (lib/usage/free-email.ts), which every send path asks where it asked for
+   * this key before. Auth/account email is never gated.
+   */
   email_send: 'email_send',
   /** Org-number lookup / enrichment (TIC). NOT gated: identity/lookup is always free. */
   org_lookup: 'org_lookup',
@@ -137,6 +143,19 @@ export const TRIAL_CAPABILITIES: readonly CapabilityKey[] = PAID_CAPABILITIES.fi
 )
 
 /**
+ * What a byrå account is set up with (create_byra_account, migration
+ * 20261207181500): every paid capability plus the own sending domain, as
+ * open-ended manual grants on the byrå team, which cover every client
+ * company in it. multi_user is in the list but written by the team insert
+ * itself (trg_seed_byra_team_multi_user). The ARRAY in create_byra_account()
+ * must match this list; tests/pg/create-byra-account.pg.test.ts pins it.
+ */
+export const BYRA_ACCOUNT_CAPABILITIES: readonly CapabilityKey[] = [
+  ...PAID_CAPABILITIES,
+  CAPABILITY.custom_sender_domain,
+] as const
+
+/**
  * Capabilities that a SELF-HOSTED instance cannot provide on its own because
  * they run on services Accounted operates (the PSD2/AISP bank connection,
  * the Skatteverket API client, the TIC lookup contract, the migration
@@ -173,6 +192,8 @@ export function isConnectorCapability(key: CapabilityKey): boolean {
  * just like the HTTP routes, so the dispatcher gates these the same way it gates
  * API-key scope (see mcp-server `tools/call`). External-service WRITE tools
  * appear here: send_invoice (email) and the two Skatteverket submissions. The
+ * email tools are open on every plan: for email_send the dispatcher asks the
+ * month's free emails (lib/usage/free-email.ts) instead of the grant. The
  * read/local SKV tools (generate_agi, vat_declaration_validate/status, agi_status)
  * stay free: the §4 carve-out forbids blocking a statutory filing obligation.
  *
@@ -186,6 +207,7 @@ export function isConnectorCapability(key: CapabilityKey): boolean {
  */
 export const MCP_TOOL_CAPABILITY_MAP: Readonly<Partial<Record<string, CapabilityKey>>> = {
   gnubok_send_invoice: CAPABILITY.email_send,
+  gnubok_bulk_send_invoices: CAPABILITY.email_send,
   // Emails every employee a payslip link (operation salary-runs.send-payslips).
   gnubok_send_payslips: CAPABILITY.email_send,
   gnubok_vat_declaration_submit: CAPABILITY.skatteverket,
@@ -210,9 +232,13 @@ export const MCP_TOOL_CAPABILITY_MAP: Readonly<Partial<Record<string, Capability
  * commitPendingOperation, so an operation staged during the trial cannot be
  * committed once the grant has expired, regardless of caller (MCP approve tool
  * or the UI approval path). Keep the values in sync with MCP_TOOL_CAPABILITY_MAP.
+ * For email_send the commit asks the month's free emails instead of the grant
+ * (lib/usage/free-email.ts); the entry also marks the op as one the sandbox
+ * never commits.
  */
 export const PAID_OPERATION_CAPABILITY_MAP: Readonly<Partial<Record<string, CapabilityKey>>> = {
   send_invoice: CAPABILITY.email_send,
+  bulk_send_invoices: CAPABILITY.email_send,
   send_payslips: CAPABILITY.email_send,
   // The approved reminder batch emails the company's customers, like an invoice send.
   reminder_daily_batch: CAPABILITY.email_send,
@@ -227,16 +253,15 @@ export const PAID_OPERATION_CAPABILITY_MAP: Readonly<Partial<Record<string, Capa
  * page/nav twin of the API-route gates: an extension whose entire value is a
  * paid service should not just 403 its writes but be hidden from the sidebar and
  * blocked at the page so a non-payer never lands on a dead workspace.
- *
- * invoice-inbox is fully gated on `ai`: its reason to exist is the AI field
- * extraction (extractInvoiceFields / gnubok_upload_document), already the paid
- * chokepoint on every other surface (HTTP upload/attach/retry, the MCP tool).
  * Both the sidebar item and the /e/[sector]/[slug] page read this map so the two
  * surfaces can never drift apart.
+ *
+ * invoice-inbox is not in it: the inbox, its own address and the digital
+ * mailboxes (Kivra, Billo) that deliver into it are open on every plan. Reading
+ * a document with AI is gated on `ai` where it runs: upload-and-extract.ts
+ * stores an unread document without it, and the retry route refuses.
  */
-export const EXTENSION_REQUIRED_CAPABILITY: Readonly<Partial<Record<string, CapabilityKey>>> = {
-  'general/invoice-inbox': CAPABILITY.ai,
-} as const
+export const EXTENSION_REQUIRED_CAPABILITY: Readonly<Partial<Record<string, CapabilityKey>>> = {} as const
 
 /** Which paid capability (if any) an extension workspace requires to be usable. */
 export function requiredCapabilityForExtension(
@@ -244,4 +269,17 @@ export function requiredCapabilityForExtension(
   slug: string,
 ): CapabilityKey | undefined {
   return EXTENSION_REQUIRED_CAPABILITY[`${sector}/${slug}`]
+}
+
+/**
+ * Extension workspaces the sandbox company sees locked although they need no
+ * capability, keyed by `sector/slug`: their point is a connection to the
+ * outside (the inbox's own address, Kivra, Billo, Gmail) that an anonymous
+ * demo visitor must not open (lib/sandbox/guard.ts).
+ */
+const SANDBOX_LOCKED_EXTENSIONS: ReadonlySet<string> = new Set(['general/invoice-inbox'])
+
+/** Whether the sandbox company sees this extension's workspace locked: one that needs a capability, or one listed above. */
+export function extensionLockedInSandbox(sector: string, slug: string): boolean {
+  return requiredCapabilityForExtension(sector, slug) !== undefined || SANDBOX_LOCKED_EXTENSIONS.has(`${sector}/${slug}`)
 }

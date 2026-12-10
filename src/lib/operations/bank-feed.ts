@@ -33,6 +33,7 @@ import { getBankSwitchProgress } from '@/lib/bank-feed/switch-campaign'
 import { createServiceClient } from '@/lib/supabase/server'
 import { requireCompanyAdmin } from './access'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const V1 = '/api/v1/companies/:companyId/bank-feed'
 
@@ -129,7 +130,7 @@ export const bankFeedBanks = defineOperation({
     description: 'Lists the banks the account information provider reaches (BIC, name, logo, whether BankID can be signed in our screen, and `reached`: whether Open Payments reads the bank for this company yet). Answers OPEN_BANKING_NOT_AVAILABLE when reading through Open Payments is not switched on for the company.',
     useWhen: 'Before starting a bank connection with BankID.',
     doNotUseFor: 'Enable Banking connections (the bank list of the enable-banking extension).',
-    pitfalls: ['A sparbank is reached through SWEDSESS with its affiliate id; ask bank for the list.', 'reached false: the bank is listed but not read through Open Payments for this company yet (Svea); keep its earlier connection or import statements as a file.'],
+    pitfalls: ['A sparbank is reached through SWEDSESS with its affiliate id; ask bank for the list.', 'reached false: the bank is listed but not read through Open Payments for this company yet; import its bank statements as a file.'],
     example: { response: { data: { banks: [{ bic: 'SWEDSESS', name: 'Swedbank', logo_url: null, decoupled: true, redirect: false, reached: true }] } } },
   },
   input: z.object({}),
@@ -479,7 +480,9 @@ export const bankFeedDisconnect = defineOperation({
 export const bankFeedInvite = defineOperation({
   id: 'bank-feed.invite',
   kind: 'write',
-  scope: 'transactions:write',
+  // A narrow scope of its own, included in transactions:write, so a portal's
+  // key can hand out the link without the rest of the bank writes.
+  scope: 'transactions:bank_invite',
   risk: 'medium',
   reversible: false,
   docs: {
@@ -512,7 +515,7 @@ export const bankFeedInvite = defineOperation({
       pendingType: 'bank_feed_invite',
       title: (input) => {
         const recipient = typeof input.recipient_email === 'string' && input.recipient_email.trim() ? input.recipient_email.trim() : null
-        return recipient ? `Länk till firmatecknaren: koppla banken (${recipient})` : 'Länk till firmatecknaren: koppla banken'
+        return recipient ? stagedTitle('bank_feed_invite_recipient')`Länk till firmatecknaren: koppla banken (${recipient})` : stagedTitle('bank_feed_invite')`Länk till firmatecknaren: koppla banken`
       },
       extras: () => ({
         next: {

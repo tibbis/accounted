@@ -22,19 +22,25 @@ import { BrandMark } from '@/components/parties/BrandMark'
 import { getResponseErrorMessage } from '@/lib/errors/get-error-message'
 import { notifySessionExpired } from '@/lib/auth/session-timeout-shared'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { luhnValidate } from '@/lib/bankgiro/luhn'
+import { SKATTEKONTO_BANKGIRO } from '@/lib/skatteverket/skattekonto-ocr'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
+import { newEditorHref } from '@/lib/invoices/editor/new-editor-params'
 import { cn, formatCurrency } from '@/lib/utils'
 import { shortDate } from '@/lib/inkorg/dates'
-import type { DecisionAction, DecisionEvidence, FocusDecision as Decision } from '@/lib/inkorg/decision'
+import { removalPutsBack, type DecisionAction, type DecisionEvidence, type FocusDecision as Decision } from '@/lib/inkorg/decision'
+import type { BankMatchNoMatchReason } from '@/lib/documents/inbox-bank-match'
 import { itemHeadline, type InkorgItem } from '@/lib/inkorg/items'
-import { removalCanBePutBack } from '@/lib/documents/inbox-item-state'
 import { ownerPaidLines, templateCostAccount, type CounterpartyTemplateMatch } from '@/lib/inkorg/owner-paid'
+import type { InkorgPaymentAccount } from '@/lib/inkorg/payment-accounts'
 import type { PackageId } from '@/lib/modules/packages'
 import type { InvoiceExtractionResult } from '@/types'
 import type { DocumentMeta } from './FocusDocumentPreview'
 import type { PayInBankTarget } from './PayInBankDialog'
 import { PayFromDocumentDialog } from './PayFromDocumentDialog'
 import { followCompanion } from './follow-companion'
+import { registersWithoutBooking } from './one-click-words'
+import { AccrualPeriodLine } from './AccrualPeriodLine'
 import type { BookingPlan, OneClickAnswers, OneClickBooking } from './use-booking-plan'
 
 const ITEM_URL = (id: string) => `/api/extensions/ext/invoice-inbox/items/${id}`
@@ -71,9 +77,18 @@ export interface SuggestedBooking {
  * (the next opens by itself). `payInBank`: the invoice was registered to be
  * paid in the bank; the page shows what to type there, over the next item.
  * `dropped`: it left as not an underlag, nothing booked (a receipt that came
- * with it has no booking to follow).
+ * with it has no booking to follow). `putBack`: that removal can be undone
+ * from Senast borttagna (removalPutsBack), so the toast offers Ångra.
+ * `filed`: that removal kept a Skatteverket letter in the archive (file_letter),
+ * and the toast says so.
  */
-export type DecisionDone = (outcome: { leaves: boolean; payInBank?: PayInBankTarget; dropped?: boolean }) => Promise<void>
+export type DecisionDone = (outcome: {
+  leaves: boolean
+  payInBank?: PayInBankTarget
+  dropped?: boolean
+  putBack?: boolean
+  filed?: boolean
+}) => Promise<void>
 
 /**
  * The cost account the company booked this supplier on before (its
@@ -131,6 +146,8 @@ export function FocusDecision({
   onBook,
   openEditor = null,
   canWrite = true,
+  noMatchReason = null,
+  paymentAccounts = [],
 }: {
   item: InkorgItem
   decision: Decision
@@ -149,12 +166,19 @@ export function FocusDecision({
   bookingPlan?: BookingPlan | null
   /** What the person answered on the page, sent with the booking. */
   answers?: OneClickAnswers
-  /** One click: hands the booking to the page, which holds it a moment (Ångra) and sends it. */
-  onBook?: (booking: OneClickBooking) => void
+  /**
+   * One click: hands the booking to the page, which holds it a moment (Ångra) and sends it.
+   * registersOnly: it registers a supplier invoice the company books in its own Bokför step.
+   */
+  onBook?: (booking: OneClickBooking, registersOnly: boolean) => void
   /** Bumped when a one-click booking was refused for its date: the editor opens, prefilled. */
   openEditor?: number | null
   /** False for a read-only member: every answer is locked. */
   canWrite?: boolean
+  /** Why the bank check found no payment, while that still holds (bank_match_no_match_reason). */
+  noMatchReason?: BankMatchNoMatchReason | null
+  /** The company's cards and other accounts no bank feed brings rows in for (lib/inkorg/payment-accounts.ts). */
+  paymentAccounts?: readonly InkorgPaymentAccount[]
 }) {
   const t = useTranslations('inkorg')
   const tWork = useTranslations('inbox_workspace')
@@ -167,18 +191,29 @@ export function FocusDecision({
   const { dialogProps, confirm } = useDestructiveConfirm()
   // invoice: register it; settle: register it and settle it against the bank row; pay: register it to pay in the bank;
   // pay_doc: pay from the document, nothing registered; owner: book it as paid with the owner's own money;
+  // account: book it as paid from a company card or another account with no bank feed (paidFrom);
   // plan_editor: the one verifikat one click would book, opened in the editor with the plan's lines.
-  const [open, setOpen] = useState<null | 'invoice' | 'settle' | 'pay' | 'pay_doc' | 'match' | 'book' | 'owner' | 'editor' | 'plan_editor'>(null)
+  const [open, setOpen] = useState<null | 'invoice' | 'settle' | 'pay' | 'pay_doc' | 'match' | 'book' | 'owner' | 'account' | 'editor' | 'plan_editor'>(null)
+  const [paidFrom, setPaidFrom] = useState<InkorgPaymentAccount | null>(null)
   const plan = bookingPlan?.plan ?? null
   const planLines = plan?.lines.length ? plan.lines : null
+  // The invoice states the months it covers: the supplier invoice editor
+  // opens with the periodisering, never the one verifikat (lib/operations/inkorg-one-click.ts).
+  const accrualAsked = plan?.ask === 'editor' && plan.reason === 'accrual_period'
   const { settings: companySettings } = useCompanySettings()
   const ownerCostAccount = useSupplierCostAccount(
     item.extracted_data?.supplier?.name?.trim() || null,
-    !!ownerAccount && decision.actions.includes('owner_paid'),
+    (!!ownerAccount && decision.actions.includes('owner_paid')) || decision.actions.includes('paid_from_account'),
   )
   const [expensePayer, setExpensePayer] = useState<ExpensePayer | null>(null)
   const [busy, setBusy] = useState<DecisionAction | null>(null)
   const data = item.extracted_data
+
+  /** "Tankkort (1939)": the account's name and ledger; a nameless one by its kind. */
+  function paymentAccountLabel(account: InkorgPaymentAccount): string {
+    if (account.name) return t('payment_account_named', { name: account.name, account: account.ledger_account })
+    return t(account.kind === 'card' ? 'payment_account_card' : 'payment_account_unnamed', { account: account.ledger_account })
+  }
 
   async function failed(title: string, res: Response) {
     notifySessionExpired(res)
@@ -311,11 +346,12 @@ export function FocusDecision({
   }
 
   async function dropItem() {
+    // Senast borttagna is promised only for an item whose removal keeps a copy that can come back.
+    const putBack = removalPutsBack(item, decision)
     await confirm(
       {
         title: t('drop_confirm_title'),
-        // Senast borttagna is promised only for an item whose removal keeps a copy that can come back.
-        description: removalCanBePutBack(item) ? t('drop_confirm_body_put_back') : t('drop_confirm_body'),
+        description: putBack ? t('drop_confirm_body_put_back') : t('drop_confirm_body'),
         confirmLabel: t('drop_confirm_label'),
         variant: 'destructive',
       },
@@ -325,9 +361,57 @@ export function FocusDecision({
           await failed(t('drop_failed'), res)
           throw new Error('drop failed')
         }
-        await onDone({ leaves: true, dropped: true })
+        await onDone({ leaves: true, dropped: true, putBack })
       },
     )
+  }
+
+  /**
+   * A självfaktura read with its customer as the seller: the person says the
+   * seller is the company itself (PATCH /items/:id/fields, sellerIsOwnCompany),
+   * which empties the seller on the reading, so it asks first. The item stays
+   * and asks again as the company's own invoice.
+   */
+  async function markSelfBilled() {
+    await confirm(
+      {
+        title: t('mark_self_billed_confirm_title'),
+        description: t('mark_self_billed_confirm_body'),
+        confirmLabel: t('mark_self_billed_confirm_label'),
+        variant: 'warning',
+      },
+      async () => {
+        const res = await fetch(`${ITEM_URL(item.id)}/fields`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sellerIsOwnCompany: true }),
+        })
+        if (!res.ok) {
+          await failed(t('mark_self_billed_failed'), res)
+          throw new Error('mark self-billed failed')
+        }
+        toast({ title: t('marked_self_billed') })
+        await onDone({ leaves: false })
+      },
+    )
+  }
+
+  /**
+   * A Skatteverket letter is kept in the archive and leaves the Inkorg: the
+   * removal not_underlag makes, said as what it is. Nothing to confirm when
+   * Ångra in the toast can put it back; when it cannot, the removal's own
+   * confirm says so.
+   */
+  async function fileLetter() {
+    if (!removalPutsBack(item, decision)) return dropItem()
+    setBusy('file_letter')
+    try {
+      const res = await fetch(ITEM_URL(item.id), { method: 'DELETE' })
+      if (!res.ok) return failed(t('file_letter_failed'), res)
+      await onDone({ leaves: true, dropped: true, putBack: true, filed: true })
+    } finally {
+      setBusy(null)
+    }
   }
 
   /** The bank row the decision shows; a plan that names another is not booked by this answer. */
@@ -347,13 +431,17 @@ export function FocusDecision({
 
   function book() {
     if (!bookingPlan || !onBook) return
-    onBook({ preview_token: bookingPlan.preview_token, ...answers, ...(bookingPlan.plan.transactionId ? { transaction_id: bookingPlan.plan.transactionId } : {}) })
+    onBook(
+      { preview_token: bookingPlan.preview_token, ...answers, ...(bookingPlan.plan.transactionId ? { transaction_id: bookingPlan.plan.transactionId } : {}) },
+      // Held as a registration, not a booking, where the company books supplier invoices in its own Bokför step.
+      registersWithoutBooking(bookingPlan.plan, companySettings),
+    )
   }
 
   /** The editor one click would have spared: the plan's verifikat, or the invoice form, prefilled. */
   function openPlanEditor() {
     if (decision.actions.includes('book')) setOpen('book')
-    else if (plan?.form === 'direct' && planLines) setOpen('plan_editor')
+    else if (plan?.form === 'direct' && planLines && !accrualAsked) setOpen('plan_editor')
     else if (decision.actions.includes('register_and_settle')) setOpen('settle')
     else if (decision.actions.includes('register_invoice')) setOpen('invoice')
     else if (decision.editorEscape) setOpen('editor')
@@ -399,7 +487,13 @@ export function FocusDecision({
             variant={variant}
             className={width}
             disabled={waits}
-            onClick={() => (oneClick(action) ? book() : plan?.ask === 'editor' && plan.form === 'direct' && planLines ? setOpen('plan_editor') : setOpen('settle'))}
+            onClick={() =>
+              oneClick(action)
+                ? book()
+                : plan?.ask === 'editor' && plan.form === 'direct' && planLines && !accrualAsked
+                  ? setOpen('plan_editor')
+                  : setOpen('settle')
+            }
           >
             {t('action_register_and_settle')}
           </Button>
@@ -451,6 +545,40 @@ export function FocusDecision({
             </DropdownMenuContent>
           </DropdownMenu>
         )
+      case 'paid_from_account': {
+        // The card the receipt names, or the company's one such account, is the answer itself;
+        // otherwise the person picks one.
+        const lead = decision.paymentAccount ?? null
+        const payFrom = (account: InkorgPaymentAccount) => {
+          setPaidFrom(account)
+          setOpen('account')
+        }
+        if (lead) {
+          return (
+            // data-ph-mask: the label carries the account's own name, user data in a replay.
+            <Button key={action} variant={variant} className={width} data-ph-mask="" onClick={() => payFrom(lead)}>
+              {paymentAccountLabel(lead)}
+            </Button>
+          )
+        }
+        return (
+          <DropdownMenu key={action}>
+            <DropdownMenuTrigger asChild>
+              <Button variant={variant} className={width}>
+                {t('action_paid_from_account')}
+                <ChevronDownIcon aria-hidden="true" className="h-3.5 w-3.5" />
+              </Button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="start">
+              {paymentAccounts.map((account) => (
+                <DropdownMenuItem key={account.id} onSelect={() => payFrom(account)}>
+                  {paymentAccountLabel(account)}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )
+      }
       case 'book':
         return (
           <Button key={action} variant={variant} className={width} disabled={waits} onClick={() => (oneClick(action) ? book() : setOpen('book'))}>
@@ -492,7 +620,13 @@ export function FocusDecision({
         )
       }
       case 'open_booked_entry': {
-        const entryId = item.pairing?.role === 'booked_companion' ? (item.pairing.journal_entry_id ?? null) : null
+        // The verifikat the other half of the purchase is booked on, or the one the same file sits on.
+        const entryId =
+          decision.evidence?.kind === 'same_file_on'
+            ? decision.evidence.journalEntryId
+            : item.pairing?.role === 'booked_companion'
+              ? (item.pairing.journal_entry_id ?? null)
+              : null
         return entryId ? (
           <Button key={action} asChild variant={variant} className={width}>
             <Link href={`/bookkeeping/${entryId}`}>{t('action_open_entry')}</Link>
@@ -505,6 +639,13 @@ export function FocusDecision({
             <Link href={`/bookkeeping/${item.matched_transaction_journal_entry_id}`}>{t('action_open_entry')}</Link>
           </Button>
         ) : null
+      case 'register_self_billed':
+        // The self-billing form, filled in from this document's reading (PH 325).
+        return (
+          <Button key={action} asChild variant={variant} className={width}>
+            <Link href={newEditorHref({ type: 'self_billed', inboxItemId: item.id })}>{t('action_register_self_billed')}</Link>
+          </Button>
+        )
       case 'open_supplier_invoice':
         return item.created_supplier_invoice_id ? (
           <Button key={action} asChild variant={variant} className={width}>
@@ -535,6 +676,19 @@ export function FocusDecision({
         return (
           <Button key={action} asChild variant={variant} className={width}>
             <Link href={`/settings/anpassa?package=${ANPASSA_PACKAGE[action]}`}>{t(`action_${action}`)}</Link>
+          </Button>
+        )
+      case 'file_letter':
+        return (
+          <Button key={action} variant={variant} className={width} disabled={busy !== null} loading={busy === 'file_letter'} onClick={() => void fileLetter()}>
+            {t('action_file_letter')}
+          </Button>
+        )
+      case 'open_skattekonto':
+        // The saldo, what is due on it, and Betala via banken.
+        return (
+          <Button key={action} asChild variant={variant} className={width}>
+            <Link href="/skattekonto">{t('action_open_skattekonto')}</Link>
           </Button>
         )
       case 'credit':
@@ -578,12 +732,20 @@ export function FocusDecision({
         </h3>
         {evidence?.kind === 'bank_match' ? (
           <BankMatchEvidence evidence={evidence} item={item} />
+        ) : evidence?.kind === 'tax_account' ? (
+          <TaxAccountEvidence evidence={evidence} />
         ) : (
           <Evidence evidence={evidence} suggestion={suggestion} />
+        )}
+        {/* What the bank check found, when it proposed no payment; a document with nothing to search by says nothing here. */}
+        {evidence?.kind !== 'bank_match' && noMatchReason && noMatchReason !== 'not_searchable' && (
+          <p className="text-xs text-muted-foreground">{t(`bank_check_${noMatchReason}`)}</p>
         )}
       </div>
 
       {bookingLine}
+
+      {accrualAsked && plan?.accrual && <AccrualPeriodLine accrual={plan.accrual} />}
 
       {/* Another item reads as this same supplier invoice (lib/inkorg/same-invoice.ts): its other page or a copy. */}
       {item.same_invoice && (
@@ -644,6 +806,11 @@ export function FocusDecision({
           {decision.quietActions.includes('not_underlag') && (
             <button type="button" onClick={() => void dropItem()} className={cn(QUIET_LINK_CLASS, 'text-xs')}>
               {t('action_not_underlag')}
+            </button>
+          )}
+          {decision.quietActions.includes('mark_self_billed') && (
+            <button type="button" onClick={() => void markSelfBilled()} className={cn(QUIET_LINK_CLASS, 'text-xs')}>
+              {t('action_mark_self_billed')}
             </button>
           )}
           </ReadOnlyLock>
@@ -755,6 +922,27 @@ export function FocusDecision({
           }}
         />
       )}
+      {decision.actions.includes('paid_from_account') && paidFrom && (
+        <EditKonteringDialog
+          open={open === 'account'}
+          onOpenChange={(next) => setOpen(next ? 'account' : null)}
+          itemId={item.id}
+          documentId={item.document_id}
+          documentMime={documentMeta?.mime ?? null}
+          documentUrl={null}
+          fileName={null}
+          // No bank row brings this purchase in: the payment side is the card's or the account's own ledger.
+          transactionId={null}
+          entryDate={data?.invoice?.invoiceDate ?? todayIsoStockholm()}
+          description={data?.supplier?.name ?? item.email_subject ?? t('document_label')}
+          // The cost account the page names ("Bokförs på ..."), else the one the supplier is booked on.
+          lines={ownerPaidLines(data ?? null, paidFrom.ledger_account, companySettings?.vat_registered, plan?.costAccount ?? ownerCostAccount)}
+          onBooked={() => {
+            setOpen(null)
+            void onDone({ leaves: true })
+          }}
+        />
+      )}
       {decision.actions.includes('pay_in_bank_unregistered') && (
         <PayFromDocumentDialog
           open={open === 'pay_doc'}
@@ -825,6 +1013,7 @@ function Evidence({ evidence, suggestion }: { evidence: DecisionEvidence | null;
           : t('ev_linked')
       case 'underlag_status':
       case 'bank_match':
+      case 'tax_account':
         return null
       case 'credit_note':
         return t('ev_credit_note')
@@ -845,6 +1034,8 @@ function Evidence({ evidence, suggestion }: { evidence: DecisionEvidence | null;
         if (!evidence.voucher) return t('ev_booked_with_no_voucher', { doc })
         return evidence.locked ? t('ev_booked_with_locked', { doc, voucher: evidence.voucher }) : t('ev_booked_with', { doc, voucher: evidence.voucher })
       }
+      case 'same_file_on':
+        return t('ev_same_file_on', { voucher: evidence.voucher })
     }
   })()
 
@@ -855,6 +1046,60 @@ function Evidence({ evidence, suggestion }: { evidence: DecisionEvidence | null;
     <p data-ph-mask="" className="text-[13px] text-muted-foreground">
       {line}
     </p>
+  )
+}
+
+/**
+ * A letter about the skattekonto: what to pay there and by when, when the
+ * letter asks for it, as a card with what the bank needs (the skattekonto's
+ * bankgiro, the OCR read off the letter when it is a valid one, the amount);
+ * then how it is booked, which is never now. A förfallodag that has passed
+ * only says what was due: the letter is history, not a to-do.
+ */
+function TaxAccountEvidence({ evidence }: { evidence: Extract<DecisionEvidence, { kind: 'tax_account' }> }) {
+  const t = useTranslations('inkorg')
+  const locale = useLocale()
+  const payment = evidence.payment
+  const letter = evidence.finalTax ? 'final_tax' : 'letter'
+  const ocr = payment?.ocr && /^\d{13}$/.test(payment.ocr) && luhnValidate(payment.ocr) ? payment.ocr : null
+  const date = payment ? shortDate(payment.dueDate, locale) : ''
+  return (
+    <div className="space-y-3">
+      {payment && (
+        <p data-ph-mask="" className="text-[13px]">
+          {payment.passed
+            ? t('ev_tax_pay_passed', { date })
+            : payment.amount !== null
+              ? t('ev_tax_pay', { amount: formatCurrency(payment.amount, 'SEK'), date })
+              : t('ev_tax_pay_no_amount', { letter, date })}
+        </p>
+      )}
+      {payment && !payment.passed && (
+        <div className="space-y-1.5">
+          <div
+            role="group"
+            aria-label={t('tax_pay_label')}
+            className="flex flex-wrap items-center gap-x-4 gap-y-1 rounded-lg px-4 py-3 text-[13px] bg-control shadow-raised"
+          >
+            <span className="shrink-0 tabular-nums">{t('tax_pay_bankgiro', { giro: SKATTEKONTO_BANKGIRO })}</span>
+            {ocr && (
+              <span data-ph-mask="" className="shrink-0 tabular-nums">
+                {t('tax_pay_ocr', { ocr })}
+              </span>
+            )}
+            {payment.amount !== null && (
+              <span data-ph-mask="" className="ml-auto shrink-0 tabular-nums">
+                {formatCurrency(payment.amount, 'SEK')}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-muted-foreground">{t('ev_tax_balance_counts')}</p>
+        </div>
+      )}
+      <p className="text-[13px] text-muted-foreground">
+        {t(evidence.ownTax ? 'ev_tax_own' : evidence.finalTax ? 'ev_tax_final' : 'ev_tax_letter')}
+      </p>
+    </div>
   )
 }
 
@@ -886,7 +1131,9 @@ function BankMatchEvidence({ evidence, item }: { evidence: Extract<DecisionEvide
         </span>
       </div>
       <p className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[13px] text-muted-foreground">
-        <span>{t(evidence.cardAgrees ? 'reason_rule_amount_date_card' : `reason_${evidence.basis}`, { doc })}</span>
+        <span>
+          {t(evidence.level === 'mojlig' ? 'reason_mojlig' : evidence.cardAgrees ? 'reason_rule_amount_date_card' : `reason_${evidence.basis}`, { doc })}
+        </span>
         <span className="inline-flex items-center rounded-md border border-border px-2 py-0.5 text-xs leading-none tracking-[0.02em] text-foreground">
           {t(`level_${evidence.level}`)}
         </span>

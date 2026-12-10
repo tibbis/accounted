@@ -120,6 +120,10 @@ export const V1_HANDLE_COVERAGE: Readonly<Record<string, HandleDeclaration>> = O
   'supplier-invoices.approve': SINV,
   'supplier-invoices.mark-paid': SINV,
   'supplier-invoices.book': { type: 'supplier_invoice', at: 'supplier_invoice' },
+  'supplier-invoices.self-billing-drafts.list': { type: 'self_billing_draft', at: 'drafts' },
+  'supplier-invoices.self-billing-drafts.get': { type: 'self_billing_draft' },
+  'supplier-invoices.self-billing-drafts.create': { type: 'self_billing_draft' },
+  'supplier-invoices.self-billing-drafts.delete': { type: 'self_billing_draft' },
 
   // Bank transactions
   'transactions.list': TXN,
@@ -132,6 +136,8 @@ export const V1_HANDLE_COVERAGE: Readonly<Record<string, HandleDeclaration>> = O
   'documents.upload': DOC,
   'documents.download': DOC,
   'documents.link': DOC,
+  // The struck document; the copy's id is in data.copy.
+  'documents.strike-link': { type: 'document', at: 'document' },
 
   // Pending operations (the staged 202 is stamped in lib/operations/v1.ts)
   'pending-operations.list': POP,
@@ -237,6 +243,7 @@ export const V1_HANDLE_COVERAGE: Readonly<Record<string, HandleDeclaration>> = O
   'reconciliation.accounts.signoff.reopen': RSO,
   'voucher-gap-explanations.create': { type: 'voucher_gap_explanation' },
   'portfolio.overview': { type: 'team', at: 'team' },
+  'byra-tasks.week': { type: 'team', at: 'team' },
 })
 
 export function handleDeclarationFor(operation: string): HandleDeclaration | undefined {

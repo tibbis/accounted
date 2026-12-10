@@ -1,8 +1,12 @@
-import { Document, Page, Text, View, StyleSheet } from '@react-pdf/renderer'
+import { Document, Page, Text, View, Image, StyleSheet } from '@react-pdf/renderer'
 import { swedishMonthName } from '@/lib/dates/swedish-months'
 import { pdfText, pdfAmount } from '@/lib/pdf/number-text'
 import { roundOre } from '@/lib/money'
 import { getBranding } from '@/lib/branding/service'
+import {
+  payslipVacationBalanceLines,
+  type PayslipVacationBalance,
+} from '@/lib/salary/payslips/vacation-balance-lines'
 
 /**
  * Pay slip PDF template (Lönespecifikation).
@@ -16,6 +20,7 @@ import { getBranding } from '@/lib/branding/service'
  * - Gross → Tax → Net summary with tax table reference
  * - Employer cost breakdown (avgifter, vacation accrual), when employerCost is set
  * - YTD totals (cumulative year-to-date)
+ * - Vacation balance (semestersaldo) frozen with the run, when it has one
  * - Calculation breakdown (every formula step), when breakdownSteps is set
  *
  * Which of the two optional sections a copy carries is decided upstream by
@@ -52,6 +57,14 @@ const styles = StyleSheet.create({
     fontSize: 8,
     color: '#666',
     marginTop: 2,
+  },
+  // The company's logo above its name, contained like on its own invoices.
+  logo: {
+    maxWidth: 180,
+    maxHeight: 48,
+    objectFit: 'contain',
+    alignSelf: 'flex-end',
+    marginBottom: 6,
   },
   section: {
     marginBottom: 14,
@@ -209,6 +222,8 @@ export interface PayslipData {
   companyName: string
   companyOrgNumber: string
   companyAddress?: string
+  /** The company logo as an embedded PNG data URL (lib/pdf/logo.ts); null or absent prints none. */
+  companyLogoUrl?: string | null
 
   // Employee
   employeeName: string
@@ -250,6 +265,11 @@ export interface PayslipData {
   // Calculation breakdown. Absent when there are no steps, or on the employee
   // copy of a company that turned the section off.
   breakdownSteps?: { label: string; formula: string; output: number }[]
+
+  // Semestersaldo frozen on the run row; null (or absent) prints no block:
+  // a run not approved yet, approved before the balance was recorded, or an
+  // employee without paid semesterdagar.
+  vacationBalance?: PayslipVacationBalance | null
 }
 
 export interface PayslipEmployerCost {
@@ -289,6 +309,11 @@ export function PayslipPDF({ data }: { data: PayslipData }) {
             <Text style={styles.subtitle}>{periodLabel}</Text>
           </View>
           <View style={{ alignItems: 'flex-end' as const }}>
+            {data.companyLogoUrl ? (
+              // A PDF image (@react-pdf), not an HTML <img>: it has no alt.
+              // eslint-disable-next-line jsx-a11y/alt-text
+              <Image src={data.companyLogoUrl} style={styles.logo} />
+            ) : null}
             <Text style={styles.companyName}>{data.companyName}</Text>
             <Text style={styles.companyInfo}>Org.nr {data.companyOrgNumber}</Text>
             {data.companyAddress && <Text style={styles.companyInfo}>{data.companyAddress}</Text>}
@@ -414,6 +439,19 @@ export function PayslipPDF({ data }: { data: PayslipData }) {
             <Text style={styles.ytdValue}>{data.ytdNet === null ? 'Underlag saknas' : pdfAmount(data.ytdNet)}</Text>
           </View>
         </View>
+
+        {/* Vacation balance: only the kinds that apply */}
+        {data.vacationBalance && (
+          <View style={styles.ytdSection}>
+            <Text style={[styles.sectionTitle, { fontSize: 9 }]}>Semester</Text>
+            {payslipVacationBalanceLines(data.vacationBalance).map((line) => (
+              <View key={line.label} style={styles.ytdRow}>
+                <Text style={styles.ytdLabel}>{line.label}</Text>
+                <Text style={styles.ytdValue}>{pdfText(line.value)}</Text>
+              </View>
+            ))}
+          </View>
+        )}
 
         {/* Calculation breakdown: printed when this copy carries steps */}
         {data.breakdownSteps && data.breakdownSteps.length > 0 && (

@@ -6,7 +6,7 @@ vi.mock('@/lib/entitlements/has-capability', async (importOriginal) => ({
 import { createMockRequest, createQueuedMockSupabase, parseJsonResponse } from '@/tests/helpers'
 import { hasCapability } from '@/lib/entitlements/has-capability'
 
-const { supabase: mockSupabase, enqueue, reset, findCall } = createQueuedMockSupabase()
+const { supabase: mockSupabase, enqueue, reset, findCall, findCalls } = createQueuedMockSupabase()
 
 vi.mock('@/lib/supabase/server', () => ({
   createClient: () => Promise.resolve(mockSupabase),
@@ -120,7 +120,7 @@ describe('payments routes with no provider registered (dark installation)', () =
       await availability(createMockRequest('/api/payments/availability'), { params: Promise.resolve({}) }),
     )
     expect(status).toBe(200)
-    expect(body.data).toEqual({ available: false, reason: 'no_provider', provider: null, accounts: [], signer_known: false, verification: null, readiness: 'unavailable' })
+    expect(body.data).toEqual({ available: false, reason: 'no_provider', provider: null, accounts: [], signer_known: false, cross_border: false, verification: null, readiness: 'unavailable' })
   })
 
   it.each([
@@ -250,6 +250,151 @@ describe('payment orders before the bank has them', () => {
     expect(findCall('payment_orders', 'select')?.[0]).toContain('provider_payment_id')
     expect(body.data.every((o) => !('provider_payment_id' in o))).toBe(true)
     expect(findCall('payment_order_batches', 'in')).toEqual(['id', [BATCH, STOPPED_BATCH, OTHER_BATCH]])
+  })
+
+  it('marks a payment the bank kept unsigned after its signing stopped as a stopped signing, never as on its way', async () => {
+    // A signing of a basket stopped before its BankID: the bank never answered
+    // one create, and it refused to cancel the three payments it had created,
+    // which still read RCVD. The fifth order was never sent and is approved
+    // again, outside the signing.
+    const STOPPED_BATCH = '66666666-6666-4666-8666-666666666666'
+    const kept = (id: string, payment: string) =>
+      draftOrder({ id, status: 'submitted', batch_id: STOPPED_BATCH, provider_payment_id: payment, provider_status: 'RCVD', provider_status_at: '2026-12-09T22:46:02Z', submitted_at: '2026-12-08T12:35:05Z' })
+    enqueue({
+      data: [
+        kept('kept-1', 'pay-1'),
+        draftOrder({ id: 'unknown', status: 'submitted', batch_id: STOPPED_BATCH, provider_payment_id: null, outcome_unknown_at: '2026-12-08T12:35:08Z' }),
+        kept('kept-2', 'pay-2'),
+        kept('kept-3', 'pay-3'),
+        draftOrder({ id: 'never-sent', status: 'approved', batch_id: null }),
+      ],
+    })
+    enqueue({ data: [{ id: STOPPED_BATCH, status: 'failed' }] })
+
+    const { status, body } = await parseJsonResponse<{ data: Array<{ id: string; status: string; signing_stopped: boolean; sign_again: boolean }> }>(
+      await listOrders(createMockRequest('/api/payments/orders'), { params: Promise.resolve({}) }),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.map((o) => [o.id, o.signing_stopped])).toEqual([
+      ['kept-1', true],
+      // Its outcome is unknown: settled with Hantera (needsResolution), not cancelled.
+      ['unknown', false],
+      ['kept-2', true],
+      ['kept-3', true],
+      ['never-sent', false],
+    ])
+    // Nobody can sign a stopped signing again: the person cancels these instead.
+    expect(body.data.every((o) => o.sign_again === false)).toBe(true)
+    expect(findCall('payment_order_batches', 'in')).toEqual(['id', [STOPPED_BATCH]])
+  })
+
+  it('names, on a payment to the skattekonto the sign dialog opens on, the payments of its amount that may already pay what it pays', async () => {
+    enqueue({
+      data: [
+        draftOrder({ id: 'leftover', purpose: 'skattekonto', status: 'approved', amount: 30568, created_at: '2026-11-23T08:44:29Z' }),
+        draftOrder({ id: 'other-tax', purpose: 'skattekonto', status: 'approved', amount: 12000, created_at: '2026-11-20T08:00:00Z' }),
+        draftOrder({ id: 'draft-tax', purpose: 'skattekonto', status: 'draft', amount: 30568, created_at: '2026-11-23T08:40:00Z' }),
+        draftOrder({ id: 'invoice', purpose: 'supplier_invoice', status: 'approved', amount: 30568, created_at: '2026-11-23T08:44:29Z' }),
+        draftOrder({ id: 'signed', purpose: 'skattekonto', status: 'accepted', amount: 30568, created_at: '2026-11-23T08:48:12Z' }),
+      ],
+    })
+    // One duplicate read for the two the sign dialog opens on: a draft is approved first, and a supplier payment or one the bank accepted is no signing to name it at.
+    enqueue({
+      data: [
+        { id: 'leftover', status: 'approved', amount: '30568.00', requested_execution_date: '2026-12-14', executed_at: null, created_at: '2026-11-23T08:44:29+00:00', signing: null },
+        { id: 'other-tax', status: 'approved', amount: '12000.00', requested_execution_date: '2026-12-11', executed_at: null, created_at: '2026-11-20T08:00:00+00:00', signing: null },
+        { id: 'signed', status: 'accepted', amount: '30568.00', requested_execution_date: '2026-12-11', executed_at: null, created_at: '2026-11-23T08:48:12+00:00', signing: null },
+      ],
+    })
+
+    const { status, body } = await parseJsonResponse<{ data: Array<Record<string, unknown> & { id: string }> }>(
+      await listOrders(createMockRequest('/api/payments/orders'), { params: Promise.resolve({}) }),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.find((o) => o.id === 'leftover')?.possible_duplicates).toEqual([
+      { code: 'possible_duplicate', payment_order_id: 'signed', status: 'accepted', requested_execution_date: '2026-12-11', executed_at: null, pays_declaration: true },
+    ])
+    expect(body.data.find((o) => o.id === 'other-tax')?.possible_duplicates).toEqual([])
+    for (const id of ['draft-tax', 'invoice', 'signed']) expect(body.data.find((o) => o.id === id)).not.toHaveProperty('possible_duplicates')
+    // The list and one duplicate read, however many payments wait for a signature.
+    expect(findCalls('payment_orders', 'select')).toHaveLength(2)
+    expect(findCalls('payment_orders', 'gte')).toEqual([['created_at', '2026-09-30T22:00:00.000Z']])
+    expect(findCall('payment_orders', 'select')?.[0]).toContain('purpose')
+  })
+
+  it('names whose approval an API call relayed, from each order\'s latest approval only', async () => {
+    enqueue({
+      data: [
+        draftOrder({ id: 'relayed', status: 'approved', approved_at: '2026-12-08T09:00:00Z' }),
+        draftOrder({ id: 'approved-again', status: 'approved', approved_at: '2026-12-08T10:00:00Z' }),
+        draftOrder({ id: 'draft', status: 'draft', approved_at: null }),
+      ],
+    })
+    // Newest first, as the read orders them: the second order was approved
+    // with a note, taken back, and approved again in the app without one.
+    enqueue({
+      data: [
+        { payment_order_id: 'approved-again', detail: {} },
+        { payment_order_id: 'relayed', detail: { approval_note: 'Anna Berg, kundportalen' } },
+        { payment_order_id: 'approved-again', detail: { approval_note: 'An earlier approval' } },
+      ],
+    })
+
+    const { status, body } = await parseJsonResponse<{ data: Array<Record<string, unknown> & { id: string }> }>(
+      await listOrders(createMockRequest('/api/payments/orders'), { params: Promise.resolve({}) }),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.find((o) => o.id === 'relayed')?.approval_note).toBe('Anna Berg, kundportalen')
+    for (const id of ['approved-again', 'draft']) expect(body.data.find((o) => o.id === id)).not.toHaveProperty('approval_note')
+    // Only approvals are read, for the orders approved now or before, under the company.
+    expect(findCall('payment_order_events', 'in')).toEqual(['payment_order_id', ['relayed', 'approved-again']])
+    expect(findCalls('payment_order_events', 'eq')).toEqual(expect.arrayContaining([['company_id', 'company-1'], ['event_type', 'approved']]))
+  })
+
+  it('reads the approval notes 150 orders at a time, so the ids fit in the query string', async () => {
+    const orders = Array.from({ length: 151 }, (_, i) => draftOrder({ id: `o${i}`, status: 'approved', approved_at: '2026-12-08T09:00:00Z' }))
+    enqueue({ data: orders })
+    enqueue({ data: [{ payment_order_id: 'o0', detail: { approval_note: 'Anna Berg' } }] })
+    enqueue({ data: [{ payment_order_id: 'o150', detail: { approval_note: 'Bo Ek' } }] })
+
+    const { status, body } = await parseJsonResponse<{ data: Array<Record<string, unknown> & { id: string }> }>(
+      await listOrders(createMockRequest('/api/payments/orders'), { params: Promise.resolve({}) }),
+    )
+
+    expect(status).toBe(200)
+    const reads = findCalls('payment_order_events', 'in').map((args) => (args[1] as string[]).length)
+    expect(reads).toEqual([150, 1])
+    expect(body.data.find((o) => o.id === 'o0')?.approval_note).toBe('Anna Berg')
+    expect(body.data.find((o) => o.id === 'o150')?.approval_note).toBe('Bo Ek')
+  })
+
+  it('lists the orders when the approval note read fails, without the note', async () => {
+    enqueue({ data: [draftOrder({ id: 'relayed', status: 'approved', approved_at: '2026-12-08T09:00:00Z' })] })
+    enqueue({ data: null, error: { message: 'boom' } })
+
+    const { status, body } = await parseJsonResponse<{ data: Array<Record<string, unknown>> }>(
+      await listOrders(createMockRequest('/api/payments/orders'), { params: Promise.resolve({}) }),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data).toHaveLength(1)
+    expect(body.data[0]).not.toHaveProperty('approval_note')
+  })
+
+  it('lists the orders when the skattekonto duplicate read fails, without the line', async () => {
+    enqueue({ data: [draftOrder({ id: 'leftover', purpose: 'skattekonto', status: 'approved', amount: 30568, created_at: '2026-11-23T08:44:29Z' })] })
+    enqueue({ data: null, error: { message: 'boom' } })
+
+    const { status, body } = await parseJsonResponse<{ data: Array<Record<string, unknown>> }>(
+      await listOrders(createMockRequest('/api/payments/orders'), { params: Promise.resolve({}) }),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data).toHaveLength(1)
+    expect(body.data[0]).not.toHaveProperty('possible_duplicates')
   })
 
   it('approve answers 404 for an order that is not the company', async () => {
@@ -713,7 +858,7 @@ describe('payments routes with a provider registered', () => {
       await availability(createMockRequest('/api/payments/availability'), { params: Promise.resolve({}) }),
     )
     expect(status).toBe(200)
-    expect(body.data).toEqual({ available: false, reason: 'subscription', provider: null, accounts: [], signer_known: false, verification: null, readiness: 'unavailable' })
+    expect(body.data).toEqual({ available: false, reason: 'subscription', provider: null, accounts: [], signer_known: false, cross_border: false, verification: null, readiness: 'unavailable' })
 
     vi.mocked(hasCapability).mockResolvedValueOnce(false)
     const prepared = await parseJsonResponse<{ error: { code: string; details?: { reason?: string } } }>(
@@ -739,6 +884,34 @@ describe('payments routes with a provider registered', () => {
     expect(body.data).toEqual({ status: 'valid', valid_until: '2027-10-03', state: 'valid', link_expires_at: null, checked_at: expect.any(String) })
     expect(getCompanyVerification).toHaveBeenCalledWith(expect.objectContaining({ companyId: 'company-1', companyOrgNumber: '5566778899' }))
     expect(findCall('company_payment_verifications', 'upsert')?.[0]).toMatchObject({ company_id: 'company-1', status: 'valid', valid_until: '2027-10-03' })
+  })
+
+  describe('POST /api/payments/signing/:id/poll', () => {
+    const pollOnce = async () => parseJsonResponse<{ data?: { status: string }; error?: { code: string } }>(await pollSigning(post(`/api/payments/signing/${BATCH}/poll`, {}), params(BATCH)))
+    beforeEach(() => {
+      registerPaymentInitiationProvider({ id: 'open_payments', isAvailableFor: () => true, pollSigning: vi.fn() } as unknown as PaymentInitiationProvider)
+    })
+
+    it('answers 404 for a signing the company does not have', async () => {
+      enqueue({ data: null })
+      const { status, body } = await pollOnce()
+      expect(status).toBe(404)
+      expect(body.error?.code).toBe('PAYMENT_ORDER_NOT_FOUND')
+    })
+
+    it('answers a failed read of the signing as a server error, never as not found', async () => {
+      enqueue({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+      const { status } = await pollOnce()
+      expect(status).toBeGreaterThanOrEqual(500)
+    })
+
+    it('answers where a finished signing stands', async () => {
+      enqueue({ data: { id: BATCH, company_id: 'company-1', status: 'signed', provider_authorisation_id: 'auth-1', signer_user_id: 'user-1', order_count: 0 } })
+      enqueue({ data: [] })
+      const { status, body } = await pollOnce()
+      expect(status).toBe(200)
+      expect(body.data?.status).toBe('signed')
+    })
   })
 
   it('refuses to prepare bank payments in a sandbox company', async () => {

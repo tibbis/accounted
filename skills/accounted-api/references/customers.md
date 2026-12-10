@@ -40,7 +40,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -93,6 +93,7 @@ Returns active customers in created-first order. Pass ?include_archived=true to 
 **Do not use for:** Fetching a single customer you already know the id of: use GET /api/v1/companies/{companyId}/customers/{id}. Suppliers are a separate resource.
 
 **Pitfalls:**
+- ?updated_since includes archived customers only with include_archived=true: archiving is a change to the row (archived_at set), and the default filter hides archived rows from the feed too.
 - Archived customers are hidden by default; the dashboard makes the same choice.
 - org_number is included so callers can match against external CRM identifiers, except where it is a natural person's identity number: a sole trader (enskild firma) has no org number of its own, so its org_number and vat_number come back null in the list. Read the record with GET /customers/{id} for the full value.
 
@@ -104,17 +105,18 @@ Returns active customers in created-first order. Pass ?include_archived=true to 
 | `include_archived` | query | `"true" \| "false"` | no | true also returns archived customers. Default: false. |
 | `cursor` | query | `string` | no | Opaque cursor from the previous page's meta.next_cursor. Omit for the first page. |
 | `limit` | query | `number` | no | Page size, 1-100 (default 50). Larger values are clamped to 100. |
+| `updated_since` | query | `string` | no | ISO 8601 timestamp. Return only rows created or changed at or after it, ordered by updated_at then id (oldest change first) instead of the default order. Store the updated_at of the last row you received and pass it back minus a safety margin of a few minutes, and replace the copy you hold of each returned row by its id: a row returned again inside the margin can carry the same updated_at with newer embedded data, such as invoice lines written just after the invoice. |
 
 Response `200`:
 ```ts
 {
-  data: { id: string, handle?: string, name: string, customer_type: "individual" | "swedish_business" | "eu_business" | "non_eu_business", email: string | null, org_number: string | null, vat_number: string | null, default_payment_terms: number, party_id?: string | null, archived_at: string | null, created_at: string }[],
+  data: { id: string, handle?: string, name: string, customer_type: "individual" | "swedish_business" | "eu_business" | "non_eu_business", email: string | null, org_number: string | null, vat_number: string | null, default_payment_terms: number, party_id?: string | null, archived_at: string | null, created_at: string, updated_at: string }[],
   meta: {
     request_id: string,
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -166,6 +168,7 @@ Creates a new customer for the company. Requires Idempotency-Key (UUID). Support
 - An individual has no org number: an org_number on customer_type=individual that is not a personnummer is a 400. Leave it empty, or use customer_type=swedish_business for a business.
 - If default_payment_terms is omitted, it defaults to the company setting invoice_default_days, falling back to 30.
 - VIES validation runs only on commit. Dry-run skips the external call and leaves vat_number_validated=false in the preview.
+- services_supplied_abroad (ML 6 kap. 58-59 §§) is accepted only on customer_type=individual with a country outside the EU (Monaco counts as the EU; the Isle of Man, treated as the United Kingdom, does not); anything else is a 400. Set it only for services ML 6 kap. 59 § lists that are not used in Sweden: invoices to the customer then default service lines to 0 % without Swedish VAT (ruta 40), while a goods article line or a ROT/RUT line takes the domestic rate.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -196,6 +199,9 @@ Request body:
   default_payment_terms?: number,
   invoice_reference?: string | null,
   invoice_marking?: string | null,
+  invoice_send_way?: "peppol" | "kivra" | "billo" | "email" | null,
+  peppol_id?: string | null,
+  services_supplied_abroad?: boolean,
   notes?: string
 }
 ```
@@ -239,6 +245,9 @@ Response `200`:
     default_payment_terms: number,
     invoice_reference: string | null,
     invoice_marking: string | null,
+    invoice_send_way: "peppol" | "kivra" | "billo" | "email" | null,
+    peppol_id: string | null,
+    services_supplied_abroad: boolean,
     notes: string | null,
     party_id: string | null,
     archived_at: string | null,
@@ -250,7 +259,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -330,6 +339,9 @@ Response `200`:
     default_payment_terms: number,
     invoice_reference: string | null,
     invoice_marking: string | null,
+    invoice_send_way: "peppol" | "kivra" | "billo" | "email" | null,
+    peppol_id: string | null,
+    services_supplied_abroad: boolean,
     notes: string | null,
     party_id: string | null,
     archived_at: string | null,
@@ -342,7 +354,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -393,6 +405,7 @@ Patches the customer with the supplied fields. All fields optional. Idempotent (
 - personal_number: a plaintext value is stored encrypted (individual customers only); the masked form a read returned (********-1234) means "leave unchanged" and is never stored; null clears it. Changing customer_type away from individual clears any stored personal_number.
 - An org_number shaped like a Swedish personnummer is accepted on customer_type=swedish_business: an enskild firma has no separate org number, so it is the firm's identifier, and the list endpoint masks it. It is rejected for eu_business and non_eu_business (400 CUSTOMER_ORG_NUMBER_IS_PERSONAL). On an individual it is the personnummer in the wrong field: it is stored encrypted as personal_number and org_number is cleared; next to a different personal_number in the same body it is 400 CUSTOMER_PERSONAL_NUMBER_CONFLICT.
 - An individual has no org number: any other non-empty org_number on customer_type=individual, including one the row would keep through a type change, is 400 CUSTOMER_ORG_NUMBER_ON_INDIVIDUAL. Send org_number "" with the type change to clear it.
+- services_supplied_abroad: true on a row that will not be an individual with a country outside the EU is 400 CUSTOMER_SERVICES_ABROAD_NOT_ALLOWED. A change of customer_type or country that takes a customer holding it out of that case clears it (false), as a type change clears the personnummer.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -424,6 +437,9 @@ Request body:
   default_payment_terms?: number,
   invoice_reference?: string | null,
   invoice_marking?: string | null,
+  invoice_send_way?: "peppol" | "kivra" | "billo" | "email" | null,
+  peppol_id?: string | null,
+  services_supplied_abroad?: boolean,
   notes?: string
 }
 ```
@@ -464,6 +480,9 @@ Response `200`:
     default_payment_terms: number,
     invoice_reference: string | null,
     invoice_marking: string | null,
+    invoice_send_way: "peppol" | "kivra" | "billo" | "email" | null,
+    peppol_id: string | null,
+    services_supplied_abroad: boolean,
     notes: string | null,
     party_id: string | null,
     archived_at: string | null,
@@ -476,7 +495,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -514,6 +533,7 @@ Sets archived_at on the customer; the record is preserved (invoices and audit hi
 **Pitfalls:**
 - Idempotency-Key is mandatory.
 - A customer who still owes on an invoice (sent / partially_paid / overdue with an amount remaining) cannot be archived: returns 409 CUSTOMER_HAS_INVOICES. Credit notes and fully credited invoices do not count. Issue a kreditfaktura first if you need to close the relationship cleanly. This protects ML 17 kap 24§: the customer record is the canonical source of buyer name/address for invoice reissuance.
+- A customer still billed on its own cannot be archived either: an active recurring invoice schedule returns 409 CUSTOMER_HAS_ACTIVE_RECURRING_INVOICES (pause it first), an active autogiro mandate 409 CUSTOMER_HAS_ACTIVE_AUTOGIRO_MANDATE (cancel it first).
 - 204 No Content is returned on success: there is no response body to parse.
 
 | Parameter | In | Type | Required | Notes |
@@ -550,7 +570,7 @@ Bulk-create endpoint mirroring /invoices/bulk-create. Each customer is validated
 Request body:
 ```ts
 {
-  customers: { name: string, customer_type: "individual" | "swedish_business" | "eu_business" | "non_eu_business", customer_number?: string | null, contact_person?: string | null, email?: string, phone?: string, invoice_email_cc_addresses?: string[] | null, invoice_email_bcc_addresses?: string[] | null, address_line1?: string, address_line2?: string, postal_code?: string, city?: string, address_state?: string, country?: string, org_number?: string, vat_number?: string, personal_number?: string | null, language?: "sv" | "en", default_payment_terms?: number, invoice_reference?: string | null, invoice_marking?: string | null, notes?: string }[],
+  customers: { name: string, customer_type: "individual" | "swedish_business" | "eu_business" | "non_eu_business", customer_number?: string | null, contact_person?: string | null, email?: string, phone?: string, invoice_email_cc_addresses?: string[] | null, invoice_email_bcc_addresses?: string[] | null, address_line1?: string, address_line2?: string, postal_code?: string, city?: string, address_state?: string, country?: string, org_number?: string, vat_number?: string, personal_number?: string | null, language?: "sv" | "en", default_payment_terms?: number, invoice_reference?: string | null, invoice_marking?: string | null, invoice_send_way?: "peppol" | "kivra" | "billo" | "email" | null, peppol_id?: string | null, services_supplied_abroad?: boolean, notes?: string }[],
   all_or_nothing?: boolean
 }
 ```
@@ -585,7 +605,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -680,7 +700,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -761,7 +781,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }

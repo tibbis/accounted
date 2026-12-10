@@ -10,10 +10,12 @@ import {
 } from '@/tests/helpers'
 import { eventBus } from '@/lib/events'
 import { MandatoryDimensionMissingError } from '@/lib/bookkeeping/dimension-errors'
+import { getActor, type CommitActor } from '@/lib/bookkeeping/actor-context'
 
 const { supabase: mockSupabase, enqueue, reset, findCalls } = createQueuedMockSupabase()
 vi.mock('@/lib/supabase/server', () => ({
   createClient: () => Promise.resolve(mockSupabase),
+  createServiceClient: () => ({}),
 }))
 
 vi.mock('@/lib/init', () => ({
@@ -148,9 +150,9 @@ vi.mock('@/lib/sandbox/guard', () => ({
   sandboxBlockedResponse: vi.fn(),
 }))
 
-vi.mock('@/lib/entitlements/has-capability', () => ({
-  requireCapability: vi.fn().mockResolvedValue(null),
-}))
+// Every plan emails; the month's free emails are their own tests (lib/usage).
+const freeEmailLimitRefusal = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
 
 import { POST } from '../route'
 
@@ -205,6 +207,24 @@ describe('POST /api/invoices/[id]/send', () => {
 
     expect(status).toBe(401)
     expect(body).toEqual({ error: 'Unauthorized' })
+  })
+
+  it('returns 409 EMAIL_FREE_LIMIT_REACHED once the month\'s free emails are sent, before anything is read', async () => {
+    freeEmailLimitRefusal.mockResolvedValueOnce({
+      ok: false,
+      code: 'EMAIL_FREE_LIMIT_REACHED',
+      details: { period: '2026-12', included: 25, used: 25, left: 0, requested: 1 },
+      messageSv: 'Månadens 25 mejl som ingår utan abonnemang är skickade.',
+    })
+
+    const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST' })
+    const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
+    const { status, body } = await parseJsonResponse<{ error: { code: string; message: string } }>(response)
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('EMAIL_FREE_LIMIT_REACHED')
+    expect(body.error.message).toBe('Månadens 25 mejl som ingår utan abonnemang är skickade.')
+    expect(freeEmailLimitRefusal).toHaveBeenCalledWith('company-1', {})
   })
 
   it('returns 503 when email service is not configured', async () => {
@@ -745,6 +765,124 @@ describe('POST /api/invoices/[id]/send', () => {
     expect(mockSendEmail).not.toHaveBeenCalled()
   })
 
+  // A credit-note draft made on a day no fiscal year covers answered 500
+  // INVOICE_CREDIT_ISSUE_INCOMPLETE. The issue step names the date and the
+  // year to create, the send passes it on, and nothing is emailed.
+  it('answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, for a credit note dated where no fiscal year exists', async () => {
+    const noYearSv =
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.'
+    const noYearEn =
+      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again.'
+    const creditNote = makeInvoice({
+      id: 'credit-1',
+      invoice_number: 'KR-F-2024001',
+      invoice_date: '2027-01-07',
+      status: 'draft',
+      credited_invoice_id: 'inv-1',
+      customer,
+      items: invoice.items,
+    })
+    enqueue({ data: creditNote, error: null })
+    enqueue({ data: company, error: null })
+    enqueue({
+      data: {
+        id: 'inv-1',
+        invoice_number: 'F-2024001',
+        status: 'sent',
+        journal_entry_id: 'original-je-1',
+        paid_at: null,
+        paid_amount: null,
+        total: 12500,
+      },
+      error: null,
+    })
+    enqueue({ data: [{ id: 'credit-1' }], error: null }) // compare-and-set to sent
+    mockIssueCreditNote.mockResolvedValue({
+      complete: false,
+      journalEntryId: null,
+      journalEntryRequired: true,
+      repairRequired: false,
+      failures: [{
+        step: 'journal_entry',
+        code: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
+        details: { invoiceDate: '2027-01-07' },
+        reason: noYearSv,
+        messageSv: noYearSv,
+        messageEn: noYearEn,
+      }],
+    })
+    enqueue({ data: [{ id: 'credit-1' }], error: null }) // restored to draft
+
+    const response = await POST(
+      createMockRequest('/api/invoices/credit-1/send', { method: 'POST' }),
+      createMockRouteParams({ id: 'credit-1' }),
+    )
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; message_en: string; details: Record<string, unknown> }
+    }>(response)
+
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+    expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
+    expect(body.error.message).toBe(noYearSv)
+    expect(body.error.message_en).toBe(noYearEn)
+    expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
+  // Only a draft is the person's to fix: when the restore did not put the
+  // credit note back, the send keeps the server's failure.
+  it('keeps 500 INVOICE_CREDIT_ISSUE_INCOMPLETE for that date when the draft could not be put back', async () => {
+    const creditNote = makeInvoice({
+      id: 'credit-1',
+      invoice_number: 'KR-F-2024001',
+      invoice_date: '2027-01-07',
+      status: 'draft',
+      credited_invoice_id: 'inv-1',
+      customer,
+      items: invoice.items,
+    })
+    enqueue({ data: creditNote, error: null })
+    enqueue({ data: company, error: null })
+    enqueue({
+      data: {
+        id: 'inv-1',
+        invoice_number: 'F-2024001',
+        status: 'sent',
+        journal_entry_id: 'original-je-1',
+        paid_at: null,
+        paid_amount: null,
+        total: 12500,
+      },
+      error: null,
+    })
+    enqueue({ data: [{ id: 'credit-1' }], error: null }) // compare-and-set to sent
+    mockIssueCreditNote.mockResolvedValue({
+      complete: false,
+      journalEntryId: null,
+      journalEntryRequired: true,
+      repairRequired: false,
+      failures: [{
+        step: 'journal_entry',
+        code: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
+        details: { invoiceDate: '2027-01-07' },
+        reason: 'x',
+        messageSv: 'x',
+        messageEn: 'x',
+      }],
+    })
+    enqueue({ data: null, error: { message: 'connection reset' } }) // the restore to draft fails
+
+    const response = await POST(
+      createMockRequest('/api/invoices/credit-1/send', { method: 'POST' }),
+      createMockRouteParams({ id: 'credit-1' }),
+    )
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(response)
+
+    expect(status).toBe(500)
+    expect(body.error.code).toBe('INVOICE_CREDIT_ISSUE_INCOMPLETE')
+    expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
   // accounted#45: the email door passes the defer flag to the shared issue
   // step and answers its refusal (the original could not be booked first)
   // with the code that names the fix, before any email is sent.
@@ -930,6 +1068,54 @@ describe('POST /api/invoices/[id]/send', () => {
     expect(status).toBe(500)
     expect(body.error.code).toBe('INVOICE_MARK_SENT_BOOK_FAILED')
     expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
+  it('refuses a draft dated where no fiscal year exists with 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, and sends nothing', async () => {
+    enqueue({ data: { ...invoice, invoice_date: '2027-01-07' }, error: null })
+    enqueue({ data: company, error: null })
+    mockCreateInvoiceJournalEntry.mockResolvedValue(null)
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // rollback to draft
+    enqueue({ data: { bookkeeping_locked_through: null }, error: null }) // company lock date
+    enqueue({ data: null, error: null }) // no fiscal period covers the date
+
+    const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST' })
+    const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; message_en: string; details: Record<string, unknown> }
+    }>(response)
+
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+    expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
+    expect(body.error.message).toContain('fakturadatumet 2027-01-07')
+    expect(body.error.message).toContain('Inställningar → Bokföring → Räkenskapsår')
+    expect(body.error.message_en).toContain('the invoice date 2027-01-07')
+    expect(mockSendEmail).not.toHaveBeenCalled()
+    expect(findCalls('invoices', 'update')).toEqual([[{ status: 'sent' }], [{ status: 'draft' }]])
+  })
+
+  it.each([
+    [{ review_shown: false }, true],
+    [{}, undefined],
+  ])('books with review %j: withoutReview %s (the list\'s Bokför och skicka shows no lines)', async (body, withoutReview) => {
+    let seen: CommitActor | undefined
+    mockCreateInvoiceJournalEntry.mockImplementation(async () => {
+      seen = getActor()
+      return { id: 'je-1' }
+    })
+    mockSendEmail.mockResolvedValue({ success: true, messageId: 'msg-1' })
+    enqueue({ data: invoice, error: null })
+    enqueue({ data: company, error: null })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
+    enqueue({ data: null, error: null }) // journal_entry_id link
+
+    const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST', body })
+    const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
+
+    expect(response.status).toBe(200)
+    expect(seen).toMatchObject({ type: 'user', userId: 'user-1' })
+    expect(seen?.withoutReview).toBe(withoutReview)
   })
 
   it('assigns an invoice number when sending a draft with no number', async () => {

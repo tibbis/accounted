@@ -69,6 +69,12 @@ vi.mock('@/lib/transactions/link-learning', () => ({
   learnFromBankLink: vi.fn().mockResolvedValue({ outcome: 'learned' }),
 }))
 
+// The verifikat's other bank-fed accounts meet their open rows after the
+// booking; the helper is tested in lib/reconciliation/__tests__/voucher-bank-link.test.ts.
+vi.mock('@/lib/reconciliation/voucher-bank-link', () => ({
+  linkOtherAccountRows: vi.fn().mockResolvedValue({ linked: 0, suggested: 0 }),
+}))
+
 // The booking-time duplicate guard runs several queries of its own per tx;
 // stubbing it keeps the queued supabase mock aligned with the route's queries.
 // Detection behaviour is covered in
@@ -106,6 +112,7 @@ import { resolveSkattekontoAccount } from '@/lib/skatteverket/skattekonto-accoun
 import { propagateUnderlagForBookedTransaction } from '@/lib/transactions/inbox-underlag'
 import { learnFromBankLink } from '@/lib/transactions/link-learning'
 import { detectBookingDuplicate } from '@/lib/transactions/booking-duplicate-detection'
+import { linkOtherAccountRows } from '@/lib/reconciliation/voucher-bank-link'
 import { appendProcessingHistory } from '@/lib/processing-history/append'
 import type { BookedDuplicateCandidate } from '@/lib/transactions/booking-duplicate-detection'
 import { recordDecisions } from '@/lib/suggestion-log/record'
@@ -413,6 +420,13 @@ describe('POST /api/transactions/bulk-book', () => {
       type: 'journal_entry.committed',
       payload: { entry: posted, userId: 'user-1', companyId: 'company-1' },
     })
+    // Its lines on other bank-fed accounts meet their open rows, the rows'
+    // own ledger (one per row) left out.
+    expect(vi.mocked(linkOtherAccountRows)).toHaveBeenCalledWith(
+      expect.anything(), 'company-1', 'user-1',
+      expect.objectContaining({ journalEntryId: JE, entryDate: '2026-06-05' }),
+      ['1930', '1930'], expect.anything(),
+    )
   })
 
   it('books a system skattekonto template on 2012 for a firm that runs the skattekonto there (PH 175)', async () => {
@@ -637,6 +651,59 @@ describe('POST /api/transactions/bulk-book: mixed-currency guard', () => {
     expect(mockSupabase.rpc).not.toHaveBeenCalled()
   })
 
+  it('links a homogeneous non-SEK selection to a posted verifikat through the RPC, which measures it in that currency', async () => {
+    // A link posts no line, so no rate is needed: the RPC measures the rows
+    // against the verifikat's lines in USD (amount_in_currency).
+    enqueue({
+      data: [
+        { id: TX1, amount: 100, currency: 'USD', description: 'Stripe 1', date: '2026-12-01' },
+        { id: TX2, amount: 25, currency: 'USD', description: 'Stripe 2', date: '2026-12-01' },
+      ],
+      error: null,
+    })
+    enqueue({
+      data: { ok: true, mode: 'link_existing', journal_entry_id: JE, linked_tx_count: 2, tx_sum: 125 },
+      error: null,
+    })
+    enqueue({ data: [], error: null })
+
+    const request = createMockRequest('/api/transactions/bulk-book', {
+      method: 'POST',
+      body: { tx_ids: [TX1, TX2], existing_journal_entry_id: JE },
+    })
+    const response = await POST(request, createMockRouteParams({}))
+    const { status, body } = await parseJsonResponse<{ data: { mode: string; tx_sum: number } }>(response)
+    expect(status).toBe(200)
+    expect(body.data).toMatchObject({ mode: 'link_existing', tx_sum: 125 })
+    expect(mockSupabase.rpc).toHaveBeenCalledWith(
+      'bulk_book_transactions',
+      expect.objectContaining({ p_existing_journal_entry_id: JE, p_new_entry: null }),
+    )
+  })
+
+  it('passes on the RPC refusal of a verifikat whose line states no amount in the rows\' currency', async () => {
+    enqueue({
+      data: [
+        { id: TX1, amount: 100, currency: 'USD', description: 'Stripe 1', date: '2026-12-01' },
+        { id: TX2, amount: 25, currency: 'USD', description: 'Stripe 2', date: '2026-12-01' },
+      ],
+      error: null,
+    })
+    enqueue({
+      data: { ok: false, code: 'BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT', details: { account: '1932', currency: 'USD' } },
+      error: null,
+    })
+
+    const request = createMockRequest('/api/transactions/bulk-book', {
+      method: 'POST',
+      body: { tx_ids: [TX1, TX2], existing_journal_entry_id: JE },
+    })
+    const response = await POST(request, createMockRouteParams({}))
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(response)
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT')
+  })
+
   it('books a single-currency manual_lines selection', async () => {
     // Tx fetch: both SEK.
     enqueue({
@@ -850,12 +917,13 @@ describe('POST /api/transactions/bulk-book: duplicate guard', () => {
     )
   })
 
-  it('passes each row\'s provider identity, so two Stripe bookings with different ids never pair (crm#1271)', async () => {
+  it('passes each row\'s provider identity and bank balance, so two Stripe bookings with different ids never pair (crm#1271)', async () => {
     const STRIPE_TXS = SEK_TXS.map((tx, i) => ({
       ...tx,
       external_id: `stripe_acct_A_txn_${i}_fee`,
       import_source: 'stripe',
       bank_connection_id: null,
+      balance_after: 10_000 + i,
     }))
     enqueue({ data: STRIPE_TXS, error: null })
     enqueue({
@@ -881,6 +949,7 @@ describe('POST /api/transactions/bulk-book: duplicate guard', () => {
         external_id: 'stripe_acct_A_txn_1_fee',
         import_source: 'stripe',
         bank_connection_id: null,
+        balance_after: 10_001,
       }),
       expect.anything(),
     )

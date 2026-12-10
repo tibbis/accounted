@@ -34,15 +34,6 @@ export const INBOX_DOCUMENT_KINDS = [
 
 export type InboxDocumentKind = (typeof INBOX_DOCUMENT_KINDS)[number]
 
-/**
- * 'underlag' is everything booked as a verifikat of its own: receipts,
- * government letters and other documents. A credit note belongs with the
- * supplier invoices: it is handled on the invoice it credits.
- */
-export type InboxKindFilter = 'all' | 'supplier_invoice' | 'underlag'
-
-export const INBOX_KIND_FILTERS: readonly InboxKindFilter[] = ['all', 'supplier_invoice', 'underlag']
-
 export interface InboxKindSource {
   kind_hint?: string | null
   extracted_data?: {
@@ -92,6 +83,32 @@ export function isOwnIssuedInvoice(extracted: InboxKindSource['extracted_data'] 
   return !(typeof name === 'string' && name.trim() !== '')
 }
 
+/** A seller block with nothing in it: no name, no number, no giro or account to pay. */
+const NO_SELLER = {
+  name: null,
+  orgNumber: null,
+  vatNumber: null,
+  address: null,
+  bankgiro: null,
+  plusgiro: null,
+  iban: null,
+  bic: null,
+} as const
+
+/**
+ * The reading as the company's own sales document, the shape
+ * isOwnIssuedInvoice reads: not a purchase to any reader (documentKind
+ * 'other'), the seller the company itself, and an empty seller block, so
+ * nothing offers a supplier to create or a payee to pay. Written by the
+ * reader when it finds the company as the seller (stripOwnCompanyAsSupplier)
+ * and by a person who says so (mergeInboxItemFields, sellerIsOwnCompany).
+ */
+export function ownSalesReading<T extends object>(
+  data: T,
+): T & { documentKind: 'other'; sellerIsOwnCompany: true; supplier: { [K in keyof typeof NO_SELLER]: null } } {
+  return { ...data, documentKind: 'other', sellerIsOwnCompany: true, supplier: { ...NO_SELLER } }
+}
+
 /** The label key of an item's kind: the company's own invoice says so, everything else is its kind. */
 export function inboxKindLabelKey(
   kind: InboxDocumentKind | null,
@@ -115,19 +132,4 @@ export function resolveInboxKind(item: InboxKindSource): InboxDocumentKind | nul
   if (kind === 'supplier_invoice' && readsAsCredit(item.extracted_data, { labelled: true })) return 'credit_note'
   if (kind === null && readsAsCredit(item.extracted_data, { labelled: false })) return 'credit_note'
   return kind
-}
-
-/**
- * Whether a resolved kind passes the type filter. An unclassified item
- * (null) only passes 'all': the narrow filters promise a known kind.
- */
-export function matchesInboxKindFilter(
-  kind: InboxDocumentKind | null,
-  filter: InboxKindFilter,
-): boolean {
-  if (filter === 'all') return true
-  if (kind === null) return false
-  const supplierSide = kind === 'supplier_invoice' || kind === 'credit_note'
-  if (filter === 'supplier_invoice') return supplierSide
-  return !supplierSide
 }

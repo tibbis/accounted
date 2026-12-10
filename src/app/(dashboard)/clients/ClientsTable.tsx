@@ -7,15 +7,31 @@ import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar
 import { cn, formatDate } from '@/lib/utils'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { TOOLBAR_FIELD_CLASS } from '@/components/ui/field-classes'
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { EmptyState } from '@/components/ui/empty-state'
 import { TH_CLASS, TD_CLASS, QUIET_LINK_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { companySwitchErrorKey, performCompanySwitch } from '@/lib/company/switch-client'
-import { filterClientRows, type ClientBankSwitch, type ClientOverviewRow } from '@/lib/clients/aggregate'
+import {
+  DEFAULT_CLIENT_SORT,
+  filterClientRows,
+  readClientSort,
+  sortClientRowsBy,
+  type ClientBankSwitch,
+  type ClientOverviewRow,
+  type ClientSort,
+} from '@/lib/clients/aggregate'
+import { createOrderedSave } from '@/lib/ui-state/ordered-save'
+import { saveUiState } from '@/lib/ui-state/client'
 import type { AttestQueue } from '@/lib/supplier-invoices/attest-queues'
 import { CLIENT_NUMBER_MAX_LENGTH } from '@/lib/clients/client-number'
+import type { ClientsAccessView } from '@/lib/byra-billing/view'
+import type { KycSummary } from '@/lib/clients/kyc-fields'
+import { AccessCell, AccessDialog } from './ClientAccess'
+import { ClientKycDrawer, KycCell } from './ClientKyc'
 
 /** The bank connection switch campaign as the page passes it: on with its deadline, or null. */
 export interface BankSwitchCampaignView {
@@ -31,6 +47,21 @@ interface ClientsTableProps {
   canEditClientNumber?: boolean
   /** Owners and admins have Nytt klientbolag in the header; the empty list points members elsewhere. */
   canCreate?: boolean
+  /**
+   * Who pays for each client's full access (lib/byra-billing): the Åtkomst
+   * column and its choice. Null where byrå billing is off; the column also
+   * stays away for a byrå on an open-ended agreement, which has nothing to
+   * choose.
+   */
+  access?: ClientsAccessView | null
+  /**
+   * The byrå's kundkännedom record in force per client (lib/clients/kyc.ts),
+   * keyed by company id; a client without one is missing. Null when it could
+   * not be read: the column stays away.
+   */
+  kyc?: Record<string, KycSummary> | null
+  /** The person's stored order for the list (ui_state.client_sort); urgency when none. */
+  initialSort?: ClientSort
 }
 
 type NudgeTarget = { kind: 'one'; row: ClientOverviewRow } | { kind: 'all'; count: number }
@@ -38,9 +69,10 @@ type NudgeTarget = { kind: 'one'; row: ClientOverviewRow } | { kind: 'all'; coun
 /**
  * The cockpit client list (WL-14): dry-table, urgency-sorted server-side,
  * free-text filter client-side. Entering a client is the WL-09 soft switch:
- * sets the active company and lands DIRECTLY on that company's overview via
- * performCompanySwitch (one full-page load to the target, no start-page
- * bounce). The way back is the Klienter nav entry, which needs no switch.
+ * sets the active company and lands DIRECTLY on the person's start page in
+ * that company (Att göra unless they chose another) via performCompanySwitch
+ * (one full-page load to the target, no bounce). The way back is the
+ * Klienter nav entry, which needs no switch.
  *
  * Each row also opens that client's own settings (Företag, where Radera
  * företag lives for owners) through the same switch: the user menu's
@@ -68,8 +100,22 @@ type NudgeTarget = { kind: 'one'; row: ClientOverviewRow } | { kind: 'all'; coun
  * date and the fallen-due ones marked. A count enters the client
  * on the supplier invoice list's matching tab. Same queues as the client's
  * own Att göra row (lib/supplier-invoices/attest-queues.ts).
+ *
+ * Where the byrå chooses who pays for its clients (lib/byra-billing), an
+ * Åtkomst column says each client's state, and the byrå's owners and admins
+ * open the choice from it (ClientAccess.tsx).
+ *
+ * A Kundkännedom column says when the byrå last assessed each client under
+ * the anti-money-laundering act, with a chip where none is made or the risk is
+ * high; it opens the client's records and a new assessment in a drawer
+ * (ClientKyc.tsx), without entering the client.
+ *
+ * The toolbar's Sortering puts the list in another order than urgency: by the
+ * byrå's customer number (a byrå that numbers its clients in groups sees the
+ * groups together) or by name. The choice is the person's, kept in
+ * ui_state.client_sort for every byrå and device.
  */
-export default function ClientsTable({ clients, bankSwitchCampaign = null, canEditClientNumber = false, canCreate = false }: ClientsTableProps) {
+export default function ClientsTable({ clients, bankSwitchCampaign = null, canEditClientNumber = false, canCreate = false, access = null, kyc = null, initialSort = DEFAULT_CLIENT_SORT }: ClientsTableProps) {
   const t = useTranslations('clients')
   const tCommon = useTranslations('common')
   const tSwitcher = useTranslations('company_switcher')
@@ -78,24 +124,43 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
   const [query, setQuery] = useState('')
   const [pendingId, setPendingId] = useState<string | null>(null)
   const [nudge, setNudge] = useState<NudgeTarget | null>(null)
+  const [accessTarget, setAccessTarget] = useState<ClientOverviewRow | null>(null)
+  const [kycTarget, setKycTarget] = useState<ClientOverviewRow | null>(null)
+  // Records saved on this page, over the server-rendered ones.
+  const [savedKyc, setSavedKyc] = useState<Record<string, KycSummary>>({})
   // Numbers saved on this page, over the server-rendered rows.
   const [savedNumbers, setSavedNumbers] = useState<Record<string, string | null>>({})
+  const [sort, setSort] = useState<ClientSort>(initialSort)
+  // One save at a time, in choice order (lib/ui-state/ordered-save.ts): two
+  // in flight could land in either order and leave the older choice stored.
+  const [saveSort] = useState(() => createOrderedSave<ClientSort>((client_sort) => saveUiState({ client_sort })))
 
   const withNumbers = useMemo(
     () => clients.map((c) => (c.companyId in savedNumbers ? { ...c, clientNumber: savedNumbers[c.companyId] } : c)),
     [clients, savedNumbers],
   )
-  const rows = useMemo(() => filterClientRows(withNumbers, query), [withNumbers, query])
+  const rows = useMemo(() => sortClientRowsBy(filterClientRows(withNumbers, query), sort), [withNumbers, query, sort])
   const showClientNumber = canEditClientNumber || withNumbers.some((c) => c.clientNumber)
   const showBankSwitch = bankSwitchCampaign !== null
   const showAttest = withNumbers.some((c) => c.attest)
-  const columnCount = 6 + (showClientNumber ? 1 : 0) + (showBankSwitch ? 1 : 0) + (showAttest ? 2 : 0)
+  const showAccess = access !== null && access.licence.kind !== 'agreement'
+  const showKyc = kyc !== null
+  const columnCount = 6 + (showClientNumber ? 1 : 0) + (showBankSwitch ? 1 : 0) + (showAttest ? 2 : 0) + (showAccess ? 1 : 0) + (showKyc ? 1 : 0)
   const notSwitched = useMemo(
     () => clients.filter((c) => c.bankSwitch?.state === 'pending' || c.bankSwitch?.state === 'stopped'),
     [clients],
   )
 
-  const handleEnter = async (companyId: string, destination: string = '/') => {
+  const chooseSort = (value: string) => {
+    const next = readClientSort(value)
+    setSort(next)
+    // A refused save is not put back: the order is cosmetic, and the next
+    // choice stores it again.
+    void saveSort(next, () => {})
+  }
+
+  // Without a destination the client opens on the byrå person's start page there (lib/company/start-page.ts).
+  const handleEnter = async (companyId: string, destination?: string) => {
     if (pendingId) return
     setPendingId(companyId)
     const result = await performCompanySwitch(companyId, { destination })
@@ -159,6 +224,19 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
             {t('bank_switch_bulk', { count: notSwitched.length })}
           </Button>
         )}
+        <Select value={sort} onValueChange={chooseSort}>
+          <SelectTrigger className={TOOLBAR_FIELD_CLASS} aria-label={t('sort_label')}>
+            <SelectValue />
+          </SelectTrigger>
+          <SelectContent>
+            <SelectItem value="urgent">{t('sort_urgent')}</SelectItem>
+            {/* Offered where the column shows: without numbers it would read as by name. */}
+            {(showClientNumber || sort === 'client_number') && (
+              <SelectItem value="client_number">{t('sort_client_number')}</SelectItem>
+            )}
+            <SelectItem value="name">{t('sort_name')}</SelectItem>
+          </SelectContent>
+        </Select>
         <ToolbarSearch
           value={query}
           onChange={(e) => setQuery(e.target.value)}
@@ -180,6 +258,8 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
               {showAttest && <th className={TH_CLASS}>{t('col_attest_ready')}</th>}
               <th className={TH_CLASS}>{t('col_next_deadline')}</th>
               <th className={TH_CLASS}>{t('col_last_booked')}</th>
+              {showKyc && <th className={TH_CLASS}>{t('col_kyc')}</th>}
+              {showAccess && <th className={TH_CLASS}>{t('col_access')}</th>}
               {showBankSwitch && <th className={TH_CLASS}>{t('col_bank_switch')}</th>}
               <th className={TH_CLASS}>
                 <span className="sr-only">{t('col_actions')}</span>
@@ -315,6 +395,31 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                     <span className="text-muted-foreground">{t('never_booked')}</span>
                   )}
                 </td>
+                {showKyc && kyc && (
+                  <td className={TD_CLASS}>
+                    <KycCell
+                      summary={savedKyc[row.companyId] ?? kyc[row.companyId] ?? null}
+                      disabled={pendingId !== null}
+                      clientName={row.name}
+                      onOpen={() => setKycTarget(row)}
+                    />
+                  </td>
+                )}
+                {showAccess && access && (
+                  <td className={TD_CLASS}>
+                    {access.companies[row.companyId] ? (
+                      <AccessCell
+                        state={access.companies[row.companyId]!.state}
+                        canManage={access.canManage}
+                        disabled={pendingId !== null}
+                        clientName={row.name}
+                        onChoose={() => setAccessTarget(row)}
+                      />
+                    ) : (
+                      <span className="text-muted-foreground">-</span>
+                    )}
+                  </td>
+                )}
                 {showBankSwitch && (
                   <td className={TD_CLASS}>
                     <BankSwitchCell
@@ -349,6 +454,35 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
           </tbody>
         </table>
       </div>
+
+      {showAccess && access && (
+        <AccessDialog
+          access={access}
+          target={
+            accessTarget && access.companies[accessTarget.companyId]
+              ? {
+                  companyId: accessTarget.companyId,
+                  name: accessTarget.name,
+                  state: access.companies[accessTarget.companyId]!.state,
+                  clientContacts: access.companies[accessTarget.companyId]!.clientContacts,
+                }
+              : null
+          }
+          onOpenChange={(open) => {
+            if (!open) setAccessTarget(null)
+          }}
+        />
+      )}
+
+      {showKyc && (
+        <ClientKycDrawer
+          target={kycTarget ? { companyId: kycTarget.companyId, name: kycTarget.name } : null}
+          onOpenChange={(open) => {
+            if (!open) setKycTarget(null)
+          }}
+          onSaved={(companyId, summary) => setSavedKyc((prev) => ({ ...prev, [companyId]: summary }))}
+        />
+      )}
 
       <ConfirmDialog
         open={nudge !== null}

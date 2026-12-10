@@ -11,7 +11,11 @@ import {
 } from './fixtures'
 
 // pg-real coverage for 20261010210000_cash_account_ledger_evidence (crm#1066),
-// last replaced by 20261031110900 (the balance kind reads the ledger summaries):
+// replaced by 20261031110900 (the balance kind reads the ledger summaries),
+// 20261125130000 (a verifikat line a booked bank row already carries is no
+// evidence) and last by 20261207113000 (with the summaries built, the
+// transactions kind reads only the verifikat the locator says an open row can
+// fit):
 // what the books say about which 19xx ledger account a connected bank account
 // belongs on. cash_account_ledger_evidence returns two kinds of row:
 // 'transactions' (unbooked bank rows matching a posted line by date and signed
@@ -238,6 +242,88 @@ describe('cash_account_ledger_evidence: bank rows against posted lines', () => {
     expect(of(await evidence(owner.companyId), account, 'transactions')).toEqual({ '1920': 1 })
   })
 
+  it('leaves out a verifikat line a booked bank row already carries', async () => {
+    // An account that booked on 1931 for a while and was then moved to 1930
+    // on purpose. Each bank row arrived twice: one copy booked on 1931, the
+    // other still open. The open copies fit only verifikat that are taken, so
+    // they say nothing about where the account belongs.
+    const owner = await seedCompany()
+    const account = await connectedAccount(owner, '1931')
+    const days = ['2026-05-04', '2026-05-05', '2026-05-06', '2026-05-07', '2026-05-08']
+    for (const [i, day] of days.entries()) {
+      const amount = -(120 + i)
+      const taken = await bankVoucher(owner, '1931', amount, day)
+      await bankRow(owner, account, amount, day, { journalEntryId: taken })
+      await bankRow(owner, account, amount, day)
+    }
+    // Taken through the 1:N door (transaction_voucher_links), where the
+    // booked row's own pointer stays empty.
+    const sliced = await bankVoucher(owner, '1931', -400, '2026-05-11')
+    const payer = await bankRow(owner, account, -400, '2026-05-11')
+    await getPool().query(
+      `INSERT INTO public.transaction_voucher_links (id, user_id, company_id, transaction_id, journal_entry_id, allocated_amount, role)
+       VALUES ($1, $2, $3, $4, $5, $6, 'bank_line')`,
+      [randomUUID(), owner.userId, owner.companyId, payer, sliced, -400],
+    )
+    await bankRow(owner, account, -400, '2026-05-11')
+    // The booked copy on no cash account (rows left on the primary account),
+    // and on another cash account row of the same bank account (a broken
+    // reconnect): the amount, not the account, says the line is taken.
+    const unplaced = await bankVoucher(owner, '1931', -130, '2026-05-13')
+    await bankRow(owner, account, -130, '2026-05-13', { cashAccountId: null, journalEntryId: unplaced })
+    await bankRow(owner, account, -130, '2026-05-13')
+    const previous = await connectedAccount(owner, '1939', { connected: false })
+    const reconnected = await bankVoucher(owner, '1939', -140, '2026-05-14')
+    await bankRow(owner, previous, -140, '2026-05-14', { journalEntryId: reconnected })
+    await bankRow(owner, account, -140, '2026-05-14')
+    await getPool().query(`UPDATE public.cash_accounts SET ledger_account = '1930' WHERE id = $1`, [account])
+    // A verifikat nothing is linked to still counts.
+    await bankVoucher(owner, '1931', -90, '2026-05-12')
+    await bankRow(owner, account, -90, '2026-05-12')
+    // So does a free one on the day and amount of a taken one: the exclusion
+    // is per verifikat, not per day.
+    await bankVoucher(owner, '1931', -122, '2026-05-06')
+
+    expect(of(await evidence(owner.companyId), account, 'transactions')).toEqual({ '1931': 2 })
+  })
+
+  it('still counts the leg of a transfer another bank account booked', async () => {
+    // Two of the company's own accounts. Each transfer was booked from the
+    // 1930 side, by the pointer once and through transaction_voucher_links
+    // once; the 1940 side's rows are still open. The 1940 leg is that
+    // account's own movement, so it says the account belongs on 1940.
+    const owner = await seedCompany()
+    const sender = await connectedAccount(owner, '1930')
+    const receiver = await connectedAccount(owner, '1940')
+    const transfer = (amount: number, day: string) =>
+      insertPostedJournalEntry({
+        ...owner,
+        entryDate: day,
+        sourceType: 'manual',
+        lines: [
+          { accountNumber: '1940', debitAmount: amount, creditAmount: 0 },
+          { accountNumber: '1930', debitAmount: 0, creditAmount: amount },
+        ],
+      })
+    const byPointer = await transfer(500, '2026-06-02')
+    await bankRow(owner, sender, -500, '2026-06-02', { journalEntryId: byPointer })
+    await bankRow(owner, receiver, 500, '2026-06-02')
+    const byLink = await transfer(300, '2026-06-03')
+    const payer = await bankRow(owner, sender, -300, '2026-06-03')
+    await getPool().query(
+      `INSERT INTO public.transaction_voucher_links (id, user_id, company_id, transaction_id, journal_entry_id, allocated_amount, role)
+       VALUES ($1, $2, $3, $4, $5, $6, 'bank_line')`,
+      [randomUUID(), owner.userId, owner.companyId, payer, byLink, -300],
+    )
+    await bankRow(owner, receiver, 300, '2026-06-03')
+
+    const rows = await evidence(owner.companyId)
+    expect(of(rows, receiver, 'transactions')).toEqual({ '1940': 2 })
+    // The sender's link-booked row has no pointer, and its own verifikat is
+    // taken by that same row.
+    expect(of(rows, sender, 'transactions')).toEqual({})
+  })
+
   it('reads only enabled cash accounts a bank connection syncs onto', async () => {
     const owner = await seedCompany()
     const disabled = await connectedAccount(owner, '1940', { enabled: false })
@@ -264,6 +350,101 @@ describe('cash_account_ledger_evidence: bank rows against posted lines', () => {
     await foreignBankVoucher(owner, '1935', { sek: 1050, foreign: 100, currency: 'USD' }, '2026-06-01')
 
     expect(of(await evidence(owner.companyId), account, 'transactions')).toEqual({ '1933': 1 })
+  })
+
+  // 20261207113000: with the summaries built, the verifikat come from the
+  // locator, and a verifikat with one line on an account whose amount no open
+  // row has is not read. evidence() compares every case with the line read.
+  it('reads each line of a verifikat with several lines on the account, whatever their sum', async () => {
+    const owner = await seedCompany()
+    const account = await connectedAccount(owner, '1940')
+    const voucher = (day: string, lines: Array<[string, number, number]>) =>
+      insertPostedJournalEntry({
+        ...owner,
+        entryDate: day,
+        sourceType: 'manual',
+        lines: lines.map(([accountNumber, debitAmount, creditAmount]) => ({ accountNumber, debitAmount, creditAmount })),
+      })
+    // One of two lines on 1920 fits the row; their sum (70,00) does not.
+    await voucher('2026-08-03', [['1920', 100, 0], ['1920', 0, 30], ['2999', 0, 70]])
+    await bankRow(owner, account, 100, '2026-08-03')
+    // The sum of two lines on 1921 fits the row, no line does: no hit.
+    await voucher('2026-08-04', [['1921', 60, 0], ['1921', 40, 0], ['2999', 0, 100]])
+    await bankRow(owner, account, 100, '2026-08-04')
+
+    expect(of(await evidence(owner.companyId), account, 'transactions')).toEqual({ '1920': 1 })
+  })
+
+  it('reads a verifikat whose locator row has no sums yet (written before 20261201170100)', async () => {
+    const owner = await seedCompany()
+    const account = await connectedAccount(owner, '1940')
+    const entry = await bankVoucher(owner, '1920', -45, '2026-08-05')
+    await bankRow(owner, account, -45, '2026-08-05')
+    await getPool().query(
+      `UPDATE public.ledger_account_entries SET debit = NULL, credit = NULL WHERE company_id = $1 AND journal_entry_id = $2`,
+      [owner.companyId, entry],
+    )
+
+    expect(of(await evidence(owner.companyId), account, 'transactions')).toEqual({ '1920': 1 })
+  })
+
+  it('reads every verifikat of a day whose locator misses a row the day summaries count', async () => {
+    // A locator row gone (what ledger_account_days_drift reports): the day's
+    // summaries still count the line, so the day is read as before and the
+    // verifikat the locator no longer names still counts.
+    const owner = await seedCompany()
+    const account = await connectedAccount(owner, '1940')
+    const entry = await bankVoucher(owner, '1920', -55, '2026-08-07')
+    await bankRow(owner, account, -55, '2026-08-07')
+    await bankVoucher(owner, '1921', -56, '2026-08-07')
+    await getPool().query(
+      `DELETE FROM public.ledger_account_entries WHERE company_id = $1 AND journal_entry_id = $2 AND account_number = '1920'`,
+      [owner.companyId, entry],
+    )
+
+    expect(of(await evidence(owner.companyId), account, 'transactions')).toEqual({ '1920': 1 })
+  })
+
+  it('reads the lines of only the verifikat an open row can fit once the summaries are built', async () => {
+    const owner = await seedCompany()
+    const account = await connectedAccount(owner, '1940')
+    // A busy day: 40 verifikat on 1920 that no open row fits, and one that fits.
+    for (let i = 0; i < 40; i += 1) await bankVoucher(owner, '1920', 1000 + i, '2026-08-06')
+    await bankVoucher(owner, '1920', -77, '2026-08-06')
+    await bankRow(owner, account, -77, '2026-08-06')
+
+    // journal_entry_lines rows one call fetches, in this session's own
+    // counters (pg_stat_xact_user_tables), with sequential and bitmap reads
+    // priced out so that every read is an index fetch. Planning the call
+    // fetches a few rows of its own, the same for both calls.
+    const client = await getPool().connect()
+    try {
+      await client.query('BEGIN')
+      await client.query('SET LOCAL enable_seqscan = off')
+      await client.query('SET LOCAL enable_bitmapscan = off')
+      const fetched = async (): Promise<number> => {
+        const { rows } = await client.query<{ n: string }>(
+          `SELECT coalesce(idx_tup_fetch, 0) + coalesce(seq_tup_read, 0) AS n
+           FROM pg_stat_xact_user_tables WHERE relid = 'public.journal_entry_lines'::regclass`,
+        )
+        return Number(rows[0]?.n ?? 0)
+      }
+      const linesRead = async (): Promise<number> => {
+        const before = await fetched()
+        const { rows } = await client.query<Evidence>(EVIDENCE, [owner.companyId])
+        expect(of(rows, account, 'transactions')).toEqual({ '1920': 1 })
+        return (await fetched()) - before
+      }
+      // Built: the line of the one verifikat that fits.
+      const built = await linesRead()
+      // Not built: a line of every verifikat of the day, as before.
+      await client.query('DELETE FROM public.ledger_account_days_companies WHERE company_id = $1', [owner.companyId])
+      const lineRead = await linesRead()
+      expect(lineRead - built).toBeGreaterThanOrEqual(40)
+    } finally {
+      await client.query('ROLLBACK').catch(() => {})
+      client.release()
+    }
   })
 
   it('is scoped to the company: no other tenant is read, and no outsider can read', async () => {

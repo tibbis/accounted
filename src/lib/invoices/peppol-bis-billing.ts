@@ -12,6 +12,8 @@ import { resolveInvoicePaymentAccount } from '@/lib/cash-accounts/invoice-paymen
 import { computeLineAmounts, computeLineVat, hasLineDiscount } from '@/lib/bookkeeping/invoice-line-amounts'
 import { getDisplayTotal } from '@/lib/bookkeeping/invoice-rounding'
 import { invoiceOcrReference } from '@/lib/invoices/ocr-reference'
+import { unitCodeOf } from '@/lib/invoices/unit-codes'
+import { buyerPeppolParticipant, CUSTOMER_PEPPOL_ID_MESSAGES, peppolSenderParticipant } from '@/lib/invoices/peppol-identifiers'
 import { isPeppolInvoiceLine } from '@/lib/invoices/peppol-lines'
 import { toSingleLine } from '@/lib/utils'
 import { normalizeDeliveryAddress } from '@/lib/invoices/delivery-address'
@@ -20,6 +22,7 @@ import {
   MAX_PEPPOL_ATTACHMENTS_TOTAL_BYTES,
   PEPPOL_ATTACHMENT_MIME_TYPE,
 } from '@/lib/invoices/invoice-attachment-limits'
+import type { PeppolParticipant } from '@/lib/invoices/peppol-transport'
 import type { CompanySettings, Customer, Invoice, InvoiceItem } from '@/types'
 
 export const PEPPOL_BIS_BILLING_CUSTOMIZATION_ID =
@@ -31,27 +34,6 @@ export const PEPPOL_BIS_BILLING_INVOICE_DOCUMENT_TYPE_ID =
   'urn:oasis:names:specification:ubl:schema:xsd:Invoice-2::Invoice##urn:cen.eu:en16931:2017#compliant#urn:fdc:peppol.eu:2017:poacc:billing:3.0::2.1'
 
 const SUPPORTED_VAT_RATES = new Set([6, 12, 25])
-/**
- * UN/ECE Rec 20 codes for the units the editors suggest. Exported so
- * lib/invoices/__tests__/units.test.ts can pin the pairing: a unit offered in
- * UNIT_SUGGESTIONS with no code here would fail the Peppol export with
- * UNIT_UNSUPPORTED. A unit the user typed themselves can still be unmapped,
- * which is what that validation issue is for.
- */
-export const UNIT_CODES: Record<string, string> = {
-  st: 'EA',
-  tim: 'HUR',
-  dag: 'DAY',
-  'månad': 'MON',
-  km: 'KMT',
-  kg: 'KGM',
-  m: 'MTR',
-  kvm: 'MTK',
-  'år': 'ANN',
-  l: 'LTR',
-  m3: 'MTQ',
-  vecka: 'WEE',
-}
 
 export interface PeppolValidationIssue {
   code: string
@@ -90,8 +72,13 @@ export type PeppolInvoiceResult =
       ok: true
       xml: string
       filename: string
-      sender: { scheme: '0007'; identifier: string }
-      recipient: { scheme: '0007'; identifier: string }
+      /**
+       * BT-34: the seller's EndpointID (peppolSenderParticipant): 0007 and its
+       * organisationsnummer, or 0088 and its own GLN for a sole trader.
+       */
+      sender: PeppolParticipant
+      /** BT-49: the buyer's EndpointID, the customer's own Peppol ID or 0007 and its organisationsnummer. */
+      recipient: PeppolParticipant
       /** Set when the XML is a draft preview with placeholder number and OCR. */
       preview?: true
     }
@@ -135,6 +122,9 @@ interface PreparedParty {
 interface PreparedInvoice {
   supplier: PreparedParty
   buyer: PreparedParty
+  /** The EndpointIDs (BT-34, BT-49), which the access point also routes by. */
+  sender: PeppolParticipant
+  recipient: PeppolParticipant
   payment: {
     /** BT-84: the giro number's digits, or the IBAN in upper case without spaces. */
     accountId: string
@@ -227,11 +217,19 @@ function prepareParty(
   },
   vatRequired: boolean,
   issues: PeppolValidationIssue[],
+  /**
+   * The party is not identified on the network by its organisationsnummer:
+   * a sole trader that sends as its own GLN (peppolSenderParticipant). Its
+   * number, the owner's personnummer, stays the legal registration
+   * identifier (BT-30), as on the paper invoice and in its VAT number.
+   */
+  options: { identifiedByGln?: boolean } = {},
 ): PreparedParty | null {
   const prefixSv = role === 'supplier' ? 'Säljaren' : 'Köparen'
   const prefixEn = role === 'supplier' ? 'The seller' : 'The buyer'
   const fieldPrefix = role === 'supplier' ? 'company' : 'customer'
   const orgNumber = normalizeOrganizationNumber(source.orgNumber)
+  const personalNumberRefused = orgNumber !== null && !isLegalPersonOrgNumber(orgNumber) && options.identifiedByGln !== true
 
   if (!hasText(source.name)) {
     issues.push(validationIssue(
@@ -246,12 +244,18 @@ function prepareParty(
       `${prefixEn} must have a valid Swedish organization number.`,
     ))
   }
-  if (orgNumber && !isLegalPersonOrgNumber(orgNumber)) {
-    issues.push(validationIssue(
-      `${role.toUpperCase()}_PARTICIPANT_IDENTIFIER_UNSUPPORTED`, `${fieldPrefix}.org_number`,
-      `${prefixSv} måste använda ett organisationsnummer för 0007. Personnummerbaserade identifierare kräver GLN-stöd.`,
-      `${prefixEn} must use an organization number for scheme 0007. Personal-identity-based identifiers require GLN support.`,
-    ))
+  if (personalNumberRefused) {
+    issues.push(role === 'supplier'
+      ? validationIssue(
+        'SUPPLIER_PARTICIPANT_IDENTIFIER_UNSUPPORTED', 'company.peppol_gln',
+        'Säljarens organisationsnummer är ett personnummer, så e-fakturan skickas med firmans eget GLN-nummer som Peppol-id. Skicka firmans GLN till support, så kontrollerar vi att det är firmans och lägger in det.',
+        "The seller's organisation number is a personal identity number, so the e-invoice is sent with the firm's own GLN as its Peppol id. Send the firm's GLN to support, and we check that it is the firm's and add it.",
+      )
+      : validationIssue(
+        'BUYER_PARTICIPANT_IDENTIFIER_UNSUPPORTED', 'customer.org_number',
+        `${prefixSv} måste använda ett organisationsnummer för 0007. Personnummerbaserade identifierare kräver GLN-stöd.`,
+        `${prefixEn} must use an organization number for scheme 0007. Personal-identity-based identifiers require GLN support.`,
+      ))
   }
   if (!hasText(source.addressLine1) || !hasText(source.postalCode) || !hasText(source.city)) {
     issues.push(validationIssue(
@@ -268,7 +272,7 @@ function prepareParty(
     ))
   }
 
-  if (!orgNumber || !isLegalPersonOrgNumber(orgNumber) || !hasText(source.name) || !hasText(source.addressLine1) ||
+  if (!orgNumber || personalNumberRefused || !hasText(source.name) || !hasText(source.addressLine1) ||
       !hasText(source.postalCode) || !hasText(source.city) || source.country?.toUpperCase() !== 'SE') {
     return null
   }
@@ -410,17 +414,22 @@ function prepareInvoice(input: PeppolInvoiceInput):
       'The customer must be a Swedish business or organization.',
     ))
   }
-  // Every form with an organisationsnummer sends under scheme 0007. A form
-  // whose org number is the owner's personnummer would publish it as its
-  // Peppol identifier, so it waits for a 0088 GLN. prepareParty refuses a
-  // personnummer-shaped number whatever the form, so an unrecognised
-  // entity_type falls through to that check instead of defaulting a form.
-  if (isEntityType(company.entity_type) && usesPersonnummerAsOrgNumber(company.entity_type)) {
+  // The seller's Peppol id (peppolSenderParticipant): every form with an
+  // organisationsnummer sends under scheme 0007. A form whose org number is
+  // the owner's personnummer sends under 0088 and its own GLN, never as the
+  // personnummer, and cannot send without one. prepareParty refuses a
+  // personnummer-shaped number whatever the form unless the seller sends as
+  // a GLN, so an unrecognised entity_type falls through to that check
+  // instead of defaulting a form.
+  const senderId = peppolSenderParticipant(company)
+  const sendsAsGln = senderId.ok && senderId.participant.scheme === '0088'
+  const glnMissing = !senderId.ok && senderId.code === 'PEPPOL_SENDER_GLN_REQUIRED'
+  if (isEntityType(company.entity_type) && usesPersonnummerAsOrgNumber(company.entity_type) && glnMissing) {
     const form = legalFormProfile(company.entity_type).label
     issues.push(validationIssue(
-      'SUPPLIER_ENTITY_TYPE_UNSUPPORTED', 'company.entity_type',
-      `${form} har ägarens personnummer som organisationsnummer och behöver därför ett separat GLN som Peppol-identifierare. GLN kan inte konfigureras ännu.`,
-      `The company's legal form (${form}) uses the owner's personal identity number as its organisation number, so it needs a separate GLN as its Peppol identifier. GLN cannot be configured yet.`,
+      'SUPPLIER_ENTITY_TYPE_UNSUPPORTED', 'company.peppol_gln',
+      `${form} har ägarens personnummer som organisationsnummer och skickar därför e-faktura med ett eget GLN-nummer som Peppol-id. Skicka firmans GLN till support, så kontrollerar vi att det är firmans och lägger in det.`,
+      `The company's legal form (${form}) uses the owner's personal identity number as its organisation number, so it sends e-invoices with its own GLN as its Peppol id. Send the firm's GLN to support, and we check that it is the firm's and add it.`,
     ))
   }
 
@@ -435,7 +444,7 @@ function prepareInvoice(input: PeppolInvoiceInput):
     country: company.country,
     email: company.email,
     phone: company.phone,
-  }, true, issues)
+  }, true, issues, { identifiedByGln: sendsAsGln })
   const buyer = prepareParty('buyer', {
     name: customer.name,
     orgNumber: customer.org_number,
@@ -448,6 +457,18 @@ function prepareInvoice(input: PeppolInvoiceInput):
     email: customer.email,
     phone: customer.phone,
   }, false, issues)
+  // BT-49: the customer's own Peppol ID when the card holds one, else 0007
+  // and the org number (buyerPeppolParticipant). An ID that cannot be read
+  // refuses the export; it never falls back to the org number.
+  const buyerEndpoint = buyer ? buyerPeppolParticipant(customer.peppol_id, buyer.orgNumber) : null
+  if (buyerEndpoint && !buyerEndpoint.ok) {
+    const message = CUSTOMER_PEPPOL_ID_MESSAGES[buyerEndpoint.issue]
+    issues.push(validationIssue(
+      'BUYER_PEPPOL_ID_INVALID', 'customer.peppol_id',
+      `Kundens Peppol-id kan inte användas. ${message.sv}`,
+      `The customer's Peppol id cannot be used. ${message.en}`,
+    ))
+  }
 
   // Same payee the PDF and the email print: the resolver, not the raw legacy
   // columns. Peppol is SEK-only (validated above), so resolve for SEK. The
@@ -520,7 +541,7 @@ function prepareInvoice(input: PeppolInvoiceInput):
         `Invoice line ${index + 1} must have a description, a quantity, a price that is not negative, and valid amounts.`,
       ))
     }
-    if (!UNIT_CODES[item.unit]) {
+    if (!unitCodeOf(item.unit)) {
       issues.push(validationIssue(
         'UNIT_UNSUPPORTED', `${lineField}.unit`,
         `Enheten på fakturarad ${index + 1} stöds inte av Peppol-exporten.`,
@@ -624,7 +645,18 @@ function prepareInvoice(input: PeppolInvoiceInput):
     sizeBytes: file.content.byteLength,
   }))))
 
-  if (issues.length > 0 || !supplier || !buyer || !payment) return { prepared: null, issues }
+  // A seller without a Peppol id has had its issue above (no org number, a
+  // personnummer without a GLN); the fallback only keeps the refusal explained.
+  if (!senderId.ok && issues.length === 0) {
+    issues.push(validationIssue(
+      'SUPPLIER_ORG_NUMBER_INVALID', 'company.org_number',
+      'Säljaren måste ha ett giltigt svenskt organisationsnummer.',
+      'The seller must have a valid Swedish organization number.',
+    ))
+  }
+  if (issues.length > 0 || !senderId.ok || !supplier || !buyer || !payment || !buyerEndpoint || !buyerEndpoint.ok) {
+    return { prepared: null, issues }
+  }
   // BT-112 from the amounts the XML actually prints (BR-CO-15), BT-114 as the
   // öresavrundning delta plus the per-line/per-category VAT delta, BT-115 as
   // their sum (BR-CO-16). The totals checks above make this equal
@@ -635,6 +667,8 @@ function prepareInvoice(input: PeppolInvoiceInput):
     prepared: {
       supplier,
       buyer,
+      sender: senderId.participant,
+      recipient: buyerEndpoint.participant,
       payment,
       productItems,
       taxBreakdown,
@@ -673,6 +707,7 @@ function renderContact(party: PreparedParty): string | null {
 function renderParty(
   wrapper: 'AccountingSupplierParty' | 'AccountingCustomerParty',
   party: PreparedParty,
+  endpoint: PeppolParticipant,
   fSkatt: boolean,
 ): string {
   const taxBlocks = [
@@ -694,12 +729,19 @@ function renderParty(
       : null,
   ].filter(Boolean)
 
+  // BT-29: a seller that sends as its GLN (a sole trader) is identified by
+  // it here too, so the owner's personnummer is not offered as the seller's
+  // identifier; BT-30 below keeps it as the legal registration number.
+  const identification: PeppolParticipant = wrapper === 'AccountingSupplierParty' && endpoint.scheme === '0088'
+    ? endpoint
+    : { scheme: '0007', identifier: party.orgNumber }
+
   return [
     `  <cac:${wrapper}>`,
     '    <cac:Party>',
-    `      <cbc:EndpointID schemeID="0007">${party.orgNumber}</cbc:EndpointID>`,
+    `      <cbc:EndpointID schemeID="${escapeXml(endpoint.scheme)}">${escapeXml(endpoint.identifier)}</cbc:EndpointID>`,
     '      <cac:PartyIdentification>',
-    `        <cbc:ID schemeID="0007">${party.orgNumber}</cbc:ID>`,
+    `        <cbc:ID schemeID="${escapeXml(identification.scheme)}">${escapeXml(identification.identifier)}</cbc:ID>`,
     '      </cac:PartyIdentification>',
     '      <cac:PostalAddress>',
     renderAddress(party),
@@ -776,7 +818,7 @@ function renderInvoiceXml(input: PeppolInvoiceInput, prepared: PreparedInvoice):
     return [
     '  <cac:InvoiceLine>',
     `    <cbc:ID>${index + 1}</cbc:ID>`,
-    `    <cbc:InvoicedQuantity unitCode="${UNIT_CODES[item.unit]}">${formatDecimal(item.quantity)}</cbc:InvoicedQuantity>`,
+    `    <cbc:InvoicedQuantity unitCode="${unitCodeOf(item.unit)}">${formatDecimal(item.quantity)}</cbc:InvoicedQuantity>`,
     `    <cbc:LineExtensionAmount currencyID="SEK">${formatMoney(item.line_total)}</cbc:LineExtensionAmount>`,
     ...allowance,
     '    <cac:Item>',
@@ -827,8 +869,8 @@ function renderInvoiceXml(input: PeppolInvoiceInput, prepared: PreparedInvoice):
     // BG-24 supporting documents: after the order reference and before the
     // seller, the UBL 2.1 Invoice element order.
     ...renderAttachments(input.attachments ?? []),
-    renderParty('AccountingSupplierParty', prepared.supplier, company.f_skatt),
-    renderParty('AccountingCustomerParty', prepared.buyer, false),
+    renderParty('AccountingSupplierParty', prepared.supplier, prepared.sender, company.f_skatt),
+    renderParty('AccountingCustomerParty', prepared.buyer, prepared.recipient, false),
     // The buyer is a Swedish party (prepareParty refuses any other country).
     renderDelivery(invoice, input.customer.country),
     '  <cac:PaymentMeans>',
@@ -917,8 +959,8 @@ export function generatePeppolBisBillingInvoice(input: PeppolInvoiceInput): Pepp
     ok: true,
     xml: renderInvoiceXml(rendered, validation.prepared),
     filename: preview ? `peppol-invoice-preview-${filenameNumber}.xml` : `peppol-invoice-${filenameNumber}.xml`,
-    sender: { scheme: '0007', identifier: validation.prepared.supplier.orgNumber },
-    recipient: { scheme: '0007', identifier: validation.prepared.buyer.orgNumber },
+    sender: validation.prepared.sender,
+    recipient: validation.prepared.recipient,
     ...(preview ? { preview: true as const } : {}),
   }
 }

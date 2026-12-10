@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { createTranslator } from 'next-intl'
 import { roundOre } from '@/lib/money'
+import { renderTitleMessage, type TitleTranslator } from '@/lib/pending-operations/staged-title'
+import en from '@/messages/en.json'
 import { buildSandboxPendingOperations } from '../pending-operations'
 
 const input = {
@@ -31,6 +34,16 @@ describe('sandbox pending-operation seed data', () => {
     expect(ops.every((op) => op.risk_level === 'low')).toBe(true)
     expect(ops.every((op) => op.status === 'pending')).toBe(true)
     expect(ops.every((op) => op.user_id === 'user-1' && op.company_id === 'company-1')).toBe(true)
+  })
+
+  it('keeps the Swedish titles and gives each its message, so the queue says it in the viewer\'s language', () => {
+    const [supplierInvoice, categorize] = buildSandboxPendingOperations(input)
+    expect(supplierInvoice.title).toBe('Registrera leverantörsfaktura, Demokafé (representation)')
+    expect(categorize.title).toBe('Bokför insättning, bankgiro')
+
+    const t = createTranslator({ locale: 'en', messages: en, namespace: 'pending.titles' }) as unknown as TitleTranslator
+    expect(renderTitleMessage(supplierInvoice.title_i18n, t, 'en')).toBe('Register supplier invoice, Demokafé (entertainment)')
+    expect(renderTitleMessage(categorize.title_i18n, t, 'en')).toBe('Book deposit, bankgiro')
   })
 
   it('threads the seeded row ids into the executor params', () => {
@@ -97,6 +110,27 @@ describe('sandbox pending-operation seed data', () => {
     const debit = preview.preview_lines.reduce((n, l) => n + l.debit, 0)
     const credit = preview.preview_lines.reduce((n, l) => n + l.credit, 0)
     expect(roundOre(debit)).toBe(roundOre(credit))
+  })
+
+  it('states the invoice fields the review template reads, so net, VAT and total are not dashes', () => {
+    const supplierInvoice = buildSandboxPendingOperations(input).find(
+      (op) => op.operation_type === 'create_supplier_invoice_from_inbox',
+    )!
+    const params = supplierInvoice.params as { subtotal: number; vat_amount: number; total: number }
+    const preview = supplierInvoice.preview_data as Record<string, unknown>
+
+    expect(preview).toMatchObject({
+      supplier_name: 'Demokafé',
+      invoice_date: '2026-07-25',
+      due_date: '2026-08-06',
+      subtotal: params.subtotal,
+      vat_amount: params.vat_amount,
+      total: params.total,
+    })
+    expect(preview.items_preview).toEqual([
+      expect.objectContaining({ account_number: '6072', line_total: params.subtotal }),
+    ])
+    expect(supplierInvoice.title).not.toMatch(/nytt underlag/)
   })
 
   it('stages the representation lunch on 6072 with syfte and deltagare as a note (accounted#80, crm#1342)', () => {

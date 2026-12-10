@@ -51,7 +51,9 @@
  *      dry-run flag is part of the cache identity and a dry run is never
  *      claimed or cached, so a simulation can never be replayed in place of
  *      the real write that follows it. Neither is a 409 PREVIEW_STALE.
- *   7. Invokes the handler with a typed RouteContext.
+ *   7. Invokes the handler with a typed RouteContext. A 500 the handler
+ *      answers itself without an error line is logged ("op answered 500"),
+ *      with the error it made the message from (lib/observability/request-errors-node.ts).
  *   8. Stamps `X-Request-Id` and `Gnubok-Version` on the response, plus
  *      `Retry-After` on a 429.
  *   9. Catches any thrown value and converts it to the v1 error envelope via
@@ -87,9 +89,17 @@ import type { CommitActor } from '@/lib/bookkeeping/actor-context'
 import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { traceIdFromRequest } from '@/lib/observability/trace-context'
 import { runRequestInTrace } from '@/lib/observability/trace-context-node'
+import { runLoggingAnswered500 } from '@/lib/observability/request-errors-node'
+import { toError } from '@/lib/errors/to-error'
 import { withSIEExternalReport } from '@/lib/import/sie-period-read'
 import type { V1RequiredScope } from '@/lib/auth/scopes'
-import { INVOICER_API_SCOPES, INVOICER_ROLE, roleAllowsScope } from '@/lib/auth/invoicer-role'
+import {
+  INVOICER_API_SCOPES,
+  INVOICER_ROLE,
+  INVOICER_ROUTE_REFUSAL,
+  roleAllowsApiOperation,
+  roleAllowsScope,
+} from '@/lib/auth/invoicer-role'
 import { getMultiUserState, isMembershipDormant } from '@/lib/entitlements/multi-user'
 import { readLiveMembership, type LiveMembership } from '@/lib/company/company-access'
 import { readOnlyRefusal, type ReadOnlyReason } from '@/lib/auth/require-write'
@@ -115,7 +125,7 @@ import { startPackageForV1Endpoint } from '@/lib/modules/package-doors'
 import { packageStartRefusal } from '@/lib/modules/package-gate'
 import { createLogger, type Logger } from '@/lib/logger'
 import { isPreviewToken, MALFORMED_PREVIEW_TOKEN_MESSAGE, PREVIEW_TOKEN_HEADER } from '@/lib/operations/preview-token'
-import { v1ErrorResponse, v1ErrorResponseFromCode } from './errors'
+import { v1ErrorResponse, v1ErrorResponseFromCode, v1InvoicerRouteRefusal } from './errors'
 import { handleDeclarationFor, malformedPathIds, normalizeV1Handles, withResponseHandles } from './handles'
 import { WRAPPED_RESPONSE_HEADERS } from './security-headers'
 import { API_V1_VERSION, API_V1_VERSION_HEADER } from './version'
@@ -227,6 +237,14 @@ export interface ApiV1Context {
    * `checkCompanyAccess` passes for a company resolved from a resource row.
    */
   companyWritable: boolean
+  /**
+   * The caller's membership role in the URL company, as the gate above the
+   * handler read it, for a rule of the role that no scope expresses (v1
+   * mark-sent refuses the invoicing role paid_at_issue,
+   * lib/auth/invoicer-role.ts roleMayIssueInvoicePaid). Like
+   * `companyWritable`, the URL `:companyId` gate only: null without one.
+   */
+  companyRole: string | null
   /** Resolved dry-run flag. Routes that mutate state must honor this. */
   dryRun: boolean
   /**
@@ -566,6 +584,8 @@ interface CompanyGateInput {
   allowedCompanyIds: string[] | null
   readOnlyCompanyIds: string[] | null
   method: string
+  /** The endpoint's operation id, for the role's per-operation rule (roleAllowsApiOperation). */
+  operation: string
   requiredScope: V1RequiredScope
   requestId: string
   log: Logger
@@ -608,7 +628,7 @@ async function checkCompanyAccessGate(
   companyId: string,
   notFoundDetails: Record<string, unknown> | undefined,
 ): Promise<CompanyGateResult> {
-  const { supabase, log, requestId, forensic, method, requiredScope } = input
+  const { supabase, log, requestId, forensic, method, operation, requiredScope } = input
 
   let membership: LiveMembership | null
   try {
@@ -672,6 +692,24 @@ async function checkCompanyAccessGate(
           'This company membership has the Invoicing role: only customers, invoices (quotes and orders included) and articles are reachable. Ask a company owner or admin to change the role.',
       },
     }), { role: membershipRole, permissionRefusal: 'ROLE_SCOPE_LIMITED' })
+  }
+
+  // Inside those scopes the role reaches only what its dashboard routes do:
+  // an operation whose route is outside INVOICER_ROUTES (registering a
+  // payment, booking, the underlag around the invoice) is refused with the
+  // dashboard's answer. Here, before the handler reads or writes anything,
+  // so a dry run and a staging are refused as a commit is.
+  if (!roleAllowsApiOperation(membershipRole, operation)) {
+    log.warn('invoicer membership refused an operation outside its routes', {
+      companyId,
+      method,
+      operation,
+      ...forensic,
+    })
+    return refuse(await v1InvoicerRouteRefusal(log, requestId), {
+      role: membershipRole,
+      permissionRefusal: INVOICER_ROUTE_REFUSAL.code,
+    })
   }
 
   const isWrite =
@@ -841,6 +879,7 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
           mode: 'live',
           supabase: createAnonClient(),
           companyWritable: false,
+          companyRole: null,
           dryRun: false,
           stage: false,
           previewToken: null,
@@ -867,7 +906,9 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
           // Invalid token on a public route is silently downgraded to anon:
           // do not surface 401 since the route doesn't require auth at all.
         }
-        const response = await handler(request, publicCtx, params)
+        // A 500 the handler answers with no error line of its own is logged,
+        // with the error it made the message from (lib/observability/request-errors-node.ts).
+        const response = await runLoggingAnswered500(publicCtx.log, () => handler(request, publicCtx, params))
         return stampHeaders(response, requestId)
       }
 
@@ -889,6 +930,7 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
         return await v1ErrorResponseFromCode(code, log, {
           requestId,
           reason: auth.error,
+          ...auth.answer,
           ...(rateLimited
             ? { retryAfterSeconds: auth.rateLimit?.retryAfterSeconds ?? RATE_LIMIT_RETRY_AFTER_SECONDS }
             : {}),
@@ -1004,13 +1046,14 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
         allowedCompanyIds: auth.allowedCompanyIds,
         readOnlyCompanyIds: auth.readOnlyCompanyIds,
         method: request.method,
+        operation,
         requiredScope,
         requestId,
         log: userLog,
         forensic,
       }
 
-      let shadowRole: string | undefined
+      let companyRole: string | null = null
       if (companyId !== undefined) {
         const gate = await checkCompanyAccessGate(companyGate, companyId, { companyId })
         if (gate.denied) {
@@ -1023,7 +1066,7 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
           return gate.denied
         }
         companyWritable = gate.writable
-        shadowRole = gate.role
+        companyRole = gate.role ?? null
       }
       if (malformedIds.length > 0) return await refuseMalformedIds()
 
@@ -1235,6 +1278,7 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
         supabase,
         companyId,
         companyWritable,
+        companyRole,
         dryRun,
         stage,
         previewToken,
@@ -1275,14 +1319,19 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
               : { outcome: stage ? 'stage' : 'allow', dryRun }
           recordShadow(today, {
             companyId: shadowCompanyId,
-            role: shadowRole ?? null,
+            role: companyRole,
             companyAccess: shadowAccess(shadowCompanyId),
           })
         }
       }
+      // A 500 the handler answers with no error line of its own (the "op
+      // completed" line below would be all it left) is logged, with the last
+      // error the handler made a message from as its cause: name, message,
+      // code and stack, never a database error's row values
+      // (lib/observability/request-errors-node.ts).
       let response: Response = await runWithActor(
         ctx.actor,
-        () => withSIEExternalReport(supabase,companyId,operation,()=>handler(workingRequest,ctx,handlerParams)),
+        () => runLoggingAnswered500(ctx.log, () => withSIEExternalReport(supabase,companyId,operation,()=>handler(workingRequest,ctx,handlerParams))),
       )
 
       // 9b. Typed handles on the way out: the endpoints in V1_HANDLE_COVERAGE
@@ -1356,8 +1405,13 @@ export function withApiV1<P extends DynamicParams = { params: Promise<Record<str
       const response = await v1ErrorResponse(err, log, { requestId })
       settleShadow?.(response.status)
       const meta = { durationMs: Date.now() - start, status: response.status }
-      if (response.status < 500) log.warn('op failed', err as Error, meta)
-      else log.error('op failed', err as Error, meta)
+      // v1ErrorResponse logged the cause just above, as an Error (toError), at
+      // error level for a 5xx. The 5xx line repeats the outcome only: with the
+      // error again the error tracker got every failure twice. Never the raw
+      // value: a thrown database error object (`if (error) throw error`)
+      // landed in the line as fields, its row values (details) included.
+      if (response.status < 500) log.warn('op failed', toError(err), meta)
+      else log.error('op failed', meta)
       return response
     }
   }

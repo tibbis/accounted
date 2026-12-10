@@ -11,21 +11,30 @@
  * them in the order the dashboard has always applied.
  *
  * Dry runs (the MCP staging preview too) read and never touch the network:
- * no pending row, no call to the access point, no operator mail.
+ * no pending row, no call to the access point, no mail.
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { z } from 'zod'
-import { getBranding } from '@/lib/branding/service'
+import { getBaseUrlForBrand, getSenderForCompany } from '@/lib/email/brand-sender'
+import {
+  generatePeppolPlanRequiredEmailHtml,
+  generatePeppolPlanRequiredEmailSubject,
+  generatePeppolPlanRequiredEmailText,
+  PEPPOL_PLAN_REQUIRED_TEMPLATE,
+} from '@/lib/email/peppol-plan-required-templates'
 import { getEmailService } from '@/lib/email/service'
 import {
   getPeppolAccess,
   getPeppolAccessSummary,
+  peppolIncludedInPlan,
   requestPeppolAccess,
   type PeppolAccessSummary,
 } from '@/lib/invoices/peppol-access'
+import { applyPeppolPlanRule, peppolAddonSatisfied, peppolCompanyPays } from '@/lib/invoices/peppol-plan-rule'
 import {
   countLivePeppolRegistrations,
   describePeppolParticipantEligibility,
+  describePeppolReceivingEligibility,
   getPeppolReceivingCap,
   getPeppolRegistration,
   isStalePeppolPending,
@@ -41,13 +50,37 @@ import {
   type PeppolTransport,
   type PeppolTransportAvailability,
 } from '@/lib/invoices/peppol-transport'
+import { sendsPeppolAsGln } from '@/lib/invoices/peppol-identifiers'
 import { requireCompanyAdmin } from '@/lib/operations/access'
+import { isMissingColumnError } from '@/lib/pending-operations/agent-reason'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
+import { resolveMemberEmail } from '@/lib/notifications/member-email'
 import { isSandboxCompany } from '@/lib/sandbox/guard'
-import { getSupportRecipientEmail } from '@/lib/support'
+import { formatOre, USAGE_PRICES } from '@/lib/usage/kinds'
+import { requestMoreUsage } from '@/lib/usage/requests'
 import type { CompanySettings } from '@/types'
 
-type ParticipantSettings = Pick<CompanySettings, 'org_number' | 'company_name' | 'vat_number' | 'city' | 'country' | 'entity_type'>
+type ParticipantSettings = Pick<CompanySettings, 'org_number' | 'company_name' | 'vat_number' | 'city' | 'country' | 'entity_type' | 'peppol_gln'>
+
+/**
+ * The company settings the Peppol rules read: the registration's columns
+ * (preparePeppolParticipant) and the sole trader's GLN (peppolSenderParticipant). The code is live a few
+ * minutes before the migration that adds peppol_gln runs: without the column
+ * the company has no GLN, and the read is answered without it.
+ */
+async function readParticipantSettings(supabase: SupabaseClient, companyId: string) {
+  const read = await supabase
+    .from('company_settings')
+    .select('org_number, company_name, vat_number, city, country, entity_type, peppol_gln')
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (!isMissingColumnError(read.error)) return read
+  return supabase
+    .from('company_settings')
+    .select('org_number, company_name, vat_number, city, country, entity_type')
+    .eq('company_id', companyId)
+    .maybeSingle()
+}
 
 /** See PeppolDoorOptions in peppol-send-service.ts: the dashboard passes a service-role client. */
 interface DoorOptions {
@@ -69,8 +102,59 @@ export interface PeppolRegistrationStatus {
   transport: PeppolTransportAvailability
   receiving_supported: boolean
   access: PeppolAccessSummary
+  /**
+   * The company has no Peppol yet (`none` or `requested`) and does not pay:
+   * Peppol needs a paid plan first, and is switched on by itself once there
+   * is one (lib/invoices/peppol-plan-rule.ts).
+   */
+  plan_required: boolean
+  /**
+   * The company has no Peppol yet, Peppol is not part of its plan, and the
+   * add-on is not open: it switches on once an operator has opened the add-on
+   * (and the company pays).
+   */
+  addon_required: boolean
+  /** What the add-on costs, from the price registry (lib/usage/kinds.ts). */
+  addon: PeppolAddonPrice
+  /** Whether the company can use Peppol at all: send, which is what access opens. */
   participant: PeppolParticipantEligibility
+  /** Whether it can also register to receive (a legal person only). */
+  receiving_participant: PeppolParticipantEligibility
+  /**
+   * The company's own GLN, its Peppol id when it sends. `applicable` when its
+   * org number is the owner's personnummer (sendsPeppolAsGln): only then is
+   * the GLN used, and the settings page offers the field.
+   */
+  sender_gln: { applicable: boolean; value: string | null }
   registration: PeppolRegistrationRow | null
+}
+
+/** Whether a company without Peppol must start paying before it can have it. */
+async function planRequired(service: SupabaseClient, companyId: string, access: PeppolAccessSummary): Promise<boolean> {
+  if (access.status !== 'none' && access.status !== 'requested') return false
+  return !(await peppolCompanyPays(service, companyId))
+}
+
+/** The Peppol add-on's price: a month, and the sends a month includes with the price above them. */
+export interface PeppolAddonPrice {
+  monthly_ore: number
+  sends_included_per_month: number
+  send_price_ore: number
+}
+
+export function peppolAddonPrice(): PeppolAddonPrice {
+  return {
+    monthly_ore: USAGE_PRICES.peppol_addon.unitPriceOre ?? 0,
+    sends_included_per_month: USAGE_PRICES.peppol_send.includedPerMonth ?? 0,
+    send_price_ore: USAGE_PRICES.peppol_send.unitPriceOre ?? 0,
+  }
+}
+
+/** Whether a company without Peppol needs the add-on opened before it can have it. */
+async function addonRequired(service: SupabaseClient, companyId: string, access: PeppolAccessSummary): Promise<boolean> {
+  if (access.status !== 'none' && access.status !== 'requested') return false
+  // A company with no row yet asks as a new company: Peppol is the add-on.
+  return !(await peppolAddonSatisfied(service, companyId, access.status === 'requested' && access.included_in_plan))
 }
 
 /** Receiving status for the company: transport, access grant, eligibility and the registration row. */
@@ -87,19 +171,14 @@ export async function getPeppolRegistrationStatus(
       ? await getPeppolRegistration({ supabase, companyId, provider: resolved.provider })
       : null
     // Eligibility is answered up front so a company that cannot be a
-    // participant (personnummer, missing org number) sees why instead of
-    // an access request it could never use.
-    const { data: settings, error: settingsError } = await supabase
-      .from('company_settings')
-      .select('org_number, company_name, vat_number, city, country, entity_type')
-      .eq('company_id', companyId)
-      .maybeSingle()
+    // participant (missing org number, a sole trader without a GLN) sees
+    // why instead of an access request it could never use.
+    const { data, error: settingsError } = await readParticipantSettings(supabase, companyId)
     // A failed read is a server error, never "no organisation number":
     // that verdict would hide the receiving offer from an eligible company.
     if (settingsError) throw new Error(`Failed to read company settings: ${settingsError.message}`)
-    const participant: PeppolParticipantEligibility = settings
-      ? describePeppolParticipantEligibility(settings as unknown as ParticipantSettings)
-      : { ok: false, code: 'PEPPOL_REGISTRATION_ORG_NUMBER_REQUIRED' }
+    const settings = data as unknown as ParticipantSettings | null
+    const missing: PeppolParticipantEligibility = { ok: false, code: 'PEPPOL_REGISTRATION_ORG_NUMBER_REQUIRED' }
     const access = await getPeppolAccessSummary({ supabase, service, companyId })
     return {
       ok: true,
@@ -107,7 +186,15 @@ export async function getPeppolRegistrationStatus(
         transport: availability,
         receiving_supported: !!resolved?.transport.registerRecipient,
         access,
-        participant,
+        plan_required: await planRequired(service, companyId, access),
+        addon_required: await addonRequired(service, companyId, access),
+        addon: peppolAddonPrice(),
+        participant: settings ? describePeppolParticipantEligibility(settings) : missing,
+        receiving_participant: settings ? describePeppolReceivingEligibility(settings) : missing,
+        sender_gln: {
+          applicable: settings ? sendsPeppolAsGln(settings) : false,
+          value: settings?.peppol_gln ?? null,
+        },
         registration,
       },
     }
@@ -150,10 +237,10 @@ export async function registerPeppolParticipant(
   if (!resolved) return { ok: false, code: 'PEPPOL_TRANSPORT_UNAVAILABLE' }
   if (await isSandboxCompany(supabase, companyId)) return { ok: false, code: 'PEPPOL_SANDBOX_NOT_ALLOWED' }
 
-  // Receiving consumes a contracted tenant slot: operators grant it per company.
+  // Receiving comes with access (a paid plan): whether to use it is the
+  // company's own choice, recorded below when it switches receiving on.
   const access = await getPeppolAccess(service, companyId)
   if (!access || access.status !== 'enabled') return { ok: false, code: 'PEPPOL_ACCESS_REQUIRED' }
-  if (!access.receive_enabled) return { ok: false, code: 'PEPPOL_RECEIVING_NOT_ENABLED' }
 
   const { data: settings, error: settingsError } = await supabase
     .from('company_settings')
@@ -165,6 +252,21 @@ export async function registerPeppolParticipant(
 
   try {
     if (options.dryRun) return await previewRegistration(service, companyId, resolved, participantSettings)
+
+    // The choice is kept on the access row, where the inbound cron reads it:
+    // a plan that ends withdraws the identifier, and one that comes back
+    // keeps the choice. Guarded on `enabled` so a pause in between wins.
+    if (!access.receive_enabled) {
+      const { data: recorded, error } = await service
+        .from('peppol_access')
+        .update({ receive_enabled: true })
+        .eq('company_id', companyId)
+        .eq('status', 'enabled')
+        .select('company_id')
+      if (error) throw new Error(`Failed to record the receiving choice: ${error.message}`)
+      // Paused since it was read: nothing is published without access.
+      if ((recorded ?? []).length === 0) return { ok: false, code: 'PEPPOL_ACCESS_REQUIRED' }
+    }
 
     const result = await registerCompanyForPeppolReceiving({
       service,
@@ -230,9 +332,9 @@ async function previewRegistration(
 
 /** The access request body, shared by the dashboard route and the operation. */
 export const PeppolAccessRequestSchema = z.object({
-  note: z.string().trim().max(1800).optional().describe('Free text for the operators (what the company needs Peppol for).'),
-  /** The company also wants to receive (one of the contracted tenant slots). */
-  wants_receiving: z.boolean().optional().describe('True when the company also wants to receive e-invoices (a receiving slot).'),
+  note: z.string().trim().max(1800).optional().describe('Free text kept with the request (what the company needs Peppol for).'),
+  /** The company also wants to receive: published as soon as access is on. */
+  wants_receiving: z.boolean().optional().describe('True when the company also wants to receive e-invoices via Peppol (opt-in; can also be switched on later).'),
 })
 
 export type PeppolAccessRequestInput = z.infer<typeof PeppolAccessRequestSchema>
@@ -240,57 +342,72 @@ export type PeppolAccessRequestInput = z.infer<typeof PeppolAccessRequestSchema>
 export interface PeppolAccessRequestResult {
   access: PeppolAccessSummary
   created: boolean
-}
-
-function escapeHtml(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
+  /** The company does not pay: Peppol is switched on by itself once it does. */
+  plan_required: boolean
+  /** Peppol is not part of the plan and the add-on is not open: it switches on once an operator opens it. */
+  addon_required: boolean
 }
 
 /**
- * The company asks the operators for Peppol access: writes the request row
- * (service role; nobody can grant themselves anything) and tells the
- * operators by e-mail. The e-mail is best-effort: the row is the source of
- * truth and the operators' script lists open requests. `requesterEmail` is
- * the reply-to address when the door knows it (the dashboard session).
+ * The company asks for Peppol. The request row is written (service role;
+ * nobody can grant themselves anything) and the plan rule decides at once
+ * (lib/invoices/peppol-plan-rule.ts): a paying company whose Peppol is part
+ * of its plan, or whose add-on is open, has Peppol when this returns. A
+ * company that needs the add-on keeps its request, the answer says so, and
+ * support is mailed to open it (lib/usage/requests.ts, the same request as
+ * Begär fler); one that does not pay is told a paid plan is needed, and the
+ * person who asked is mailed the same.
  *
- * Sending and receiving both identify the company by its 0007 participant
- * id, so a company that cannot be one (a personnummer, no org number, no
- * name) is refused with the eligibility code instead of a request nobody
- * could grant.
+ * A company that cannot send (no org number, a sole trader without its own
+ * GLN, no name) is refused with the eligibility code instead of a request
+ * nobody could grant, and receiving is asked for only by a company that can
+ * register (a legal person).
  */
 export async function requestPeppolAccessForCompany(
   ctx: OperationContext,
   input: PeppolAccessRequestInput,
-  options: DoorOptions & { dryRun?: boolean; requesterEmail?: string | null } = {},
+  options: DoorOptions & { dryRun?: boolean; requireAdminForReceiving?: boolean } = {},
 ): Promise<OperationOutcome<PeppolAccessRequestResult>> {
-  const { supabase, companyId, userId } = ctx
+  const { supabase, companyId, userId, log } = ctx
   const service = options.service ?? supabase
   const wantsReceiving = input.wants_receiving === true
-  const userNote = input.note?.trim() || null
-  // The receiving wish travels in the request note so the operators see it
-  // in `access.ts list` and in the mail, and grant it with --receive.
-  const note = [wantsReceiving ? '[vill ta emot e-fakturor]' : null, userNote]
-    .filter((part): part is string => !!part)
-    .join(' ') || null
+  const note = input.note?.trim() || null
+
+  // Receiving publishes the company in the Peppol directory once access is
+  // on, so a door that reserves registering for owners and admins
+  // (peppol.register) reserves choosing it here too.
+  if (wantsReceiving && options.requireAdminForReceiving) {
+    const denied = await requireCompanyAdmin(
+      ctx,
+      'Bara ägare och administratörer kan välja Peppol-mottagning för bolaget.',
+    )
+    if (denied) return denied
+  }
 
   if (await isSandboxCompany(supabase, companyId)) return { ok: false, code: 'PEPPOL_SANDBOX_NOT_ALLOWED' }
 
   try {
-    const { data: settings, error: settingsError } = await supabase
-      .from('company_settings')
-      .select('org_number, company_name, vat_number, city, country, entity_type')
-      .eq('company_id', companyId)
-      .maybeSingle()
+    const { data: settings, error: settingsError } = await readParticipantSettings(supabase, companyId)
     // A failed read is a server error, never "no organisation number".
     if (settingsError) throw new Error(`Failed to read company settings: ${settingsError.message}`)
     if (!settings) return { ok: false, code: 'PEPPOL_REGISTRATION_ORG_NUMBER_REQUIRED' }
     const company = settings as unknown as ParticipantSettings
     const eligibility = describePeppolParticipantEligibility(company)
     if (!eligibility.ok) return { ok: false, code: eligibility.code }
+    // A sole trader sends as its GLN but never registers to receive: asked
+    // for, receiving is refused with its reason rather than recorded as a
+    // choice the registration would refuse every day.
+    if (wantsReceiving) {
+      const receiving = describePeppolReceivingEligibility(company)
+      if (!receiving.ok) return { ok: false, code: receiving.code }
+    }
 
     if (options.dryRun) {
       const existing = await getPeppolAccess(service, companyId)
       if (existing?.status === 'enabled') return { ok: false, code: 'PEPPOL_ACCESS_ALREADY_ENABLED' }
+      if (existing?.status === 'disabled') return { ok: false, code: 'PEPPOL_ACCESS_DISABLED' }
+      const pays = await peppolCompanyPays(service, companyId)
+      const addonOk = await peppolAddonSatisfied(service, companyId, existing?.status === 'requested' && peppolIncludedInPlan(existing))
       return {
         ok: true,
         dryRun: true,
@@ -299,50 +416,85 @@ export async function requestPeppolAccessForCompany(
           would_create_request: existing?.status !== 'requested',
           wants_receiving: wantsReceiving,
           note,
-          // The operators are told by e-mail on commit, and only for a new request.
-          notifies_operators: existing?.status !== 'requested',
+          // A paying company with Peppol in its plan or the add-on open has
+          // Peppol on commit; otherwise the request is kept and the answer
+          // says what is still needed.
+          switches_on_now: pays && addonOk,
+          plan_required: !pays,
+          addon_required: !addonOk,
+          addon: peppolAddonPrice(),
         },
       }
     }
 
-    const result = await requestPeppolAccess({ service, companyId, userId, note })
+    const result = await requestPeppolAccess({ service, companyId, userId, note, wantsReceiving })
     if (!result.ok) return { ok: false, code: result.code }
-    if (result.created) await notifyOperators(ctx, { company, note, wantsReceiving, requesterEmail: options.requesterEmail ?? null })
+
+    const rule = await applyPeppolPlanRule({ service, companyIds: [companyId] })
+    // Not the caller's failure: the request is recorded, and the inbound
+    // cron applies the rule again within ten minutes.
+    if (rule.failed.length > 0) log.error('peppol plan rule failed after a request', { companyId, failed: rule.failed })
 
     const summary = await getPeppolAccessSummary({ supabase: service, service, companyId })
-    return { ok: true, created: result.created, data: { access: summary, created: result.created } }
+    const plan_required = await planRequired(service, companyId, summary)
+    const addon_required = await addonRequired(service, companyId, summary)
+    if (addon_required && result.created) await askToOpenAddon(ctx, service)
+    if (plan_required && result.created) await mailPlanRequired(ctx, service, company, addon_required)
+    return { ok: true, created: result.created, data: { access: summary, created: result.created, plan_required, addon_required } }
   } catch (err) {
     return { ok: false, code: 'INTERNAL_ERROR', error: err }
   }
 }
 
-async function notifyOperators(
-  ctx: OperationContext,
-  args: { company: ParticipantSettings; note: string | null; wantsReceiving: boolean; requesterEmail: string | null },
-): Promise<void> {
+/**
+ * Mails support to open the add-on for the company: the usage request every
+ * priced kind uses (lib/usage/requests.ts), with the SQL that opens it. The
+ * request row is kept, so this is best-effort: an open request from earlier
+ * today, or a mail that fails, is logged and the request stands.
+ */
+async function askToOpenAddon(ctx: OperationContext, service: SupabaseClient): Promise<void> {
   const { companyId, userId, log } = ctx
-  const { company, note, wantsReceiving, requesterEmail } = args
-  const emailService = await getEmailService()
-  if (!emailService.isConfigured()) {
-    log.warn('peppol access request: e-mail service not configured, request recorded only', { companyId })
-    return
+  try {
+    const email = await resolveMemberEmail(service, companyId, userId)
+    const asked = await requestMoreUsage(service, { companyId, userId, email, log }, { kind: 'peppol_addon', message: null })
+    if (!asked.ok && asked.code !== 'USAGE_REQUEST_OPEN') log.warn('peppol add-on request not sent', { companyId, code: asked.code })
+  } catch (err) {
+    log.warn('peppol add-on request not sent', { companyId, reason: err instanceof Error ? err.message : String(err) })
   }
-  const companyName = company.company_name ?? 'okänt bolag'
-  const orgNumber = company.org_number ?? 'saknas'
-  const requester = requesterEmail ?? ''
-  const enableCommand = `npx tsx --env-file=.env.local scripts/peppol/access.ts enable ${companyId} --max-sends 10${wantsReceiving ? ' --receive' : ''}`
-  const sent = await emailService.sendEmail({
-    to: getSupportRecipientEmail(),
-    subject: `[${getBranding().appName.toLowerCase()} peppol] Åtkomstbegäran${wantsReceiving ? ' (+ mottagning)' : ''}: ${companyName}`,
-    ...(requesterEmail ? { replyTo: requesterEmail } : {}),
-    html: [
-      `<p><strong>Bolag:</strong> ${escapeHtml(companyName)} (${escapeHtml(orgNumber)})</p>`,
-      `<p><strong>Company ID:</strong> ${companyId}</p>`,
-      `<p><strong>Begärd av:</strong> ${escapeHtml(requester)} (${userId})</p>`,
-      note ? `<hr /><p>${escapeHtml(note).replace(/\n/g, '<br />')}</p>` : '',
-      `<hr /><p>Aktivera: <code>${enableCommand}</code></p>`,
-    ].join('\n'),
-    text: `Bolag: ${companyName} (${orgNumber})\nCompany ID: ${companyId}\nBegärd av: ${requester} (${userId})\n\n${note ?? ''}\n\nAktivera: ${enableCommand}`,
-  })
-  if (!sent.success) log.warn('peppol access request e-mail failed', { companyId, reason: sent.error })
+}
+
+/**
+ * Tells the person who asked, at once, that Peppol needs a paid plan, and
+ * where to get one. Best-effort: the answer to the request and the settings
+ * page say the same, so a mail that fails is logged and nothing else.
+ */
+async function mailPlanRequired(ctx: OperationContext, service: SupabaseClient, company: ParticipantSettings, addon: boolean): Promise<void> {
+  const { companyId, userId, log } = ctx
+  try {
+    const email = await getEmailService()
+    if (!email.isConfigured()) return
+    const address = await resolveMemberEmail(service, companyId, userId)
+    if (!address) return
+    const sender = await getSenderForCompany(companyId)
+    const data = {
+      companyName: company.company_name?.trim() || 'bolaget',
+      billingUrl: `${getBaseUrlForBrand(sender.brand)}/settings/billing`,
+      appName: sender.brand?.appName,
+      addonPrice: addon ? formatOre(peppolAddonPrice().monthly_ore) : undefined,
+    }
+    const sent = await email.sendEmail({
+      to: address,
+      subject: generatePeppolPlanRequiredEmailSubject(),
+      html: generatePeppolPlanRequiredEmailHtml(data),
+      text: generatePeppolPlanRequiredEmailText(data),
+      fromName: sender.fromName ?? undefined,
+      fromAddress: sender.fromAddress ?? undefined,
+      replyTo: sender.replyTo ?? undefined,
+      idempotencyKey: `${PEPPOL_PLAN_REQUIRED_TEMPLATE}:${companyId}:${userId}`,
+    })
+    // The address is the recipient's: not logged.
+    if (!sent.success) log.warn('peppol plan-required mail failed', { companyId, template: PEPPOL_PLAN_REQUIRED_TEMPLATE, reason: sent.error })
+  } catch (err) {
+    log.warn('peppol plan-required mail failed', { companyId, template: PEPPOL_PLAN_REQUIRED_TEMPLATE, reason: err instanceof Error ? err.message : String(err) })
+  }
 }

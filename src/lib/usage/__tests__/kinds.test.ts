@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { BANK_PAYMENTS_INCLUDED_PER_MONTH } from '@/lib/payments/usage'
-import { billedUsageKinds, formatOre, includedThisMonth, isPricedKind, usageLine, USAGE_GATED_KINDS, USAGE_KINDS, USAGE_PRICES } from '../kinds'
+import { billedUsageKinds, formatOre, includedThisMonth, isPricedKind, priceDependsOnCompany, unitPriceOreFor, usageLine, USAGE_GATED_KINDS, USAGE_KINDS, USAGE_PRICES } from '../kinds'
 
 describe('usageLine', () => {
   it('includes as many bank payments as the payments cap does', () => {
@@ -56,6 +56,22 @@ describe('usageLine', () => {
   })
 })
 
+describe('unitPriceOreFor', () => {
+  it('prices a Peppol send at 2 kr where Peppol is the add-on and 1 kr where it is part of the plan', () => {
+    expect(unitPriceOreFor('peppol_send', { peppolInPlan: false })).toBe(200)
+    expect(unitPriceOreFor('peppol_send', { peppolInPlan: true })).toBe(100)
+    expect(usageLine('peppol_send', 12, null, unitPriceOreFor('peppol_send', { peppolInPlan: true }))).toMatchObject({ billable: 2, amount_ore: 200 })
+    expect(usageLine('peppol_send', 12)).toMatchObject({ billable: 2, amount_ore: 400 })
+  })
+
+  it('gives every other kind one price, whatever the company\'s Peppol', () => {
+    for (const kind of USAGE_KINDS.filter((k) => k !== 'peppol_send')) {
+      expect(priceDependsOnCompany(kind)).toBe(false)
+      expect(unitPriceOreFor(kind, { peppolInPlan: true })).toBe(USAGE_PRICES[kind].unitPriceOre)
+    }
+  })
+})
+
 describe('USAGE_GATED_KINDS', () => {
   it('stops every priced kind at the included amount until someone accepts: nothing is charged that nobody was asked about', () => {
     const priced = USAGE_KINDS.filter(isPricedKind)
@@ -75,7 +91,7 @@ describe('billedUsageKinds', () => {
 
   it('takes every priced kind for *', () => {
     const all = billedUsageKinds({ USAGE_BILLING_KINDS: '*' })
-    expect(all).toEqual(new Set(['bank_payment', 'peppol_send', 'kivra_send', 'signing', 'bank_account']))
+    expect(all).toEqual(new Set(['bank_payment', 'peppol_send', 'kivra_send', 'signing', 'bank_account', 'peppol_addon']))
     for (const kind of all) expect(isPricedKind(kind)).toBe(true)
   })
 })

@@ -10,7 +10,7 @@ Accounted ships an [MCP](https://modelcontextprotocol.io) server that exposes th
 https://app.accounted.se/api/extensions/ext/mcp-server/mcp?tool_namespace=accounted
 \`\`\`
 
-There are three ways to connect, depending on your client. All three reach the same tools and the same approval model: read tools answer immediately, write tools (categorise, mark paid, create voucher, year-end) **stage a pending operation** that you approve under **To do › Routine** (**/pending**) in the app, or in chat if you ticked **Godkänn** when you connected, before anything is booked.
+There are three ways to connect, depending on your client. All three reach the same tools and the same approval model: read tools answer immediately, write tools (categorise, mark paid, create voucher, year-end) **stage a pending operation** that you approve under **To do › To approve** (**/pending**) in the app, or in chat if you ticked **Godkänn** when you connected, before anything is booked.
 
 ## Path A: claude.ai or Claude Desktop (one click)
 
@@ -125,6 +125,18 @@ Ask about all of them at once: \`accounted_client_overview\` returns one row per
 In Claude Code, pin a folder to one company with \`/accounted:use <name or organisationsnummer>\`: it writes \`.accounted.json\` there, and every flow started from that folder targets that company. One folder per client is the byrå pattern; \`/accounted:clients\` shows the whole portfolio from anywhere.
 
 A key can also be limited to some of your companies when you create it or connect, and a limited key never reaches the others, however the call is phrased. For each company you also choose Read and write or Read only: in a read-only company the agent can read everything but change nothing, whatever permissions the key has. To lock one connection to a single company, add \`?company=<company id>\` to the endpoint URL (or set \`ACCOUNTED_COMPANY\` for the bridge): the company switch disappears entirely, every call runs for that company, and a call naming another \`company_id\` is refused.
+
+To send someone from your own app into one company, link to \`/oppna/<company id>?next=<path>\` on the address they sign in at (a byrå's own domain when the company is the byrå's client). Accounted opens that company and then \`next\`, a path in the app such as \`/invoices\`; without \`next\` they land on their start page. Someone who is signed out signs in first and comes back to the link, and an account without access to the company is told so and can sign in with another. The company opens at once when the browser reports that a person clicked the link; when a script sends the browser there instead, the page asks for one click first. The link carries no token: it opens nothing the signed-in account could not open itself.
+
+## Tools that change where money goes
+
+Some inputs decide where money goes: a supplier's or an employee's bank details, the company's own payment details and the account its invoices print, the account a payment file pays from, a pay link on an invoice. Every tool with such an input names it in its definition:
+
+\`\`\`json
+"_meta": { "accounted/money_destination": ["bankgiro", "plusgiro", "bank_account", "iban", "bic", "bank_name"] }
+\`\`\`
+
+Each entry is an input property, or a dotted path to a nested one; a marked object covers everything inside it. The mark is on the tool in \`tools/list\`, and in \`accounted_search_tools\` with \`detail: "full"\`, which also reaches the tools \`tools/list\` leaves out (\`accounted_update_supplier\`, \`accounted_prepare_payments\` and others, staged through \`accounted_stage_tool\`). \`requires_approval\` beside it says whether the write waits for an approval. Read the marks when a session starts rather than keeping your own list: a tool that gains such an input names it in the mark from the release that adds it, so a changed definition is the signal.
 
 ## Try these prompts
 

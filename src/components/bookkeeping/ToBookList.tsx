@@ -6,10 +6,12 @@ import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { PageHeader } from '@/components/ui/page-header'
+import { HelpPopover } from '@/components/ui/help-popover'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Badge } from '@/components/ui/badge'
+import { AttnLine } from '@/components/ui/attn-line'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
-import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { LIST_BLEED_CLASS, TD_CLASS, TH_CLASS } from '@/components/ui/dry-table-classes'
 import { ChevronRightIcon } from '@/components/icons'
 import { inboxFocusHref } from '@/components/dashboard/StepItems'
@@ -26,6 +28,7 @@ import {
   toBookListHref,
   toBookRowDoor,
   toBookScreenSubject,
+  toBookShowsPaymentColumn,
   TO_BOOK_FILTER_PARAM,
   TO_BOOK_FILTERS,
   type ToBookFilter,
@@ -33,6 +36,10 @@ import {
   type ToBookSuggestion,
 } from '@/lib/bookkeeping/to-book'
 import { useToBookRows } from './use-to-book-rows'
+import { usePreviousSystemRowsNotice } from '@/components/transactions/PreviousSystemRowsNotice'
+import { IGNORED_ROWS_HREF } from '@/lib/transactions/history-filter'
+import type { ReadyMatch } from '@/lib/transactions/ready-matches'
+import { useCanWrite } from '@/lib/hooks/use-can-write'
 import type { SkattekontoTransactionWithSuggestion } from '@/types/skatteverket'
 import type { MatchVoucherRow } from '@/components/transactions/MatchVoucherDialog'
 
@@ -47,6 +54,8 @@ const SkattekontoMatchDialog = dynamic(() =>
 const MatchVoucherDialog = dynamic(() =>
   import('@/components/transactions/MatchVoucherDialog').then((module) => module.MatchVoucherDialog),
 )
+// The ready-made matches' review, loaded when it is opened.
+const ReadyMatchesDialog = dynamic(() => import('./ReadyMatchesDialog').then((module) => module.ReadyMatchesDialog))
 import { useCashAccounts } from '@/lib/reference-data/hooks'
 import { cn, formatDate } from '@/lib/utils'
 
@@ -68,7 +77,13 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
   // and its next row keep it.
   const filter = toBookFilterFromSlug(useSearchParams().get(TO_BOOK_FILTER_PARAM))
   const setFilter = (next: ToBookFilter) => router.replace(toBookListHref(next), { scroll: false })
-  const { rows, skattekonto, loading, failed, retry, refreshBankRows, refreshSkattekonto } = useToBookRows()
+  const { rows, skattekonto, loading, failed, retry, refreshBankRows, refreshSkattekonto, readyMatches, readyPending } =
+    useToBookRows()
+  const { canWrite } = useCanWrite()
+  // The ready-made matches' line wins the page's one attention line.
+  const readyLine = canWrite && readyMatches.length > 0
+  // The ready-made matches under review, held as they were when the line was pressed.
+  const [reviewing, setReviewing] = useState<readonly ReadyMatch[] | null>(null)
   // The bank row the matcher is open for, held as it was when opened: the
   // matcher reads its candidates again whenever the row it is given changes.
   const [matching, setMatching] = useState<{
@@ -83,7 +98,23 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
   const inboxBase = inkorgV2Enabled ? INKORG_HREF : LEGACY_INBOX_HREF
 
   const counts = useMemo(() => toBookCounts(rows), [rows])
+  // Bank rows from before the imported books end that the previous system
+  // already booked: the line and the confirm Bankrader shows
+  // (PreviousSystemRowsNotice, the same read and write), asked again whenever
+  // the count of bank rows here changes. Marked rows are read away. Not asked
+  // while the ready-made matches' line has the page (a count of 0 asks
+  // nothing), nor while the checks behind that line are read.
+  const bankRowCount = useMemo(() => rows.filter((r) => r.kind === 'bank').length, [rows])
+  const previousSystemNotice = usePreviousSystemRowsNotice({
+    openRowCount: readyLine || readyPending ? 0 : bankRowCount,
+    onMarked: () => void refreshBankRows(),
+    onShowIgnored: () => router.push(IGNORED_ROWS_HREF),
+  })
   const shown = rows.filter((r) => inToBookFilter(r, filter))
+  // Betalning only while the rows on screen come from more than one source:
+  // with one bank account it said the same name on every row. The booking
+  // screen a row opens still names the account.
+  const showPayment = toBookShowsPaymentColumn(shown)
   const filterLabel: Record<ToBookFilter, string> = {
     all: t('filter_all'),
     missing: t('filter_missing'),
@@ -148,32 +179,44 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
 
   return (
     <div className="space-y-4">
-      <PageHeader title={t('title')} />
+      <PageHeader title={t('title')} help={<HelpPopover>{t('help')}</HelpPopover>} />
 
-      <SegmentedControl
-        aria-label={t('filter_label')}
-        value={filter}
-        onChange={setFilter}
-        // Skattekonto and Att matcha are filters only where there are such rows.
-        options={TO_BOOK_FILTERS.filter(
-          (f) => (f !== 'skattekonto' && f !== 'suggested') || counts[f] > 0 || filter === f,
-        ).map((f) => ({
-          value: f,
-          label: filterLabel[f],
-          count: counts[f],
-        }))}
-      />
+      {/* The page's one attention line (design convention 6), once the list
+          has read its rows. Rows with a ready-made match first: a row the
+          product can match is better matched than marked as booked
+          elsewhere, as on Bankrader. */}
+      {!loading && !failed && !readyPending && (readyLine ? (
+        <AttnLine action={{ label: t('ready_action'), onClick: () => setReviewing(readyMatches) }}>
+          {t('ready_line', { count: readyMatches.length })}
+        </AttnLine>
+      ) : (
+        previousSystemNotice
+      ))}
+
+      {/* Each chip keeps its label on one line, and the row scrolls on its
+          own when it is wider than a phone: the page never grows wider than
+          the screen. */}
+      <div className="overflow-x-auto">
+        <SegmentedControl
+          aria-label={t('filter_label')}
+          value={filter}
+          onChange={setFilter}
+          className="whitespace-nowrap"
+          // Skattekonto and Att matcha are filters only where there are such rows.
+          options={TO_BOOK_FILTERS.filter(
+            (f) => (f !== 'skattekonto' && f !== 'suggested') || counts[f] > 0 || filter === f,
+          ).map((f) => ({
+            value: f,
+            label: filterLabel[f],
+            count: counts[f],
+          }))}
+        />
+      </div>
 
       {failed ? (
         <LoadError title={t('load_error')} onRetry={() => void retry()} />
       ) : loading ? (
-        <LateReveal>
-          <div className="space-y-1">
-            {Array.from({ length: 6 }, (_, i) => (
-              <Skeleton key={i} className="h-11 w-full" />
-            ))}
-          </div>
-        </LateReveal>
+        <TableSkeleton rows={6} />
       ) : shown.length === 0 ? (
         <EmptyState
           tone={filter === 'all' ? 'done' : 'empty'}
@@ -190,7 +233,7 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
                 <th className={TH_CLASS}>{t('col_date')}</th>
                 {/* w-full: the name takes the width the other columns leave, and truncates only past it. */}
                 <th className={cn(TH_CLASS, 'w-full')}>{t('col_what')}</th>
-                <th className={cn(TH_CLASS, 'hidden sm:table-cell')}>{t('col_payment')}</th>
+                {showPayment && <th className={cn(TH_CLASS, 'hidden sm:table-cell')}>{t('col_payment')}</th>}
                 <th className={cn(TH_CLASS, 'hidden sm:table-cell')}>{t('col_underlag')}</th>
                 <th className={cn(TH_CLASS, 'text-right')}>{t('col_amount')}</th>
                 <th className={cn(TH_CLASS, 'w-8')} aria-hidden="true" />
@@ -231,15 +274,17 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
                       )}
                     </div>
                   </td>
-                  <td className={cn(TD_CLASS, 'hidden whitespace-nowrap sm:table-cell')}>
-                    {row.kind === 'bank' ? (
-                      <span className="text-foreground/80">{accountName(row.cashAccountId) ?? t('payment_bank')}</span>
-                    ) : row.kind === 'skattekonto' ? (
-                      <span className="text-foreground/80">{t('payment_skattekonto')}</span>
-                    ) : (
-                      <Badge variant="secondary">{t('payment_none')}</Badge>
-                    )}
-                  </td>
+                  {showPayment && (
+                    <td className={cn(TD_CLASS, 'hidden whitespace-nowrap sm:table-cell')}>
+                      {row.kind === 'bank' ? (
+                        <span className="text-foreground/80">{accountName(row.cashAccountId) ?? t('payment_bank')}</span>
+                      ) : row.kind === 'skattekonto' ? (
+                        <span className="text-foreground/80">{t('payment_skattekonto')}</span>
+                      ) : (
+                        <Badge variant="secondary">{t('payment_none')}</Badge>
+                      )}
+                    </td>
+                  )}
                   <td className={cn(TD_CLASS, 'hidden whitespace-nowrap sm:table-cell')}>
                     {/* Missing is most rows, so it is muted text; the chip
                         marks the exception, a receipt found for the row. */}
@@ -309,6 +354,15 @@ export function ToBookList({ inkorgV2Enabled }: { inkorgV2Enabled: boolean }) {
           }}
           preferredJournalEntryId={matching.preferredJournalEntryId}
           preferredNote={matching.note}
+        />
+      )}
+      {reviewing && (
+        <ReadyMatchesDialog
+          matches={reviewing}
+          onOpenChange={(open) => {
+            if (!open) setReviewing(null)
+          }}
+          onMatched={() => void refreshBankRows()}
         />
       )}
       {skvMatch && (

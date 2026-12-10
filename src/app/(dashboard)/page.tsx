@@ -5,6 +5,7 @@ import { cookies } from 'next/headers'
 import DashboardContent from '@/components/dashboard/DashboardContent'
 import { ChecklistSkeleton, PanesSkeleton } from '@/components/dashboard/HemSkeletons'
 import { HemDone } from '@/components/dashboard/HemDone'
+import { HemAgentQuestions } from '@/components/dashboard/HemAgentQuestions'
 import { HEM_ACTION_SLOT_ID } from '@/components/dashboard/hem-slot'
 import { parseHemView } from '@/components/dashboard/need-model'
 import { RefreshWhenRestored } from '@/components/system/RefreshWhenRestored'
@@ -21,7 +22,10 @@ import {
   getDashboardTeamMemberships,
   redirectInvoicerOffPage,
 } from './request-context'
-import { HemChecklistSection, HemNoticesSection, HemPanesSection } from './hem-sections'
+import { HemChecklistSection, HemLeftAfterKnownSection, HemNoticesSection, HemPanesSection } from './hem-sections'
+import { HemFirstThingSection } from './hem-first-thing-section'
+import { asksAboutAgentQuestions } from './hem-reads'
+import { isHemFirstThingEnabled } from '@/lib/onboarding/first-thing-rollout'
 import { PageHeader } from '@/components/ui/page-header'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { getTranslations } from 'next-intl/server'
@@ -164,13 +168,11 @@ export default async function DashboardPage({
   }
   const setupOpen = !settings.initial_setup_completed_at && !settings.initial_setup_dismissed_at
 
-  // The streamed sections: the notice line and the
-  // setup checklist fill in behind their own Suspense boundaries.
-  const notices = (
-    <Suspense fallback={null}>
-      <HemNoticesSection companyId={companyId} userId={user.id} now={now} />
-    </Suspense>
-  )
+  // The streamed sections. The notice line stands above the pane, so on Hem
+  // it waits inside the pane's own boundary: streamed on its own with nothing
+  // kept for it, it pushed a pane someone was already reading down the page.
+  const noticesSection = <HemNoticesSection companyId={companyId} userId={user.id} now={now} />
+  const notices = <Suspense fallback={null}>{noticesSection}</Suspense>
   // A completed or dismissed setup renders no checklist (NewUserChecklist
   // returns null from its initial state), so the section is skipped outright:
   // otherwise every onboarded user saw a bordered skeleton box flash in and
@@ -189,6 +191,24 @@ export default async function DashboardPage({
     </Suspense>
   ) : null
 
+  // The ask whether Accounted's question agent may ask the company, under
+  // the headline before Kom igång: an owner or admin of a company with the
+  // question list switched on that has not answered (asksAboutAgentQuestions;
+  // nothing is read for any other company). Never in front of the page.
+  const agentQuestionsAsk =
+    vy === 'hem' && (await asksAboutAgentQuestions(companyId, user.id, settings)) ? (
+      <HemAgentQuestions companyId={companyId} filled={!setupOpen} />
+    ) : null
+  const afterHeadline =
+    vy !== 'hem' ? null : agentQuestionsAsk ? (
+      <>
+        {agentQuestionsAsk}
+        {checklist}
+      </>
+    ) : (
+      checklist
+    )
+
   // Hem (Att göra V8): the notice line, then the streamed pane, which opens
   // with the date and the headline and carries Kom igång right under it.
   // Hem lists what needs the person; Börja and Gjort are views of the same
@@ -196,16 +216,16 @@ export default async function DashboardPage({
   const tHem = await getTranslations('hem')
   const hem = (
     <DashboardContent
-      notices={vy === 'hem' ? notices : null}
       panes={
         vy === 'gjort' ? (
           <HemDone />
         ) : (
           <Suspense fallback={<PanesSkeleton view={vy} />}>
+            {vy === 'hem' ? noticesSection : null}
             <HemPanesSection
               view={vy}
               initialStep={initialStep}
-              afterHeadline={vy === 'hem' ? checklist : null}
+              afterHeadline={afterHeadline}
               companyId={companyId}
               now={now}
               setupOpen={setupOpen}
@@ -222,11 +242,23 @@ export default async function DashboardPage({
   // The top bar: the view's title (the menu label), Hem as the parent of the
   // views under it, and the slot the view puts its one primary in.
   const title = vy === 'borja' ? tHem('borja_title') : vy === 'gjort' ? tHem('done_title') : tHem('title')
+  // Hem's facts line, what is left after the known payments: its own
+  // boundary with no fallback, so the bar never waits for it and shows no
+  // placeholder; the line appears when its read lands, or not at all. Its
+  // line on a phone is kept either way (reserveMeta).
   const header = (
     <PageHeader
       title={title}
       parent={vy === 'borja' ? { label: tHem('title'), href: '/' } : undefined}
       help={vy === 'hem' ? <HelpPopover>{tHem('help')}</HelpPopover> : undefined}
+      meta={
+        vy === 'hem' ? (
+          <Suspense fallback={null}>
+            <HemLeftAfterKnownSection companyId={companyId} now={now} />
+          </Suspense>
+        ) : undefined
+      }
+      reserveMeta={vy === 'hem'}
       action={vy === 'gjort' ? undefined : <div id={HEM_ACTION_SLOT_ID} className="flex items-center justify-end" />}
     />
   )
@@ -239,7 +271,20 @@ export default async function DashboardPage({
     <>
       <RefreshWhenRestored renderId={randomUUID()} />
       {header}
-      {hem}
+      {vy === 'hem' && isHemFirstThingEnabled(user.id) ? (
+        <Suspense fallback={<PanesSkeleton view={vy} />}>
+          <HemFirstThingSection
+            companyId={companyId}
+            userId={user.id}
+            now={now}
+            notices={notices}
+            hem={hem}
+            clients={aiConnection.clients}
+          />
+        </Suspense>
+      ) : (
+        hem
+      )}
     </>
   )
 }

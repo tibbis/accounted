@@ -8,7 +8,6 @@ import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { DetailSection, DefRow, DefEmpty } from '@/components/ui/detail-section'
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { ToastAction } from '@/components/ui/toast'
 import {
@@ -19,18 +18,18 @@ import { AttnLine } from '@/components/ui/attn-line'
 import { LoadError, NotFoundState } from '@/components/ui/empty-state'
 import { PageHeader } from '@/components/ui/page-header'
 import { RecordAction, RecordHeader } from '@/components/ui/record-header'
-import CustomerForm from '@/components/customers/CustomerForm'
+import { EditCustomerDialog } from '@/components/customers/EditCustomerDialog'
 import { CustomerMergeDialog } from '@/components/customers/CustomerMergeDialog'
 import type { CustomerMergeResult } from '@/lib/customers/merge-customers'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
-import { EyeIcon, EyeSlashIcon, TrashIcon } from '@/components/icons'
+import { ArchiveBoxIcon, ArrowUturnLeftIcon, EyeIcon, EyeSlashIcon, TrashIcon } from '@/components/icons'
 import { useLocale } from 'next-intl'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { getErrorMessage, getResponseErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { invoiceDisplayNumber } from '@/lib/invoices/display'
 import { getCountryName } from '@/lib/vat/country-codes'
-import type { Customer, CustomerType, CreateCustomerInput, InvoiceStatus } from '@/types'
+import type { Customer, CustomerType, InvoiceStatus } from '@/types'
 import { DetailPageSkeleton } from '@/components/common/DetailPageSkeleton'
 import { PartyFactsSection } from '@/components/parties/PartyFactsSection'
 import { CustomerCollectionsExclusion } from '@/components/collections/CustomerCollectionsExclusion'
@@ -45,6 +44,8 @@ import { useCompanySettings } from '@/lib/reference-data/hooks'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { postalPlaceLine } from '@/lib/invoices/postal-address'
+import { parseSendWay } from '@/lib/invoices/send-order'
+import { DIGITAL_MAILBOX_PROVIDER_NAMES } from '@/lib/digital-mailboxes/sending-status'
 
 const CUSTOMER_TYPE_KEY: Record<CustomerType, string> = {
   individual: 'type_individual',
@@ -82,6 +83,8 @@ interface RelatedInvoice {
 
 interface CustomerWithRelations extends Customer {
   invoices: RelatedInvoice[]
+  /** Set while the card is archived: out of the customer list and the pickers. */
+  archived_at?: string | null
 }
 
 export default function CustomerDetailPage({
@@ -98,6 +101,7 @@ export default function CustomerDetailPage({
   const tParties = useTranslations('parties')
   const tInvoices = useTranslations('invoices')
   const tCommon = useTranslations('common')
+  const tWays = useTranslations('invoice_send_order')
   // The Swedish calendar day the invoices' overdue line reads (lib/invoices/overdue.ts).
   const today = todayIsoStockholm()
   // The company's öresavrundning, for an invoice without a choice of its own.
@@ -126,7 +130,7 @@ export default function CustomerDetailPage({
   const [notFound, setNotFound] = useState(false)
   const [isEditOpen, setIsEditOpen] = useState(false)
   const [isMergeOpen, setIsMergeOpen] = useState(false)
-  const [isUpdating, setIsUpdating] = useState(false)
+  const [isArchiving, setIsArchiving] = useState(false)
   // Full personnummer, fetched on demand and held only for this view. Cleared
   // whenever the customer is refetched so it can never outlive the row it
   // belongs to.
@@ -192,45 +196,6 @@ export default function CustomerDetailPage({
     }
   }
 
-  async function handleUpdate(data: CreateCustomerInput) {
-    setIsUpdating(true)
-    try {
-      const response = await fetch(`/api/customers/${id}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      })
-
-      if (!response.ok) {
-        // The server's sentence says why (a duplicate org number, a field it
-        // refused), not only that it failed.
-        toast({
-          title: t('update_failed_title'),
-          description: await getResponseErrorMessage(response, 'customer', errorLocale),
-          variant: 'destructive',
-        })
-        return
-      }
-
-      toast({
-        title: t('updated_title'),
-        description: data.name,
-      })
-      setIsEditOpen(false)
-      // Every customer picker reads the cached register: refresh it now.
-      void invalidateReferenceData('ref:customers')
-      fetchCustomer()
-    } catch (error) {
-      toast({
-        title: t('update_failed_title'),
-        description: getErrorMessage(error, { context: 'customer', locale: errorLocale, fallback: t('retry') }),
-        variant: 'destructive',
-      })
-    } finally {
-      setIsUpdating(false)
-    }
-  }
-
   async function undoMerge(result: CustomerMergeResult) {
     for (const card of result.merged) {
       if (!card.merge_id) continue
@@ -268,6 +233,45 @@ export default function CustomerDetailPage({
     // This card was folded into the other one: show the one that stays.
     if (result.survivor.customer_id !== id) router.push(`/customers/${result.survivor.customer_id}`)
     else fetchCustomer()
+  }
+
+  // Arkivera / Återställ (POST and DELETE /api/customers/[id]/archive): the
+  // card stays open, with Ångra in the toast and Återställ in the bar.
+  async function setArchived(archived: boolean, { undo = false } = {}) {
+    if (!customer) return
+    setIsArchiving(true)
+    try {
+      const response = await fetch(`/api/customers/${id}/archive`, { method: archived ? 'POST' : 'DELETE' })
+      if (!response.ok) {
+        toast({
+          title: archived ? t('archive_failed_title') : t('restore_failed_title'),
+          description: await getResponseErrorMessage(response, 'customer', errorLocale),
+          variant: 'destructive',
+        })
+        return
+      }
+      void invalidateReferenceData('ref:customers')
+      if (!undo) {
+        toast({
+          title: archived ? t('archived_title') : t('restored_title'),
+          description: archived ? t('archived_description') : customer.name,
+          action: archived ? (
+            <ToastAction altText={tCommon('undo')} onClick={() => void setArchived(false, { undo: true })}>
+              {tCommon('undo')}
+            </ToastAction>
+          ) : undefined,
+        })
+      }
+      await fetchCustomer()
+    } catch {
+      toast({
+        title: archived ? t('archive_failed_title') : t('restore_failed_title'),
+        description: t('retry'),
+        variant: 'destructive',
+      })
+    } finally {
+      setIsArchiving(false)
+    }
   }
 
   async function handleDelete() {
@@ -312,7 +316,7 @@ export default function CustomerDetailPage({
   }
 
   if (isLoading) {
-    return <DetailPageSkeleton />
+    return <DetailPageSkeleton layout="register" />
   }
 
   if (!customer) {
@@ -329,6 +333,9 @@ export default function CustomerDetailPage({
     )
   }
 
+  // Skickas som: the way this customer's invoices go out first; none = the company's order.
+  const sendWay = parseSendWay(customer.invoice_send_way)
+
   return (
     <div className="space-y-8 stagger-enter">
       {/* Header: serif name over a quiet type kicker, quiet actions right */}
@@ -336,10 +343,19 @@ export default function CustomerDetailPage({
         <RecordHeader
           parent={{ label: tCustomers('title'), href: '/customers' }}
           title={customer.name}
-          facts={t(CUSTOMER_TYPE_KEY[customer.customer_type])}
+          facts={
+            customer.archived_at
+              ? `${t(CUSTOMER_TYPE_KEY[customer.customer_type])} · ${t('archived_fact', { date: formatDate(customer.archived_at) })}`
+              : t(CUSTOMER_TYPE_KEY[customer.customer_type])
+          }
           actions={<>
             <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => setIsEditOpen(true)}>{t('edit')}</RecordAction>
             <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => setIsMergeOpen(true)} title={t('merge_tooltip')}>{t('merge')}</RecordAction>
+            {customer.archived_at ? (
+              <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => void setArchived(false)} loading={isArchiving} title={t('restore_tooltip')} icon={<ArrowUturnLeftIcon className="h-4 w-4" />}>{t('restore')}</RecordAction>
+            ) : (
+              <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => void setArchived(true)} loading={isArchiving} title={t('archive_tooltip')} icon={<ArchiveBoxIcon className="h-4 w-4" />}>{t('archive')}</RecordAction>
+            )}
             <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={handleDelete} destructive icon={<TrashIcon className="h-4 w-4" />}>{t('delete')}</RecordAction>
           </>}
         />
@@ -354,8 +370,11 @@ export default function CustomerDetailPage({
       {/* The invoices fill the left; the facts sit in a capped column on the
           right (V7 register detail: label-value rows do not stretch). Below
           lg the facts come first, as in the markup. */}
-      <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_380px] lg:items-start lg:gap-x-12">
-      <div className="min-w-0 space-y-8 lg:order-2">
+      {/* Contact, then invoices, then the settings whose reads come later: on a
+          phone those stood above the invoices and pushed them down 110px. On a
+          wide screen they keep their place under the contact details. */}
+      <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_380px] lg:grid-rows-[auto_1fr] lg:items-start lg:gap-x-12">
+      <div className="min-w-0 space-y-8 lg:col-start-2 lg:row-start-1">
       {/* Empty optional rows are left out rather than drawn as "–". The
           e-mail row stays: without it an invoice cannot be e-mailed. */}
       <DetailSection kicker={t('section_contact')}>
@@ -459,6 +478,9 @@ export default function CustomerDetailPage({
             </span>
           </DefRow>
         )}
+        {customer.services_supplied_abroad && (
+          <DefRow label={t('def_services_abroad')}>{t('services_abroad_value')}</DefRow>
+        )}
         <DefRow label={t('def_payment_terms')}>
           {t('payment_terms_value', { days: customer.default_payment_terms ?? 30 })}
         </DefRow>
@@ -468,32 +490,24 @@ export default function CustomerDetailPage({
         {customer.invoice_marking && (
           <DefRow label={t('def_invoice_marking')}>{customer.invoice_marking}</DefRow>
         )}
+        {sendWay && (
+          <DefRow label={t('def_send_way')}>
+            {sendWay === 'peppol'
+              ? tWays('way_peppol')
+              : sendWay === 'email'
+                ? tWays('way_email')
+                : DIGITAL_MAILBOX_PROVIDER_NAMES[sendWay]}
+          </DefRow>
+        )}
+        {customer.peppol_id && (
+          <DefRow label={t('def_peppol_id')}>
+            <span className="tabular-nums">{customer.peppol_id}</span>
+          </DefRow>
+        )}
       </DetailSection>
 
-      <CustomerCollectionsExclusion
-        customerId={customer.id}
-        excluded={customer.collections_excluded === true}
-        canWrite={canWrite}
-        onSaved={(excluded) => setCustomer((current) => (current ? { ...current, collections_excluded: excluded } : current))}
-      />
-
-      <CustomerRemindersExclusion
-        customerId={customer.id}
-        excluded={customer.reminders_excluded === true}
-        canWrite={canWrite}
-        onSaved={(excluded) => setCustomer((current) => (current ? { ...current, reminders_excluded: excluded } : current))}
-      />
-
-      <CustomerAutogiroSection customerId={customer.id} canWrite={canWrite} />
-
-      {customer.notes && (
-        <DetailSection kicker={t('section_notes')}>
-          <p className="text-sm text-muted-foreground whitespace-pre-wrap">{customer.notes}</p>
-        </DetailSection>
-      )}
-
       </div>
-      <div className="min-w-0 space-y-8 lg:order-1">
+      <div className="min-w-0 space-y-8 lg:col-start-1 lg:row-span-2 lg:row-start-1">
       <DetailSection
         kicker={t('section_invoices')}
         aside={
@@ -555,6 +569,30 @@ export default function CustomerDetailPage({
         )}
       </DetailSection>
       </div>
+
+      <div className="min-w-0 space-y-8 lg:col-start-2 lg:row-start-2">
+      <CustomerCollectionsExclusion
+        customerId={customer.id}
+        excluded={customer.collections_excluded === true}
+        canWrite={canWrite}
+        onSaved={(excluded) => setCustomer((current) => (current ? { ...current, collections_excluded: excluded } : current))}
+      />
+
+      <CustomerRemindersExclusion
+        customerId={customer.id}
+        excluded={customer.reminders_excluded === true}
+        canWrite={canWrite}
+        onSaved={(excluded) => setCustomer((current) => (current ? { ...current, reminders_excluded: excluded } : current))}
+      />
+
+      <CustomerAutogiroSection customerId={customer.id} canWrite={canWrite} />
+
+      {customer.notes && (
+        <DetailSection kicker={t('section_notes')}>
+          <p className="text-sm text-muted-foreground whitespace-pre-wrap">{customer.notes}</p>
+        </DetailSection>
+      )}
+      </div>
       </div>
 
       <DestructiveConfirmDialog {...confirmDialogProps} />
@@ -568,49 +606,12 @@ export default function CustomerDetailPage({
         />
       ) : null}
 
-      {/* Edit dialog */}
-      <Dialog open={isEditOpen} onOpenChange={setIsEditOpen}>
-        <DialogContent size="wide">
-          <DialogHeader>
-            <DialogTitle>{t('edit_dialog_title')}</DialogTitle>
-          </DialogHeader>
-          <CustomerForm
-            onSubmit={handleUpdate}
-            isLoading={isUpdating}
-            initialData={{
-              name: customer.name,
-              customer_type: customer.customer_type,
-              customer_number: customer.customer_number || undefined,
-              // Every field the form submits must round-trip here: the form
-              // sends '' / [] for an omitted value on edit as an explicit
-              // clear, so leaving one out wiped it on the next save
-              // (contact_person and the per-customer copy lists did exactly
-              // that, and the contact person also never showed on the page).
-              contact_person: customer.contact_person || undefined,
-              invoice_email_cc_addresses: customer.invoice_email_cc_addresses ?? undefined,
-              invoice_email_bcc_addresses: customer.invoice_email_bcc_addresses ?? undefined,
-              email: customer.email || undefined,
-              phone: customer.phone || undefined,
-              address_line1: customer.address_line1 || undefined,
-              address_line2: customer.address_line2 || undefined,
-              postal_code: customer.postal_code || undefined,
-              city: customer.city || undefined,
-              address_state: customer.address_state || undefined,
-              country: customer.country || undefined,
-              org_number: customer.org_number || undefined,
-              vat_number: customer.vat_number || undefined,
-              personal_number: customer.personal_number || undefined,
-              // Must round-trip: the form defaults omitted values ('sv') and
-              // submits every field, so leaving language out resets it on save.
-              language: customer.language,
-              default_payment_terms: customer.default_payment_terms ?? undefined,
-              invoice_reference: customer.invoice_reference,
-              invoice_marking: customer.invoice_marking,
-              notes: customer.notes || undefined,
-            }}
-          />
-        </DialogContent>
-      </Dialog>
+      <EditCustomerDialog
+        customerId={id}
+        open={isEditOpen}
+        onOpenChange={setIsEditOpen}
+        onSaved={() => void fetchCustomer()}
+      />
     </div>
   )
 }

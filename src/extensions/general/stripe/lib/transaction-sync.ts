@@ -3,7 +3,14 @@ import type Stripe from 'stripe'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { getStripe } from '@/lib/stripe/client'
 import { ingestTransactions } from '@/lib/transactions/ingest'
-import { ensureManualCashAccount } from '@/lib/cash-accounts/service'
+import { PROVIDER_BALANCE_ACCOUNT, PROVIDER_BALANCE_DEFAULT_LEDGER } from '@/lib/cash-accounts/provider-balance'
+import {
+  NoFreeProviderBalanceNumberError,
+  ensureProviderBalanceAccount,
+  providerBalanceLedger,
+  providerBalanceLedgers,
+  type ProviderBalanceOwner,
+} from '@/lib/cash-accounts/provider-balance-read'
 import { syncMappedAccounts } from '@/lib/import/account-sync'
 import {
   connectionStartMs,
@@ -13,9 +20,12 @@ import {
 } from '@/lib/feed-sync/cursor-window'
 import { addDaysIso, stockholmWallTimeToUtc, todayIsoStockholm } from '@/lib/dates/iso'
 import { ISO_DATE_RE } from '@/lib/invariants'
-import { sumAccountBalance } from '@/lib/reconciliation/gl-balance'
+import { accountBalanceThrough } from '@/lib/bookkeeping/account-balance'
 import { createLogger, type Logger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
+import { mapWithConcurrency } from '@/lib/concurrency'
+import { readInSlices } from '@/lib/supabase/read-in-slices'
+import { amountToOre } from '@/lib/transactions/external-id'
 import { TIME_BUDGET_MS } from '@/lib/webshop-orders/order-cron'
 import type { RawTransaction, TransactionMethod } from '@/types'
 import { connectedAccountOptions, isRevokedConnectionError } from './connect'
@@ -29,16 +39,28 @@ const defaultLog = createLogger('stripe/transaction-sync')
  * bank feed.
  *
  * The Stripe balance becomes a cash account on ledger 1686 (Fordringar för
- * kontokort), and the account's balance transactions land in the transactions
- * inbox exactly like PSD2 bank rows: deduped on external_id, bound to the
- * cash account so booking settles against 1686, and categorized/booked by the
- * user through the normal flows. Nothing here auto-books.
+ * kontokort och kuponger), or on the account the company chose for it
+ * (stripeBalanceLedger), and the account's balance transactions land in the
+ * transactions inbox exactly like PSD2 bank rows: deduped on external_id,
+ * bound to the cash account so booking settles against its ledger account,
+ * and categorized/booked by the user through the normal flows. Nothing here
+ * auto-books.
  *
  * Row model (two-row gross+fee split): every balance transaction produces a
  * main row for its gross amount, plus a fee row (negative) when Stripe
  * deducted a fee. The feed then sums to Stripe's actual balance movements
  * (+gross -fee per charge, -net per payout), which is what makes the cash
  * account reconcile against the real Stripe balance.
+ *
+ * Managed Payments: on a sale Stripe made as the seller to the end customer
+ * (Stripe Managed Payments, "Sold through Link"), Stripe collects the end
+ * customer's VAT or sales tax, pays it on itself, and counts it inside the
+ * transaction's fee (fee_details type `withheld_tax`). That tax gets a row of
+ * its own, and the fee row keeps only Stripe's fees; the rows still sum to the
+ * balance movement. Every row of such a sale (and of its refund) carries
+ * `stripe_managed_payments`, read from the sale's PaymentIntent, so an agent
+ * and the person can tell it from a sale the company made itself. How such a
+ * sale is booked is not decided here.
  *
  * Cursor: stripe_connections.last_balance_txn_synced_at, re-polled with a
  * 24h overlap, which a run reads first as one window. From the cursor on it
@@ -60,29 +82,80 @@ const defaultLog = createLogger('stripe/transaction-sync')
  * Feed start (crm#1344): neither the connection moment nor a backfill day
  * may cut through the Stripe balance. Money Stripe paid out before the start
  * is in the bank and already booked from there; money still on the balance
- * is not, and the next payout carries it out against 1686. So the run from a
- * start reads that balance into the feed (planFetch) unless 1686 already
- * holds a balance in the ledger, in which case the books carry it and the
- * feed starts at Swedish midnight of the start day.
+ * is not, and the next payout carries it out against the balance's account.
+ * So the run from a start reads that balance into the feed (planFetch) unless
+ * that account already holds a balance in the ledger, in which case the books
+ * carry it and the feed starts at Swedish midnight of the start day.
  *
- * Currency (accounted#58 P1.10): the cash account on 1686 is kept in SEK, and
- * a cash account has exactly one currency. A Stripe account can also hold
- * balances in other currencies; Stripe states each balance transaction in
- * the currency of its balance and gives no kronor value for it. Such a row
- * on the SEK account can never be booked (the bank-booking guards refuse a
- * row whose currency differs from its cash account's) and hides from the
- * account's views and reconciliation, so the feed leaves it out and counts
- * it in `foreignCurrency`.
+ * Currency: the balance's cash account is kept in SEK, and a cash account
+ * has exactly one currency. A Stripe account can also hold balances in other
+ * currencies; Stripe states each balance transaction in the currency of its
+ * balance and gives no kronor value for it. Such a row on the SEK account
+ * could never be booked (the bank-booking guards refuse a row whose currency
+ * differs from its cash account's), so each other currency's rows land on a
+ * Stripe balance account of their own in that currency (stripeCurrencyCashAccount,
+ * lib/cash-accounts/provider-balance.ts), where ingest gives each row the
+ * Riksbank rate of its day, as on every currency account. They are counted
+ * in `foreignCurrency`. The start rule above is read on the SEK account; a
+ * currency's account reads its own open balance once, when it gets its first
+ * rows (openCurrencyBalance in the sync), also when the currency first shows
+ * up on a connection that has synced for long. A currency whose rows cannot
+ * land (Stripe states it in other units than hundredths, or no account can
+ * be had) is left out and counted in `foreignCurrencyLeftOut`, never holding
+ * up the other currencies.
  */
 
-/** BAS ledger account for the Stripe balance cash account. */
-export const STRIPE_LEDGER_ACCOUNT = '1686'
+/**
+ * BAS ledger account for the Stripe balance cash account of the company's
+ * first Stripe account, until the company chooses another one for it
+ * (stripeBalanceLedger).
+ */
+export const STRIPE_LEDGER_ACCOUNT = PROVIDER_BALANCE_DEFAULT_LEDGER
 /** Currency of the Stripe balance cash account; see "Currency" above. */
-const STRIPE_LEDGER_CURRENCY = 'SEK'
+const STRIPE_LEDGER_CURRENCY = PROVIDER_BALANCE_ACCOUNT.stripe.currency
 /** BAS 2026 name for 1686; used when creating the chart account. */
 const STRIPE_LEDGER_ACCOUNT_NAME = 'Fordringar för kontokort och kuponger'
 /** transactions.import_source for Stripe feed rows. */
 export const STRIPE_IMPORT_SOURCE = 'stripe'
+
+/**
+ * The ledger account the connection's Stripe balance books on: the account
+ * the company chose for it, else 1686 for the company's first Stripe account
+ * (lib/cash-accounts/provider-balance.ts). Null for a further Stripe
+ * account's balance that has no account yet: the feed makes it on a free
+ * number, which carries nothing. The feed's cash account, the ledger its rows
+ * settle on, the start rule and the backfill's coverage all read it. Throws
+ * when the cash accounts cannot be read: rows bound to a guessed 1686 would
+ * split the balance again.
+ */
+export function stripeBalanceLedger(
+  supabase: SupabaseClient,
+  connection: Pick<StripeConnection, 'company_id' | 'stripe_account_id'>,
+): Promise<string | null> {
+  return providerBalanceLedger(supabase, connection.company_id, 'stripe', connection.stripe_account_id)
+}
+
+/**
+ * Every ledger account the connection's Stripe balance books on: the SEK
+ * balance's (stripeBalanceLedger) and each other currency's. A backfill
+ * starts after the days the books already hold on any of them.
+ */
+export function stripeBalanceLedgers(
+  supabase: SupabaseClient,
+  connection: Pick<StripeConnection, 'company_id' | 'stripe_account_id'>,
+): Promise<string[]> {
+  return providerBalanceLedgers(supabase, connection.company_id, 'stripe', connection.stripe_account_id)
+}
+
+/** The Stripe account whose balance accounts the connection's rows land on. */
+function balanceOwner(connection: StripeConnection): ProviderBalanceOwner {
+  return {
+    provider: 'stripe',
+    account: connection.stripe_account_id ?? '',
+    label: connection.display_name,
+    userId: connection.user_id,
+  }
+}
 /** Cursor re-poll overlap; external_id dedup makes duplicates no-ops. */
 const CURSOR_OVERLAP_SECONDS = 24 * 60 * 60
 /** Balance transactions per ingest chunk (each maps to at most 2 rows). */
@@ -180,6 +253,11 @@ export function stripeFeeExternalId(stripeAccountId: string, balanceTxnId: strin
   return `stripe_${stripeAccountId}_${balanceTxnId}_fee`
 }
 
+/** Row id for the tax Stripe withheld on a Managed Payments sale (see stripeExternalId). */
+export function stripeWithheldTaxExternalId(stripeAccountId: string, balanceTxnId: string): string {
+  return `stripe_${stripeAccountId}_${balanceTxnId}_withheld_tax`
+}
+
 export interface StripeTransactionSyncSummary {
   /** Balance transactions listed from Stripe. */
   fetched: number
@@ -188,8 +266,17 @@ export interface StripeTransactionSyncSummary {
   /** Rows skipped by external_id / content dedup. */
   duplicates: number
   errors: number
-  /** Processed balance transactions left out for not being in SEK. */
+  /**
+   * Processed balance transactions in another currency than SEK, imported on
+   * the Stripe balance's account in their own currency.
+   */
   foreignCurrency: number
+  /**
+   * Balance transactions in another currency than SEK left out of the run:
+   * Stripe states the currency's amounts in other units than hundredths, or
+   * its balance account could not be had. Logged as an error.
+   */
+  foreignCurrencyLeftOut: number
   /**
    * Set when the run stopped before the end of its range: the caller's time
    * budget ran out, or the run read MAX_TXNS_PER_RUN. The cursor holds what
@@ -226,9 +313,12 @@ export type BalanceTxnLike = Pick<Stripe.BalanceTransaction, 'id' | 'type' | 'fe
   description?: string | null
   reporting_category?: string
   source?: Stripe.BalanceTransaction['source']
+  /** Stripe's breakdown of `fee`; live objects always carry it. */
+  fee_details?: Array<Pick<Stripe.BalanceTransaction.FeeDetail, 'amount' | 'currency' | 'type'>>
 }
 
-function sourceId(source: BalanceTxnLike['source']): string | null {
+/** The id of an expandable Stripe reference: the id itself, or the expanded object's. */
+function sourceId(source: string | { id: string } | null | undefined): string | null {
   if (!source) return null
   return typeof source === 'string' ? source : source.id
 }
@@ -238,6 +328,57 @@ function chargeOf(txn: BalanceTxnLike): Stripe.Charge | null {
   const source = txn.source
   if (!source || typeof source === 'string') return null
   return source.object === 'charge' ? (source as Stripe.Charge) : null
+}
+
+/**
+ * The tax Stripe withheld inside a balance transaction's fee, in Stripe's
+ * minor unit: the end customer's VAT or sales tax on a Managed Payments sale,
+ * which Stripe collects as the seller and pays on itself (Stripe's reports:
+ * "This amount is already included within the fee column"). 0 on every other
+ * transaction. Only details in the transaction's own currency count, so the
+ * split rows always sum to the balance movement.
+ */
+export function withheldTaxOf(txn: Pick<BalanceTxnLike, 'currency' | 'fee_details'>): number {
+  let withheld = 0
+  for (const detail of txn.fee_details ?? []) {
+    if (detail.type === 'withheld_tax' && detail.currency.toLowerCase() === txn.currency.toLowerCase()) {
+      withheld += detail.amount
+    }
+  }
+  return withheld
+}
+
+/**
+ * The PaymentIntent behind a sale or a refund on the balance, from the
+ * expanded source: a charge's or a refund's own payment_intent. Null on every
+ * other transaction, and on a charge made without one.
+ */
+function paymentIntentIdOf(txn: BalanceTxnLike): string | null {
+  const source = txn.source
+  if (!source || typeof source === 'string') return null
+  if (source.object !== 'charge' && source.object !== 'refund') return null
+  return sourceId((source as Stripe.Charge | Stripe.Refund).payment_intent)
+}
+
+/** An ISO 3166-1 alpha-2 code as Stripe states it, upper case; null for anything else. */
+function countryCode(value: string | null | undefined): string | null {
+  const code = (value ?? '').trim().toUpperCase()
+  return /^[A-Z]{2}$/.test(code) ? code : null
+}
+
+/**
+ * The buyer's two countries on the charge behind a sale: the billing
+ * address's and the card's. Kept apart, never folded into one: they can
+ * differ, and the moms of the sale needs to see when they do. Null where
+ * the charge states none, and on every row that is no sale (a refund's
+ * charge is not expanded, a fee or payout has no buyer).
+ */
+function buyerCountries(txn: BalanceTxnLike): { billing_country: string | null; card_country: string | null } {
+  const charge = chargeOf(txn)
+  return {
+    billing_country: countryCode(charge?.billing_details?.address?.country),
+    card_country: countryCode(charge?.payment_method_details?.card?.country),
+  }
 }
 
 /**
@@ -307,46 +448,203 @@ function methodForBalanceTxn(txn: BalanceTxnLike): TransactionMethod | null {
 
 /**
  * Map one balance transaction to its feed row(s): a main row for the gross
- * amount and, when Stripe deducted a fee, a separate negative fee row. Dates
- * use `created` (when the money moved: the economic event), NOT
- * `available_on` (Stripe's internal settlement schedule, days later): booked
- * entries, invoice matching, and month boundaries all want the payment date.
+ * amount, a separate negative fee row when Stripe deducted a fee of its own,
+ * and a negative row for the tax Stripe withheld inside that fee on a Managed
+ * Payments sale. Dates use `created` (when the money moved: the economic
+ * event), NOT `available_on` (Stripe's internal settlement schedule, days
+ * later): booked entries, invoice matching, and month boundaries all want the
+ * payment date.
+ *
+ * `managedPayments` marks every row of a sale Stripe made as the seller (the
+ * sync reads it off the PaymentIntent). `keepFeeWhole` maps a transaction
+ * whose fee row was stored, tax inside, before the feed split the tax out:
+ * a tax row beside that fee row would count the tax twice.
  */
 export function mapBalanceTransaction(
   stripeAccountId: string,
   txn: BalanceTxnLike,
+  options: { managedPayments?: boolean; keepFeeWhole?: boolean } = {},
 ): RawTransaction[] {
-  const date = isoDate(txn.created)
-  const currency = txn.currency.toUpperCase()
   const description = describeBalanceTxn(txn)
-
+  const base = {
+    date: isoDate(txn.created),
+    currency: txn.currency.toUpperCase(),
+    import_source: STRIPE_IMPORT_SOURCE,
+    ...(options.managedPayments ? { stripe_managed_payments: true } : {}),
+  }
+  const withheld = options.keepFeeWhole ? 0 : withheldTaxOf(txn)
   const rows: RawTransaction[] = [
     {
-      date,
+      ...base,
       description,
       amount: roundOre(txn.amount / 100),
-      currency,
       external_id: stripeExternalId(stripeAccountId, txn.id),
-      import_source: STRIPE_IMPORT_SOURCE,
       transaction_method: methodForBalanceTxn(txn),
+      ...buyerCountries(txn),
     },
   ]
-  if (txn.fee) {
+  /** A deduction Stripe made from the transaction, on a row of its own. */
+  const deduction = (minor: number, label: string, externalId: string): void => {
+    if (!minor) return
     rows.push({
-      date,
-      description: `Stripe-avgift (${description})`,
-      amount: roundOre(-txn.fee / 100),
-      currency,
-      external_id: stripeFeeExternalId(stripeAccountId, txn.id),
-      import_source: STRIPE_IMPORT_SOURCE,
+      ...base,
+      description: `${label} (${description})`,
+      amount: roundOre(-minor / 100),
+      external_id: externalId,
       transaction_method: 'fee',
     })
   }
+  // Stripe's own fees: the fee less the tax it withheld inside it.
+  deduction(txn.fee - withheld, 'Stripe-avgift', stripeFeeExternalId(stripeAccountId, txn.id))
+  deduction(withheld, 'Moms som Stripe redovisar', stripeWithheldTaxExternalId(stripeAccountId, txn.id))
   return rows
 }
 
+/** PaymentIntents read from Stripe at a time while marking Managed Payments sales. */
+const PAYMENT_INTENT_LOOKUP_CONCURRENCY = 8
 /**
- * Whether a balance transaction can land on the SEK cash account on 1686:
+ * Checkout Sessions the probe reads: the account's newest. One with Managed
+ * Payments switched on is enough, and most accounts answer no every run, so
+ * the page is kept short.
+ */
+const MANAGED_PAYMENTS_PROBE_SESSIONS = 10
+
+/** What one chunk's transactions need beside their own data. */
+interface ManagedPaymentsMarks {
+  /** Transactions of a sale Stripe made under Managed Payments: every row is marked. */
+  managed: Set<string>
+  /** Transactions whose fee row is stored whole, tax inside (mapBalanceTransaction keepFeeWhole). */
+  wholeFee: Set<string>
+}
+
+const NO_MARKS: ManagedPaymentsMarks = { managed: new Set(), wholeFee: new Set() }
+
+/**
+ * Managed Payments for one run: which sales Stripe made as the seller, read
+ * per chunk. The PaymentIntent says so (`managed_payments.enabled`); the
+ * balance transaction does not, and `withheld_tax` alone misses a sale on
+ * which Stripe withheld nothing (one to a business).
+ *
+ * - The intents are read only for an account that uses Managed Payments:
+ *   one whose transactions carry withheld tax, or whose newest Checkout
+ *   Sessions have it switched on. That probe is one call per run, made only
+ *   when a chunk has a sale. A probe that fails for any reason but a severed
+ *   connection counts as no, the feed as it was before Managed Payments.
+ * - One read of the rows already stored: a sale with no row left to store
+ *   (the 24h overlap, a re-read) needs no PaymentIntent, and a fee row
+ *   stored whole keeps its tax inside it.
+ * - Every call is bounded by the run's deadline. When the deadline comes
+ *   before every intent is read, the answer is null and the chunk is not
+ *   ingested: the cursor stays, and the next run marks the sale instead of
+ *   storing it unmarked for good. A failed read fails the run for the same
+ *   reason.
+ *
+ * Not one expand of data.source.payment_intent on the listing: Stripe
+ * documents a nested expansion through `source` only for one source type at
+ * a time, and the listing mixes charges, refunds and payouts; an expansion
+ * Stripe refused would stop the feed for every Stripe company.
+ */
+function managedPaymentsMarks(
+  stripe: Pick<Stripe, 'checkout' | 'paymentIntents'>,
+  supabase: SupabaseClient,
+  connection: StripeConnection,
+  requestOptions: Stripe.RequestOptions,
+  deadlineMs: number | undefined,
+  log: Logger,
+): (txns: BalanceTxnLike[]) => Promise<ManagedPaymentsMarks | null> {
+  const account = connection.stripe_account_id!
+  let usesIt: Promise<boolean> | null = null
+  const intents = new Map<string, boolean>()
+
+  const probe = async (): Promise<boolean> => {
+    try {
+      const page = await stripe.checkout.sessions.list({ limit: MANAGED_PAYMENTS_PROBE_SESSIONS }, requestOptions)
+      return page.data.some((session) => session.managed_payments?.enabled === true)
+    } catch (err) {
+      if (isRevokedConnectionError(err)) throw err
+      log.warn('managed payments probe failed; sales are left unmarked', {
+        connectionId: connection.id,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      return false
+    }
+  }
+
+  return async (txns) => {
+    const sales = txns.flatMap((txn) => {
+      const intent = paymentIntentIdOf(txn)
+      return intent ? [{ txn, intent }] : []
+    })
+    const taxed = txns.filter((txn) => withheldTaxOf(txn) !== 0)
+    if (taxed.length > 0) usesIt = Promise.resolve(true)
+    if (sales.length === 0 && taxed.length === 0) return NO_MARKS
+    if (!(await (usesIt ??= probe()))) return NO_MARKS
+
+    const rowIds = (txn: BalanceTxnLike, keepFeeWhole: boolean) =>
+      mapBalanceTransaction(account, txn, { keepFeeWhole }).map((row) => row.external_id)
+    const { data, error } = await readInSlices<{ external_id: string; amount: number | string }>(
+      [...new Set([...sales.map(({ txn }) => txn), ...taxed].flatMap((txn) => rowIds(txn, false)))],
+      (slice) =>
+        supabase
+          .from('transactions')
+          .select('external_id, amount')
+          .eq('company_id', connection.company_id)
+          .in('external_id', slice),
+    )
+    // Better no run than a tax counted twice: the next run reads it again.
+    if (error) throw new Error(`stored Stripe rows could not be read: ${error.message}`)
+    const stored = new Map(data.map((row) => [row.external_id, amountToOre(row.amount)]))
+    const wholeFee = new Set(
+      taxed
+        .filter((txn) => stored.get(stripeFeeExternalId(account, txn.id)) === -txn.fee)
+        .map((txn) => txn.id),
+    )
+    const toStore = sales.filter(({ txn }) => rowIds(txn, wholeFee.has(txn.id)).some((id) => !stored.has(id)))
+
+    const unread = [...new Set(toStore.map(({ intent }) => intent))].filter((id) => !intents.has(id))
+    await mapWithConcurrency(unread, PAYMENT_INTENT_LOOKUP_CONCURRENCY, async (id) => {
+      if (deadlineMs !== undefined && Date.now() >= deadlineMs) return
+      const intent = await stripe.paymentIntents.retrieve(id, {}, requestOptions)
+      intents.set(id, intent.managed_payments?.enabled === true)
+    })
+    if (unread.some((id) => !intents.has(id))) return null
+
+    return {
+      managed: new Set(toStore.filter(({ intent }) => intents.get(intent) === true).map(({ txn }) => txn.id)),
+      wholeFee,
+    }
+  }
+}
+
+/**
+ * Currencies Stripe states in hundredths whatever the runtime's currency data
+ * says (docs.stripe.com/currencies, "Special cases"): ISK and UGX have no
+ * minor unit in ISO 4217 (an amount of 500 is 5 ISK), and HUF and TWD are
+ * two-decimal in Stripe's API although newer CLDR data gives them none.
+ * Named here so the answer does not depend on the Node version's ICU data.
+ */
+const STRIPE_HUNDREDTHS_EXCEPTIONS = new Set(['HUF', 'ISK', 'TWD', 'UGX'])
+
+/**
+ * Whether Stripe states a currency's amounts in hundredths, so that amount /
+ * 100 is the amount (mapBalanceTransaction). Zero-decimal currencies (JPY:
+ * an amount of 500 is 500 JPY) and three-decimal ones (KWD) are not: their
+ * rows are left out rather than imported at the wrong size.
+ */
+export function stripeAmountsInHundredths(currency: string): boolean {
+  const code = currency.toUpperCase()
+  if (STRIPE_HUNDREDTHS_EXCEPTIONS.has(code)) return true
+  try {
+    return new Intl.NumberFormat('en', { style: 'currency', currency: code }).resolvedOptions().maximumFractionDigits === 2
+  } catch {
+    // Safe: a code Intl does not know as a currency is not one Stripe states
+    // in hundredths, and the caller logs every row it leaves out for it.
+    return false
+  }
+}
+
+/**
+ * Whether a balance transaction can land on the balance's SEK cash account:
  * only one in SEK (see "Currency" in the header).
  */
 export function isLedgerCurrency(txn: Pick<BalanceTxnLike, 'currency'>): boolean {
@@ -500,6 +798,8 @@ export interface FetchPlan {
   wholeUntil: number
   /** False for a listed transaction the feed must leave out. */
   keep: (txn: BalanceTxnLike) => boolean
+  /** The run reads the open balance at its feed start, in every currency (planFetch). */
+  opensBalance?: boolean
 }
 
 const keepAll = () => true
@@ -540,17 +840,22 @@ async function lastPayoutPerCurrency(
  * callback seeded, or the day a backfill chose. A feed start must not cut
  * through the Stripe balance. Money Stripe paid out before it is in the bank
  * and booked from there; money still on the balance is not, and the next
- * payout takes it out against 1686: left out of the feed, that payout never
+ * payout takes it out against the balance's account (`balanceLedger`, 1686
+ * unless the company chose its own): left out of the feed, that payout never
  * adds up and the sales in it are never booked. So the balance at the start
  * has to reach the books exactly once:
- * - 1686 already has a balance in the ledger before the start day (kept by
- *   hand, imported, or an earlier connection): the books carry it, and the
- *   feed starts at Swedish midnight of the start day, as the panel promises.
- *   A failed ledger read takes this path too: it never reads more than the
- *   feed did before.
- * - 1686 is empty: the run also reads every transaction that was still on
- *   the balance at the start, i.e. made payable after the last payout before
- *   it, and never an earlier payout itself.
+ * - that account already has a balance in the ledger at the end of the day
+ *   before the start day (kept by hand, imported, or an earlier connection;
+ *   read as the balance sheet reads it, from its latest ingående balans, so a
+ *   chosen account with imported years is not summed once per year): the
+ *   books carry it, and the feed starts at Swedish midnight of the start day,
+ *   as the panel promises. A failed ledger read takes this path too: it never
+ *   reads more than the feed did before.
+ * - it is empty, or the balance has no account yet and gets a number of its
+ *   own (`balanceLedger` null: a further Stripe account's): the run also
+ *   reads every transaction that was still on the balance at the start, i.e.
+ *   made payable after the last payout before it, and never an earlier
+ *   payout itself.
  * Either way, what the run reads before the feed start is one window
  * (FetchPlan.wholeUntil). external_id dedup keeps a rerun from the same start
  * idempotent. Every window is floored at the day after the company lock date.
@@ -562,6 +867,7 @@ export async function planFetch(
   connection: StripeConnection,
   stripe: Pick<Stripe, 'payouts'>,
   requestOptions: Stripe.RequestOptions,
+  balanceLedger: string | null,
   log: Logger = defaultLog,
   deadlineMs?: number,
 ): Promise<FetchPlan | null> {
@@ -585,12 +891,20 @@ export async function planFetch(
     keep: keepAll,
   }
 
-  const ledgerBalance = await sumAccountBalance(
-    supabase,
-    connection.company_id,
-    STRIPE_LEDGER_ACCOUNT,
-    { beforeDate: startDay },
-  )
+  let ledgerBalance: number | null
+  try {
+    // A balance that gets a number of its own the books have never used carries nothing.
+    ledgerBalance = balanceLedger === null
+      ? 0
+      : await accountBalanceThrough(supabase, connection.company_id, balanceLedger, addDaysIso(startDay, -1))
+  } catch (err) {
+    // The ingående balans could not be read: a failed read, as above.
+    log.warn('ledger balance unreadable; the feed starts at the start day', {
+      connectionId: connection.id,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    ledgerBalance = null
+  }
   if (ledgerBalance === null || ledgerBalance !== 0) return fromStartDay
 
   if (deadlineMs !== undefined && Date.now() >= deadlineMs) return null
@@ -614,6 +928,7 @@ export async function planFetch(
   return {
     gte: toSeconds(Math.max(listFromSec * 1000, floorMs)),
     wholeUntil: startSec,
+    opensBalance: true,
     keep: (txn) => {
       if (txn.created >= startSec) return true
       if (txn.type === 'payout') return false
@@ -624,25 +939,31 @@ export async function planFetch(
 }
 
 /**
- * Make sure the Stripe balance cash account exists (ledger 1686, source
- * manual so a later remap/promotion follows the normal cash-account rules)
- * and, on the first run, that 1686 exists in the chart of accounts: the
- * booking dialog and AccountPicker only list chart accounts.
+ * The Stripe balance cash account a batch of rows settles on, its id and its
+ * number: the connection's Stripe account's balance (the account the company
+ * chose, else the one the feed made), made now when there is none
+ * (lib/cash-accounts/provider-balance-read.ts ensureProviderBalanceAccount:
+ * 1686 for the company's first Stripe account, a free-use bank account for a
+ * further one). With `seedChart`, on a first run that books on 1686, also
+ * makes sure 1686 is in the chart of accounts: the booking dialog and
+ * AccountPicker only list chart accounts. Any other number is put in the
+ * chart where the account is made, or by the change that chose it. Read for
+ * every batch: the account can move between two.
  */
-async function ensureStripeBalanceAccount(
+async function stripeBalanceCashAccount(
   supabase: SupabaseClient,
   connection: StripeConnection,
-  firstRun: boolean,
+  seedChart: boolean,
   log: Logger,
-): Promise<void> {
-  await ensureManualCashAccount(
+): Promise<{ id: string; ledger: string }> {
+  const account = await ensureProviderBalanceAccount(
     supabase,
     connection.company_id,
-    STRIPE_LEDGER_ACCOUNT,
+    balanceOwner(connection),
     STRIPE_LEDGER_CURRENCY,
-    'Stripe-saldo',
+    log,
   )
-  if (firstRun) {
+  if (seedChart && account.ledger === STRIPE_LEDGER_ACCOUNT) {
     const sync = await syncMappedAccounts(
       supabase,
       connection.company_id,
@@ -670,6 +991,24 @@ async function ensureStripeBalanceAccount(
       })
     }
   }
+  return account
+}
+
+/**
+ * The connection's Stripe balance account in another currency than SEK, its
+ * id and its number, made now when there is none (ensureProviderBalanceAccount:
+ * on a 19xx number the chart already names after it, else on the first
+ * free-use bank account that no cash account holds and the chart does not
+ * name). Throws NoFreeProviderBalanceNumberError when every number is taken,
+ * and on any failed read or write.
+ */
+async function stripeCurrencyCashAccount(
+  supabase: SupabaseClient,
+  connection: StripeConnection,
+  currency: string,
+  log: Logger,
+): Promise<{ id: string; ledger: string }> {
+  return ensureProviderBalanceAccount(supabase, connection.company_id, balanceOwner(connection), currency, log)
 }
 
 export interface SyncOptions {
@@ -699,6 +1038,7 @@ export async function syncStripeBalanceTransactions(
     duplicates: 0,
     errors: 0,
     foreignCurrency: 0,
+    foreignCurrencyLeftOut: 0,
   }
   if (!connection.stripe_account_id || connection.status !== 'active') return summary
 
@@ -722,6 +1062,9 @@ export async function syncStripeBalanceTransactions(
   // that (FAIR_SHARE_MS). A manual run's deadline is all its own.
   const shareEndMs = deadlineMs !== undefined && options.fairShare ? syncStartMs + FAIR_SHARE_MS : undefined
   const stopAtMs = deadlineMs === undefined ? undefined : Math.min(deadlineMs, shareEndMs ?? deadlineMs)
+  const managedPaymentsOf = managedPaymentsMarks(
+    stripe, supabase, connection, withDeadlineBounds(requestOptions, stopAtMs), stopAtMs, log,
+  )
 
   /** No run gets through: an error for us, and the message for the connection. */
   const tooLarge = (reason: string, details: Record<string, unknown>): never => {
@@ -740,7 +1083,8 @@ export async function syncStripeBalanceTransactions(
 
   let plan: FetchPlan | null
   try {
-    plan = await planFetch(supabase, connection, stripe, requestOptions, log, stopAtMs)
+    const balanceLedger = await stripeBalanceLedger(supabase, connection)
+    plan = await planFetch(supabase, connection, stripe, requestOptions, balanceLedger, log, stopAtMs)
   } catch (err) {
     return endIfRevoked(err)
   }
@@ -750,12 +1094,18 @@ export async function syncStripeBalanceTransactions(
     return summary
   }
 
-  /** Left-out non-SEK balance transactions per currency, for the log. */
+  /** Non-SEK balance transactions per currency, for the log. */
   const foreignByCurrency: Record<string, number> = {}
+  /** Where this run starts reading (epoch seconds): a currency's open balance is read up to it. */
+  const runFromSec = plan.gte
+  /** A first run that reads the open balance at its feed start reads it in every currency. */
+  const planOpensBalance = plan.opensBalance === true
+  /** Currencies other than SEK whose open balance this run has read, or found nothing to read for. */
+  const openedCurrencies = new Set<string>()
   // Earliest chunk with a row that failed to insert; the cursor never passes
   // it, as in the webshop order syncs.
   let failureFloorMs = Number.POSITIVE_INFINITY
-  // Whether the 1686 cash account is ensured this run. A first run moves no
+  // Whether the balance's cash account is ensured this run. A first run moves no
   // cursor before that: the cursor passing the connection moment is what
   // ends the one-time chart setup, which only an imported row needs.
   let accountReady = false
@@ -806,20 +1156,177 @@ export async function syncStripeBalanceTransactions(
     }
   }
 
-  /** Imports one chunk's SEK rows; the rest are counted as foreignCurrency. */
-  const ingestChunk = async (chunk: BalanceTxnLike[]): Promise<void> => {
-    const bookable: BalanceTxnLike[] = []
+  /**
+   * Imports one chunk's rows, each currency on the Stripe balance's account
+   * in that currency: SEK on the balance's own, every other currency on its
+   * own (stripeCurrencyCashAccount), counted as foreignCurrency. A currency
+   * whose account cannot be had is left out and counted
+   * (foreignCurrencyLeftOut): it never holds up the other currencies' rows.
+   * False when the deadline came before its Managed Payments sales, or a
+   * currency's open balance, were read: the cursor then stays before the
+   * chunk, and the next run reads it again.
+   */
+  const ingestChunk = async (chunk: BalanceTxnLike[]): Promise<boolean> => {
+    const marks = await managedPaymentsOf(chunk)
+    if (marks === null) return false
+    const byCurrency = new Map<string, BalanceTxnLike[]>()
     for (const txn of chunk) {
-      if (isLedgerCurrency(txn)) {
-        bookable.push(txn)
-      } else {
-        const currency = txn.currency.toUpperCase()
-        foreignByCurrency[currency] = (foreignByCurrency[currency] ?? 0) + 1
-        summary.foreignCurrency += 1
+      const currency = txn.currency.toUpperCase()
+      const group = byCurrency.get(currency)
+      if (group) group.push(txn)
+      else byCurrency.set(currency, [txn])
+    }
+    for (const [currency, txns] of byCurrency) {
+      if (isLedgerCurrency({ currency })) {
+        await ingestOnAccount(txns, marks, await stripeBalanceCashAccount(supabase, connection, false, log), chunk[0].created)
+        continue
+      }
+      const account = await currencyAccount(currency, txns.length, chunk[0].created)
+      if (!account) continue
+      if (!(await openCurrencyBalance(currency, account))) return false
+      foreignByCurrency[currency] = (foreignByCurrency[currency] ?? 0) + txns.length
+      summary.foreignCurrency += txns.length
+      await ingestOnAccount(txns, marks, account, chunk[0].created)
+    }
+    return true
+  }
+
+  /** Rows in a currency left out of this run, counted and told to us. */
+  const leaveOut = (currency: string, count: number, reason: string): void => {
+    summary.foreignCurrencyLeftOut += count
+    log.error('stripe balance transactions in a currency left out of the feed', {
+      connectionId: connection.id,
+      companyId: connection.company_id,
+      currency,
+      count,
+      reason,
+      alert: true,
+    })
+  }
+
+  /**
+   * The balance account of a currency other than SEK, or null when its rows
+   * are left out: Stripe states the currency's amounts in other units than
+   * hundredths (stripeAmountsInHundredths), or the account could not be had
+   * (no free number, a failed write). Read for each chunk, as the SEK account
+   * is: it can be moved to another number while a run is under way.
+   */
+  const currencyAccount = async (
+    currency: string,
+    count: number,
+    chunkStartSec: number,
+  ): Promise<{ id: string; ledger: string } | null> => {
+    if (!stripeAmountsInHundredths(currency)) {
+      leaveOut(currency, count, 'amounts are not in hundredths of the currency')
+      return null
+    }
+    try {
+      return await stripeCurrencyCashAccount(supabase, connection, currency, log)
+    } catch (err) {
+      leaveOut(currency, count, err instanceof Error ? err.message : String(err))
+      // A failed read or write is passing: the cursor stays before this chunk
+      // so the next run reads these rows again (re-reads are deduplicated).
+      if (!(err instanceof NoFreeProviderBalanceNumberError)) {
+        failureFloorMs = Math.min(failureFloorMs, chunkStartSec * 1000 - 1000)
+      }
+      return null
+    }
+  }
+
+  /**
+   * The open balance of a currency other than SEK, read once, when its
+   * account holds no rows yet: the money in that currency still on the Stripe
+   * balance where this run starts reading (made payable after the currency's
+   * last payout before it), the way a first run reads it at its feed start
+   * (planFetch). A currency that first shows up on a connection already
+   * syncing would otherwise start its account at zero, and its next payout
+   * would carry out money the account never had. Not when the books already
+   * carry a balance on the account's number, as for SEK. True when done or
+   * nothing to do; false when the deadline came first. Rows it reads are
+   * behind the cursor and do not move it.
+   */
+  const openCurrencyBalance = async (currency: string, account: { id: string; ledger: string }): Promise<boolean> => {
+    if (planOpensBalance || openedCurrencies.has(currency)) return true
+    const { data: held, error: heldError } = await supabase
+      .from('transactions')
+      .select('id')
+      .eq('company_id', connection.company_id)
+      .eq('cash_account_id', account.id)
+      .limit(1)
+    if (heldError) throw new Error(`stripe ${currency} balance rows unreadable: ${heldError.message}`)
+    if ((held ?? []).length > 0) {
+      openedCurrencies.add(currency)
+      return true
+    }
+    let ledgerBalance: number | null
+    try {
+      ledgerBalance = await accountBalanceThrough(supabase, connection.company_id, account.ledger, addDaysIso(isoDate(runFromSec), -1))
+    } catch (err) {
+      // Unreadable: as for SEK (planFetch), the books are taken to carry it.
+      log.warn('ledger balance unreadable; the currency balance is not read in', {
+        connectionId: connection.id,
+        currency,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      ledgerBalance = null
+    }
+    if (ledgerBalance === null || ledgerBalance !== 0) {
+      openedCurrencies.add(currency)
+      return true
+    }
+    if (stopAtMs !== undefined && Date.now() >= stopAtMs) return false
+    const lastPayout = await lastPayoutPerCurrency(stripe, withDeadlineBounds(requestOptions, stopAtMs), runFromSec)
+    const sweptAt = lastPayout.get(currency.toLowerCase())
+    const listFromSec = sweptAt !== undefined ? sweptAt - MAX_PAYOUT_DELAY_SECONDS : runFromSec - NO_PAYOUT_LOOKBACK_SECONDS
+    const gte = toSeconds(Math.max(listFromSec * 1000, await firstBookableMs(supabase, connection.company_id)))
+    if (gte < runFromSec) {
+      const listing = await listWindow(
+        stripe,
+        { gte, lt: runFromSec },
+        (txn) =>
+          txn.currency.toUpperCase() === currency
+          && txn.type !== 'payout'
+          && (sweptAt === undefined || (txn.available_on ?? txn.created) > sweptAt),
+        requestOptions,
+        stopAtMs,
+        WHOLE_WINDOW_PAGE_CAP,
+      )
+      if (listing.cut) return false
+      if (listing.overflow) {
+        log.error('stripe open balance in a currency too large to read; its account starts where the run reads', {
+          connectionId: connection.id,
+          companyId: connection.company_id,
+          currency,
+          listed: listing.listed,
+        })
+      } else if (listing.kept.length > 0) {
+        const marks = await managedPaymentsOf(listing.kept)
+        if (marks === null) return false
+        summary.fetched += listing.kept.length
+        foreignByCurrency[currency] = (foreignByCurrency[currency] ?? 0) + listing.kept.length
+        summary.foreignCurrency += listing.kept.length
+        await ingestOnAccount(listing.kept, marks, account, null)
       }
     }
-    const rows = bookable.flatMap((txn) =>
-      mapBalanceTransaction(connection.stripe_account_id!, txn),
+    openedCurrencies.add(currency)
+    return true
+  }
+
+  /**
+   * One currency's rows on its balance account. `holdBelowSec`: a failed row
+   * holds the cursor below it (null for rows behind the cursor already).
+   */
+  const ingestOnAccount = async (
+    txns: BalanceTxnLike[],
+    marks: ManagedPaymentsMarks,
+    balance: { id: string; ledger: string },
+    holdBelowSec: number | null,
+  ): Promise<void> => {
+    const rows = txns.flatMap((txn) =>
+      mapBalanceTransaction(connection.stripe_account_id!, txn, {
+        managedPayments: marks.managed.has(txn.id),
+        keepFeeWhole: marks.wholeFee.has(txn.id),
+      }),
     )
     // Auto-categorization is skipped on purpose: booking Stripe money is a
     // human decision in the inbox, like any bank feed. Invoice matching still
@@ -830,31 +1337,42 @@ export async function syncStripeBalanceTransactions(
     // day share a title ("Stripe-återbetalning"); when they land in different
     // ingest calls (a chunk boundary, a later run), the second must not be
     // dropped as a copy of the first.
-    if (rows.length > 0) {
-      const result = await ingestTransactions(
-        supabase,
-        connection.company_id,
-        connection.user_id,
-        rows,
-        { settlementAccount: STRIPE_LEDGER_ACCOUNT, skipAutoCategorization: true, stableExternalIds: true },
-      )
-      summary.imported += result.imported
-      summary.duplicates += result.duplicates
-      summary.errors += result.errors
-      if (result.errors > 0) {
-        // A failed insert is counted, not stored. Hold the cursor below this
-        // chunk so the next run lists it again and retries the row (the stored
-        // ones are external_id duplicates there); moving on would leave a row
-        // that fails two runs in a row outside the 24h overlap for good. The
-        // cron runner reports the count as an error (lib/webshop-orders/order-cron).
-        failureFloorMs = Math.min(failureFloorMs, chunk[0].created * 1000 - 1000)
-        log.warn('balance-transaction rows not imported; cursor held below them', {
-          connectionId: connection.id,
-          errors: result.errors,
-          code: result.first_error?.code ?? null,
-          reason: result.first_error?.message ?? null,
-        })
-      }
+    //
+    // The account is read for each chunk, not once a run: it can be moved to
+    // another number while a run is under way (the panel's "Synka nu" and its
+    // account choice sit side by side). Ingest refuses the chunk when the
+    // number no longer names the account read here, so no row binds to no
+    // account: the run stops, its cursor stays, and the next run reads the
+    // chunk again on the account's new number.
+    if (rows.length === 0) return
+    const result = await ingestTransactions(
+      supabase,
+      connection.company_id,
+      connection.user_id,
+      rows,
+      {
+        settlementAccount: balance.ledger,
+        settlementCashAccountId: balance.id,
+        skipAutoCategorization: true,
+        stableExternalIds: true,
+      },
+    )
+    summary.imported += result.imported
+    summary.duplicates += result.duplicates
+    summary.errors += result.errors
+    if (result.errors > 0) {
+      // A failed insert is counted, not stored. Hold the cursor below this
+      // chunk so the next run lists it again and retries the row (the stored
+      // ones are external_id duplicates there); moving on would leave a row
+      // that fails two runs in a row outside the 24h overlap for good. The
+      // cron runner reports the count as an error (lib/webshop-orders/order-cron).
+      if (holdBelowSec !== null) failureFloorMs = Math.min(failureFloorMs, holdBelowSec * 1000 - 1000)
+      log.warn('balance-transaction rows not imported; cursor held below them', {
+        connectionId: connection.id,
+        errors: result.errors,
+        code: result.first_error?.code ?? null,
+        reason: result.first_error?.message ?? null,
+      })
     }
   }
 
@@ -862,13 +1380,13 @@ export async function syncStripeBalanceTransactions(
   const ingestWindow = async (txns: BalanceTxnLike[]): Promise<boolean> => {
     if (txns.length === 0) return true
     if (!accountReady) {
-      await ensureStripeBalanceAccount(supabase, connection, firstRun, log)
+      await stripeBalanceCashAccount(supabase, connection, firstRun, log)
       accountReady = true
     }
     summary.fetched += txns.length
     for (const chunk of chunked(txns, INGEST_CHUNK_SIZE)) {
       if (stopAtMs !== undefined && Date.now() >= stopAtMs) return false
-      await ingestChunk(chunk)
+      if (!(await ingestChunk(chunk))) return false
       // Persist the cursor after each chunk so a crash or deadline stop
       // resumes from the last fully-processed chunk (the 24h overlap absorbs
       // the rest), capped by the failure floor.
@@ -920,78 +1438,79 @@ export async function syncStripeBalanceTransactions(
   let fresh = 0
   let windows = 0
   let stop: 'deadline' | 'bound' | null = null
-  while (from < untilSec) {
-    const whole = from < wholeUntil
-    const second = !whole && barrier === from
-    if (!whole && !second && fresh + MAX_TXNS_PER_WINDOW > MAX_TXNS_PER_RUN) {
-      stop = 'bound'
-      break
-    }
-    const lt = whole
-      ? Math.min(wholeUntil, untilSec)
-      : second
-        ? from + 1
-        : Math.min(from + span, barrier ?? untilSec, untilSec)
-    const unsplittable = whole || lt - from === 1
-    let listing: WindowListing
-    try {
-      listing = await listWindow(
+  // Any Stripe call in the loop (a listing, a Managed Payments read) can find
+  // the connection severed: the run then ends as endIfRevoked says.
+  try {
+    while (from < untilSec) {
+      const whole = from < wholeUntil
+      const second = !whole && barrier === from
+      if (!whole && !second && fresh + MAX_TXNS_PER_WINDOW > MAX_TXNS_PER_RUN) {
+        stop = 'bound'
+        break
+      }
+      const lt = whole
+        ? Math.min(wholeUntil, untilSec)
+        : second
+          ? from + 1
+          : Math.min(from + span, barrier ?? untilSec, untilSec)
+      const unsplittable = whole || lt - from === 1
+      const listing = await listWindow(
         stripe, { gte: from, lt }, plan.keep, requestOptions, stopAtMs,
         unsplittable ? WHOLE_WINDOW_PAGE_CAP : WINDOW_PAGE_CAP,
       )
-    } catch (err) {
-      return endIfRevoked(err)
-    }
-    if (listing.cut) {
-      stop = 'deadline'
-      break
-    }
-    if (listing.overflow) {
-      if (whole && !firstRun) {
-        // A later run's 24h overlap with more than one window holds is only a
-        // re-read of what the cursor has passed: its listed, newest part goes
-        // in, as main took it, its older part is skipped, and the run goes on
-        // from the cursor.
-        log.warn('stripe balance-transaction overlap too large to re-read whole; its older part is skipped', {
-          connectionId: connection.id,
-          skippedBefore: new Date((listing.oldest ?? from) * 1000).toISOString(),
-        })
-        windows += 1
-        if (!(await ingestWindow(listing.kept))) {
-          stop = 'deadline'
-          break
+      if (listing.cut) {
+        stop = 'deadline'
+        break
+      }
+      if (listing.overflow) {
+        if (whole && !firstRun) {
+          // A later run's 24h overlap with more than one window holds is only a
+          // re-read of what the cursor has passed: its listed, newest part goes
+          // in, as main took it, its older part is skipped, and the run goes on
+          // from the cursor.
+          log.warn('stripe balance-transaction overlap too large to re-read whole; its older part is skipped', {
+            connectionId: connection.id,
+            skippedBefore: new Date((listing.oldest ?? from) * 1000).toISOString(),
+          })
+          windows += 1
+          if (!(await ingestWindow(listing.kept))) {
+            stop = 'deadline'
+            break
+          }
+          from = lt
+          continue
         }
-        from = lt
+        if (unsplittable) {
+          tooLarge('stripe balance-transaction window that cannot be split holds more than one run reads', {
+            from: new Date(from * 1000).toISOString(),
+            to: new Date(lt * 1000).toISOString(),
+            listed: listing.listed,
+          })
+        }
+        // Stripe lists newest first, so the listed part is the window's newest,
+        // from its oldest second on. The next window ends at that second, and
+        // is half as long as the listed part took; a shorter guess than needed
+        // grows back by doubling.
+        const oldest = listing.oldest ?? from
+        barrier = oldest
+        span = Math.max(1, Math.floor((lt - oldest) / 2))
         continue
       }
-      if (unsplittable) {
-        tooLarge('stripe balance-transaction window that cannot be split holds more than one run reads', {
-          from: new Date(from * 1000).toISOString(),
-          to: new Date(lt * 1000).toISOString(),
-          listed: listing.listed,
-        })
+      windows += 1
+      if (!whole) fresh += listing.kept.filter((txn) => txn.created * 1000 >= startMs).length
+      if (!(await ingestWindow(listing.kept))) {
+        stop = 'deadline'
+        break
       }
-      // Stripe lists newest first, so the listed part is the window's newest,
-      // from its oldest second on. The next window ends at that second, and
-      // is half as long as the listed part took; a shorter guess than needed
-      // grows back by doubling.
-      const oldest = listing.oldest ?? from
-      barrier = oldest
-      span = Math.max(1, Math.floor((lt - oldest) / 2))
-      continue
+      // Listed to its end and ingested: the cursor moves to the window's end,
+      // even when its last transaction is days older.
+      await advanceTo(lt * 1000)
+      if (second) barrier = null
+      else if (!whole && listing.listed < MAX_TXNS_PER_WINDOW / 2) span *= 2
+      from = lt
     }
-    windows += 1
-    if (!whole) fresh += listing.kept.filter((txn) => txn.created * 1000 >= startMs).length
-    if (!(await ingestWindow(listing.kept))) {
-      stop = 'deadline'
-      break
-    }
-    // Listed to its end and ingested: the cursor moves to the window's end,
-    // even when its last transaction is days older.
-    await advanceTo(lt * 1000)
-    if (second) barrier = null
-    else if (!whole && listing.listed < MAX_TXNS_PER_WINDOW / 2) span *= 2
-    from = lt
+  } catch (err) {
+    return endIfRevoked(err)
   }
 
   if (stop === 'deadline') {
@@ -1029,7 +1548,7 @@ export async function syncStripeBalanceTransactions(
   }
 
   if (summary.foreignCurrency > 0) {
-    log.warn('non-SEK balance transactions left out of the feed', {
+    log.info('non-SEK balance transactions imported on their currency balance accounts', {
       connectionId: connection.id,
       currencies: foreignByCurrency,
     })

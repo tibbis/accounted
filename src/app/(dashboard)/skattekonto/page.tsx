@@ -69,6 +69,8 @@ import { SKATTEKONTO_ACCOUNT_DEFAULT, isSkattekontoLedgerAccount } from '@/lib/s
 import { isOpenSkattekontoRow, isSkattekontoRowBeforeHistory } from '@/lib/skatteverket/skattekonto-open-rows'
 import { useSkattekontoLedgerProposalCount } from '@/components/skattekonto/use-ledger-proposal-count'
 import { fetchPaymentsAvailability } from '@/components/payments/payments-client'
+import { BankAppQrDisclosure } from '@/components/payments/BankAppQr'
+import { skattekontoBankAppQr, skattekontoBankAppQrDay } from '@/lib/payments/bank-app-qr'
 
 const SkattekontoMatchDialog = dynamic(
   () =>
@@ -113,6 +115,8 @@ interface TransaktionerEnvelope {
     skattekonto_account?: string
     /** The date of the ingående balans on that account: an unbooked row before it is carried by it. */
     opening_balance_date?: string | null
+    /** false: the company keeps its skattekonto outside the books, so no row is work here. */
+    in_books?: boolean
   }
 }
 
@@ -136,7 +140,8 @@ export default function SkattekontoPage() {
   )
   const [saldo, setSaldo] = useState<SaldoEnvelope | null>(null)
   // The company's bank payments to the skattekonto that the saldo may not
-  // show yet, each with its signing (members read payment_orders and
+  // show yet, each with its signing and the columns that tell one a stopped
+  // signing kept at the bank unsigned (members read payment_orders and
   // payment_order_batches; a failed read counts nothing).
   const companyId = useCompany().company?.id ?? null
   const [skattekontoOrders, setSkattekontoOrders] = useState<SkattekontoPaymentOrderCover[]>([])
@@ -145,7 +150,9 @@ export default function SkattekontoPage() {
     let cancelled = false
     createClient()
       .from('payment_orders')
-      .select('amount, status, executed_at, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)')
+      .select(
+        'amount, status, executed_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)',
+      )
       .eq('company_id', companyId)
       .eq('purpose', 'skattekonto')
       .in('status', [...SKATTEKONTO_PAYMENT_COVER_STATUSES])
@@ -162,6 +169,10 @@ export default function SkattekontoPage() {
   const skattekontoAccount = isSkattekontoLedgerAccount(tx?.skattekonto_account)
     ? tx.skattekonto_account
     : SKATTEKONTO_ACCOUNT_DEFAULT
+  // The company keeps its skattekonto outside the books
+  // (lib/company/skattekonto-in-books.ts): the rows are shown as they
+  // stand at Skatteverket, with nothing to book, match or ignore.
+  const inBooks = tx?.in_books !== false
   const [loading, setLoading] = useState(true)
   const [syncing, setSyncing] = useState(false)
   // Row whose inline booking dialog is open (null = closed).
@@ -646,9 +657,11 @@ export default function SkattekontoPage() {
   // and the Ignorerade band is already ignored, so neither gets a checkbox.
   const selectableIds = useMemo(
     () =>
-      [...(tx?.upcoming ?? []), ...(tx?.overdue ?? []), ...(tx?.booked ?? [])]
-        .filter((r) => !r.journal_entry_id)
-        .map((r) => r.id),
+      tx?.in_books === false
+        ? []
+        : [...(tx?.upcoming ?? []), ...(tx?.overdue ?? []), ...(tx?.booked ?? [])]
+            .filter((r) => !r.journal_entry_id)
+            .map((r) => r.id),
     [tx],
   )
   const selection = useBulkSelection(selectableIds)
@@ -735,6 +748,17 @@ export default function SkattekontoPage() {
   }
 
   const data = saldo?.data ?? null
+  // Betalningsuppgifter's bank-app code: what the next charge lacks, with the
+  // company's OCR, on the banking day before Skatteverket draws. Nothing
+  // missing, no code.
+  const bankAppQr =
+    data && nextCharge && shortfall !== null
+      ? skattekontoBankAppQr({
+          ocr: data.ocrNummer,
+          amount: shortfall,
+          date: skattekontoBankAppQrDay(nextCharge.due, todayIsoStockholm()),
+        })
+      : null
   // The page's one ochre line (convention 6). The shortfall outranks the
   // ledger proposals: it has a date and costs kostnadsränta if missed, while
   // linking the imported rows can wait. The proposals then stay as a quiet
@@ -954,6 +978,15 @@ export default function SkattekontoPage() {
         )}
       </BulkSelectionBar>
 
+      {!inBooks && (
+        <p className="px-1 text-xs leading-5 text-muted-foreground">
+          {t('not_in_books_notice')}{' '}
+          <Link href="/settings/skatteverket" className={QUIET_LINK_CLASS}>
+            {t('not_in_books_settings_link')}
+          </Link>
+        </p>
+      )}
+
       {/* One dry table with band rows (concept): Kommande, Förfallna, Genomförda */}
       <SkattekontoTable
         tx={tx}
@@ -1081,6 +1114,7 @@ export default function SkattekontoPage() {
               </div>
             )}
           </dl>
+          <BankAppQrDisclosure qr={bankAppQr} />
           {bankPaymentsAvailable && (
             <DialogFooter>
               <Button
@@ -1154,6 +1188,7 @@ function SkattekontoTable({
   // account are carried by it: no work, so the band count leaves them out
   // and the row says so (isOpenSkattekontoRow, the reading Att göra counts).
   const openingDate = tx?.opening_balance_date ?? null
+  const inBooks = tx?.in_books !== false
 
   const allSections: TableSection[] = [
     { key: 'upcoming', label: t('band_upcoming'), rows: tx?.upcoming ?? [] },
@@ -1188,11 +1223,11 @@ function SkattekontoTable({
   }
 
   return (
-    // Negative margin + matching padding: lets the hover-revealed selection
-    // checkbox hang into the page margins without being clipped by the
-    // overflow container (transactions-page pattern). It bleeds exactly the
-    // panel padding (MainContainer px-4, md:px-6): more scrolls the page
-    // sideways on a phone.
+    // Negative margin: the list bleeds 8px past the gutter like every list,
+    // and the scroller reaches exactly the panel padding (MainContainer px-4,
+    // md:px-6): more scrolls the page sideways on a phone. The scroller clips
+    // whatever hangs outside the table, so the selection checkbox has a
+    // column of its own (transactions-page pattern).
     <div
       className="-mx-4 overflow-x-auto px-2 md:-mx-6 md:px-4"
       role="region"
@@ -1201,8 +1236,8 @@ function SkattekontoTable({
       <table className="w-full border-collapse text-[13px]">
         <thead>
           <tr>
-            <th className={cn(TH_CLASS, 'w-0 !p-0')} aria-hidden="true"></th>
-            <th className={cn(TH_CLASS, 'w-[110px]')}>Datum</th>
+            <th className={cn(TH_CLASS, 'w-7 !pl-0 !pr-2')} aria-hidden="true"></th>
+            <th className={cn(TH_CLASS, 'w-[110px] !pl-0')}>Datum</th>
             <th className={TH_CLASS}>Händelse</th>
             <th className={cn(TH_CLASS, 'text-right')}>Belopp</th>
             <th className={cn(TH_CLASS, 'w-[150px]')} />
@@ -1217,7 +1252,7 @@ function SkattekontoTable({
                   className="px-4 py-2 text-xs font-semibold text-muted-foreground"
                 >
                   {section.label}
-                  {section.key === 'booked' && section.rows.some((r) => isOpenSkattekontoRow(r, openingDate)) && (
+                  {inBooks && section.key === 'booked' && section.rows.some((r) => isOpenSkattekontoRow(r, openingDate)) && (
                     <span className="ml-2 font-normal normal-case tracking-normal">
                       · {t('band_not_booked_count', { count: section.rows.filter((r) => isOpenSkattekontoRow(r, openingDate)).length })}
                     </span>
@@ -1237,6 +1272,7 @@ function SkattekontoTable({
                   onUnignore={onUnignore}
                   showInterestDate={section.interestDateRowIds.has(row.id)}
                   inOpeningBalance={section.key === 'booked' && isSkattekontoRowBeforeHistory(row, openingDate)}
+                  inBooks={inBooks}
                 />
               ))}
             </Fragment>
@@ -1258,6 +1294,7 @@ function SkattekontoRow({
   onUnignore,
   showInterestDate,
   inOpeningBalance,
+  inBooks,
 }: {
   row: SkattekontoTransactionWithSuggestion
   section: TableSection['key']
@@ -1270,6 +1307,8 @@ function SkattekontoRow({
   showInterestDate: boolean
   /** Unbooked but dated before the ingående balans, which carries it. */
   inOpeningBalance: boolean
+  /** false: the skattekonto is kept outside the books; the row is shown, never worked. */
+  inBooks: boolean
 }) {
   const t = useTranslations('skattekonto')
   // Whether shift was held on the checkbox click, for range selection.
@@ -1278,7 +1317,7 @@ function SkattekontoRow({
   const isBooked = !!row.journal_entry_id
   const isIgnoredSection = section === 'ignored'
   const { canWrite, lockedTitle } = useViewerLock()
-  const selectable = canWrite && !isBooked && !isIgnoredSection
+  const selectable = inBooks && canWrite && !isBooked && !isIgnoredSection
   const displayDate = rowDisplayDate(row, section)
 
   return (
@@ -1289,10 +1328,10 @@ function SkattekontoRow({
         isSelected && 'bg-secondary/40',
       )}
     >
-      {/* Hover-revealed selection checkbox (transactions-page pattern):
-          zero-width cell, the checkbox hangs in the left page margin so the
-          date column stays where it was. Selected rows keep it visible. */}
-      <td className={cn(TD_CLASS, 'relative w-0 !p-0 select-none')}>
+      {/* Hover-revealed selection checkbox in a real first column
+          (transactions-page pattern): hung in the page margin, the list's
+          scroller clipped half of it. Selected rows keep it visible. */}
+      <td className={cn(TD_CLASS, 'w-7 !pl-0 !pr-2 select-none')}>
         {selectable && (
           <RowSelectCheckbox
             checked={isSelected}
@@ -1301,11 +1340,11 @@ function SkattekontoRow({
             }}
             onCheckedChange={() => onToggleSelect(row.id, shiftHeld.current)}
             aria-label={t('select_row_aria', { text: row.transaktionstext })}
-            className="absolute -left-4 top-1/2 -translate-y-1/2 md:-left-6"
+            className="block"
           />
         )}
       </td>
-      <td className={cn(TD_CLASS, 'whitespace-nowrap date-figures text-muted-foreground')}>
+      <td className={cn(TD_CLASS, '!pl-0 whitespace-nowrap date-figures text-muted-foreground')}>
         {formatDate(displayDate)}
       </td>
       <td className={TD_CLASS}>
@@ -1321,7 +1360,7 @@ function SkattekontoRow({
           )}
           {/* Chips mark exceptions: only a *genomförd* row that is still
               unbooked deviates; upcoming rows are unbooked by nature. */}
-          {section === 'booked' && !isBooked && (
+          {inBooks && section === 'booked' && !isBooked && (
             row.match_suggestion ? (
               /* data-ph-mask: the voucher reference is user data */
               <Badge variant="warning" className="font-normal" data-ph-mask="">
@@ -1378,7 +1417,7 @@ function SkattekontoRow({
             </Link>
             <OpenInNewTab href={`/bookkeeping/${row.journal_entry_id}`} />
           </span>
-        ) : (
+        ) : !inBooks ? null : (
           <span className={cn('inline-flex items-center gap-3', HOVER_REVEAL_CLASS)}>
             <button
               type="button"

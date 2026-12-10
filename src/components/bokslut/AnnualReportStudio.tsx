@@ -27,6 +27,8 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { useBranding } from '@/lib/branding/brand-context'
+import { cn } from '@/lib/utils'
+import type { AnnualReportCapabilities } from '@/lib/bokslut/arsredovisning/capabilities'
 import type {
   AnnualReportComplianceIssue,
   AnnualReportProfile,
@@ -39,7 +41,7 @@ import {
   type AnnualReportStepKey,
 } from '@/lib/bokslut/arsredovisning/workflow-steps'
 import { StepSectionHeader, annualReportStepAnchor } from '@/components/bokslut/StepSectionHeader'
-import { k3ArsredovisningEnabled } from '@/lib/bokslut/arsredovisning/k3-release'
+import type { ArsredovisningData } from '@/lib/bokslut/arsredovisning/types'
 import { AUDITOR_OPINIONS } from '@/lib/bokslut/arsredovisning/workflow-schemas'
 
 interface ComplianceResponse {
@@ -52,16 +54,18 @@ interface ComplianceResponse {
     digital_issues: AnnualReportComplianceIssue[]
   }
   validation: AnnualReportValidationResult
+  capabilities: AnnualReportCapabilities
   report_summary: {
     proposed_dividend: number
     distributable_equity: number
   }
 }
 
-/** What the page needs from the compliance check to derive the steps. */
+/** What the page needs from the compliance check to derive the steps, and what it can offer. */
 export interface AnnualReportComplianceSummary {
   issues: AnnualReportComplianceIssue[]
   signerRosterConfirmed: boolean
+  capabilities: AnnualReportCapabilities
 }
 
 interface AnnualReportStudioProps {
@@ -69,6 +73,12 @@ interface AnnualReportStudioProps {
   periodStart: string
   periodEnd: string
   framework: 'k2' | 'k3'
+  /**
+   * K3 only: the server's release answer for the report (report.k3_release).
+   * Anything but 'final' is a granskningsutkast. Read from the report, not a
+   * flag in the browser: a company's own K3 switch is known to the server only.
+   */
+  k3Release: ArsredovisningData['k3_release']
   hasUnsavedNarrative: boolean
   narrativeRevision: string | null
   /**
@@ -90,6 +100,8 @@ interface AnnualReportStudioProps {
   /** The next action on the page: only its button gets the primary style. */
   primaryAction: AnnualReportNextAction | null
   onVersionsChanged?: (versions: AnnualReportVersionSummary[]) => void
+  /** After a lock: a new version may hold new signer slots (a copy of the locked roster). */
+  onLocked?: () => void
   /** The compliance check once it has loaded, null while loading. */
   onComplianceChanged?: (summary: AnnualReportComplianceSummary | null) => void
 }
@@ -149,6 +161,7 @@ export function AnnualReportStudio({
   periodStart,
   periodEnd,
   framework,
+  k3Release,
   hasUnsavedNarrative,
   narrativeRevision,
   refreshKey = 0,
@@ -158,6 +171,7 @@ export function AnnualReportStudio({
   boardHelp,
   primaryAction,
   onVersionsChanged,
+  onLocked,
   onComplianceChanged,
 }: AnnualReportStudioProps) {
   const t = useTranslations('annualReportStudio')
@@ -223,6 +237,7 @@ export function AnnualReportStudio({
         ? {
             issues: compliance.validation.issues,
             signerRosterConfirmed: Boolean(compliance.profile.signer_roster_confirmed_at),
+            capabilities: compliance.capabilities,
           }
         : null,
     )
@@ -375,6 +390,7 @@ export function AnnualReportStudio({
       }
       toast({ title: action === 'finalize' ? t('version_locked') : t('snapshot_created') })
       await load()
+      if (action === 'finalize') onLocked?.()
     } catch (err) {
       toast({
         title: action === 'finalize' ? t('lock_error') : t('snapshot_error'),
@@ -398,6 +414,27 @@ export function AnnualReportStudio({
     </LateReveal>
   )
 
+  // Step 2 as it will stand: the intro line and its fields, two to a row (a
+  // 16px label over the control). The K2 and K3 questions are known up front.
+  const scopeFields = 6 + (framework === 'k3' ? 2 : 0) + (framework === 'k2' && showNewK2Questions ? 6 : 0)
+  const scopeSkeleton = (
+    <LateReveal className="px-1" aria-label={t('loading')}>
+      <Skeleton className="h-5 w-2/3" />
+      <div className="grid max-w-[760px] gap-4 pt-4 md:grid-cols-2">
+        {Array.from({ length: scopeFields }, (_, i) => (
+          <div key={i} className="space-y-2">
+            <Skeleton className="h-4 w-40" />
+            <Skeleton className="h-8 w-full rounded-md pointer-coarse:h-10" />
+          </div>
+        ))}
+      </div>
+    </LateReveal>
+  )
+  // Steps 3 and 4 stand under step 2, whose height is the check's answer
+  // (the questions, then one row per open point): they come with it, so the
+  // fields never move while someone types in them.
+  const settled = ready || Boolean(loadError)
+
   return (
     <div className="space-y-8">
       {/* A failed reload keeps the sections on screen and takes the page's
@@ -408,7 +445,7 @@ export function AnnualReportStudio({
             {tCommon('refresh_failed')}
           </AttnLine>
         </div>
-      ) : framework === 'k3' && !k3ArsredovisningEnabled() ? (
+      ) : framework === 'k3' && k3Release !== 'final' ? (
         <div className="px-1">
           <AttnLine>{t('k3_draft_notice')}</AttnLine>
         </div>
@@ -420,7 +457,7 @@ export function AnnualReportStudio({
           loadError ? (
             <LoadError title={t('load_error')} description={loadError} onRetry={() => void load()} />
           ) : (
-            skeleton
+            scopeSkeleton
           )
         ) : (
           <>
@@ -650,9 +687,9 @@ export function AnnualReportStudio({
         )}
       </section>
 
-      <section id={annualReportStepAnchor('content')} className="scroll-mt-24">
+      <section id={annualReportStepAnchor('content')} className={cn('scroll-mt-24', !settled && 'invisible')}>
         <StepSectionHeader step="content" title={tSteps('section_content')} help={contentHelp} />
-        {contentSection}
+        {settled ? contentSection : skeleton}
         {ready && (
           <div className="space-y-4 px-1 pt-6">
             <IssueList issues={issuesFor('content')} />
@@ -675,9 +712,9 @@ export function AnnualReportStudio({
         )}
       </section>
 
-      <section id={annualReportStepAnchor('board')} className="scroll-mt-24">
+      <section id={annualReportStepAnchor('board')} className={cn('scroll-mt-24', !settled && 'invisible')}>
         <StepSectionHeader step="board" title={tSteps('section_board')} help={boardHelp} />
-        {boardSection}
+        {settled ? boardSection : skeleton}
         {ready && (
           <div className="space-y-4 px-1 pt-6">
             <IssueList issues={issuesFor('board')} />
@@ -698,7 +735,7 @@ export function AnnualReportStudio({
         )}
       </section>
 
-      <section id={annualReportStepAnchor('lock')} className="scroll-mt-24">
+      <section id={annualReportStepAnchor('lock')} className={cn('scroll-mt-24', !settled && 'invisible')}>
         <StepSectionHeader step="lock" title={tSteps('section_lock')} />
         {!ready ? (
           loadError ? null : skeleton

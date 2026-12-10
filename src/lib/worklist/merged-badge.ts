@@ -1,12 +1,9 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { CAPABILITY } from '@/lib/entitlements/keys'
-import { getCompanyIdsWithCapability } from '@/lib/entitlements/has-capability'
 import { getWorklistCounts } from './aggregate'
 import type { WorklistCounts } from './types'
-import { visibleWorklistTotal } from './visible-total'
 
 export interface MergedWorklistBadge {
-  /** Sum of visible Att göra across every membership (what the PWA icon shows). */
+  /** Sum of Att göra across every membership (what the PWA icon shows). */
   total: number
   /** Per-company breakdown (debug / future UI). */
   byCompany: Array<{ companyId: string; total: number; counts: WorklistCounts }>
@@ -14,7 +11,7 @@ export interface MergedWorklistBadge {
 
 /**
  * Att göra total across every company the caller belongs to.
- * Inbox documents only count for companies that have CAPABILITY.ai.
+ * The document inbox is on every plan, so each company's worklist total counts in full.
  */
 export async function getMergedWorklistBadgeTotal(
   supabase: SupabaseClient,
@@ -23,24 +20,17 @@ export async function getMergedWorklistBadgeTotal(
   const ids = [...new Set(companyIds.filter(Boolean))]
   if (ids.length === 0) return { total: 0, byCompany: [] }
 
-  const [withAi, perCompany] = await Promise.all([
-    getCompanyIdsWithCapability(supabase, ids, CAPABILITY.ai),
-    Promise.all(
-      ids.map(async (companyId) => {
-        const counts = await getWorklistCounts(supabase, companyId)
-        return { companyId, counts }
-      }),
-    ),
-  ])
+  const perCompany = await Promise.all(
+    ids.map(async (companyId) => {
+      const counts = await getWorklistCounts(supabase, companyId)
+      return { companyId, counts }
+    }),
+  )
 
   const byCompany = perCompany.map(({ companyId, counts }) => ({
     companyId,
     counts,
-    total: visibleWorklistTotal({
-      total: counts.total,
-      inboxDocumentCount: counts.counts.inbox_document,
-      hasAi: withAi.has(companyId),
-    }),
+    total: counts.total,
   }))
 
   return {

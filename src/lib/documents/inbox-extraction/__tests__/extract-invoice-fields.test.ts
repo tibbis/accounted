@@ -40,6 +40,7 @@ function workingSharpChain(outputBuffer: Buffer) {
   const chain = {
     rotate: vi.fn(() => chain),
     resize: vi.fn(() => chain),
+    flatten: vi.fn(() => chain),
     jpeg: vi.fn(() => chain),
     toBuffer: vi.fn().mockResolvedValue(outputBuffer),
   }
@@ -318,6 +319,33 @@ describe('extractInvoiceFields', () => {
     expect(system).toContain('25-11-2026, 25.11.2026 and 25/11/2026 are all 2026-11-25')
   })
 
+  it('tells the model that a self-billing invoice names the seller as supplier, not the issuing buyer', async () => {
+    // A broker's self-billing invoice printed the broker (the buyer, who
+    // issued it and pays) in the header and the company in a "Seller" block.
+    // The reader took the header as the supplier, so the company's own sale
+    // landed in the inbox as a purchase from its customer. With the seller
+    // read as supplier, stripOwnCompanyAsSupplier makes it the company's own
+    // invoice. Pinned so a prompt edit cannot drop the rule.
+    mockCreate.mockReturnValueOnce(aiResponse(VALID_RESULT))
+    await extractInvoiceFields({
+      buffer: Buffer.from('%PDF'),
+      mimeType: 'application/pdf',
+      fileName: 'self-billing.pdf',
+    })
+    const call = mockCreate.mock.calls[0][0]
+    const system: string =
+      typeof call.system === 'string'
+        ? call.system
+        : call.system.map((block: { text: string }) => block.text).join('\n')
+    expect(system).toContain('A self-billing invoice is "supplier_invoice" and a self-billing credit note "credit_note"')
+    expect(system).toContain('- Self-billing: only a document that is itself a self-billing invoice or credit note')
+    expect(system).toContain('is issued by the BUYER in the seller\'s name')
+    expect(system).toContain('supplier is the party named as seller')
+    expect(system).toContain('Never the issuing buyer. This rule overrides the supplier rule above.')
+    // A purchase whose terms only mention self-billing keeps its issuer as supplier.
+    expect(system).toContain('A mention of self-billing in terms, a payout clause or a footer does not make a document self-billing')
+  })
+
   describe('the email the document arrived with (crm#1749)', () => {
     // A billing service printed "Date 11/7/26" month first; read day first
     // with nothing to say otherwise, the invoice landed four months early.
@@ -377,6 +405,75 @@ describe('extractInvoiceFields', () => {
       expect(data.invoice.invoiceDate).toBe('2026-11-03')
       const { data: noDay } = await readWith('2026-11-03', { subject: 'Invoice', receivedAt: null })
       expect(noDay.invoice.invoiceDate).toBe('2026-11-03')
+    })
+  })
+
+  describe('a service period printed without its year (#4669)', () => {
+    // "Avser perioden 1 mars - 30 juni": the reading was told to write
+    // YYYY-MM-DD and never to infer the period from the invoice date, so the
+    // period came back empty or with a year the model picked by itself.
+    const systemOf = (call: { system: string | { text: string }[] }): string =>
+      typeof call.system === 'string' ? call.system : call.system.map((block) => block.text).join('\n')
+    const readPeriod = (
+      invoiceDate: string | null,
+      servicePeriodStart: string | null,
+      servicePeriodEnd: string | null,
+      emailContext?: { receivedAt: string },
+    ) => {
+      mockCreate.mockReturnValueOnce(
+        aiResponse({ ...VALID_RESULT, invoice: { ...VALID_RESULT.invoice, invoiceDate, servicePeriodStart, servicePeriodEnd } }),
+      )
+      return extractInvoiceFields({ buffer: Buffer.from('%PDF'), mimeType: 'application/pdf', fileName: 'invoice.pdf', emailContext })
+    }
+
+    it('tells the model to write a boundary without its year as --MM-DD or --MM and never to add one', async () => {
+      await readPeriod('2027-02-15', null, null)
+      const system = systemOf(mockCreate.mock.calls[0][0])
+      expect(system).toContain(
+        '"servicePeriodStart": string | null, // YYYY-MM-DD, or --MM-DD / --MM when printed without its year: start of the service/coverage window',
+      )
+      expect(system).toContain(
+        '- servicePeriodStart/servicePeriodEnd: only when the document explicitly states the period the charge covers',
+      )
+      expect(system).toContain('Never infer the period from invoice/due dates, and never add a year the document does not print with a boundary.')
+      expect(system).toContain('a day as --MM-DD, a month printed without a day as --MM.')
+      // The general date rule no longer overrules the period's month-only boundaries.
+      expect(system).toContain('If the document only shows month/year, leave null. The service period has its own rule below.')
+    })
+
+    it('stores "1 mars - 30 juni" on an invoice of 15 February as 2027-03-01 to 2027-06-30', async () => {
+      const { data } = await readPeriod('2027-02-15', '--03-01', '--06-30')
+      expect(data.invoice.servicePeriodStart).toBe('2027-03-01')
+      expect(data.invoice.servicePeriodEnd).toBe('2027-06-30')
+      expect(data.invoice.invoiceDate).toBe('2027-02-15')
+    })
+
+    it('ends a month printed without its year on its last day in the year it lands in', async () => {
+      // "november - februari": February has 29 days in 2028, which the model cannot know.
+      const { data } = await readPeriod('2027-10-20', '--11', '--02')
+      expect(data.invoice.servicePeriodStart).toBe('2027-11-01')
+      expect(data.invoice.servicePeriodEnd).toBe('2028-02-29')
+    })
+
+    it('places the period by the invoice date the email settled', async () => {
+      // Read month first as 3 November, the mail arrived 12 March: the invoice
+      // is of 11 March, and April to June is the quarter ahead of it.
+      const { data } = await readPeriod('2027-11-03', '--04-01', '--06-30', { receivedAt: '2027-03-12T08:00:00Z' })
+      expect(data.invoice.invoiceDate).toBe('2027-03-11')
+      expect(data.invoice.servicePeriodStart).toBe('2027-04-01')
+      expect(data.invoice.servicePeriodEnd).toBe('2027-06-30')
+    })
+
+    it('leaves a period printed with its years as the model read it', async () => {
+      const { data } = await readPeriod('2027-02-15', '2026-03-01', '2026-06-30')
+      expect(data.invoice.servicePeriodStart).toBe('2026-03-01')
+      expect(data.invoice.servicePeriodEnd).toBe('2026-06-30')
+    })
+
+    it('stores no day without a year when no year can be given', async () => {
+      const { data } = await readPeriod(null, '--03-01', '--06-30')
+      expect(data.invoice.servicePeriodStart).toBeNull()
+      expect(data.invoice.servicePeriodEnd).toBeNull()
     })
   })
 
@@ -989,14 +1086,36 @@ describe('extractInvoiceFields', () => {
     expect(data.supplier.name).toBe('Anthropic, PBC')
   })
 
-  it('does not invoke sharp for normal-sized supported images', async () => {
+  it('sends a normal-sized image as it is: sharp reads only its header', async () => {
+    const header = { metadata: vi.fn().mockResolvedValue({ width: 3024, height: 4032 }), resize: vi.fn() }
+    sharpMock.mockImplementationOnce(() => header)
     mockCreate.mockReturnValueOnce(aiResponse(VALID_RESULT))
     await extractInvoiceFields({
       buffer: Buffer.from('JPEG'),
       mimeType: 'image/jpeg',
       fileName: 'photo.jpg',
     })
-    expect(sharpMock).not.toHaveBeenCalled()
+    expect(sharpMock).toHaveBeenCalledOnce()
+    expect(header.resize).not.toHaveBeenCalled()
+    const content = mockCreate.mock.calls[0][0].messages[0].content
+    expect(content[0].source.data).toBe(Buffer.from('JPEG').toString('base64'))
+  })
+
+  it('fits a small image with a side over the model limit, such as a long receipt strip', async () => {
+    // The model refuses a side over 8000 px however small the file.
+    const fitted = Buffer.from('fitted-strip')
+    sharpMock
+      .mockImplementationOnce(() => ({ metadata: vi.fn().mockResolvedValue({ width: 1170, height: 9000 }) }))
+      .mockImplementationOnce(() => workingSharpChain(fitted))
+    mockCreate.mockReturnValueOnce(aiResponse(VALID_RESULT))
+    await extractInvoiceFields({
+      buffer: Buffer.from('PNG'),
+      mimeType: 'image/png',
+      fileName: 'kvitto.png',
+    })
+    const content = mockCreate.mock.calls[0][0].messages[0].content
+    expect(content[0].source.data).toBe(fitted.toString('base64'))
+    expect(content[0].source.media_type).toBe('image/jpeg')
   })
 
   // Restore env vars so other test files aren't affected.

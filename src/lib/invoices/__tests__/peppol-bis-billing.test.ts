@@ -5,7 +5,7 @@ import { generateOcrReference } from '@/lib/bankgiro/luhn'
 import { computeLineVat } from '@/lib/bookkeeping/invoice-line-amounts'
 import { buildInvoiceWriteData } from '@/lib/invoices/build-invoice-write'
 import { roundOre, sumOre } from '@/lib/money'
-import type { EntityType, InvoiceItem } from '@/types'
+import type { CompanySettings, EntityType, InvoiceItem } from '@/types'
 import {
   generatePeppolBisBillingInvoice,
   isPeppolPreviewXml,
@@ -169,6 +169,46 @@ describe('generatePeppolBisBillingInvoice', () => {
     expect(result.xml).toContain('<cbc:TaxAmount currencyID="SEK">62.00</cbc:TaxAmount>')
     expect(result.xml).toContain('<cbc:PayableAmount currencyID="SEK">362.00</cbc:PayableAmount>')
     expect(result.xml).toContain('<cbc:InvoicedQuantity unitCode="HUR">2</cbc:InvoicedQuantity>')
+  })
+
+  it('sends a line whose stored unit is already a UN/ECE code', () => {
+    const input = makeValidInput()
+    input.items = [
+      makeItem({ unit: 'DAY' }),
+      makeItem({ id: 'item-2', sort_order: 1, description: 'Lunch', quantity: 1, unit: 'PCE', unit_price: 100, line_total: 100, vat_rate: 12, vat_amount: 12 }),
+    ]
+
+    const result = generatePeppolBisBillingInvoice(input)
+
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.xml).toContain('<cbc:InvoicedQuantity unitCode="DAY">2</cbc:InvoicedQuantity>')
+    expect(result.xml).toContain('<cbc:InvoicedQuantity unitCode="EA">1</cbc:InvoicedQuantity>')
+  })
+
+  it('refuses a line whose unit only names a property every object inherits', () => {
+    const input = makeValidInput()
+    input.items = [makeItem({ unit: 'constructor' })]
+
+    const result = generatePeppolBisBillingInvoice(input)
+
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.issues.map(({ code }) => code)).toContain('UNIT_UNSUPPORTED')
+  })
+
+  // amount_only changes what the PDF prints, nothing else: the e-invoice
+  // still carries the row as one unit at its price.
+  it('sends a row that prints its amount only exactly as the same row without the mark', () => {
+    const plain = generatePeppolBisBillingInvoice(makeValidInput())
+    const input = makeValidInput()
+    input.items[1] = { ...input.items[1]!, amount_only: true }
+    const marked = generatePeppolBisBillingInvoice(input)
+
+    expect(plain.ok && marked.ok).toBe(true)
+    if (!plain.ok || !marked.ok) return
+    expect(marked.xml).toBe(plain.xml)
+    expect(marked.xml).toContain('<cbc:InvoicedQuantity unitCode="EA">1</cbc:InvoicedQuantity>')
   })
 
   it('carries a deduction as a negative quantity and an information row as 0 x 0 (#3553)', () => {
@@ -825,24 +865,168 @@ describe('generatePeppolBisBillingInvoice', () => {
       expect(result.sender).toEqual({ scheme: '0007', identifier: orgNumber.replace('-', '') })
     })
 
-    it('refuses an enskild firma with the GLN explanation', () => {
+    /** The AccountingSupplierParty block, so a match cannot come from the buyer. */
+    function sellerParty(xml: string): string {
+      const start = xml.indexOf('<cac:AccountingSupplierParty>')
+      return xml.slice(start, xml.indexOf('</cac:AccountingSupplierParty>', start))
+    }
+
+    function soleTrader(overrides: Partial<CompanySettings> = {}) {
       const input = makeValidInput()
       input.company = makeCompanySettings({
         ...input.company,
         entity_type: 'enskild_firma',
         org_number: '800101-1231',
+        vat_number: 'SE800101123101',
+        ...overrides,
       })
+      return input
+    }
+
+    it('refuses an enskild firma without a GLN and says how to get one added', () => {
+      const result = generatePeppolBisBillingInvoice(soleTrader())
+
+      expect(result.ok).toBe(false)
+      if (result.ok) return
+      const issue = result.issues.find(({ code }) => code === 'SUPPLIER_ENTITY_TYPE_UNSUPPORTED')
+      expect(issue?.field).toBe('company.peppol_gln')
+      expect(issue?.messageSv).toBe(
+        'Enskild firma har ägarens personnummer som organisationsnummer och skickar därför e-faktura med ett eget GLN-nummer som Peppol-id. Skicka firmans GLN till support, så kontrollerar vi att det är firmans och lägger in det.',
+      )
+      expect(issue?.messageEn).toMatch(/sends e-invoices with its own GLN as its Peppol id/)
+      expect(`${issue?.messageSv} ${issue?.messageEn}`).not.toMatch(/aktiebolag|limited compan/i)
+    })
+
+    it('sends an enskild firma with its own GLN as sender (0088), never as the personnummer', () => {
+      const result = generatePeppolBisBillingInvoice(soleTrader({ peppol_gln: '7300010000001' }))
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.sender).toEqual({ scheme: '0088', identifier: '7300010000001' })
+      const seller = sellerParty(result.xml)
+      // BT-34 routes by the GLN and BT-29 names it; BT-30 keeps the firm's
+      // registration number, as the VAT number (BT-31) already carries it.
+      expect(seller).toContain('<cbc:EndpointID schemeID="0088">7300010000001</cbc:EndpointID>')
+      expect(seller).toContain('<cac:PartyIdentification>\n        <cbc:ID schemeID="0088">7300010000001</cbc:ID>')
+      expect(seller).toContain('<cbc:CompanyID schemeID="0007">8001011231</cbc:CompanyID>')
+      expect(seller).toContain('<cbc:CompanyID>SE800101123101</cbc:CompanyID>')
+      expect(seller).not.toContain('<cbc:EndpointID schemeID="0007">')
+      expect(seller).not.toContain('<cbc:ID schemeID="0007">')
+    })
+
+    it('refuses a sole trader with a GLN but no organisationsnummer as missing the number, not the GLN', () => {
+      const result = generatePeppolBisBillingInvoice(soleTrader({ org_number: null, peppol_gln: '7300010000001' }))
+
+      expect(result.ok).toBe(false)
+      if (result.ok) return
+      const codes = result.issues.map(({ code }) => code)
+      expect(codes).toContain('SUPPLIER_ORG_NUMBER_INVALID')
+      expect(codes).not.toContain('SUPPLIER_ENTITY_TYPE_UNSUPPORTED')
+    })
+
+    it('treats a GLN with a wrong check digit as no GLN', () => {
+      const result = generatePeppolBisBillingInvoice(soleTrader({ peppol_gln: '7300010000002' }))
+
+      expect(result.ok).toBe(false)
+      if (result.ok) return
+      expect(result.issues.map(({ code }) => code)).toContain('SUPPLIER_ENTITY_TYPE_UNSUPPORTED')
+    })
+
+    it('sends a personnummer under an unknown form as its GLN too, and refuses it without one', () => {
+      const unknownForm = { entity_type: 'okand_form' as EntityType }
+
+      const withGln = generatePeppolBisBillingInvoice(soleTrader({ ...unknownForm, peppol_gln: '7300010000001' }))
+      expect(withGln.ok).toBe(true)
+      if (withGln.ok) expect(withGln.sender).toEqual({ scheme: '0088', identifier: '7300010000001' })
+
+      const without = generatePeppolBisBillingInvoice(soleTrader(unknownForm))
+      expect(without.ok).toBe(false)
+      if (without.ok) return
+      const issue = without.issues.find(({ code }) => code === 'SUPPLIER_PARTICIPANT_IDENTIFIER_UNSUPPORTED')
+      expect(issue?.field).toBe('company.peppol_gln')
+      expect(issue?.messageSv).toMatch(/firmans eget GLN-nummer/)
+      expect(without.issues.map(({ code }) => code)).not.toContain('SUPPLIER_ENTITY_TYPE_UNSUPPORTED')
+    })
+
+    it('keeps a legal person on 0007 and its organisationsnummer when a GLN is stored', () => {
+      const input = makeValidInput()
+      input.company = makeCompanySettings({ ...input.company, peppol_gln: '7300010000001' })
+
+      const result = generatePeppolBisBillingInvoice(input)
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(result.sender.scheme).toBe('0007')
+      const seller = sellerParty(result.xml)
+      expect(seller).toContain(`<cbc:EndpointID schemeID="0007">${result.sender.identifier}</cbc:EndpointID>`)
+      expect(seller).toContain(`<cbc:ID schemeID="0007">${result.sender.identifier}</cbc:ID>`)
+      expect(seller).not.toContain('7300010000001')
+    })
+  })
+
+  describe("the buyer's own Peppol id (customers.peppol_id)", () => {
+    /** The AccountingCustomerParty block, so a match cannot come from the seller. */
+    function buyerParty(xml: string): string {
+      const start = xml.indexOf('<cac:AccountingCustomerParty>')
+      return xml.slice(start, xml.indexOf('</cac:AccountingCustomerParty>', start))
+    }
+
+    it('addresses BT-49 and the recipient to a GLN (0088), keeping the org number as the legal registration', () => {
+      const input = makeValidInput()
+      input.customer = makeCustomer({ ...input.customer, peppol_id: '0088:7300010000001' })
+
+      const result = generatePeppolBisBillingInvoice(input)
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      const buyer = buyerParty(result.xml)
+      expect(buyer).toContain('<cbc:EndpointID schemeID="0088">7300010000001</cbc:EndpointID>')
+      expect(buyer).not.toContain('<cbc:EndpointID schemeID="0007">')
+      expect(buyer).toContain('<cbc:ID schemeID="0007">5566778899</cbc:ID>')
+      expect(buyer).toContain('<cbc:CompanyID schemeID="0007">5566778899</cbc:CompanyID>')
+      expect(result.xml).toContain('<cbc:EndpointID schemeID="0007">5560160680</cbc:EndpointID>')
+      expect(result.recipient).toEqual({ scheme: '0088', identifier: '7300010000001' })
+      expect(result.sender).toEqual({ scheme: '0007', identifier: '5560160680' })
+    })
+
+    it('addresses an own 0007 id that is not the org number to that number', () => {
+      const input = makeValidInput()
+      input.customer = makeCustomer({ ...input.customer, peppol_id: '0007:8020021237' })
+
+      const result = generatePeppolBisBillingInvoice(input)
+
+      expect(result.ok).toBe(true)
+      if (!result.ok) return
+      expect(buyerParty(result.xml)).toContain('<cbc:EndpointID schemeID="0007">8020021237</cbc:EndpointID>')
+      expect(result.recipient).toEqual({ scheme: '0007', identifier: '8020021237' })
+    })
+
+    it('addresses the buyer to 0007 and the org number when the card holds none, as before', () => {
+      for (const none of [null, '']) {
+        const input = makeValidInput()
+        input.customer = makeCustomer({ ...input.customer, peppol_id: none })
+
+        const result = generatePeppolBisBillingInvoice(input)
+
+        expect(result.ok).toBe(true)
+        if (!result.ok) return
+        expect(buyerParty(result.xml)).toContain('<cbc:EndpointID schemeID="0007">5566778899</cbc:EndpointID>')
+        expect(result.recipient).toEqual({ scheme: '0007', identifier: '5566778899' })
+      }
+    })
+
+    it('refuses a stored id it cannot read instead of sending to the org number', () => {
+      const input = makeValidInput()
+      input.customer = makeCustomer({ ...input.customer, peppol_id: '0088:12345' })
 
       const result = generatePeppolBisBillingInvoice(input)
 
       expect(result.ok).toBe(false)
       if (result.ok) return
-      const issue = result.issues.find(({ code }) => code === 'SUPPLIER_ENTITY_TYPE_UNSUPPORTED')
-      expect(issue?.messageSv).toBe(
-        'Enskild firma har ägarens personnummer som organisationsnummer och behöver därför ett separat GLN som Peppol-identifierare. GLN kan inte konfigureras ännu.',
-      )
-      expect(issue?.messageEn).toMatch(/personal identity number as its organisation number, so it needs a separate GLN/)
-      expect(`${issue?.messageSv} ${issue?.messageEn}`).not.toMatch(/aktiebolag|limited compan/i)
+      const issue = result.issues.find(({ code }) => code === 'BUYER_PEPPOL_ID_INVALID')
+      expect(issue).toMatchObject({ field: 'customer.peppol_id' })
+      expect(issue?.messageSv).toContain('GLN (0088) har 13 siffror')
+      expect(issue?.messageEn).toContain('GLN (0088) has 13 digits')
     })
   })
 })

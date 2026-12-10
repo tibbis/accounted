@@ -10,11 +10,13 @@ import {
   canRetryPeppolRegistration,
   deregisterCompanyFromPeppolReceiving,
   describePeppolParticipantEligibility,
+  describePeppolReceivingEligibility,
   isPublishedElsewhereRetryDue,
   isStalePeppolPending,
   preparePeppolParticipant,
   registerCompanyForPeppolReceiving,
   registerGrantedPeppolReceivers,
+  isWithdrawnBeforeAccessReturned,
   withdrawRevokedPeppolRegistrations,
 } from '@/lib/invoices/peppol-registration'
 import { PEPPOL_BIS_BILLING_INVOICE_DOCUMENT_TYPE_ID } from '@/lib/invoices/peppol-bis-billing'
@@ -120,8 +122,34 @@ describe('preparePeppolParticipant', () => {
 
   it('describes eligibility as ok/code for the settings page', () => {
     expect(describePeppolParticipantEligibility(settings)).toEqual({ ok: true, code: null })
-    expect(describePeppolParticipantEligibility({ ...settings, org_number: '8001011234' }))
+    expect(describePeppolParticipantEligibility({ ...settings, org_number: '8001011231' }))
+      .toEqual({ ok: false, code: 'PEPPOL_SENDER_GLN_REQUIRED' })
+    expect(describePeppolParticipantEligibility({ ...settings, org_number: null }))
+      .toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_ORG_NUMBER_REQUIRED' })
+    expect(describePeppolParticipantEligibility({ ...settings, company_name: ' ' }))
+      .toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_COMPANY_NAME_REQUIRED' })
+  })
+
+  it('lets a sole trader with its own GLN use Peppol to send, never to receive', () => {
+    const soleTrader = {
+      ...settings,
+      entity_type: 'enskild_firma' as const,
+      org_number: '800101-1231',
+      vat_number: 'SE800101123101',
+      peppol_gln: '7300010000001',
+    }
+    expect(describePeppolParticipantEligibility(soleTrader)).toEqual({ ok: true, code: null })
+    expect(describePeppolReceivingEligibility(soleTrader))
       .toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
+    // The registration never publishes the GLN or the personnummer.
+    expect(preparePeppolParticipant(soleTrader)).toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
+    expect(describePeppolParticipantEligibility({ ...soleTrader, peppol_gln: '7300010000002' }))
+      .toEqual({ ok: false, code: 'PEPPOL_SENDER_GLN_REQUIRED' })
+  })
+
+  it('answers receiving eligibility for a legal person as the registration does', () => {
+    expect(describePeppolReceivingEligibility(settings)).toEqual({ ok: true, code: null })
+    expect(describePeppolReceivingEligibility({ ...settings, peppol_gln: '7300010000001' })).toEqual({ ok: true, code: null })
   })
 })
 
@@ -253,6 +281,7 @@ describe('registerCompanyForPeppolReceiving', () => {
     'CONNECTOR_PEPPOL_PARTICIPANT_TAKEN',
     'CONNECTOR_PEPPOL_PARTICIPANT_PUBLISHED_ELSEWHERE',
     'CONNECTOR_QUOTA_EXCEEDED',
+    'CONNECTOR_COMPANY_LIMIT',
   ])('maps the permanent hosted code %s to REJECTED even when the envelope says retryable', async (code) => {
     const transport = makeTransport({
       registerRecipient: vi.fn().mockRejectedValue(transportFailure(code, true)),
@@ -610,6 +639,26 @@ describe('isPublishedElsewhereRetryDue', () => {
     expect(isPublishedElsewhereRetryDue([elsewhere(dayAgo), { status: 'pending', updated_at: new Date(now - 1000).toISOString(), last_error_code: null }], now)).toBe(false)
     expect(isPublishedElsewhereRetryDue([{ status: 'deregistered', updated_at: dayAgo, last_error_code: null }], now)).toBe(false)
     expect(isPublishedElsewhereRetryDue([], now)).toBe(false)
+  })
+})
+
+describe('isWithdrawnBeforeAccessReturned', () => {
+  const withdrawn = { status: 'deregistered' as const, updated_at: '2026-11-01T00:00:00.000Z', last_error_code: null }
+
+  it('republishes an id withdrawn when the plan ended, once access is back', () => {
+    expect(isWithdrawnBeforeAccessReturned([withdrawn], '2026-11-20T00:00:00.000Z')).toBe(true)
+  })
+
+  it('never undoes a withdrawal made while access was on, or with no access time', () => {
+    expect(isWithdrawnBeforeAccessReturned([withdrawn], '2026-10-01T00:00:00.000Z')).toBe(false)
+    expect(isWithdrawnBeforeAccessReturned([withdrawn], null)).toBe(false)
+  })
+
+  it('leaves a live or failed latest attempt to the other rules', () => {
+    const live = { status: 'registered' as const, updated_at: '2026-10-01T00:00:00.000Z', last_error_code: null }
+    const failed = { status: 'failed' as const, updated_at: '2026-11-02T00:00:00.000Z', last_error_code: 'X' }
+    expect(isWithdrawnBeforeAccessReturned([withdrawn, live], '2026-11-20T00:00:00.000Z')).toBe(false)
+    expect(isWithdrawnBeforeAccessReturned([withdrawn, failed], '2026-11-20T00:00:00.000Z')).toBe(false)
   })
 })
 

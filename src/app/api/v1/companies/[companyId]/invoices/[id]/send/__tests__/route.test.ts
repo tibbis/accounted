@@ -138,9 +138,9 @@ vi.mock('@/lib/sandbox/guard', () => ({
   sandboxBlockedResponse: vi.fn(),
 }))
 
-vi.mock('@/lib/entitlements/has-capability', () => ({
-  requireCapability: vi.fn().mockResolvedValue(null),
-}))
+// Every plan emails; the month's free emails are their own tests (lib/usage).
+const freeEmailLimitRefusal = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
 import { InvoicePDF } from '@/lib/invoices/pdf-template'
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
@@ -202,6 +202,9 @@ const DRAFT_INVOICE = {
     id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
     name: 'Acme AB',
     email: 'billing@acme.test',
+    address_line1: 'Storgatan 1',
+    postal_code: '111 22',
+    city: 'Stockholm',
     country: 'Sweden',
   },
   items: [{ id: 'iiiiiiii-iiii-4iii-8iii-iiiiiiiiiiii', sort_order: 0, description: 'x', quantity: 1, unit: 'st', unit_price: 10000, line_total: 10000, vat_rate: 25, vat_amount: 2500 }],
@@ -210,6 +213,9 @@ const DRAFT_INVOICE = {
 const COMPANY_SETTINGS = {
   company_id: COMPANY_ID,
   company_name: 'Test AB',
+  address_line1: 'Testgatan 1',
+  postal_code: '111 22',
+  city: 'Stockholm',
   email: 'support@test-ab.example',
   invoice_email_cc_addresses: ['fixed-copy@test-ab.example'],
   invoice_email_bcc_addresses: ['fixed-archive@test-ab.example'],
@@ -353,6 +359,55 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
     expect(body.error.code).toBe('INVOICE_SEND_VAT_NUMBER_MISSING')
     expect(mockEnsureInvoiceNumber).not.toHaveBeenCalled()
     expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
+  // crm#2080: ML 17 kap 24 § p.6, the buyer's name and address.
+  it('rejects a buyer without an address over 4 000 kr before a number is allocated', async () => {
+    const nameOnly = { ...DRAFT_INVOICE.customer, address_line1: null, postal_code: null, city: null }
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        invoices: { data: { ...DRAFT_INVOICE, customer: nameOnly }, error: null },
+        company_settings: { data: COMPANY_SETTINGS, error: null },
+      }).supabase,
+    )
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('INVOICE_SEND_BUYER_ADDRESS_MISSING')
+    expect(mockEnsureInvoiceNumber).not.toHaveBeenCalled()
+    expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
+  it('sends a förenklad faktura without the buyer address, with a warning', async () => {
+    const nameOnly = { ...DRAFT_INVOICE.customer, address_line1: null, postal_code: null, city: null }
+    const small = { ...DRAFT_INVOICE, subtotal: 1000, vat_amount: 250, total: 1250, customer: nameOnly }
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        invoices: [
+          { data: small, error: null },
+          { data: { invoice_number: '2026-0042' }, error: null },
+        ],
+        company_settings: { data: COMPANY_SETTINGS, error: null },
+      }).supabase,
+    )
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.status).toBe('sent')
+    expect(body.data.warnings).toEqual([expect.objectContaining({ code: 'BUYER_ADDRESS_MISSING' })])
+    expect(mockSendEmail).toHaveBeenCalledTimes(1)
   })
 
   it('returns VALIDATION_ERROR for malformed JSON', async () => {
@@ -723,6 +778,31 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
     expect(body.error.code).toBe('INVOICE_SEND_EMAIL_NOT_CONFIGURED')
   })
 
+  it('returns 409 EMAIL_FREE_LIMIT_REACHED once the month\'s free emails are sent, before anything is numbered', async () => {
+    freeEmailLimitRefusal.mockResolvedValueOnce({
+      ok: false,
+      code: 'EMAIL_FREE_LIMIT_REACHED',
+      details: { period: '2026-12', included: 25, used: 25, left: 0, requested: 1 },
+      messageSv: 'Månadens 25 mejl som ingår utan abonnemang är skickade.',
+    })
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      }).supabase,
+    )
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('EMAIL_FREE_LIMIT_REACHED')
+    expect(body.error.details).toMatchObject({ included: 25, left: 0 })
+    expect(freeEmailLimitRefusal).toHaveBeenCalledWith(COMPANY_ID)
+  })
+
   it('returns 400 INVOICE_SEND_NO_CUSTOMER_EMAIL when customer lacks email', async () => {
     mockServiceClient.mockReturnValue(
       createTableMockSupabase({
@@ -895,6 +975,38 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
     const body = await res.json()
     expect(body.error.code).toBe('MANDATORY_DIMENSION_MISSING')
     expect(body.error.details.violations[0].account_number).toBe('3001')
+    expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
+    expect(mockSendEmail).not.toHaveBeenCalled()
+    expect(mock.payloads('invoices', 'update')).toEqual([{ status: 'sent' }, { status: 'draft' }])
+  })
+
+  it('never emails an invoice dated where no fiscal year exists: 400 INVOICE_BOOK_NO_FISCAL_PERIOD naming the date', async () => {
+    const { createInvoiceJournalEntry } = await import('@/lib/bookkeeping/invoice-entries')
+    vi.mocked(createInvoiceJournalEntry).mockResolvedValueOnce(null)
+    const mock = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: [
+        { data: DRAFT_INVOICE, error: null },
+        { data: { invoice_number: '2026-0042' }, error: null },
+        { data: [{ id: INVOICE_ID }], error: null }, // issue: status flip draft -> sent
+        { data: [{ id: INVOICE_ID }], error: null }, // rollback to draft
+      ],
+      company_settings: { data: COMPANY_SETTINGS, error: null },
+      fiscal_periods: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(mock.supabase)
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+    expect(body.error.details).toEqual({ invoiceDate: '2026-05-12' })
+    expect(body.error.message).toContain('fakturadatumet 2026-05-12')
+    expect(body.error.message_en).toContain('the invoice date 2026-05-12')
     expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
     expect(mockSendEmail).not.toHaveBeenCalled()
     expect(mock.payloads('invoices', 'update')).toEqual([{ status: 'sent' }, { status: 'draft' }])
@@ -1110,6 +1222,34 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
     const finalRenderArgs = calls[calls.length - 1][0]
     expect(finalRenderArgs.invoice.status).toBe('sent')
     expect(finalRenderArgs.invoice.invoice_number).toBe('2026-0043')
+  })
+
+  it('prints the invoice\'s project on the emailed PDF although the v1 row carries no company_id', async () => {
+    const tables = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: [
+        { data: { ...DRAFT_INVOICE, default_dimensions: { '6': 'P-100' } }, error: null },
+        { data: { invoice_number: '2026-0044' }, error: null },
+      ],
+      company_settings: { data: { ...COMPANY_SETTINGS, invoice_show_project: true }, error: null },
+      dimensions: { data: { id: 'dim-6' }, error: null },
+      dimension_values: { data: { name: 'Villa Ekbacken' }, error: null },
+    })
+    mockServiceClient.mockReturnValue(tables.supabase)
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+    expect(res.status).toBe(200)
+
+    const calls = vi.mocked(InvoicePDF).mock.calls
+    expect(calls[calls.length - 1][0].project).toEqual({ code: 'P-100', name: 'Villa Ekbacken' })
+    const registerReads = tables.calls.filter(
+      (call) => (call.table === 'dimensions' || call.table === 'dimension_values') && call.method === 'eq' && call.args[0] === 'company_id',
+    )
+    expect(registerReads.length).toBeGreaterThan(0)
+    expect(registerReads.every((call) => call.args[1] === COMPANY_ID)).toBe(true)
   })
 
   it('fetches customer_number in the customer join so the emailed PDF matches the downloaded one', async () => {

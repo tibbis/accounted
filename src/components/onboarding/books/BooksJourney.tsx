@@ -8,9 +8,13 @@ import { singleFlight } from '@/lib/onboarding/single-flight'
 import { useOnboardingNavigation } from '@/lib/hooks/use-onboarding-navigation'
 import { useOnboardingStepEvent } from '@/lib/hooks/use-onboarding-step-event'
 import { reconcileBooksDraft } from '@/lib/onboarding-books/resume'
-import { booksSkip } from '@/lib/onboarding-books/skip'
+import { booksSkip, skipShown } from '@/lib/onboarding-books/skip'
+import { booksMoveStopOf, type BooksMoveStop } from '@/lib/onboarding-books/move-stop'
+import { persistUiState } from '@/lib/ui-state/client'
 import { useBranding } from '@/lib/branding/brand-context'
-import { booksReducer, hasStepBehind, initialState, stationOf, type BooksEntry, type BooksFlags } from '@/lib/onboarding-books/reducer'
+import { useCompany } from '@/contexts/CompanyContext'
+import { isLegalPersonOrgNumber } from '@/lib/invariants/org-number'
+import { booksReducer, hasStepBehind, initialState, stationCount, stationOf, type BooksEntry, type BooksFlags } from '@/lib/onboarding-books/reducer'
 import JourneyOrb, { type OrbState } from '@/components/onboarding/journey/JourneyOrb'
 import JourneyTrack from '@/components/onboarding/journey/JourneyTrack'
 import '@/components/onboarding/journey/journey.css'
@@ -23,14 +27,22 @@ import { ResumeStep } from './steps/ResumeStep'
 import { InsightStep } from './steps/InsightStep'
 import { BankStep } from './steps/BankStep'
 import { SkvStep } from './steps/SkvStep'
+import { AiStep } from './steps/AiStep'
+import { DocsStep } from './steps/DocsStep'
 import { DoneStep } from './steps/DoneStep'
+import { AI_CLIENTS } from '@/lib/onboarding/ai-clients'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 
 const STATION_FRACS = [0.07, 0.36, 0.64, 0.93]
+const SOURCES_STATION_FRACS = [0.07, 0.242, 0.414, 0.586, 0.758, 0.93]
 
 interface BooksJourneyProps {
   draftScope: string
+  /** The company the act is for: the move's stop is kept under it. */
+  companyId: string | null
+  /** Where this person's move waits, as stored (lib/onboarding-books/move-stop). */
+  moveStop?: BooksMoveStop | null
   initialStation: string | null
   initialProvider: string | null
   /** The provider OAuth round trip landed here (the gate rewrote /import). */
@@ -49,6 +61,10 @@ interface BooksJourneyProps {
   hasSkatteverket: boolean
   /** See BooksFlags.skvOmbud. */
   skvOmbud?: boolean
+  /** The arrangement with the AI and the receipts as steps of their own (lib/onboarding/sources-rollout). */
+  sourcesFlow?: boolean
+  /** This deployment receives from Kivra or Billo for the company (digitalMailboxAvailability). */
+  hasMailboxes?: boolean
 }
 
 /**
@@ -66,14 +82,19 @@ export default function BooksJourney(props: BooksJourneyProps) {
   const t = useTranslations('books')
   const router = useRouter()
   const { appName } = useBranding()
+  const { company } = useCompany()
   const flags = useMemo<BooksFlags>(
     () => ({
       hasMigration: props.hasMigration,
       hasBanking: props.hasBanking,
       hasSkatteverket: props.hasSkatteverket,
       skvOmbud: props.skvOmbud ?? false,
+      sourcesFlow: props.sourcesFlow ?? false,
+      // Kivra and Billo hold a company mailbox only for a legal person's
+      // number (lib/digital-mailboxes/connect.ts refuses the rest).
+      hasDocs: (props.hasMailboxes ?? false) && isLegalPersonOrgNumber(company?.org_number),
     }),
-    [props.hasMigration, props.hasBanking, props.hasSkatteverket, props.skvOmbud],
+    [props.hasMigration, props.hasBanking, props.hasSkatteverket, props.skvOmbud, props.sourcesFlow, props.hasMailboxes, company?.org_number],
   )
   const entry = useMemo<BooksEntry>(
     () => ({
@@ -84,8 +105,9 @@ export default function BooksJourney(props: BooksJourneyProps) {
       skvConnected: props.skvConnected,
       resumeImportId: props.resumeImportId,
       hasBooks: props.hasBooks,
+      pendingMove: props.moveStop ?? null,
     }),
-    [props.initialStation, props.initialProvider, props.landedFromProvider, props.selectAccounts, props.skvConnected, props.resumeImportId, props.hasBooks],
+    [props.initialStation, props.initialProvider, props.landedFromProvider, props.selectAccounts, props.skvConnected, props.resumeImportId, props.hasBooks, props.moveStop],
   )
   const [state, dispatch] = useReducer(booksReducer, entry, initialState)
   const [findings, setFindings] = useState<BooksFindings | null>(null)
@@ -98,7 +120,9 @@ export default function BooksJourney(props: BooksJourneyProps) {
   const [skipOpen, setSkipOpen] = useState(false)
   // Read by the import loops mid-await, where the leaving state is stale.
   const leavingRef = useRef(false)
-  const station = stationOf(state.step)
+  const sourcesFlow = flags.sourcesFlow === true
+  const station = stationOf(state.step, flags)
+  const lastStation = stationCount(flags) - 1
   const navigation = useOnboardingNavigation({
     scope: props.draftScope,
     step: state.step === 'bank' && state.bankPhase === 'authed' ? 'bank-accounts' : state.step,
@@ -109,6 +133,39 @@ export default function BooksJourney(props: BooksJourneyProps) {
     reconcileDraft: (draft) => reconcileBooksDraft(draft, entry),
   })
   const clearDraft = navigation.clear
+
+  /* ── where the move waits: for Hem, the next visit, the bank's way back ── */
+  // Written only when it changes from what the server holds, so walking the
+  // act costs a write at the login or the file, and one when the move ends.
+  // Books the server already holds win over any stop.
+  const savedStop = useRef(JSON.stringify(props.moveStop ?? null))
+  useEffect(() => {
+    if (!navigation.ready || !props.companyId) return
+    const stop = booksMoveStopOf({
+      step: state.step,
+      path: state.path,
+      provider: state.provider,
+      working: state.working,
+      imported: state.imported || props.hasBooks,
+      backToMove: state.backToMove,
+    })
+    if (stop === undefined) return
+    const key = JSON.stringify(stop)
+    if (key === savedStop.current) return
+    savedStop.current = key
+    persistUiState({ books_move: { [props.companyId]: stop } })
+  }, [navigation.ready, state.step, state.path, state.provider, state.working, state.imported, state.backToMove, props.hasBooks, props.companyId])
+
+  // Kom igång's ?station=sie is read once, by initialState: a reload later in
+  // the act follows the act (its draft, the books), never the link again.
+  useEffect(() => {
+    if (props.initialStation !== 'sie') return
+    const url = new URL(window.location.href)
+    if (url.searchParams.get('station') !== 'sie') return
+    url.searchParams.delete('station')
+    // Keep the entry's state: it carries the act's place for Tillbaka.
+    window.history.replaceState(window.history.state, '', url.pathname + url.search)
+  }, [props.initialStation])
 
   /* ── findings: the verdict every station ends on ─────────────────── */
   // Single flight: a step change and the action that caused it both ask, and
@@ -205,13 +262,25 @@ export default function BooksJourney(props: BooksJourneyProps) {
         ? t('answer_skipped')
         : null
     const skv = findings?.skv.connected ? t('answer_connected') : state.skvSkipped ? t('answer_skipped') : null
+    if (sourcesFlow) {
+      const names = (findings?.ai.connected ?? []).map((id) => AI_CLIENTS.find((c) => c.id === id)?.name ?? id)
+      const ai = names.length > 0 ? names.join(', ') : findings?.ai.agentConnected ? t('ai_agent') : t('answer_skipped')
+      return [
+        { label: t('station_books'), answer: station > 0 ? books : null },
+        { label: t('station_bank'), answer: station > 1 ? bank : null },
+        { label: t('station_ai'), answer: station > 2 ? ai : null },
+        { label: t('station_docs') },
+        { label: t('station_skv'), answer: station > 4 ? skv : null },
+        { label: t('station_done') },
+      ]
+    }
     return [
       { label: t('station_books'), answer: station > 0 ? books : null },
       { label: t('station_bank'), answer: station > 1 ? bank : null },
       { label: t('station_skv'), answer: station > 2 ? skv : null },
       { label: t('station_done') },
     ]
-  }, [findings, state.path, state.bankSkipped, state.skvSkipped, station, t])
+  }, [findings, state.path, state.bankSkipped, state.skvSkipped, station, sourcesFlow, t])
 
   const skip = booksSkip(state, (findings?.books.entries ?? 0) > 0)
 
@@ -252,6 +321,10 @@ export default function BooksJourney(props: BooksJourneyProps) {
         return <InsightStep ctx={ctx} />
       case 'bank':
         return <BankStep ctx={ctx} />
+      case 'ai':
+        return <AiStep ctx={ctx} />
+      case 'docs':
+        return <DocsStep ctx={ctx} />
       case 'skv':
         return <SkvStep ctx={ctx} />
       case 'done':
@@ -260,11 +333,11 @@ export default function BooksJourney(props: BooksJourneyProps) {
   }
 
   return (
-    <div className="bks" style={{ ['--jny-dawn' as string]: String(station / 3) }}>
+    <div className={sourcesFlow ? 'bks bks-six' : 'bks'} style={{ ['--jny-dawn' as string]: String(station / lastStation) }}>
       <div className="jny-dawn" aria-hidden="true" />
       <div className="bks-center">
         <JourneyTrack stations={stations} active={station} orbLabel={t(`orb_${orbState}`)}>
-          <JourneyOrb state={orbState} targetX={STATION_FRACS[station]} />
+          <JourneyOrb state={orbState} targetX={(sourcesFlow ? SOURCES_STATION_FRACS : STATION_FRACS)[station]} />
         </JourneyTrack>
         <div className="bks-backrow">
           <Button variant="ghost" className={backShown ? 'text-muted-foreground' : 'invisible'} disabled={!canGoBack || !navigation.ready} onClick={() => navigation.back(() => navigation.stepBack(() => dispatch({ type: 'GO_BACK', flags })))}>
@@ -272,8 +345,8 @@ export default function BooksJourney(props: BooksJourneyProps) {
           </Button>
           {/* Never disabled by running work: an import is the server's job, so
               the act must not hold anyone (lib/onboarding-books/skip). */}
-          {state.step !== 'done' && (
-            <Button variant="ghost" className="text-muted-foreground" disabled={leaving || !navigation.ready} onClick={() => setSkipOpen(true)}>
+          {skipShown(state.step, sourcesFlow) && (
+            <Button variant="ghost" className="bks-skip text-muted-foreground" disabled={leaving || !navigation.ready} onClick={() => setSkipOpen(true)}>
               {t('skip_all')}
             </Button>
           )}

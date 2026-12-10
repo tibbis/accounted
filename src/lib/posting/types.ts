@@ -5,6 +5,7 @@ import type {
   commitAssetValueAdjustment,
   commitContractRevenue,
   commitDeferredTax,
+  commitFinanceLeaseYear,
   commitK3Transition,
   commitAccrualDissolution,
   commitAccrualInstallment,
@@ -15,6 +16,7 @@ import type {
   commitExpensePayoutBatch,
   commitInvoiceVoucherLink,
   commitMatchBatchAllocation,
+  commitMonthlyCurrencyRevaluation,
   commitSupplierInvoiceVoucherLink,
   CreateEntryOptions,
   replaceOpeningBalanceEntry,
@@ -187,8 +189,20 @@ export interface ReverseJournalEntryRequest {
   event: BusinessEventDraft | (() => BusinessEventDraft)
   entryId: string
   reversalDate?: string
-  /** reverseEntry's own options, handed to it unchanged (collectionsRebook: lib/collections/rebook.ts only). */
-  options?: { allowDeepChain?: boolean; collectionsRebook?: boolean }
+  /**
+   * reverseEntry's own options, handed to it unchanged (collectionsRebook:
+   * lib/collections/rebook.ts only; salaryRunCorrection:
+   * lib/salary/correct-run.ts only; expenseClaimRemoval: deleteExpenseClaim
+   * in lib/expenses/expense-claims-service.ts only; monthEndPairRepair: the
+   * balansdag revaluation's stornoMonthEndHalvesLeftStanding only).
+   */
+  options?: {
+    allowDeepChain?: boolean
+    collectionsRebook?: boolean
+    salaryRunCorrection?: boolean
+    expenseClaimRemoval?: boolean
+    monthEndPairRepair?: boolean
+  }
   /** What the storno is to the event; 'reversal' when absent. */
   role?: Extract<BusinessEventEntryRole, 'reversal' | 'correction'>
 }
@@ -266,8 +280,10 @@ export interface SqlPostingDoors {
   commit_deferred_tax: typeof commitDeferredTax
   commit_contract_revenue: typeof commitContractRevenue
   commit_k3_transition: typeof commitK3Transition
+  commit_finance_lease_year: typeof commitFinanceLeaseYear
   commit_accrual_installment: typeof commitAccrualInstallment
   commit_accrual_dissolution: typeof commitAccrualDissolution
+  commit_monthly_currency_revaluation: typeof commitMonthlyCurrencyRevaluation
   book_counterparty_setoff: typeof commitCounterpartySetoff
 }
 
@@ -379,7 +395,13 @@ export interface PostingAdapter {
     userId: string
     entryId: string
     reversalDate?: string
-    options?: { allowDeepChain?: boolean; collectionsRebook?: boolean }
+    options?: {
+      allowDeepChain?: boolean
+      collectionsRebook?: boolean
+      salaryRunCorrection?: boolean
+      expenseClaimRemoval?: boolean
+      monthEndPairRepair?: boolean
+    }
     businessEvent?: BusinessEventLink
   }): Promise<JournalEntry>
   /** correctEntry or recordateEntry (lib/core/bookkeeping/storno-service.ts): the storno and the corrected verifikat. */

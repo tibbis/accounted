@@ -2,19 +2,26 @@
  * Salary-run approval: the one rule set every door applies before a run is
  * authorized for payment, and the review → approved step itself.
  *
- * Four doors approve a run: the dashboard approve route, the v1 :approve
- * verb, and the MCP book tool (gnubok_book_salary_run) at staging and at
- * approval (advanceAndBookSalaryRun walks a calculated run through approval
- * on its way to booked). Each used to carry its own copy of these checks,
- * and they drifted: v1 demanded bank details for an employee with nothing
- * to pay out, and the MCP book tool let a draft through without the review
- * step's "is it calculated at all" rule.
+ * Five doors approve a run: the dashboard approve route, the v1 :approve
+ * verb, the MCP approve tool (gnubok_approve_salary_run, which stops at
+ * approved), and the MCP book tool (gnubok_book_salary_run) at staging and
+ * at approval (advanceAndBookSalaryRun walks a calculated run through
+ * approval on its way to booked). Each used to carry its own copy of these
+ * checks, and they drifted: v1 demanded bank details for an employee with
+ * nothing to pay out, and the MCP book tool let a draft through without the
+ * review step's "is it calculated at all" rule.
  *
  * The rules:
  *   - blocking: a roster row without a calculation (calculation_breakdown),
- *     and, for a run still in draft (the MCP walk skips the review step), a
+ *     and, for a run still in draft (the MCP walks skip the review step), a
  *     run that was never calculated. Never overridable: the verifikat would
  *     carry figures nobody calculated.
+ *   - blocking: an employee whose net payout (effectiveNetPayout) is below
+ *     zero, which arises when the nettolöneavdrag (or a manual tax) exceed
+ *     the pay. The salary verifikat credits the net to the bank and the
+ *     payment file has no line for it, so the run cannot be booked or paid:
+ *     before this rule the booking failed on an unbalanced verifikat after
+ *     the approval. Never overridable (negativeNetPayees).
  *   - bank details: an employee with a payout (effectiveNetPayout > 0) whose
  *     clearing and account number name no payable account. A zero payout
  *     (nollkörning, or a net fully used by a nettolöneavdrag) produces no
@@ -33,6 +40,9 @@ import { effectiveNetPayout, type EffectiveNetInput } from '@/lib/salary/payment
 import { employeeBankDetailsRemark } from '@/lib/payments/bank-account'
 import { runCalculationState, type RunCalculationSource } from '@/lib/salary/calculation-state'
 import { refreshRunYtd } from '@/lib/salary/ytd'
+import { snapshotRunVacationBalances } from '@/lib/salary/payslips/vacation-balance-snapshot'
+import { roundOre } from '@/lib/money'
+import { formatAmount } from '@/lib/utils'
 
 /** The roster columns validateRunForApproval reads. */
 export const APPROVAL_ROSTER_SELECT =
@@ -68,6 +78,38 @@ const NOT_CALCULATED_SV = 'Lönekörningen är inte beräknad: beräkna den för
 function employeeName(row: ApprovalRosterRow): string {
   const emp = row.employee
   return (emp ? `${emp.first_name ?? ''} ${emp.last_name ?? ''}`.trim() : '') || row.employee_id
+}
+
+/** An employee on the run whose net payout is below zero. */
+export interface NegativeNetPayee {
+  employee_id: string
+  /** The employee's name (employee id when nameless). */
+  name: string
+  /** The effective net payout, below zero, in kronor. */
+  net_salary: number
+}
+
+/**
+ * The calculated roster rows whose net payout (effectiveNetPayout, the tax
+ * override applied) is below zero. One rule for the approval and the
+ * booking: such a run is refused before anything is approved or posted.
+ */
+export function negativeNetPayees(roster: readonly ApprovalRosterRow[]): NegativeNetPayee[] {
+  const found: NegativeNetPayee[] = []
+  for (const row of roster) {
+    if (row.calculation_breakdown == null) continue
+    const net = roundOre(effectiveNetPayout(row))
+    if (net < 0) found.push({ employee_id: row.employee_id, name: employeeName(row), net_salary: net })
+  }
+  return found
+}
+
+/** The Swedish sentence that names the employee and the way out. */
+export function negativeNetSentence(payee: NegativeNetPayee): string {
+  return (
+    `${payee.name}: Nettolönen blir negativ (${formatAmount(payee.net_salary)} kr), avdragen är större än lönen. ` +
+    'En negativ nettolön kan inte bokföras eller betalas ut: minska nettolöneavdragen eller skatten så att nettolönen blir minst 0 kr.'
+  )
 }
 
 /**
@@ -108,6 +150,7 @@ export function validateRunForApproval(
       verdict.warnings.push(`${name}: E-post saknas, lönebesked kan inte skickas`)
     }
   }
+  for (const payee of negativeNetPayees(roster)) verdict.blocking.push(negativeNetSentence(payee))
   return verdict
 }
 
@@ -123,31 +166,36 @@ export interface ApproveRunArgs {
 }
 
 /**
- * review → approved, for the dashboard route and the v1 verb. Refusal codes:
- * SALARY_RUN_NOT_FOUND, SALARY_RUN_APPROVE_NOT_REVIEW, SALARY_APPROVE_BLOCKED
- * (a blocking problem) and SALARY_APPROVE_BANK_DETAILS_MISSING (bank details,
- * unless `force`); each carries the verdict so the door can phrase it.
- * `dryRun` validates and answers without writing (run: null). The update is
- * optimistic-locked on status='review', so a concurrent approval answers
+ * review → approved, for the dashboard route, the v1 verb and the MCP approve
+ * tool. Refusal codes: SALARY_RUN_NOT_FOUND, SALARY_RUN_APPROVE_NOT_REVIEW,
+ * SALARY_APPROVE_BLOCKED (a blocking problem) and
+ * SALARY_APPROVE_BANK_DETAILS_MISSING (bank details, unless `force`); each
+ * carries the verdict so the door can phrase it. `dryRun` validates and
+ * answers without writing (run: null). `fromDraft` also takes a draft whose
+ * calculation is current, as the book tool's walk does: the MCP calculate
+ * tool leaves the run in draft, and the review step's own rule (a run never
+ * calculated is refused) is then part of the verdict. The update is
+ * optimistic-locked on the status read, so a concurrent approval answers
  * NOT_REVIEW instead of approving and emitting twice.
  */
 export async function approveReviewedSalaryRun(
   supabase: SupabaseClient,
   args: ApproveRunArgs,
-  options: { force?: boolean; dryRun?: boolean; columns?: string } = {},
+  options: { force?: boolean; dryRun?: boolean; columns?: string; fromDraft?: boolean } = {},
 ): Promise<ApproveRunResult> {
   const { companyId, userId, salaryRunId, log } = args
 
   const { data: run, error: runError } = await supabase
     .from('salary_runs')
-    .select('id, status')
+    .select('id, status, calculation_params')
     .eq('id', salaryRunId)
     .eq('company_id', companyId)
     .maybeSingle()
   if (runError) return { ok: false, code: 'SALARY_RUN_APPROVE_FAILED', dbError: runError }
   if (!run) return { ok: false, code: 'SALARY_RUN_NOT_FOUND' }
-  const status = (run as { status: string }).status
-  if (status !== 'review') {
+  const runRow = run as RunCalculationSource
+  const status = runRow.status
+  if (status !== 'review' && !(options.fromDraft && status === 'draft')) {
     return { ok: false, code: 'SALARY_RUN_APPROVE_NOT_REVIEW', details: { current_status: status } }
   }
 
@@ -158,7 +206,7 @@ export async function approveReviewedSalaryRun(
     .eq('company_id', companyId)
   if (rosterError) return { ok: false, code: 'SALARY_RUN_APPROVE_FAILED', dbError: rosterError }
 
-  const verdict = validateRunForApproval((roster ?? []) as unknown as ApprovalRosterRow[])
+  const verdict = validateRunForApproval((roster ?? []) as unknown as ApprovalRosterRow[], runRow)
   if (verdict.blocking.length > 0) {
     return { ok: false, code: 'SALARY_APPROVE_BLOCKED', verdict }
   }
@@ -176,7 +224,7 @@ export async function approveReviewedSalaryRun(
     .update({ status: 'approved', approved_by: userId, approved_at: new Date().toISOString() })
     .eq('id', salaryRunId)
     .eq('company_id', companyId)
-    .eq('status', 'review')
+    .eq('status', status)
     .select(options.columns ?? '*')
     .maybeSingle()
   if (error) return { ok: false, code: 'SALARY_RUN_APPROVE_FAILED', dbError: error }
@@ -189,6 +237,12 @@ export async function approveReviewedSalaryRun(
   const ytdRefresh = await refreshRunYtd(supabase, { companyId, salaryRunId })
   if (!ytdRefresh.ok) {
     log.warn('YTD refresh failed after approval', { salaryRunId, message: ytdRefresh.message })
+  }
+  // The payslip's semestersaldo, frozen with the run from here on. Non-fatal
+  // for the same reason: display only.
+  const vacationSnapshot = await snapshotRunVacationBalances(supabase, { companyId, salaryRunId })
+  if (!vacationSnapshot.ok) {
+    log.warn('vacation balance snapshot failed after approval', { salaryRunId, message: vacationSnapshot.message })
   }
 
   try {

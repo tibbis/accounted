@@ -24,16 +24,22 @@ import {
   updateInboxItemFields,
   UpdateInboxItemFieldsSchema,
 } from '@/lib/documents/inbox-item-actions'
-import { convertInboxItemToSupplierInvoice } from '@/lib/operations/inbox-convert'
+import { accrualSuggestionForReading } from './stated-period-defaults'
+import {
+  convertInboxItemToSupplierInvoice,
+  stagedConversionParams,
+  type StatedPeriodOutcome,
+} from '@/lib/operations/inbox-convert'
 import { listRemovedInboxItems, restoreInboxItem, REMOVED_INBOX_ITEMS_LIMIT } from '@/lib/operations/inbox-restore'
 import { INTAKE_SOURCE_IDS } from '@/lib/intake/sources'
 import { InboxPurchaseCategorySchema } from '@/lib/categories/inbox-purchase-category'
 import { DocumentReadingSchema } from '@/lib/documents/reading/schema'
 import { loadDocumentReading } from '@/lib/documents/reading/load'
 import { peppolReader } from '@/lib/invoices/peppol-reading'
-import { BankMatchSchema } from '@/lib/documents/inbox-bank-match'
+import { BankMatchNoMatchReasonSchema, BankMatchSchema } from '@/lib/documents/inbox-bank-match'
 import { proposeBankMatchForInboxItem } from './inbox-bank-match'
 import { defineOperation } from './types'
+import { stagedTitle, titleWithin, type StagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -46,16 +52,18 @@ const text = (value: unknown): string | null => (typeof value === 'string' && va
  * (or the e-mail subject when there is no file). Without them every staged
  * delete read the same in Granskning and the owner approved blind (crm#1411).
  */
-export function deleteInboxItemTitle(preview: Record<string, unknown>): string {
+export function deleteInboxItemTitle(preview: Record<string, unknown>): StagedTitle {
   const what = [text(preview.supplier_name), text(preview.file_name) ?? text(preview.email_subject)].filter(Boolean)
-  return (what.length > 0 ? `Ta bort post ur inkorgen: ${what.join(', ')}` : 'Ta bort post ur inkorgen').slice(0, 200)
+  return what.length > 0
+    ? titleWithin(200, what.join(', '), (named) => stagedTitle('delete_inbox_item')`Ta bort post ur inkorgen: ${named}`)
+    : stagedTitle('delete_inbox_item_unnamed')`Ta bort post ur inkorgen`
 }
 
 const UNDERLAG_STATUS = z
   .enum(['anchored', 'unlinked', 'unlinked_locked', 'anchored_elsewhere', 'unknown'])
   .nullable()
   .describe(
-    'For a matched item whose transaction is booked: whether THIS item\'s document reached that verifikat (anchored) or not. Null otherwise.',
+    'For a matched item whose transaction is booked: whether THIS item\'s document reached that verifikat (anchored) or not. Anchored also when the document is the underlag of the supplier invoice that verifikat pays: it then stays on the invoice\'s own verifikat, usually its registration. Null otherwise.',
   )
 
 const InboxItemSummaryOut = z.object({
@@ -129,6 +137,7 @@ export const inboxItemsList = defineOperation({
       'amount is in the document\'s currency: compare with a transaction\'s amount only after converting.',
       'A matched item whose transaction is booked can still have underlag_status unlinked: the document did not reach the verifikat.',
       'The page is in data.inbox_items with data.next_cursor; a cursor that no longer decodes starts from the first page.',
+      'A mail whose attachments were all in the inbox already files no new item: GET /inbox-items/inbound-mail lists every mail received and what became of it.',
     ],
     example: { response: { data: { inbox_items: [EXAMPLE_ITEM], next_cursor: null }, meta: META } },
   },
@@ -155,16 +164,17 @@ export const inboxItemsGet = defineOperation({
   docs: {
     summary: 'Read one inbox item with its full reading and e-mail text.',
     description:
-      'Returns the item\'s summary plus the complete extracted_data (supplier, invoice, totals, line items, VAT breakdown), the e-mail body text and the document\'s file name. When the item has no reading of its own, the document\'s reading stands in. include=reading adds the one reading: each field under its EN 16931 name with its source (xml, vision, text, door, person) and evidence (exakt, stark, trolig, ditt_val). bank_match is the bank transaction the item looks already paid by (match on arrival), or null: a proposal, never a booking or a link.',
+      'Returns the item\'s summary plus the complete extracted_data (supplier, invoice, totals, line items, VAT breakdown), the e-mail body text and the document\'s file name. When the item has no reading of its own, the document\'s reading stands in. include=reading adds the one reading: each field under its EN 16931 name with its source (xml, vision, text, door, person) and evidence (exakt, stark, trolig, ditt_val). bank_match is the bank transaction the item looks already paid by (match on arrival), or null: a proposal, never a booking or a link. bank_match_no_match_reason says why the last check found none. accrual_suggestion is the service period the reading states that converting will periodise.',
     useWhen: 'You are about to correct the reading, convert the item to a supplier invoice or match it, and need every field.',
     doNotUseFor: 'Scanning the queue (GET /inbox-items) or downloading the file (GET /documents/{id}/download).',
     pitfalls: [
       'extracted_data is what was read, not what was booked: check it against the document before converting.',
-      'extracted_data.sellerIsOwnCompany true (with documentKind other and an empty supplier) means the seller on the document is the company itself: its own sales invoice, not a purchase. Never convert it to a supplier invoice or book a cost from it; link it to the payment it brought in, or leave it. If the reading got it wrong and the document is a purchase, say so through PATCH /inbox-items/{id}: the seller it really names and its documentKind.',
+      'extracted_data.sellerIsOwnCompany true (with documentKind other and an empty supplier) means the seller on the document is the company itself: its own sales invoice, not a purchase. Never convert it to a supplier invoice or book a cost from it; link it to the payment it brought in, or leave it. If the reading got it wrong and the document is a purchase, say so through PATCH /inbox-items/{id}: the seller it really names and its documentKind. The other way round, a självfaktura the customer issued in the company\'s name that reads with the customer as the seller is no purchase either: PATCH /inbox-items/{id} with sellerIsOwnCompany true.',
       'email_body_text can carry personal data: do not copy it into notes or descriptions.',
       'An id from another company answers 404 INBOX_ITEM_NOT_FOUND.',
       'reading.fields holds only fields something read; evidence is never the model\'s own confidence, and a value a person cleared is null with source person.',
       'bank_match is only a proposal, re-checked on every read (the bank transaction still unbooked and claimed by nothing else). To accept it for a receipt, pair it (POST /inbox-items/{id}/match-transaction) and book the transaction; for a supplier invoice, convert it (POST /inbox-items/{id}/convert), then POST /transactions/{bank_match.transaction_id}/match-supplier-invoice.',
+      'An evidence_level of mojlig rests on the amount alone: nothing on the bank transaction names the seller. Show it to the person and pair it only once they have confirmed it is the payment.',
     ],
     example: {
       response: {
@@ -186,6 +196,7 @@ export const inboxItemsGet = defineOperation({
             basis: 'rule_amount_date',
             evidence_level: 'trolig',
           },
+          bank_match_no_match_reason: null,
         },
         meta: META,
       },
@@ -213,8 +224,21 @@ export const inboxItemsGet = defineOperation({
       ),
     reading: DocumentReadingSchema.optional().describe('Only with include=reading.'),
     bank_match: BankMatchSchema.nullable().describe(
-      'Match on arrival: the bank transaction the item looks already paid by, or null. evidence_level is exakt (OCR and amount), stark (amount and the payee\'s giro) or trolig (amount, date and name), never a score.',
+      'Match on arrival: the bank transaction the item looks already paid by, or null. evidence_level is exakt (OCR and amount), stark (amount and the payee\'s giro), trolig (amount, date and name) or mojlig (the amount alone, for a pair that is the only one both ways), never a score.',
     ),
+    bank_match_no_match_reason: BankMatchNoMatchReasonSchema.nullable(),
+    accrual_suggestion: z
+      .object({
+        period_start: z.string(),
+        period_end: z.string(),
+        months: z.number().int(),
+        limit_sek: z.number().nullable(),
+        note: z.string(),
+      })
+      .nullable()
+      .describe(
+        'The service period of two or more months the reading states, which converting the item puts on each line above zero when the invoice, its lines together, is at or above limit_sek (the accrual limit of the fiscal year; null under K3), or null: no such period, or kontantmetoden.',
+      ),
   }),
   errorCodes: ['INBOX_ITEM_NOT_FOUND'],
   http: {
@@ -222,8 +246,21 @@ export const inboxItemsGet = defineOperation({
     path: '/api/v1/companies/:companyId/inbox-items/:id',
     pathParams: { id: 'inbox_item_id' },
   },
-  run: (ctx, { inbox_item_id, include }) =>
-    getInboxItem(ctx, inbox_item_id, include === 'reading' ? { reading: (supabase, companyId, target) => loadDocumentReading(supabase, companyId, target, peppolReader) } : {}),
+  run: async (ctx, { inbox_item_id, include }) => {
+    const outcome = await getInboxItem(
+      ctx,
+      inbox_item_id,
+      include === 'reading' ? { reading: (supabase, companyId, target) => loadDocumentReading(supabase, companyId, target, peppolReader) } : {},
+    )
+    if (!outcome.ok || outcome.dryRun) return outcome
+    // What converting the item will spread over the months the invoice states.
+    const accrual_suggestion = await accrualSuggestionForReading(
+      ctx.supabase,
+      ctx.companyId,
+      outcome.data.extracted_data as Parameters<typeof accrualSuggestionForReading>[2],
+    )
+    return { ...outcome, data: { ...outcome.data, accrual_suggestion } }
+  },
 })
 
 export const inboxItemsDelete = defineOperation({
@@ -420,7 +457,7 @@ export const inboxItemsUnmatchTransaction = defineOperation({
     description:
       'Stage releasing an inbox item\'s bank transaction match (a wrong pairing). Also clears the transaction\'s document pin while it is still this item\'s document. The item returns to the work queue.',
     keywords: ['avbryt matchning', 'fel transaktion', 'koppla bort transaktion', 'inkorg matchning'],
-    stage: { pendingType: 'unmatch_inbox_item_transaction', title: () => 'Avbryt matchning av inkorgspost' },
+    stage: { pendingType: 'unmatch_inbox_item_transaction', title: () => stagedTitle('unmatch_inbox_item_transaction')`Avbryt matchning av inkorgspost` },
   },
   run: async (ctx, { inbox_item_id }, { dryRun }) => {
     const outcome = await unmatchInboxItemTransaction(ctx, inbox_item_id, { dryRun })
@@ -447,7 +484,7 @@ export const inboxItemsUpdateExtractedData = defineOperation({
   docs: {
     summary: 'Correct fields of an inbox item\'s reading (supplier, invoice, totals).',
     description:
-      'Merges the given fields into the item\'s extracted_data: documentKind (what the document is), supplier (name, orgNumber, vatNumber, address, bankgiro, plusgiro), invoice (invoiceNumber, invoiceDate, dueDate, paymentReference, currency, creditedInvoiceNumber) and totals (subtotal, vatAmount, total). Fields not named are kept, line items and the VAT breakdown included; null clears a field. A hand-set total becomes a verified total. Answers the merged reading. Idempotent. Dry-runnable.',
+      'Merges the given fields into the item\'s extracted_data: documentKind (what the document is), sellerIsOwnCompany (true: the seller on the document is the company itself, e.g. a självfaktura its customer issued in its name; the reading becomes the company\'s own sales document, documentKind other and an empty supplier), supplier (name, orgNumber, vatNumber, address, bankgiro, plusgiro), invoice (invoiceNumber, invoiceDate, dueDate, paymentReference, currency, creditedInvoiceNumber) and totals (subtotal, vatAmount, total). Fields not named are kept, line items and the VAT breakdown included; null clears a field. A hand-set total becomes a verified total. Answers the merged reading. Idempotent. Dry-runnable.',
     useWhen: 'The reading got a field wrong (total, date, invoice number) before the item is converted or matched.',
     doNotUseFor:
       'Replacing the whole reading from your own extraction pipeline (MCP gnubok_set_inbox_extracted_data), or changing a registered supplier invoice.',
@@ -468,8 +505,12 @@ export const inboxItemsUpdateExtractedData = defineOperation({
   },
   input: UpdateInboxItemFieldsSchema.extend({ inbox_item_id: INBOX_ITEM_ID }).refine(
     (body) =>
-      body.documentKind !== undefined || body.supplier !== undefined || body.invoice !== undefined || body.totals !== undefined,
-    { message: 'Send at least one of documentKind, supplier, invoice or totals.' },
+      body.documentKind !== undefined ||
+      body.sellerIsOwnCompany !== undefined ||
+      body.supplier !== undefined ||
+      body.invoice !== undefined ||
+      body.totals !== undefined,
+    { message: 'Send at least one of documentKind, sellerIsOwnCompany, supplier, invoice or totals.' },
   ),
   output: z.object({
     inbox_item_id: z.string().uuid(),
@@ -512,6 +553,7 @@ const ConvertItem = z.strictObject({
   ),
   vat_code: itemShape.vat_code,
   reverse_charge_rate: itemShape.reverse_charge_rate,
+  reverse_charge_deduction_share: itemShape.reverse_charge_deduction_share,
   apply_slp: itemShape.apply_slp,
   accrual_period_start: itemShape.accrual_period_start,
   accrual_period_end: itemShape.accrual_period_end,
@@ -546,6 +588,32 @@ const ConvertInput = z.strictObject({
   items: z.array(ConvertItem).min(1, 'At least one item is required'),
 })
 
+/**
+ * What the approval card of a conversion staged over v1 shows: the dry run's
+ * preview in the keys an MCP-staged one carries (the first lines as
+ * items_preview, whether a verifikat is posted, the periodisering as
+ * accruals), so both read the same in Att godkänna. The notes stay in the
+ * params, as the MCP tool keeps them: a chat's notes name the people at a
+ * representation, and the list of pending operations returns the preview.
+ * Pure.
+ */
+function stagedConversionPreview(input: Record<string, unknown>, preview: Record<string, unknown>): Record<string, unknown> {
+  const { items, would_create_registration_journal_entry: postsVerifikat, stated_period: statedPeriod, notes: _notes, ...rest } = preview
+  const lines = Array.isArray(items) ? items : []
+  const period = statedPeriod as StatedPeriodOutcome | undefined
+  const paymentReference = typeof input.payment_reference === 'string' ? input.payment_reference.trim() : ''
+  return {
+    ...rest,
+    ...(paymentReference ? { payment_reference: paymentReference } : {}),
+    line_count: lines.length,
+    items_preview: lines.slice(0, 5),
+    will_post_journal_entry: postsVerifikat === true,
+    ...(period
+      ? { accruals: { lines: period.accruals, ...(period.skipped.length > 0 ? { skipped: period.skipped } : {}) } }
+      : {}),
+  }
+}
+
 export const inboxItemsConvertToSupplierInvoice = defineOperation({
   id: 'inbox-items.convert-to-supplier-invoice',
   kind: 'write',
@@ -555,18 +623,19 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
   docs: {
     summary: 'Register a supplier invoice from an inbox item, with its document as underlag.',
     description:
-      'Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item\'s document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken\'s rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer.',
+      'Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item\'s document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken\'s rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer. Stageable: `?stage=true` answers 202 with a pending operation (create_supplier_invoice_from_inbox, as the MCP tool stages it) and registers nothing until it is approved; the approval registers the lines as the staging dry run priced them.',
     useWhen: 'An inbox item is a supplier invoice the company will pay later (leverantörsskuld).',
     doNotUseFor:
       'A receipt the company already paid (book it against the bank transaction), a purchase paid privately (POST /expense-claims), a supplier credit note (credit the invoice it references: POST /supplier-invoices/{id}/credit with inbox_item_id), or registering an invoice without an inbox item (POST /supplier-invoices).',
     pitfalls: [
-      'An item already converted returns 409 INBOX_ITEM_ALREADY_CONVERTED; a supplier invoice number the supplier already has returns 409 SI_CREATE_DUPLICATE_INVOICE_NUMBER with details.existing.',
+      'An item already converted returns 409 INBOX_ITEM_ALREADY_CONVERTED; a supplier invoice number the supplier already has returns 409 SI_CREATE_DUPLICATE_INVOICE_NUMBER with details.existing: that invoice\'s id, status, paid_at (null until it is paid in full), remaining_amount and voucher (the verifikat it is booked on), so you can tell whether it is paid already.',
       'Where registering posts a verifikat, an item a live verifikat books already, by its stamp or because that verifikat holds its document, returns 409 INBOX_ITEM_ALREADY_BOOKED with details.journal_entry_id: a second verifikat would book the purchase twice.',
       'A credit note (read as one, or with a negative net or VAT) returns 409 INBOX_ITEM_IS_CREDIT_NOTE with details.credit_target: the invoice it credits, or the candidates to choose from.',
       'amount is per line EXCLUDING VAT. VAT is booked per rate as the document states it: on the summed base of each rate, or the figure in vat_breakdown when it is within half an öre per line of that (else 400 VAT_BREAKDOWN_MISMATCH), spread over the lines. items[].vat_amount books a line\'s own VAT as given. Private-payment fields are not accepted here.',
       'Reverse charge follows POST /supplier-invoices: an EU or non-EU supplier without reverse_charge defaults to it, vat_treatment follows the flag, the payable is the net, and a line with a vat_rate other than 0 returns 400 VALIDATION_ERROR. Send reverse_charge: false for a foreign supplier that charged its own or no VAT. Goods from an EU supplier take reverse_charge_kind: "eu_goods" (basis 4515, ruta 20); omitted books services (4535, ruta 21).',
       'With dimensions enabled, an unknown or archived code in default_dimensions or items[].dimensions returns DIMENSION_VALIDATION_FAILED and registers nothing when the company books on registration; a company that defers booking meets it when the invoice is booked.',
       'No fiscal year for invoice_date returns SI_CREATE_NO_FISCAL_PERIOD and registers nothing.',
+      'Periodisering from the underlag: a line that sends none of accrual_period_start, accrual_period_end and accrual_balance_account gets the service period the item\'s reading states (GET returns it as accrual_suggestion) when that spans two or more calendar months, the invoice, its lines together, is at or above the accrual limit of the fiscal year (K2 5 000 kr, 7 000 kr under BFNAR 2025:2; none under K3), the line is above zero and is not the öresavrundning (3740), there is no reverse charge and the company uses faktureringsmetoden. data.stated_period, and the dry-run preview, name the lines and the kronor of each month; a line whose months are closed is left in the invoice month and listed in stated_period.skipped. Send accrual_period_start: null to book a line in full.',
       'account_number is a STRING ("6110"), never a number.',
     ],
     example: {
@@ -606,6 +675,22 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
       .nullable()
       .describe('The registration verifikat, or null when the company defers booking.'),
     inbox_item_id: z.string().uuid(),
+    stated_period: z
+      .object({
+        accruals: z.array(
+          z.object({
+            line_number: z.number().int(),
+            account_number: z.string(),
+            balance_account: z.string(),
+            period_start: z.string(),
+            period_end: z.string(),
+            months: z.array(z.object({ month: z.string(), amount_sek: z.number() })).nullable(),
+          }),
+        ),
+        skipped: z.array(z.object({ line_number: z.number().int(), reason: z.enum(['months_closed', 'period_refused']) })),
+      })
+      .optional()
+      .describe('The periodisering the reading\'s service period gave lines that sent none, with each month in kronor; absent when it gave none.'),
   }),
   errorCodes: [
     'INBOX_ITEM_NOT_FOUND',
@@ -633,6 +718,20 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
     path: '/api/v1/companies/:companyId/inbox-items/:id/convert',
     pathParams: { id: 'inbox_item_id' },
   },
+  // ?stage=true stages the registration as the pending operation
+  // gnubok_create_supplier_invoice_from_inbox stages, with the lines the dry
+  // run priced; its approval registers them through the same conversion.
+  v1Stage: {
+    pendingType: 'create_supplier_invoice_from_inbox',
+    title: (input, preview) =>
+      stagedTitle('create_supplier_invoice_from_inbox')`Leverantörsfaktura: ${String(input.supplier_invoice_number)} (${
+        typeof preview?.supplier_name === 'string' && preview.supplier_name ? preview.supplier_name : stagedTitle('unknown')`okänd`
+      })`,
+    pinParams: stagedConversionParams,
+    preview: stagedConversionPreview,
+    // The 202 says whether the invoice date's period is open, as the MCP tool's staging does.
+    extras: (_input, preview) => (typeof preview.invoice_date === 'string' ? { periodDate: preview.invoice_date } : {}),
+  },
   run: async (ctx, { inbox_item_id, ...body }, { dryRun }) => {
     // The cross-field rules (treatment vs VAT rate, periodisering dates) are
     // the supplier-invoice schema's: run them exactly as the dashboard does.
@@ -646,7 +745,9 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
         },
       }
     }
-    const outcome = await convertInboxItemToSupplierInvoice(ctx, inbox_item_id, full.data, { dryRun })
+    // An agent registers on its own here: the lines it says nothing about
+    // get the periodisering the reading states, as the editor opens with it.
+    const outcome = await convertInboxItemToSupplierInvoice(ctx, inbox_item_id, full.data, { dryRun, statedPeriodDefault: true })
     if (!outcome.ok || outcome.dryRun) return outcome
     const invoice = outcome.data.invoice
     return {
@@ -661,6 +762,7 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
         total_sek: invoice.total_sek ?? null,
         registration_journal_entry_id: outcome.data.registration_journal_entry_id,
         inbox_item_id: outcome.data.inbox_item_id,
+        ...(outcome.data.stated_period ? { stated_period: outcome.data.stated_period } : {}),
       },
     }
   },

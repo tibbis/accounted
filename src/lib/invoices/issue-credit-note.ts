@@ -9,11 +9,19 @@ import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { bookInvoice } from '@/lib/invoices/book-service'
+import {
+  invoiceDatePeriodRefusal,
+  invoiceDateVerdictRefusal,
+  type InvoiceDatePeriodRefusal,
+} from '@/lib/invoices/invoice-date-period-refusal'
 import { getDeductionShareBookedByPayout } from '@/lib/invoices/rot-rut-payout-recognition'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import type { Logger } from '@/lib/logger'
 import type { OperationOutcome } from '@/lib/operations/types'
 import type { AccountingMethod, CreditNote, EntityType } from '@/types'
+import { equalOre } from '@/lib/money'
+import { issuedCreditsCoverInvoice, type CreditNoteAgainstInvoice } from '@/lib/bookkeeping/invoice-open-amount'
+import { ORIGINAL_STATUSES_A_CREDIT_SETTLES, settleOriginalAfterPartialCredit } from '@/lib/bookkeeping/settle-original-after-credit'
 
 export interface CreditNoteOriginalInvoice {
   id: string
@@ -37,6 +45,13 @@ export interface CreditNoteIssueFailure {
   /** A registered error code the doors answer with instead of the generic issue code. */
   code?: string
   details?: Record<string, unknown>
+  /**
+   * The refusal's own sentences, which the doors answer instead of the
+   * registry's for its code: a credit note dated where no fiscal year exists
+   * names the date (creditDateFailure).
+   */
+  messageSv?: string
+  messageEn?: string
 }
 
 interface IssueCreditNoteInput {
@@ -71,24 +86,87 @@ export type CreditIssueFailureCode =
   | 'INVOICE_CREDIT_ISSUE_INCOMPLETE'
   | 'INVOICE_CREDIT_ORIGINAL_PERIOD_LOCKED'
   | 'INVOICE_CREDIT_ORIGINAL_BOOK_FAILED'
+  /** No open fiscal year takes the credit note's own date (creditDateFailure). */
+  | InvoiceDatePeriodRefusal['errorCode']
 
 /**
  * The code a door answers an incomplete issue with: a refusal that carries
- * its own registered code (the original could not be booked, accounted#45)
- * names the fix; anything else is the generic incomplete or repair code.
+ * its own registered code (the original could not be booked, accounted#45;
+ * no open fiscal year on the credit note's date) names the fix, with the
+ * refusal's own sentences when it has them; anything else is the generic
+ * incomplete or repair code.
+ *
+ * `draftRestored`: whether the door put the credit note back to draft. The
+ * credit note's date is the person's to fix only on a draft; one the restore
+ * did not put back keeps the server's failure, as an invoice does
+ * (markInvoiceSentAndBook).
  */
-export function creditIssueFailureCode(issue: {
-  repairRequired: boolean
-  failures: CreditNoteIssueFailure[]
-}): { code: CreditIssueFailureCode; details: Record<string, unknown> } {
+export function creditIssueFailureCode(
+  issue: {
+    repairRequired: boolean
+    failures: CreditNoteIssueFailure[]
+  },
+  options: { draftRestored: boolean } = { draftRestored: false },
+): { code: CreditIssueFailureCode; details: Record<string, unknown>; messageSv?: string; messageEn?: string } {
   const coded = issue.failures.find((failure) => failure.code)
   const failureSteps = issue.failures.map((failure) => failure.step)
   if (coded?.code === 'INVOICE_CREDIT_ORIGINAL_PERIOD_LOCKED' || coded?.code === 'INVOICE_CREDIT_ORIGINAL_BOOK_FAILED') {
     return { code: coded.code, details: { ...(coded.details ?? {}), failure_steps: failureSteps } }
   }
+  // The credit note's own date, answered as every issue door answers it.
+  if (options.draftRestored && (coded?.code === 'INVOICE_BOOK_NO_FISCAL_PERIOD' || coded?.code === 'PERIOD_LOCKED')) {
+    return {
+      code: coded.code,
+      details: coded.details ?? {},
+      ...(coded.messageSv && coded.messageEn ? { messageSv: coded.messageSv, messageEn: coded.messageEn } : {}),
+    }
+  }
   return {
     code: issue.repairRequired ? 'INVOICE_CREDIT_REPAIR_REQUIRED' : 'INVOICE_CREDIT_ISSUE_INCOMPLETE',
     details: { failure_steps: failureSteps },
+  }
+}
+
+/**
+ * A credit note keeps the day it was made (its draft cannot be edited), so
+ * the sentence for a date no fiscal year covers names the year as the only
+ * way on, never another date. Every credit door reads its date this way.
+ */
+export const CREDIT_NOTE_DATE = { dateCanChange: false } as const
+
+/**
+ * The failure for a credit note whose own date no open fiscal year takes,
+ * answered as every issue door answers that date (invoice-date-period-refusal.ts):
+ * no fiscal year, INVOICE_BOOK_NO_FISCAL_PERIOD with a sentence that names
+ * the date and the year to create; a closed year or a lock, PERIOD_LOCKED.
+ */
+function creditDateFailure(refusal: InvoiceDatePeriodRefusal): CreditNoteIssueFailure {
+  return {
+    step: 'journal_entry',
+    code: refusal.errorCode,
+    details: refusal.details,
+    reason: refusal.messageSv ?? getErrorEntry(refusal.errorCode)?.message_sv ?? refusal.errorCode,
+    ...(refusal.messageSv && refusal.messageEn ? { messageSv: refusal.messageSv, messageEn: refusal.messageEn } : {}),
+  }
+}
+
+/**
+ * Why no open fiscal period took the credit note's verifikat on its date,
+ * read after the entry builder found none. Never throws: the credit note is
+ * already sent at this point and its caller must get the result to put the
+ * draft back, so a read that fails is no refusal (null).
+ */
+async function creditDateRefusal(
+  supabase: SupabaseClient,
+  companyId: string,
+  creditNote: CreditNote,
+  log: Logger,
+): Promise<InvoiceDatePeriodRefusal | null> {
+  try {
+    return await invoiceDatePeriodRefusal(supabase, companyId, creditNote.invoice_date, CREDIT_NOTE_DATE)
+  } catch (error) {
+    log.warn('could not read the periods of the credit note date after its verifikat found none', error)
+    return null
   }
 }
 
@@ -151,13 +229,18 @@ async function bookOriginalBeforeCredit(input: {
   try {
     const creditLock = await checkPeriodLock(supabase, companyId, creditNote.invoice_date)
     if (creditLock.locked || creditLock.reason === 'no_fiscal_period') {
+      // Answered as the credit's own verifikat would be refused there; a
+      // lookup that failed keeps the server's failure.
+      const refusal = invoiceDateVerdictRefusal(creditLock, creditNote.invoice_date, CREDIT_NOTE_DATE)
       return {
         ok: false,
-        failure: {
-          step: 'journal_entry',
-          reason: 'Kreditfakturans datum ligger i en låst eller stängd period, eller utanför räkenskapsåren.',
-          details: { reason: creditLock.reason, invoice_date: creditNote.invoice_date },
-        },
+        failure: refusal
+          ? creditDateFailure(refusal)
+          : {
+              step: 'journal_entry',
+              reason: 'Kreditfakturans datum ligger i en låst eller stängd period, eller utanför räkenskapsåren.',
+              details: { reason: creditLock.reason, invoice_date: creditNote.invoice_date },
+            },
       }
     }
 
@@ -258,9 +341,11 @@ async function findExistingCreditJournalEntry(
  * statuses (changed since it was read).
  *
  * The same write settles what the customer still owed on it (crm#1886):
- * both doors credit the whole invoice (the credit note mirrors every line,
- * and the link refuses a credit below the open amount), so nothing is left
- * to pay. Without it `remaining_amount` kept the amount from before the
+ * both doors move the original here only once its credit notes cover it in
+ * full (a full credit mirrors every line, the link refuses a credit below the
+ * open amount, and the last of several partial credits takes the rest), so
+ * nothing is left to pay. A partial credit short of that goes through
+ * settleOriginalAfterPartialCredit instead. Without it `remaining_amount` kept the amount from before the
  * credit, and a reader that asks "does the customer still owe money" by
  * that column alone was told yes. The supplier side has always done this
  * (lib/supplier-invoices/credit.ts). The kundreskontra is unaffected: it
@@ -270,15 +355,47 @@ export async function markOriginalInvoiceCredited(
   supabase: SupabaseClient,
   companyId: string,
   originalInvoiceId: string,
+  options: { partlyPaid?: boolean } = {},
 ): Promise<{ moved: boolean; error: { message: string; code?: string } | null }> {
+  // The last of several partial credits may meet an original a payment
+  // reached in between (its retry finishes it): what the customer paid is
+  // then theirs to get back, as on a paid original.
+  const from = options.partlyPaid ? [...ORIGINAL_STATUSES_A_CREDIT_SETTLES, 'partially_paid'] : ORIGINAL_STATUSES_A_CREDIT_SETTLES
   const { data, error } = await supabase
     .from('invoices')
     .update({ status: 'credited', remaining_amount: 0 })
     .eq('id', originalInvoiceId)
     .eq('company_id', companyId)
-    .in('status', ['sent', 'paid', 'overdue'])
+    .in('status', from)
     .select('id')
   return { moved: !error && !!data && data.length > 0, error: error ?? null }
+}
+
+/** A credit note of the whole original (a full credit): its total mirrors the original's. */
+function mirrorsOriginal(original: { total?: number | string | null }, creditNote: { total?: number | string | null }): boolean {
+  return original.total == null || equalOre(-(Number(creditNote.total) || 0), Number(original.total) || 0)
+}
+
+/**
+ * Whether the issued credit notes of `originalInvoiceId`, `creditNote`
+ * among them, credit it in full. A credit note that mirrors the whole
+ * original (every full credit) answers without a read; a partial one reads
+ * its siblings (issuedCreditsCoverInvoice). Throws on a failed read.
+ */
+export async function creditCoversOriginal(
+  supabase: SupabaseClient,
+  companyId: string,
+  original: { id: string; total?: number | string | null },
+  creditNote: { total?: number | string | null },
+): Promise<boolean> {
+  if (mirrorsOriginal(original, creditNote)) return true
+  const { data, error } = await supabase
+    .from('invoices')
+    .select('status, creation_complete, total')
+    .eq('company_id', companyId)
+    .eq('credited_invoice_id', original.id)
+  if (error) throw new Error(`credit notes of the original could not be read: ${error.message}`)
+  return issuedCreditsCoverInvoice(original, (data ?? []) as CreditNoteAgainstInvoice[])
 }
 
 /**
@@ -316,6 +433,19 @@ export async function issueCreditNote(input: IssueCreditNoteInput): Promise<Issu
   const withOriginal = (result: IssueCreditNoteResult): IssueCreditNoteResult =>
     bookedOriginalJournalEntryId ? { ...result, originalJournalEntryId: bookedOriginalJournalEntryId } : result
   const issuedCreditNote = { ...creditNote, status: 'sent' as const }
+  // Whether this credit, with the original's other active credit notes,
+  // covers the original: read before anything is posted, and only for a
+  // credit note that does not mirror the whole original (creditCoversOriginal).
+  let coversOriginal = true
+  // Set when this call posted the credit's verifikat: the first issue, not a repair.
+  let creditEntryPosted = false
+  try {
+    coversOriginal = await creditCoversOriginal(supabase, companyId, originalInvoice, creditNote)
+  } catch (error) {
+    log.error('failed to read the credit notes of the original before issue', error, { creditNoteId: creditNote.id })
+    failures.push({ step: 'original_status', reason: failureReason(error) })
+    return { complete: false, journalEntryId: null, journalEntryRequired, repairRequired: false, failures }
+  }
 
   if (journalEntryRequired) {
     try {
@@ -394,6 +524,7 @@ export async function issueCreditNote(input: IssueCreditNoteInput): Promise<Issu
           { deductionBookedSek },
         )
         journalEntryId = journalEntry?.id ?? null
+        creditEntryPosted = !!journalEntryId
       }
     } catch (error) {
       // A concurrent issuer may have won the unique posted-source guard after
@@ -419,10 +550,17 @@ export async function issueCreditNote(input: IssueCreditNoteInput): Promise<Issu
 
     if (!journalEntryId) {
       if (failures.length === 0) {
-        failures.push({
-          step: 'journal_entry',
-          reason: 'Ingen öppen bokföringsperiod hittades för kreditfakturans datum.',
-        })
+        // The entry builder's one null: no open fiscal period covers the
+        // credit note's date. That is the person's to fix, so it is answered
+        // as every issue door answers the date. Periods that cannot be read,
+        // or an open year by now, keep the server's failure, and so does a
+        // call that booked the original first (its verifikat stands, below).
+        const refusal = bookedOriginalJournalEntryId ? null : await creditDateRefusal(supabase, companyId, creditNote, log)
+        failures.push(
+          refusal
+            ? creditDateFailure(refusal)
+            : { step: 'journal_entry', reason: 'Ingen öppen bokföringsperiod hittades för kreditfakturans datum.' },
+        )
       }
       if (bookedOriginalJournalEntryId) {
         // The original's verifikat stands (a sent invoice belongs in the
@@ -455,7 +593,10 @@ export async function issueCreditNote(input: IssueCreditNoteInput): Promise<Issu
       }
     }
 
-    if (accountingMethod === 'accrual') {
+    // A partial credit (a kreditfaktura of some rows) leaves the original's
+    // periodiseringar running: the partial door refuses an original that
+    // has any, so only a credit that covers the original stops them.
+    if (accountingMethod === 'accrual' && coversOriginal) {
       try {
         const cancelResult = await cancelSchedulesForSource(
           supabase,
@@ -484,11 +625,41 @@ export async function issueCreditNote(input: IssueCreditNoteInput): Promise<Issu
   }
 
   let originalStatusChanged = false
-  if (originalInvoice.status !== 'credited') {
+  let partialCreditSettled = false
+  if (originalInvoice.status !== 'credited' && !coversOriginal) {
+    // A partial credit: the original stays in its payment state and what is
+    // left on it becomes its remaining amount (invoice-open-amount.ts).
+    const { moved, changed, error: settleError } = await settleOriginalAfterPartialCredit(
+      supabase,
+      companyId,
+      originalInvoice.id,
+    )
+    if (!moved) {
+      log.error('failed to lower the open amount of a partly credited invoice', settleError ?? undefined, {
+        originalInvoiceId: originalInvoice.id,
+        creditNoteId: creditNote.id,
+      })
+      failures.push({
+        step: 'original_status',
+        reason: 'Originalfakturans återstående belopp kunde inte uppdateras efter delkrediteringen.',
+      })
+      return withOriginal({
+        complete: false,
+        journalEntryId,
+        journalEntryRequired,
+        repairRequired: journalEntryRequired && !!journalEntryId,
+        failures,
+      })
+    }
+    // The first issue of this credit note: its verifikat posted now, or the
+    // open amount moved (a repair finds both done).
+    partialCreditSettled = creditEntryPosted || changed
+  } else if (originalInvoice.status !== 'credited') {
     const { moved, error: originalStatusError } = await markOriginalInvoiceCredited(
       supabase,
       companyId,
       originalInvoice.id,
+      { partlyPaid: !mirrorsOriginal(originalInvoice, creditNote) },
     )
 
     if (!moved) {
@@ -519,7 +690,7 @@ export async function issueCreditNote(input: IssueCreditNoteInput): Promise<Issu
     trigger: 'credit_note',
   })
 
-  if (originalStatusChanged) {
+  if (originalStatusChanged || partialCreditSettled) {
     try {
       await eventBus.emit({
         type: 'credit_note.created',

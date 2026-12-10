@@ -19,7 +19,13 @@ import { DetailSection } from '@/components/ui/detail-section'
 import { TH_CLASS, TD_CLASS } from '@/components/ui/dry-table'
 import { useToast } from '@/components/ui/use-toast'
 import ArticleCombobox from '@/components/invoices/ArticleCombobox'
-import { resolveLineVatRates, FALLBACK_VAT_RATE } from '@/components/invoices/line-vat-rates'
+import {
+  articleLineRate,
+  lineArticleType,
+  resolveLineVatRates,
+  planCustomerSwitchVatSnap,
+  FALLBACK_VAT_RATE,
+} from '@/components/invoices/line-vat-rates'
 import { useArticles, useCompanySettings, useCustomers } from '@/lib/reference-data/hooks'
 import CustomerCombobox from '@/components/customers/CustomerCombobox'
 import LineDimensionFields from '@/components/dimensions/LineDimensionFields'
@@ -163,7 +169,7 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
   const { toast } = useToast()
 
   const { customers, isLoading: customersLoading } = useCustomers({ keepId: initial?.customer_id })
-  const { articles: articleRows } = useArticles()
+  const { articles: articleRows, isLoading: articlesLoading } = useArticles()
   const articles = useMemo(
     () => sortArticles(articleRows.filter((a) => a.active !== false)),
     [articleRows],
@@ -177,6 +183,9 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
   const [currency, setCurrency] = useState<string>(initial?.currency ?? 'SEK')
   const [yourReference, setYourReference] = useState<string>(initial?.your_reference ?? '')
   const [ourReference, setOurReference] = useState<string>(initial?.our_reference ?? '')
+  // The order's own Märkning. Left empty, each invoice from the order takes
+  // the customer card's when it is created.
+  const [invoiceMarking, setInvoiceMarking] = useState<string>(initial?.invoice_marking ?? '')
   const [notes, setNotes] = useState<string>(initial?.notes ?? '')
   const [lines, setLines] = useState<LineState[]>(() => {
     const items = [...(initial?.items ?? [])].sort((a, b) => a.sort_order - b.sort_order)
@@ -255,6 +264,13 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
     const article = articles.find((a) => a.id === value) as Article | undefined
     if (!article) return
     const rateAllowed = vatOptions.some((o) => o.rate === article.vat_rate)
+    // To a customer whose services are supplied abroad (ML 6 kap. 58-59 §§),
+    // the invoice editor's per-line rule: a goods article takes its own rate,
+    // a service article 0 % (articleLineRate). The order lines become the
+    // invoice's lines as they stand.
+    const vatRate = vatPlan.servicesAbroad
+      ? articleLineRate(selectedCustomer, null, { article_type: article.type ?? null, vat_rate: article.vat_rate })
+      : rateAllowed ? article.vat_rate : vatPlan.defaultRate
     updateLine(key, {
       article_id: article.id,
       // The order lines become the invoice lines: the English benämning for
@@ -262,7 +278,7 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
       description: articleLineName(article, documentLanguageOf(selectedCustomer)),
       unit: article.unit,
       unit_price: String(article.price_excl_vat),
-      vat_rate: rateAllowed ? article.vat_rate : vatPlan.defaultRate,
+      vat_rate: vatRate,
       revenue_account: article.revenue_account,
     })
   }
@@ -283,18 +299,29 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
       const byIndex = new Map(nameSwaps.map((swap) => [swap.index, swap.description]))
       setLines((prev) => prev.map((l, i) => (byIndex.has(i) ? { ...l, description: byIndex.get(i) as string } : l)))
     }
-    const nextDefault = resolveLineVatRates(nextCustomer).defaultRate
+    const nextPlan = resolveLineVatRates(nextCustomer)
     // Only lines still on the previous default follow the customer switch;
-    // an explicitly chosen rate is left alone (same rule as the invoice editor).
-    if (nextDefault !== previousDefault) {
-      setLines((prev) =>
-        prev.map((l) =>
-          l.line_type === 'product' && l.vat_rate === previousDefault
-            ? { ...l, vat_rate: nextDefault }
-            : l,
-        ),
-      )
-    }
+    // an explicitly chosen rate is left alone (same rule as the invoice
+    // editor, planCustomerSwitchVatSnap), and each line is judged on the
+    // default for its kind: to a customer whose services are supplied
+    // abroad, a goods article's line has the domestic default. An article
+    // the list does not hold counts as goods (lineArticleType).
+    setLines((prev) => {
+      const snaps = planCustomerSwitchVatSnap({
+        items: prev.map((l) => ({
+          vat_rate: l.vat_rate,
+          line_type: l.line_type,
+          article_type: lineArticleType(l.article_id, articles),
+        })),
+        previousDefaultRate: previousDefault,
+        nextDefaultRate: nextPlan.defaultRate,
+        previous: vatPlan,
+        next: nextPlan,
+      })
+      if (snaps.length === 0) return prev
+      const byIndex = new Map(snaps.map((snap) => [snap.index, snap.rate]))
+      return prev.map((l, i) => (byIndex.has(i) ? { ...l, vat_rate: byIndex.get(i) as number } : l))
+    })
   }
 
   // Client-side totals, same öre-exact formulas as the server.
@@ -361,6 +388,7 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
       currency,
       your_reference: yourReference.trim() || null,
       our_reference: ourReference.trim() || null,
+      invoice_marking: invoiceMarking.trim() || null,
       notes: notes.trim() || null,
       items,
     }
@@ -476,6 +504,16 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
               maxLength={200}
             />
           </div>
+          <div className="space-y-2">
+            <Label htmlFor="so-invoice-marking" optional>{t('invoice_marking_label')}</Label>
+            <Input
+              id="so-invoice-marking"
+              value={invoiceMarking}
+              onChange={(e) => setInvoiceMarking(e.target.value)}
+              placeholder={t('invoice_marking_placeholder')}
+              maxLength={200}
+            />
+          </div>
           <div className="space-y-2 sm:col-span-2 lg:col-span-3">
             <Label htmlFor="so-notes" optional>{t('notes_label')}</Label>
             <Textarea
@@ -543,8 +581,10 @@ export default function SalesOrderForm({ mode, initial, formId, onSubmittingChan
                             className={cn(CELL_INPUT_CLASS, 'w-full')}
                             maxLength={2000}
                           />
-                          {articles.length > 0 && (
-                            <div className="max-w-xs">
+                          {/* The picker's place while the register is read: it
+                              came late and pushed "Lägg till rad" down. */}
+                          {(articlesLoading || articles.length > 0) && (
+                            <div className={cn('max-w-xs', articles.length === 0 && 'invisible')}>
                               <ArticleCombobox
                                 value={line.article_id}
                                 articles={articles}

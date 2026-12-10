@@ -68,6 +68,92 @@ beforeEach(() => {
   ctx = { supabase: db.supabase as never, companyId: COMPANY, userId: 'user-1', log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } as never }
 })
 
+describe('preparePaymentOrders: a payment abroad', () => {
+  const ABROAD_CARD = {
+    ...SUPPLIER,
+    id: 'sup-2',
+    name: 'Beispiel GmbH',
+    bankgiro: null,
+    iban: 'DE89370400440532013000',
+    bic: 'COBADEFFXXX',
+    bank_name: 'Commerzbank',
+    address_line1: 'Hauptstrasse 1',
+    address_line2: null,
+    postal_code: '10115',
+    city: 'Berlin',
+    country: 'DE',
+  }
+  const eur = invoice('e', { supplier_id: 'sup-2', currency: 'EUR', remaining_amount: 130, exchange_rate: 11.3, payment_reference: 'RF18539007547034' })
+
+  it('drafts an invoice in another currency to the IBAN abroad where the pilot names the company', async () => {
+    vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', COMPANY)
+    db.setTable('suppliers', { data: [ABROAD_CARD] })
+    db.setTable('supplier_invoices', { data: [eur] })
+    db.setTable('rpc:create_payment_orders', { data: { ok: true, orders: [{ id: 'order-e', supplier_invoice_id: 'e' }] } })
+
+    const result = await preparePaymentOrders(ctx, { supplierInvoiceIds: ['e'], cashAccountId: 'acct-1', today: '2026-09-30' })
+
+    expect(result.ok).toBe(true)
+    const [args] = db.findCall('rpc:create_payment_orders', 'rpc') as [{ p_orders: Array<Record<string, unknown>> }]
+    expect(args.p_orders[0]).toMatchObject({
+      supplier_invoice_id: 'e',
+      amount: 130,
+      currency: 'EUR',
+      payee_type: 'iban',
+      payee_iban: 'DE89370400440532013000',
+      payee_bic: 'COBADEFFXXX',
+      payee_bankgiro: null,
+      payee_source: 'supplier',
+      reference_type: 'message',
+      reference: 'RF18539007547034',
+    })
+    vi.unstubAllEnvs()
+  })
+
+  it('states no total in the dry run when a payment abroad sits beside kronor ones, and the total in one currency', async () => {
+    vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', COMPANY)
+    db.setTable('suppliers', { data: [SUPPLIER, ABROAD_CARD] })
+    const dryRun = async (invoices: Array<ReturnType<typeof invoice>>) => {
+      db.setTable('supplier_invoices', { data: invoices })
+      const result = await preparePaymentOrders(ctx, {
+        supplierInvoiceIds: invoices.map((row) => row.id),
+        cashAccountId: 'acct-1',
+        today: '2026-09-30',
+        dryRun: true,
+      })
+      if (!result.ok || !result.dryRun) throw new Error(`unexpected: ${JSON.stringify(result)}`)
+      return result.preview as { lines: Array<{ supplier_invoice_id: string; amount: number; currency: string }>; total_amount: number | null; currency: string }
+    }
+
+    // 737.50 kr and 130 EUR: 867.50 is an amount in neither currency.
+    const mixed = await dryRun([invoice('a'), eur])
+    expect(mixed.lines.map((line) => [line.supplier_invoice_id, line.amount, line.currency])).toEqual([
+      ['a', 737.5, 'SEK'],
+      ['e', 130, 'EUR'],
+    ])
+    expect(mixed.total_amount).toBeNull()
+
+    expect(await dryRun([invoice('a'), invoice('b', { remaining_amount: 1200.25 })])).toMatchObject({ total_amount: 1937.75, currency: 'SEK' })
+    const second = invoice('f', { supplier_id: 'sup-2', currency: 'EUR', remaining_amount: 70.1, exchange_rate: 11.3, payment_reference: 'RF18539007547034' })
+    expect(await dryRun([eur, second])).toMatchObject({
+      total_amount: 200.1,
+      currency: 'EUR',
+    })
+    vi.unstubAllEnvs()
+  })
+
+  it('leaves it foreign_currency outside the pilot', async () => {
+    vi.stubEnv('OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS', '')
+    db.setTable('suppliers', { data: [ABROAD_CARD] })
+    db.setTable('supplier_invoices', { data: [eur] })
+
+    const result = await preparePaymentOrders(ctx, { supplierInvoiceIds: ['e'], cashAccountId: 'acct-1', today: '2026-09-30' })
+
+    expect(result).toMatchObject({ ok: false, code: 'PAYMENT_ORDERS_INELIGIBLE', details: { skipped: [{ supplier_invoice_id: 'e', reason: 'foreign_currency' }] } })
+    vi.unstubAllEnvs()
+  })
+})
+
 describe('preparePaymentOrders', () => {
   it('builds one draft per payable invoice with the payment-file rules and skips the rest', async () => {
     db.setTable('supplier_invoices', {
@@ -133,7 +219,7 @@ describe('preparePaymentOrders', () => {
     expect(db.findCall('rpc:create_payment_orders', 'rpc')).toBeUndefined()
   })
 
-  it('with the policy off, an unattested invoice is paid with the warning, as before', async () => {
+  it('with the policy off, an unattested invoice is paid, and nothing warns: there is no attest step', async () => {
     db.setTable('supplier_invoices', { data: [invoice('a', { status: 'registered', approved_at: null, user_id: 'user-1', total: 737.5 })] })
     db.setTable('rpc:create_payment_orders', { data: { ok: true, orders: [{ id: 'order-a', supplier_invoice_id: 'a' }] } })
 
@@ -141,7 +227,7 @@ describe('preparePaymentOrders', () => {
 
     if (!result.ok || result.dryRun) throw new Error('unexpected')
     expect(result.data.skipped).toEqual([])
-    expect(result.data.warnings).toContainEqual({ supplier_invoice_id: 'a', code: 'unattested' })
+    expect(result.data.warnings.filter((w) => w.code === 'unattested')).toEqual([])
   })
 
   // crm#1141: kontantmetoden has no attest step, so Betala via banken warned
@@ -162,8 +248,10 @@ describe('preparePaymentOrders', () => {
     expect(lines.map((l) => [l.supplier_invoice_id, l.warnings])).toEqual([['a', []]])
   })
 
-  it('faktureringsmetoden: the dry run line still says unattested', async () => {
+  // Below the policy's threshold the invoice is paid, but the company attests.
+  it('faktureringsmetoden with the attest policy on: the dry run line still says unattested', async () => {
     db.setTable('company_settings', { data: { accounting_method: 'accrual' } })
+    db.setTable('company_attest_policies', { data: { company_id: COMPANY, enabled: true, threshold_amount: 5000, mode: 'any', attesters: ['anna'], preparer_may_attest: false, updated_by: null, updated_at: null } })
     db.setTable('supplier_invoices', { data: [invoice('a', { status: 'registered', approved_at: null, user_id: 'user-1', total: 737.5 })] })
 
     const dry = await preparePaymentOrders(ctx, { supplierInvoiceIds: ['a'], cashAccountId: 'acct-1', today: '2026-09-30', dryRun: true })
@@ -379,7 +467,8 @@ describe('preparePaymentOrders', () => {
     expect(lines.map((l) => l.supplier_invoice_id)).toEqual(['a', 'b', 'c'])
     expect(lines[0]).toMatchObject({
       payee: { label: 'BG 5050-1055' },
-      reference: { type: 'message', value: 'F-a' },
+      // The reference that fails the OCR check is paid as the message, so it is the one the document states.
+      reference: { type: 'message', value: '4400112234' },
       document: {
         document_id: DOC,
         mime_type: 'application/pdf',
@@ -389,7 +478,7 @@ describe('preparePaymentOrders', () => {
         amount: 737.5,
         currency: 'SEK',
         due_date: '2026-10-20',
-        checks: { payee: 'differs', reference: 'differs' },
+        checks: { payee: 'differs', reference: 'same' },
       },
     })
     expect(lines[1]).toMatchObject({ document: { payee: 'BG 5050-1055', checks: { payee: 'same', reference: 'same' } } })
@@ -426,6 +515,26 @@ describe('approvePaymentOrders', () => {
     expect(db.findCalls('payment_orders', 'update')).toHaveLength(0)
   })
 
+  it('confirms the new account of a payment without an invoice by its own id, never by an invoice id', async () => {
+    db.setTable('payment_orders', { data: [{ id: 'm1', status: 'draft', payee_check: 'new', supplier_invoice_id: null, purpose: 'manual' }] })
+    for (const confirmation of [{}, { confirmedPayeeInvoiceIds: ['m1'] }, { confirmedPayeeOrderIds: ['other'] }]) {
+      expect(await approvePaymentOrders(ctx, { orderIds: ['m1'], ...confirmation })).toMatchObject({
+        ok: false,
+        code: 'PAYMENT_ORDERS_PAYEE_CONFIRMATION_REQUIRED',
+        details: { orders: [{ id: 'm1', supplier_invoice_id: null, payee_check: 'new' }] },
+      })
+    }
+    expect(db.findCalls('payment_orders', 'update')).toHaveLength(0)
+
+    db.setTable('payment_orders', [
+      { data: [{ id: 'm1', status: 'draft', payee_check: 'new', supplier_invoice_id: null, purpose: 'manual' }] },
+      { data: [{ id: 'm1' }] },
+    ])
+    expect(await approvePaymentOrders(ctx, { orderIds: ['m1'], confirmedPayeeOrderIds: ['m1'] })).toMatchObject({ ok: true, data: { approved: ['m1'] } })
+    const [events] = db.findCall('payment_order_events', 'insert') as [Array<Record<string, unknown>>]
+    expect(events[0]).toMatchObject({ event_type: 'approved', detail: { confirmed_payee: 'new' } })
+  })
+
   it('approves drafts with a compare-and-set and records which account was confirmed', async () => {
     db.setTable('payment_orders', [{ data: [{ id: 'o1', status: 'draft', payee_check: 'changed', supplier_invoice_id: 'a' }] }, { data: [{ id: 'o1' }] }])
     const result = await approvePaymentOrders(ctx, { orderIds: ['o1'], confirmedPayeeInvoiceIds: ['a'] })
@@ -435,6 +544,16 @@ describe('approvePaymentOrders', () => {
     expect(db.findCalls('payment_orders', 'eq')).toContainEqual(['status', 'draft'])
     const [events] = db.findCall('payment_order_events', 'insert') as [Array<Record<string, unknown>>]
     expect(events[0]).toMatchObject({ event_type: 'approved', detail: { confirmed_payee: 'changed' } })
+  })
+
+  it('keeps whose approval in the caller\'s own system it relays in each order\'s history, and nothing when none is named', async () => {
+    db.setTable('payment_orders', [{ data: [{ id: 'o1', status: 'draft', payee_check: 'known', supplier_invoice_id: 'a' }] }, { data: [{ id: 'o1' }] }])
+    await approvePaymentOrders(ctx, { orderIds: ['o1'], approvalNote: 'Anna Berg, kundportalen' })
+    const [events] = db.findCall('payment_order_events', 'insert') as [Array<Record<string, unknown>>]
+    expect(events[0]).toMatchObject({ event_type: 'approved', actor_user_id: 'user-1', detail: { approval_note: 'Anna Berg, kundportalen' } })
+    // The key's user stays the approver on record.
+    const [patch] = db.findCall('payment_orders', 'update') as [Record<string, unknown>]
+    expect(patch).toMatchObject({ status: 'approved', approved_by: 'user-1' })
   })
 
   it('moves a draft dated on a weekend to the next banking day as it approves, and says so', async () => {

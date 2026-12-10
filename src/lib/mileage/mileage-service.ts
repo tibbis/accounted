@@ -12,6 +12,7 @@ import { payslipLineFlags } from '@/lib/salary/line-item-roles'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { resolvePeriodStatusForDate } from '@/lib/core/bookkeeping/period-service'
 import { roundOre } from '@/lib/money'
+import { storedDistanceKm } from './stored-distance'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import {
   isOwnerDeposit,
@@ -39,7 +40,7 @@ import type { BusinessEventDraft } from '@/lib/posting/types'
 const KM_PER_MIL = 10
 
 /** BAS 7331: skattefria bilersättningar. */
-const MILEAGE_TAXFREE_ACCOUNT = baseLineItemAccount('mileage_taxfree')
+export const MILEAGE_TAXFREE_ACCOUNT = baseLineItemAccount('mileage_taxfree')
 
 const round2 = roundOre
 
@@ -158,7 +159,7 @@ export async function createTrip(
       odometer_start: input.odometer_start ?? null,
       odometer_end: input.odometer_end ?? null,
       // The column is numeric(10,1): round to what will actually be stored.
-      distance_km: Math.round(input.distance_km * 10) / 10,
+      distance_km: storedDistanceKm(input.distance_km),
       from_location: input.from_location.trim(),
       to_location: input.to_location.trim(),
       purpose: input.purpose.trim(),
@@ -183,6 +184,10 @@ export type BookMileageResult =
       voucherNumber: number | null
       voucherSeries: string | null
       tripCount: number
+      /** The account credited. */
+      counterAccount: MileageCounterAccount
+      /** The trips the verifikat booked. */
+      tripIds: string[]
       totalAmount: number
       summaries: MileagePeriodSummary[]
     }
@@ -234,60 +239,47 @@ export function mileageBusinessEvent(args: {
   }
 }
 
+export type MileagePeriodPreview =
+  | {
+      ok: true
+      trips: MileageTrip[]
+      entityType: EntityType
+      counterAccount: MileageCounterAccount
+      periodId: string
+      summaries: MileagePeriodSummary[]
+      totalAmount: number
+      totalMil: number
+    }
+  | {
+      ok: false
+      code: 'NO_TRIPS' | 'MIXED_EMPLOYEES' | 'PERIOD_NOT_OPEN' | 'TRIPS_CHANGED'
+    }
+  | {
+      ok: false
+      code: 'COUNTER_ACCOUNT_NOT_ALLOWED'
+      /** What the company may credit for these trips, the default first. */
+      allowed: MileageCounterAccount[]
+    }
+
 /**
- * Book all draft trips in [from, to] as one milersättning verifikat:
- * debit 7331 per vehicle type, credit the counter account the legal form
- * allows for these trips (mileageCounterAccounts: 2820 skuld till anställda,
- * the owner's account, or 1930 when the payout already left the bank; an
- * enskild firma owner's own trips credit 2018 Övriga egna insättningar).
- * Omitted, the form's default is used. Trips are stamped booked + linked to
- * the verifikat afterwards; the trip rows are the körjournal underlag
- * (7-year retention via DB trigger).
+ * What bookMileagePeriod would book for [from, to], read only: the draft
+ * trips, the counter account, the open period and the schablon amounts. The
+ * booking runs exactly this before it claims the trips, so a dry run (v1)
+ * and the booking itself cannot compute different verifikat.
  */
-export async function bookMileagePeriod(
+export async function previewMileagePeriod(
   supabase: SupabaseClient,
   companyId: string,
-  userId: string,
   params: {
     from: string
     to: string
-    /** Omitted: the legal form's default for these trips. */
     counterAccount?: string | null
     entryDate: string
-    /** Whatever the caller already loaded; resolveCompanyEntityType reads the company otherwise. */
     entityType?: EntityType | null
     employeeId?: string
-    createdVia?: 'manual' | 'mcp'
-    /**
-     * When set (staged MCP approvals), the commit only proceeds if the
-     * current draft-trip set matches exactly what was previewed at staging
-     * time: otherwise the approved amount and the booked amount could drift.
-     */
     expectedTripIds?: string[]
   }
-): Promise<BookMileageResult> {
-  // Rates are per calendar year; a period spanning a year boundary would book
-  // every trip at one year's schablon. Callers book per year (schema-enforced
-  // in the API; belt-and-braces here for direct service callers).
-  if (params.from.slice(0, 4) !== params.to.slice(0, 4)) {
-    throw new Error('Milersättning bokförs per kalenderår: dela upp perioden per år')
-  }
-
-  // Release orphaned claims from a crashed earlier booking (status booked,
-  // no verifikat, no salary run) so their trips become bookable again. The
-  // 5-minute age guard keeps a concurrent in-flight booking's claim safe.
-  const staleBefore = new Date(Date.now() - 5 * 60 * 1000).toISOString()
-  await supabase
-    .from('mileage_trips')
-    .update({ status: 'draft' })
-    .eq('company_id', companyId)
-    .eq('status', 'booked')
-    .is('journal_entry_id', null)
-    .is('salary_run_id', null)
-    .lt('updated_at', staleBefore)
-    .gte('trip_date', params.from)
-    .lte('trip_date', params.to)
-
+): Promise<MileagePeriodPreview> {
   const trips = await listTrips(supabase, companyId, {
     from: params.from,
     to: params.to,
@@ -333,8 +325,163 @@ export async function bookMileagePeriod(
   // and lands in the previous year for January dates in negative UTC offsets.
   const config = await loadPayrollConfig(supabase, Number(params.to.slice(0, 4)))
   const summaries = summarizeTrips(trips, config)
-  const totalAmount = round2(summaries.reduce((sum, s) => sum + s.amount, 0))
-  const totalMil = round2(summaries.reduce((sum, s) => sum + s.total_mil, 0))
+  return {
+    ok: true,
+    trips,
+    entityType,
+    counterAccount: counter.account,
+    periodId: period.period_id,
+    summaries,
+    totalAmount: round2(summaries.reduce((sum, s) => sum + s.amount, 0)),
+    totalMil: round2(summaries.reduce((sum, s) => sum + s.total_mil, 0)),
+  }
+}
+
+/**
+ * How long a booking may hold its claim. An older claim with no verifikat
+ * link is a crashed booking's, and a booking that posted its verifikat did so
+ * within this time of claiming the trips.
+ */
+const CLAIM_STALE_MS = 5 * 60 * 1000
+
+/** The head of a milersättning verifikationstext: the period it books. */
+function mileageEntryHead(from: string, to: string): string {
+  return `Milersättning ${from} till ${to}`
+}
+
+/** The period a verifikationstext written by mileageEntryHead names. */
+const MILEAGE_ENTRY_HEAD = /^Milersättning (\d{4}-\d{2}-\d{2}) till (\d{4}-\d{2}-\d{2})/
+
+type ClaimedTrip = { id: string; trip_date: string; updated_at: string }
+type PostedMileageEntry = { description: string | null; created_at: string }
+
+/**
+ * Whether a posted milersättning verifikat may hold a claimed trip that no
+ * verifikat id was stamped on. The verifikat is posted before its trips are
+ * stamped, so a failed stamp, or a process that stopped between the two,
+ * leaves the trips claimed and unlinked while the verifikat stands. That
+ * verifikat was drafted after the claim and within the claim window (a booked
+ * trip is frozen, so the claim is its last write), and its text names a
+ * period holding the trip's date. A text that no longer reads as a period may
+ * still hold the trip.
+ */
+function heldByPostedEntry(trip: ClaimedTrip, entries: PostedMileageEntry[]): boolean {
+  const claimedAt = Date.parse(trip.updated_at)
+  return entries.some((entry) => {
+    const createdAt = Date.parse(entry.created_at)
+    if (createdAt < claimedAt || createdAt > claimedAt + CLAIM_STALE_MS) return false
+    const period = MILEAGE_ENTRY_HEAD.exec(entry.description ?? '')
+    return !period || (period[1] <= trip.trip_date && trip.trip_date <= period[2])
+  })
+}
+
+/**
+ * Release orphaned claims from a crashed earlier booking (status booked, no
+ * verifikat link, no salary run) so their trips become bookable again. The
+ * age guard keeps a concurrent in-flight booking's claim safe. A claim a
+ * posted verifikat may hold (heldByPostedEntry) stays booked: released, its
+ * trips would be booked a second time. When the verifikat cannot be read,
+ * the claim stays too.
+ */
+async function releaseOrphanedClaims(
+  supabase: SupabaseClient,
+  companyId: string,
+  from: string,
+  to: string
+): Promise<void> {
+  const staleBefore = new Date(Date.now() - CLAIM_STALE_MS).toISOString()
+  const { data: candidates, error } = await supabase
+    .from('mileage_trips')
+    .select('id, trip_date, updated_at')
+    .eq('company_id', companyId)
+    .eq('status', 'booked')
+    .is('journal_entry_id', null)
+    .is('salary_run_id', null)
+    .lt('updated_at', staleBefore)
+    .gte('trip_date', from)
+    .lte('trip_date', to)
+  if (error || !candidates) return
+
+  // One claim is one statement, so its trips share their claim time.
+  const claims = new Map<string, ClaimedTrip[]>()
+  for (const trip of candidates as ClaimedTrip[]) {
+    if (!Number.isFinite(Date.parse(trip.updated_at))) continue
+    claims.set(trip.updated_at, [...(claims.get(trip.updated_at) ?? []), trip])
+  }
+
+  const releasable: string[] = []
+  for (const [claimTime, trips] of claims) {
+    const claimedAt = Date.parse(claimTime)
+    const { data: entries, error: entryError } = await supabase
+      .from('journal_entries')
+      .select('description, created_at')
+      .eq('company_id', companyId)
+      .eq('status', 'posted')
+      .like('description', 'Milersättning % till %')
+      .gte('created_at', new Date(claimedAt).toISOString())
+      .lte('created_at', new Date(claimedAt + CLAIM_STALE_MS).toISOString())
+    if (entryError) continue
+    for (const trip of trips) {
+      if (!heldByPostedEntry(trip, (entries ?? []) as PostedMileageEntry[])) releasable.push(trip.id)
+    }
+  }
+  if (releasable.length === 0) return
+
+  await supabase
+    .from('mileage_trips')
+    .update({ status: 'draft' })
+    .eq('company_id', companyId)
+    .eq('status', 'booked')
+    .is('journal_entry_id', null)
+    .is('salary_run_id', null)
+    .lt('updated_at', staleBefore)
+    .in('id', releasable)
+}
+
+/**
+ * Book all draft trips in [from, to] as one milersättning verifikat:
+ * debit 7331 per vehicle type, credit the counter account the legal form
+ * allows for these trips (mileageCounterAccounts: 2820 skuld till anställda,
+ * the owner's account, or 1930 when the payout already left the bank; an
+ * enskild firma owner's own trips credit 2018 Övriga egna insättningar).
+ * Omitted, the form's default is used. Trips are stamped booked + linked to
+ * the verifikat afterwards; the trip rows are the körjournal underlag
+ * (7-year retention via DB trigger).
+ */
+export async function bookMileagePeriod(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  params: {
+    from: string
+    to: string
+    /** Omitted: the legal form's default for these trips. */
+    counterAccount?: string | null
+    entryDate: string
+    /** Whatever the caller already loaded; resolveCompanyEntityType reads the company otherwise. */
+    entityType?: EntityType | null
+    employeeId?: string
+    createdVia?: 'manual' | 'mcp'
+    /**
+     * When set (staged MCP approvals), the commit only proceeds if the
+     * current draft-trip set matches exactly what was previewed at staging
+     * time: otherwise the approved amount and the booked amount could drift.
+     */
+    expectedTripIds?: string[]
+  }
+): Promise<BookMileageResult> {
+  // Rates are per calendar year; a period spanning a year boundary would book
+  // every trip at one year's schablon. Callers book per year (schema-enforced
+  // in the API; belt-and-braces here for direct service callers).
+  if (params.from.slice(0, 4) !== params.to.slice(0, 4)) {
+    throw new Error('Milersättning bokförs per kalenderår: dela upp perioden per år')
+  }
+
+  await releaseOrphanedClaims(supabase, companyId, params.from, params.to)
+
+  const preview = await previewMileagePeriod(supabase, companyId, params)
+  if (!preview.ok) return preview
+  const { trips, entityType, counterAccount, periodId, summaries, totalAmount, totalMil } = preview
 
   // Name the motpart in the verifikationstext when the period is scoped to an
   // employee (BFL 5 kap 7 §): the trip rows carry the id, the verifikat the name.
@@ -403,9 +550,9 @@ export async function bookMileagePeriod(
           linkBasis: linkBasisColumns('user_created'),
         }),
       input: {
-        fiscal_period_id: period.period_id,
+        fiscal_period_id: periodId,
         entry_date: params.entryDate,
-        description: `Milersättning ${params.from} till ${params.to} (${trips.length} resor, ${totalMil} mil${motpart})`,
+        description: `${mileageEntryHead(params.from, params.to)} (${trips.length} resor, ${totalMil} mil${motpart})`,
         source_type: 'manual',
         lines: [
           ...summaries.map((s) => ({
@@ -415,10 +562,10 @@ export async function bookMileagePeriod(
             line_description: `Milersättning ${VEHICLE_TYPE_LABELS[s.vehicle_type]}: ${s.total_mil} mil × ${s.rate_per_mil} kr`,
           })),
           {
-            account_number: counter.account,
+            account_number: counterAccount,
             debit_amount: 0,
             credit_amount: totalAmount,
-            line_description: isOwnerDeposit(entityType, counter.account)
+            line_description: isOwnerDeposit(entityType, counterAccount)
               ? 'Milersättning, egen insättning'
               : 'Milersättning att utbetala',
           },
@@ -450,6 +597,8 @@ export async function bookMileagePeriod(
     voucherNumber: entry.voucher_number ?? null,
     voucherSeries: entry.voucher_series ?? null,
     tripCount: trips.length,
+    counterAccount,
+    tripIds: claimedIds,
     totalAmount,
     summaries,
   }

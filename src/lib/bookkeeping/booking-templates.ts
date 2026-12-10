@@ -17,6 +17,7 @@ import {
   type SkattekontoLedgerAccount,
 } from '@/lib/skatteverket/skattekonto-account'
 import { vatTreatmentForRegistration, type VatRegistration } from './vat-registration'
+import { FOOD_SIX_PERCENT_FROM, FOOD_SIX_PERCENT_UNTIL, foodVatRate } from './food-vat-rate'
 
 // ============================================================
 // Types
@@ -77,6 +78,17 @@ export interface BookingTemplate {
    * or MCC say.
    */
   excluded_keywords?: readonly string[]
+  /**
+   * Words that only add to a keyword already in the text, matched like
+   * keywords: on their own they name nothing this template books ("moms").
+   */
+  supporting_keywords?: readonly string[]
+  /**
+   * Keywords that point at this template only on the dates \`on\` accepts,
+   * matched like keywords against the transaction's own date: the livsmedel
+   * words go to the 6 % or the 12 % sale by the date of the sale.
+   */
+  dated_keywords?: { readonly keywords: readonly string[]; readonly on: (date: string) => boolean }
   risk_level: RiskLevel
   requires_review: boolean
   impact_score: number
@@ -130,6 +142,13 @@ const GIFT_WORDS: readonly string[] = [
   'gåva', 'gåvor', 'julklapp', 'presentkort', '=present', '=presenter', '=gift', '=gifts', 'gift card',
 ]
 
+/**
+ * Bank-text words for a sale of livsmedel. Both reduced-rate sale templates
+ * carry them as dated keywords, so a food sale is proposed at the rate of its
+ * own date (lib/bookkeeping/food-vat-rate.ts).
+ */
+const FOOD_SALE_KEYWORDS: readonly string[] = ['livsmedel', 'mat', 'food']
+
 export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
   // --- PREMISES (3) ---
   {
@@ -170,7 +189,11 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     deductibility: 'full',
     special_rules_sv: 'Gäller när hyresvärden är frivilligt momsregistrerad',
     mcc_codes: [],
-    keywords: ['hyra', 'lokal', 'moms', 'kontorshyra'],
+    keywords: ['hyra', 'lokal', 'kontorshyra'],
+    // "moms" names no purchase: on its own (VAT money moved, a VAT payment)
+    // it was proposed as rent with 25 % ingående moms.
+    supporting_keywords: ['moms'],
+    excluded_keywords: ['momsfri', 'utan moms'],
     risk_level: 'NONE',
     requires_review: false,
     impact_score: 8,
@@ -1018,21 +1041,25 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     group: 'telecom',
     direction: 'expense',
     entity_applicability: 'all',
-    debit_account: '6211',
+    debit_account: '6212',
     credit_account: '1930',
     vat_treatment: 'standard_25',
     vat_rate: 0.25,
     deductibility: 'conditional',
     deductibility_note_sv: 'Blandad användning: bara yrkesmässig del avdragsgill',
     mcc_codes: [4812, 4813, 4814],
-    keywords: ['mobil', 'tele2', 'telia', 'tre', 'telenor', 'hallon', 'comviq', 'mobilabonnemang', 'telefon', 'fast telefon', 'ip-telefoni', 'voip'],
+    keywords: ['mobil', 'tele2', 'telia', 'tre', 'telenor', 'hallon', 'comviq', 'mobilabonnemang', 'telefon'],
+    // A landline, VoIP or switchboard bill belongs on 6211 Fast telefoni, not
+    // on this template's 6212 Mobiltelefon (BAS 2026). 'växel' sits inside any
+    // switchboard compound: telefonväxel, växeltjänst, molnväxel.
+    excluded_keywords: ['fast telefon', 'fasttelefon', 'ip-telefon', 'ip telefon', 'voip', 'växel'],
     risk_level: 'LOW',
     requires_review: false,
     impact_score: 8,
     auto_match_confidence: 0.85,
     default_private: false,
     fallback_category: 'expense_other',
-    description_sv: 'Telefon och mobilabonnemang (granska yrkesmässig andel)',
+    description_sv: 'Mobilabonnemang (granska yrkesmässig andel)',
     common: true,
   },
   {
@@ -1386,8 +1413,8 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
   },
   {
     id: 'revenue_reduced_12',
-    name_sv: 'Försäljning 12% moms (livsmedel/logi)',
-    name_en: 'Revenue 12% VAT (food/accommodation)',
+    name_sv: 'Försäljning 12% moms (restaurang/logi)',
+    name_en: 'Revenue 12% VAT (restaurant/accommodation)',
     group: 'revenue',
     direction: 'income',
     entity_applicability: 'all',
@@ -1397,20 +1424,21 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_rate: 0.12,
     deductibility: 'full',
     mcc_codes: [],
-    keywords: ['livsmedel', 'mat', 'food', 'restaurang', 'logi'],
+    keywords: ['restaurang', 'catering', '=logi'],
+    dated_keywords: { keywords: FOOD_SALE_KEYWORDS, on: (date) => foodVatRate(date) === 0.12 },
     risk_level: 'NONE',
     requires_review: false,
     impact_score: 6,
     auto_match_confidence: 0.75,
     default_private: false,
     fallback_category: 'income_products',
-    description_sv: 'Intäkter från livsmedelsförsäljning eller logi med 12% moms',
+    description_sv: `Intäkter från restaurang, catering eller logi med 12% moms, och från livsmedel sålda före ${FOOD_SIX_PERCENT_FROM} eller efter ${FOOD_SIX_PERCENT_UNTIL}`,
     common: true,
   },
   {
     id: 'revenue_reduced_6',
-    name_sv: 'Försäljning 6% moms (böcker/kultur/transport)',
-    name_en: 'Revenue 6% VAT (books/culture/transport)',
+    name_sv: `Försäljning 6% moms (böcker/kultur/transport/livsmedel t.o.m. ${FOOD_SIX_PERCENT_UNTIL.slice(0, 4)})`,
+    name_en: `Revenue 6% VAT (books/culture/transport/food through ${FOOD_SIX_PERCENT_UNTIL.slice(0, 4)})`,
     group: 'revenue',
     direction: 'income',
     entity_applicability: 'all',
@@ -1427,13 +1455,17 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     // 'dans' or 'entré' would also match dance courses, artist fees and
     // generic entrance charges, which are not all reduced-rate. (#1483)
     keywords: ['bok', 'böcker', 'tidning', 'tidskrift', 'e-bok', 'persontransport', 'taxi', 'buss', 'tåg', 'kultur', 'konsert', 'teater', 'museum', 'bio', 'idrott', 'danstillställning', 'dansband', 'danskväll', 'books', 'culture', 'transport'],
+    dated_keywords: { keywords: FOOD_SALE_KEYWORDS, on: (date) => foodVatRate(date) === 0.06 },
+    // Restaurang- och cateringtjänster are 12 % on every date (ML 9 kap 5 §),
+    // also when the text names the food.
+    excluded_keywords: ['restaurang', 'catering'],
     risk_level: 'NONE',
     requires_review: false,
     impact_score: 5,
     auto_match_confidence: 0.75,
     default_private: false,
     fallback_category: 'income_services',
-    description_sv: 'Intäkter med 6% moms (böcker, persontransport, kultur, idrott, danstillställningar fr.o.m. 2026-07-01)',
+    description_sv: `Intäkter med 6% moms (böcker, persontransport, kultur, idrott, danstillställningar fr.o.m. 2026-07-01, livsmedel ${FOOD_SIX_PERCENT_FROM} till ${FOOD_SIX_PERCENT_UNTIL})`,
     common: true,
   },
   {
@@ -1636,7 +1668,9 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     group: 'private_transfers',
     direction: 'transfer',
     entity_applicability: 'aktiebolag',
-    debit_account: '1680',
+    // BAS 1685 Kortfristiga fordringar hos delägare eller närstående: the
+    // owner loan register's default and the årsredovisning's shareholder loans.
+    debit_account: '1685',
     credit_account: '1930',
     vat_treatment: null,
     vat_rate: 0,
@@ -2576,6 +2610,17 @@ function keywordMatches(searchText: string, paddedWords: string, keyword: string
 }
 
 /**
+ * Whether a word is in a text by the rule above (keywordMatches), for a text
+ * that is no bank line: a fact the company saved
+ * (lib/transactions/memory-account.ts). Both are compared in lower case.
+ */
+export function keywordMatcher(text: string): (keyword: string) => boolean {
+  const searchText = text.toLowerCase()
+  const paddedWords = paddedWordsOf(searchText)
+  return (keyword) => keywordMatches(searchText, paddedWords, keyword.toLowerCase())
+}
+
+/**
  * Multi-signal matching against a transaction.
  * Returns top matches sorted by confidence descending.
  */
@@ -2621,15 +2666,25 @@ export function findMatchingTemplates(
     // Keyword matches in description + merchant: +0.3 (proportional).
     // Short keywords match whole words only: "el" inside "vercel" or
     // "hotel" made El & Uppvärmning the top proposal for a hosting bill.
-    if (t.keywords.length > 0) {
+    // The livsmedel words count only on the dates their rate applies. The
+    // bank row's date stands in for the sale's beskattningsgrundande
+    // händelse; a row without a date (a receipt being typed) counts none.
+    const keywords = transaction.date && t.dated_keywords?.on(transaction.date)
+      ? [...t.keywords, ...t.dated_keywords.keywords]
+      : t.keywords
+    // The divisor counts every keyword the template has, dated ones
+    // included, so a template scores the same on every date.
+    const keywordCount = t.keywords.length + (t.dated_keywords?.keywords.length ?? 0)
+    if (keywords.length > 0) {
       let matchedKeywords = 0
-      for (const kw of t.keywords) {
+      for (const kw of keywords) {
         if (inText(kw)) {
           matchedKeywords++
         }
       }
       if (matchedKeywords > 0) {
-        score += 0.3 * Math.min(matchedKeywords / Math.min(t.keywords.length, 3), 1)
+        matchedKeywords += (t.supporting_keywords ?? []).filter(inText).length
+        score += 0.3 * Math.min(matchedKeywords / Math.min(keywordCount, 3), 1)
       }
     }
 
@@ -2725,6 +2780,18 @@ export function buildMappingResultFromTemplate(
   }
 }
 
+/** Whether a template names the skattekonto (1630) on either form's accounts (templateTouchesSkattekonto). */
+export function bookingTemplateTouchesSkattekonto(
+  template: Pick<BookingTemplate, 'debit_account' | 'credit_account' | 'debit_account_ab' | 'credit_account_ab'>,
+): boolean {
+  return templateTouchesSkattekonto([
+    template.debit_account,
+    template.credit_account,
+    template.debit_account_ab,
+    template.credit_account_ab,
+  ])
+}
+
 /**
  * The skattekonto account buildMappingResultFromTemplate takes for this
  * company: read (resolveSkattekontoAccount, which throws when it cannot be
@@ -2736,12 +2803,5 @@ export async function templateSkattekontoAccountFor(
   companyId: string,
   template: Pick<BookingTemplate, 'debit_account' | 'credit_account' | 'debit_account_ab' | 'credit_account_ab'>,
 ): Promise<SkattekontoLedgerAccount | undefined> {
-  return templateTouchesSkattekonto([
-    template.debit_account,
-    template.credit_account,
-    template.debit_account_ab,
-    template.credit_account_ab,
-  ])
-    ? await resolveSkattekontoAccount(supabase, companyId)
-    : undefined
+  return bookingTemplateTouchesSkattekonto(template) ? await resolveSkattekontoAccount(supabase, companyId) : undefined
 }

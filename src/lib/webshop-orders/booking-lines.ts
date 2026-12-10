@@ -1,9 +1,12 @@
 import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
+import { isVoucherSeriesLetter } from '@/lib/bookkeeping/voucher-series-resolver'
 import { splitGrossVat } from '@/lib/bookkeeping/gross-split'
 import { roundOre as round } from '@/lib/money'
 import type {
   CreateJournalEntryLineInput,
   WebshopOrder,
+  WebshopOrderLineItem,
+  WebshopPaymentMethodPolicy,
   WebshopStoreSettings,
   WebshopVatBreakdownLine,
 } from '@/types'
@@ -113,22 +116,76 @@ export const WEBSHOP_PREFILL_ACCOUNTS: readonly string[] = [
 ]
 
 /**
+ * The day an order's sale is booked on: the day it was paid, else the day it
+ * was placed. Bokför's default verifikat date, and the date of a
+ * kontantfaktura made from the order (crm#2322), so both book the sale on the
+ * same day.
+ */
+export function defaultEntryDate(order: Pick<WebshopOrder, 'paid_date' | 'order_date'>): string {
+  return (order.paid_date ?? order.order_date).slice(0, 10)
+}
+
+/**
  * Resolve the prefilled payment counter-account for an order from the
  * per-store mapping. Returns the account plus whether the store marked this
  * payment method as invoice-flow (the dialog then nudges toward Skapa
- * faktura instead).
+ * faktura instead), and the verifikationsserie the store books this method
+ * in: null when it names none, so the company's series for the source type
+ * applies. Only a single letter A-Z counts as a series.
  */
 export function resolvePaymentAccount(
   order: Pick<WebshopOrder, 'payment_method'>,
-  settings: WebshopStoreSettings | null | undefined,
-): { account: string; invoiceMode: boolean; mapped: boolean } {
+  settings: Pick<WebshopStoreSettings, 'payment_method_account_map'> | null | undefined,
+): { account: string; invoiceMode: boolean; mapped: boolean; voucherSeries: string | null } {
   const method = order.payment_method
   const policy = method ? settings?.payment_method_account_map?.[method] : undefined
-  if (!policy) return { account: DEFAULT_PAYMENT_ACCOUNT, invoiceMode: false, mapped: false }
+  if (!policy) return { account: DEFAULT_PAYMENT_ACCOUNT, invoiceMode: false, mapped: false, voucherSeries: null }
   if (policy.mode === 'invoice') {
-    return { account: DEFAULT_PAYMENT_ACCOUNT, invoiceMode: true, mapped: true }
+    return { account: DEFAULT_PAYMENT_ACCOUNT, invoiceMode: true, mapped: true, voucherSeries: null }
   }
-  return { account: policy.account, invoiceMode: false, mapped: true }
+  return {
+    account: policy.account,
+    invoiceMode: false,
+    mapped: true,
+    voucherSeries: isVoucherSeriesLetter(policy.voucher_series) ? policy.voucher_series : null,
+  }
+}
+
+/**
+ * The series the order's Bokför dialog opens with: the store's series for
+ * the payment method, for an order never booked, the default
+ * placeOrderBooking gives it, so the series the dialog shows and sends is the
+ * one the bulk sweep, the day booking and the kontantfaktura use. undefined
+ * when the store names none, and for an order a storno released (it books
+ * again in the reversed verifikat's series, never the store's): the form then
+ * opens on the company's series for webshop orders, as before.
+ */
+export function orderDialogVoucherSeries(
+  order: Pick<WebshopOrder, 'payment_method' | 'journal_entry_id'>,
+  settings: Pick<WebshopStoreSettings, 'payment_method_account_map'> | null | undefined,
+): string | undefined {
+  if (order.journal_entry_id) return undefined
+  return resolvePaymentAccount(order, settings).voucherSeries ?? undefined
+}
+
+/**
+ * The store's map with `method` booked to `account`, as the dialog's "Kom
+ * ihåg konto" saves it. The settings PUT replaces the whole map, so the
+ * method's book policy keeps what else it holds (its series); a method that
+ * was Faktureras or unmapped becomes a plain book policy.
+ */
+export function rememberPaymentAccount(
+  map: Record<string, WebshopPaymentMethodPolicy> | null | undefined,
+  method: string,
+  account: string,
+): Record<string, WebshopPaymentMethodPolicy> {
+  const current = map?.[method]
+  const policy: WebshopPaymentMethodPolicy = {
+    ...(current?.mode === 'book' ? current : {}),
+    mode: 'book',
+    account,
+  }
+  return { ...(map ?? {}), [method]: policy }
 }
 
 /**
@@ -150,25 +207,70 @@ export function paymentMethodsSeen(
 }
 
 /**
- * When the sync could not build a per-rate breakdown (blocked tax endpoints,
- * plugin-mangled orders), fall back to one bucket whose rate is inferred
- * from the tax/net ratio; null rate when nothing matches, so the dialog
- * shows an editable guess instead of silently wrong accounts.
+ * The breakdown of an order the sync could not split per rate (blocked tax
+ * endpoints, plugin-mangled orders, rows synced before the sync read the VAT
+ * from the order's rows), taken from the order's own lines: each line's net
+ * (total) and VAT (total_tax) summed per vat_rate.
+ *
+ * Never a rate inferred from the tax/net ratio: a 25 % and 6 % mix can land
+ * on the ratio of 12 % (ML 9 kap. has 25, 12 and 6 %), and the output VAT
+ * then lands in the wrong ruta. Without lines that name every rate and make
+ * up the order, the breakdown is empty: the prefill leaves revenue and VAT
+ * out and a person chooses the rate. An order without VAT is one 0 % bucket,
+ * the only split its amounts allow.
  */
 export function fallbackVatBreakdown(
-  total: number,
-  totalTax: number,
+  order: Pick<WebshopOrder, 'total' | 'total_tax'> & Partial<Pick<WebshopOrder, 'line_items'>>,
 ): WebshopVatBreakdownLine[] {
-  const net = round(Math.abs(total) - Math.abs(totalTax))
-  const tax = round(Math.abs(totalTax))
-  if (net <= 0) return [{ rate: 0, net: round(Math.abs(total)), tax: 0 }]
-  if (tax === 0) return [{ rate: 0, net, tax: 0 }]
-  const ratio = tax / net
-  for (const rate of [25, 12, 6]) {
-    if (Math.abs(ratio - rate / 100) < 0.005) return [{ rate, net, tax }]
+  const gross = round(Math.abs(order.total))
+  const tax = round(Math.abs(order.total_tax))
+  if (tax === 0) return [{ rate: 0, net: gross, tax: 0 }]
+  return lineItemVatBreakdown(order.line_items ?? [], gross, tax)
+}
+
+/**
+ * The per-rate split of an order's lines, as magnitudes in the row's own
+ * direction (a refund's lines run negative like its money; a discount line
+ * stays signed against the rest). Empty when a line names no rate, a 0 %
+ * line carries VAT, or the lines do not make up the order's gross and VAT
+ * within each line's öre rounding. With one rate the bucket is the order's
+ * own totals, the VAT the store charged.
+ */
+function lineItemVatBreakdown(
+  items: readonly WebshopOrderLineItem[],
+  gross: number,
+  tax: number,
+): WebshopVatBreakdownLine[] {
+  if (items.length === 0) return []
+  const buckets = new Map<number, { net: number; tax: number }>()
+  let itemsGross = 0
+  let itemsTax = 0
+  for (const item of items) {
+    const rate = item.vat_rate
+    if (rate === null || !Number.isFinite(rate) || rate < 0) return []
+    if (rate === 0 && round(item.total_tax) !== 0) return []
+    const bucket = buckets.get(rate) ?? { net: 0, tax: 0 }
+    bucket.net = round(bucket.net + item.total)
+    bucket.tax = round(bucket.tax + item.total_tax)
+    buckets.set(rate, bucket)
+    itemsGross = round(itemsGross + item.total + item.total_tax)
+    itemsTax = round(itemsTax + item.total_tax)
   }
-  // Unknown mix: present as 25% bucket for the user to correct.
-  return [{ rate: 25, net, tax }]
+  const direction = itemsGross < 0 ? -1 : 1
+  const inDirection = (amount: number) => (amount === 0 ? 0 : round(direction * amount))
+  const tolerance = 0.005 + 0.01 * items.length
+  if (
+    Math.abs(inDirection(itemsGross) - gross) > tolerance ||
+    Math.abs(inDirection(itemsTax) - tax) > tolerance
+  ) {
+    return []
+  }
+  const breakdown = Array.from(buckets.entries())
+    .map(([rate, bucket]) => ({ rate, net: inDirection(bucket.net), tax: inDirection(bucket.tax) }))
+    .filter((bucket) => bucket.net !== 0 || bucket.tax !== 0)
+    .sort((a, b) => b.rate - a.rate)
+  if (breakdown.length === 1) return [{ rate: breakdown[0].rate, net: round(gross - tax), tax }]
+  return breakdown
 }
 
 /**
@@ -188,19 +290,20 @@ export function unsupportedVatRates(breakdown: WebshopVatBreakdownLine[]): numbe
 
 /**
  * The breakdown an order books from: the store's own per-rate split, or the
- * ratio-inferred single bucket when the store sent none.
+ * split of the order's lines when the store sent none (fallbackVatBreakdown).
  */
 export function bookingBreakdown(
-  order: Pick<WebshopOrder, 'vat_breakdown' | 'total' | 'total_tax'>,
+  order: Pick<WebshopOrder, 'vat_breakdown' | 'total' | 'total_tax'> &
+    Partial<Pick<WebshopOrder, 'line_items'>>,
 ): WebshopVatBreakdownLine[] {
-  return order.vat_breakdown.length > 0
-    ? order.vat_breakdown
-    : fallbackVatBreakdown(order.total, order.total_tax)
+  return order.vat_breakdown.length > 0 ? order.vat_breakdown : fallbackVatBreakdown(order)
 }
 
 /** Route an order's VAT buckets through its store's country rules. */
 export function routeOrder(
-  order: RoutableOrder & Pick<WebshopOrder, 'vat_breakdown' | 'total' | 'total_tax'>,
+  order: RoutableOrder &
+    Pick<WebshopOrder, 'vat_breakdown' | 'total' | 'total_tax'> &
+    Partial<Pick<WebshopOrder, 'line_items'>>,
   settings: Pick<WebshopStoreSettings, 'country_account_rules'> | null | undefined,
 ): OrderRouting {
   return routeOrderBuckets(order, bookingBreakdown(order), settings?.country_account_rules)
@@ -226,15 +329,15 @@ export type BookingWarning =
 /**
  * Advisory (never blocking, per the soft-guard rule) compliance hints for
  * the booking dialog:
- * - country_not_routed: a Shopify order shipped outside Sweden with a VAT
+ * - country_not_routed: an order shipped outside Sweden with a VAT
  *   bucket the store's country rules do not cover, so the prefill books it
  *   on the Swedish accounts (crm#1032). First, since it outranks the rest.
- * - country_unknown: a Shopify order without a destination country in a
- *   store that has country rules (isDestinationUnknown), so the prefill uses
- *   the Swedish accounts without knowing where the goods went. The bulk
- *   sweep refuses the same order.
+ * - country_unknown: an order without a known destination country in a
+ *   store that has country rules for abroad (isDestinationUnknown), so the
+ *   prefill uses the Swedish accounts without knowing where the goods went.
+ *   The bulk sweep refuses the same order.
  * - zero_rate_foreign: a 0%-rate amount on an order with a known non-SE
- *   billing country. The prefill's 3004 (ruta 42) is only right for
+ *   country. The prefill's 3004 (ruta 42) is only right for
  *   domestic momsfri sales; export/EU sales belong on 31xx/33xx accounts.
  * - foreign_vat: VAT charged on a non-SEK order. Swedish 2611-series output
  *   VAT may be wrong if the merchant is over the EU distance-selling
@@ -244,13 +347,14 @@ export type BookingWarning =
  */
 export function resolveBookingWarnings(
   order: RoutableOrder &
-    Pick<WebshopOrder, 'currency' | 'total' | 'total_tax' | 'vat_breakdown' | 'customer_country'>,
+    Pick<WebshopOrder, 'currency' | 'total' | 'total_tax' | 'vat_breakdown' | 'customer_country'> &
+    Partial<Pick<WebshopOrder, 'line_items'>>,
   settings?: Pick<WebshopStoreSettings, 'country_account_rules'> | null,
 ): BookingWarning[] {
   // The same routing the prefill books from (routeOrder: the store's split,
-  // or the ratio-inferred bucket when it sent none), so a hint never misses
-  // a bucket the prefill shows. Buckets a country rule books on its own
-  // accounts are not the Swedish prefill these hints are about.
+  // or its lines' split when it sent none), so a hint never misses a bucket
+  // the prefill shows. Buckets a country rule books on its own accounts are
+  // not the Swedish prefill these hints are about.
   const routing = routeOrder(order, settings)
   const swedishBuckets = routing.buckets.filter(usesSwedishAccounts).map((route) => route.bucket)
   const defaultBuckets = routing.buckets.filter((route) => route.rule === null).map((route) => route.bucket)
@@ -267,8 +371,8 @@ export function resolveBookingWarnings(
   ) {
     warnings.push('zero_rate_foreign')
   }
-  // An order without the store's own split warns whatever its inferred
-  // bucket routes to: the rate itself is a guess the user must check.
+  // An order without the store's own split warns whatever its lines'
+  // buckets route to: the user must check the rates.
   if (
     order.currency.toUpperCase() !== 'SEK' &&
     order.total_tax !== 0 &&
@@ -313,6 +417,7 @@ export interface OrderBookingLinesInput {
     | 'exchange_rate'
     | 'vat_breakdown'
   > &
+    Partial<Pick<WebshopOrder, 'line_items'>> &
     RoutableOrder
   settings?: WebshopStoreSettings | null
   /** Explicit override of the payment counter-account (dialog edit). */

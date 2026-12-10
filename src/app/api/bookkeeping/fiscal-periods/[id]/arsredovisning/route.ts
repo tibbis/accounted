@@ -25,6 +25,7 @@ export const GET = withRouteContext(
             model.entity_type,
             model.report.accounting_framework,
             model.eligibility,
+            model.company_id,
           ),
         },
       })
@@ -36,4 +37,5 @@ export const GET = withRouteContext(
       return errorResponse(err, log, { requestId })
     }
   },
+  { uuidParams: { id: 'PERIOD_NOT_FOUND' } },
 )

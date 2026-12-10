@@ -3,6 +3,7 @@
  * beside the asset's accumulated-depreciation account and the 77xx by
  * category. Server side: it reads the BAS reference.
  */
+import { computeSRUCode } from '@/lib/bookkeeping/bas-data/sru-mapping'
 import { isStandardBASAccount } from '@/lib/bookkeeping/bas-reference'
 import type { Asset, AssetCategory } from '@/types'
 
@@ -21,6 +22,9 @@ const IMPAIRMENT_RESULT_ACCOUNTS: Record<AssetCategory, { expense: string; rever
   building: { expense: '7720', reversal: '7770' },
   land: { expense: '7720', reversal: '7770' },
   land_improvement: { expense: '7720', reversal: '7770' },
+  // BAS 2026 has no 77xx of its own for förbättringsutgifter på annans
+  // fastighet: the pair kontogrupp 11 books on.
+  leasehold_improvement: { expense: '7720', reversal: '7770' },
   machinery: { expense: '7731', reversal: '7781' },
   equipment: { expense: '7732', reversal: '7782' },
   vehicle: { expense: '7732', reversal: '7782' },
@@ -39,6 +43,9 @@ const CATEGORY_IMPAIRMENT_ACCOUNT: Record<AssetCategory, string> = {
   building: '1118',
   land: '1118',
   land_improvement: '1158',
+  // Not in BAS 2026: added to the company's chart on the first write-down
+  // (ensureCompanyImpairmentAccount), in 1120's post and SRU code.
+  leasehold_improvement: '1128',
   machinery: '1218',
   equipment: '1228',
   vehicle: '1228',
@@ -49,7 +56,11 @@ const CATEGORY_IMPAIRMENT_ACCOUNT: Record<AssetCategory, string> = {
 /**
  * The accounts a write-down of this asset books on: the BAS sibling of its
  * accumulated-depreciation account (12x9 -> 12x8: 1119 -> 1118, 1229 ->
- * 1228, 1019 -> 1018), else the category's 12x8; the 77xx by category.
+ * 1228, 1019 -> 1018), else the category's 12x8 when it sits in the same
+ * balance-sheet post, else the sibling as a company account
+ * (ensureCompanyImpairmentAccount): BAS 2026 has no 1128 beside 1129, and
+ * 1118 is Byggnader och mark, not Förbättringsutgifter på annans fastighet.
+ * The 77xx by category.
  */
 export function impairmentAccountsFor(
   asset: Pick<Asset, 'category' | 'bas_accumulated_account'>,
@@ -61,7 +72,7 @@ export function impairmentAccountsFor(
     accumulated = own
   } else if (own.endsWith('9')) {
     const sibling = `${own.slice(0, -1)}8`
-    if (isStandardBASAccount(sibling)) accumulated = sibling
+    if (isStandardBASAccount(sibling) || computeSRUCode(accumulated) !== computeSRUCode(own)) accumulated = sibling
   }
   return { accumulated, expense: result.expense, reversal: result.reversal }
 }

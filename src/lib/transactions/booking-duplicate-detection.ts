@@ -24,11 +24,14 @@
  * in lib/transactions/external-id.ts): two Stripe balance-transaction ids,
  * two bank-feed rows booked on different days or carrying two bank ids
  * (crm#1312: a second Swish batch of the same ticket price), two rows of one
- * uploaded bank file. The guard is for one movement stored twice, which is a
- * cross-channel pair (a bank file on top of the feed, a hand-entered row, a
- * reconnected bank) or a same-feed copy the ids cannot tell apart (a repeated
- * bank id, an old id format, a second upload); those, and a voucher with no
- * transaction behind it, are judged on content exactly as before.
+ * uploaded bank file. Nor are two rows whose balances after them, as the bank
+ * reports them, differ, from any channel, when each is the balance after that
+ * row alone and not a day's closing balance (balancesProveDistinctMovements).
+ * The guard is for one movement stored twice, which is a cross-channel pair
+ * (a bank file on top of the feed, a hand-entered row, a reconnected bank) or
+ * a same-feed copy the ids cannot tell apart (a repeated bank id, an old id
+ * format, a second upload); those, and a voucher with no transaction behind
+ * it, are judged on content exactly as before.
  *
  * Mirrors the invoice-side `detectDuplicatePaymentVoucher`
  * (lib/invoices/duplicate-payment-detection.ts), but keyed on an already-booked
@@ -40,7 +43,7 @@
  */
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { roundOre } from '@/lib/money'
+import { equalOre, roundOre, sumOre } from '@/lib/money'
 import { isKronorCurrency, resolveSekAmountOrNull, sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import { fetchEntryLines, type EntryLinesQuery } from '@/lib/bookkeeping/entry-lines'
 import { getPrimaryJournalEntryId } from '@/lib/transactions/is-booked'
@@ -50,7 +53,12 @@ import { isAccountNumber } from '@/lib/invariants/account-number'
 import { sameCashAccount } from '@/lib/cash-accounts/ledger-slots'
 import { readPhysicalKeys } from '@/lib/cash-accounts/twins'
 import { chunk } from '@/lib/utils'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { ID_READ_CHUNK } from '@/lib/supabase/read-in-slices'
 import { createLogger } from '@/lib/logger'
+import { readSecondLegs } from '@/lib/reconciliation/second-leg'
+import { feedBookingOnAccount, type BookedFromRow } from '@/lib/bookkeeping/feed-booking-on-account'
+import type { TransactionMethod } from '@/types'
 
 const log = createLogger('transactions/booking-duplicate-detection')
 
@@ -266,6 +274,153 @@ export interface BookingTarget extends TransactionAmountFields, TransactionIdent
    * lookup; undefined looks it up from cash_account_id, null scans 19xx.
    */
   settlement_account?: string | null
+  /**
+   * `transactions.balance_after`: the account balance the bank reports after
+   * this row (balancesProveDistinctMovements). Optional like the identity
+   * fields: a door that omits it gets the comparison without it.
+   */
+  balance_after?: number | string | null
+}
+
+/** A row as the balance rule reads it (balancesProveDistinctMovements). */
+export interface BalanceRow {
+  id: string
+  date: string
+  cash_account_id?: string | null
+  balance_after?: number | string | null
+}
+
+/** The row's balance after it as a number, or null when it has none. */
+function balanceOf(row: Pick<BalanceRow, 'balance_after'>): number | null {
+  if (row.balance_after == null) return null
+  const balance = Number(row.balance_after)
+  return Number.isFinite(balance) ? balance : null
+}
+
+/**
+ * Whether the row's balance is the balance after this row alone, judged by
+ * the rows of its account and day: no other row there carries the same
+ * balance. A bank that reports the day's closing balance on every row of
+ * the day (seen on a bank feed, while the same bank's statement file carries
+ * a balance per row) gives one balance to many rows, so its balance cannot
+ * tell a copy from another booking. A row whose day-mates were dropped as
+ * copies of a bank file's rows is still caught: the file's last row of the
+ * day carries the closing balance, so the check reads every channel. Its
+ * account is the scans' own (sameCashAccount): a reconnect's twin row of
+ * the same IBAN and currency is the same bank account, so a bank file on
+ * one twin and the feed on the other read as one account here too
+ * (`physicalKeyById`, readPhysicalKeys). A row without a cash account cannot
+ * be judged and does not count.
+ */
+function isOwnRunningBalance(
+  row: BalanceRow,
+  sameDayRows: readonly BalanceRow[],
+  physicalKeyById: ReadonlyMap<string, string>,
+): boolean {
+  const balance = balanceOf(row)
+  const account = row.cash_account_id
+  if (balance === null || !account) return false
+  const day = row.date.slice(0, 10)
+  return !sameDayRows.some((other) => {
+    if (other.id === row.id || !other.cash_account_id) return false
+    if (!sameCashAccount(account, other.cash_account_id, physicalKeyById)) return false
+    if ((other.date ?? '').slice(0, 10) !== day) return false
+    const otherBalance = balanceOf(other)
+    return otherBalance !== null && equalOre(otherBalance, balance)
+  })
+}
+
+/**
+ * True when the bank's running balance tells two rows apart: both carry the
+ * balance the bank reports after them (`transactions.balance_after`), the
+ * two differ by at least one öre, and each is a balance after that row alone
+ * (isOwnRunningBalance over `sameDayRows`, the rows of both rows' account
+ * and day carrying either balance; `physicalKeyById` makes a reconnect's
+ * twin row the same account). One booking at the bank has one balance
+ * after it, so two such rows of one account are two bookings, never one
+ * movement stored twice.
+ *
+ * False whenever either side has no balance (a hand-entered row, a feed or a
+ * file without balances, a door that omits the field), when the balances are
+ * equal, and when either balance is shared by another row of its day (a
+ * day's closing balance): the rows are then compared on content as before.
+ * Text is never read here: one booking is named differently by a bank file
+ * and the feed, and before and after the bank's enrichment, so a different
+ * description, counterparty or reference proves nothing.
+ */
+export function balancesProveDistinctMovements(
+  a: BalanceRow,
+  b: BalanceRow,
+  sameDayRows: readonly BalanceRow[],
+  physicalKeyById: ReadonlyMap<string, string> = new Map(),
+): boolean {
+  const balanceA = balanceOf(a)
+  const balanceB = balanceOf(b)
+  if (balanceA === null || balanceB === null || equalOre(balanceA, balanceB)) return false
+  return isOwnRunningBalance(a, sameDayRows, physicalKeyById) && isOwnRunningBalance(b, sameDayRows, physicalKeyById)
+}
+
+/** Rows per read of the balance check: two short values each travel in the GET query string. */
+const BALANCE_READ_SLICE = 50
+/** Past this many rows a read cannot show every row of the days asked for, and proves nothing. */
+const BALANCE_READ_LIMIT = 1000
+
+/**
+ * The ids among `rows` the bank's balances tell apart from `target`
+ * (balancesProveDistinctMovements). Reads, per slice of rows, the company's
+ * rows of the days involved that carry one of the balances involved: the
+ * only rows that can show a balance is a day's closing balance. Empty when
+ * no pair's balances differ (nothing is read), and for a slice whose read
+ * fails or is cut off: an unread day proves nothing, so the rows are judged
+ * on content as before.
+ */
+export async function balancesTellApart(
+  supabase: SupabaseClient,
+  companyId: string,
+  target: BalanceRow,
+  rows: readonly BalanceRow[],
+): Promise<ReadonlySet<string>> {
+  const apart = new Set<string>()
+  const targetBalance = balanceOf(target)
+  if (targetBalance === null || !target.cash_account_id) return apart
+  const differing = rows.filter((row) => {
+    const balance = balanceOf(row)
+    return balance !== null && !equalOre(balance, targetBalance)
+  })
+  for (const slice of chunk(differing, BALANCE_READ_SLICE)) {
+    const subjects = [target, ...slice]
+    const days = [...new Set(subjects.map((row) => row.date.slice(0, 10)))]
+    const balances = [...new Set(subjects.map((row) => roundOre(balanceOf(row)!)))]
+    try {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select('id, date, cash_account_id, balance_after')
+        .eq('company_id', companyId)
+        .in('date', days)
+        .in('balance_after', balances)
+        .order('id', { ascending: true })
+        .limit(BALANCE_READ_LIMIT)
+      if (error || !Array.isArray(data) || data.length >= BALANCE_READ_LIMIT) {
+        if (error) log.warn('same-day balances unreadable: the rows are judged on content', error)
+        continue
+      }
+      const sameDayRows = data as BalanceRow[]
+      // A reconnect's twin rows are one bank account, as the scans' account
+      // test reads them (sameCashAccount): read only when the rows name a
+      // second cash account.
+      const physicalKeyById = await readPhysicalKeys(supabase, companyId, [
+        target.cash_account_id,
+        ...slice.map((row) => row.cash_account_id),
+        ...sameDayRows.map((row) => row.cash_account_id),
+      ])
+      for (const row of slice) {
+        if (balancesProveDistinctMovements(target, row, sameDayRows, physicalKeyById)) apart.add(row.id)
+      }
+    } catch (err) {
+      log.warn('same-day balances unreadable: the rows are judged on content', err)
+    }
+  }
+  return apart
 }
 
 /**
@@ -377,7 +532,7 @@ export async function detectBookedDuplicateTransaction(
   // deterministic even at the limit.
   const { data, error } = await supabase
     .from('transactions')
-    .select('id, date, amount, currency, amount_sek, exchange_rate, description, cash_account_id, journal_entry_id, is_booked, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id')
+    .select('id, date, amount, currency, amount_sek, exchange_rate, description, cash_account_id, journal_entry_id, is_booked, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, balance_after')
     .eq('company_id', companyId)
     .gte('date', siblingLowDate)
     .lte('date', siblingHighDate)
@@ -403,6 +558,7 @@ export async function detectBookedDuplicateTransaction(
     bank_connection_id: string | null
     provider_transaction_id: string | null
     bank_file_import_id: string | null
+    balance_after?: number | string | null
   }
   const targetAccount = target.cash_account_id ?? null
   const sameMovement = (data as unknown as Row[]).filter((r) => {
@@ -428,7 +584,12 @@ export async function detectBookedDuplicateTransaction(
   // Account guard, on one bank account: a reconnect's twin row is not another
   // account. Last, because it is the one test that may need a read.
   const physicalKeyById = await readPhysicalKeys(supabase, companyId, [targetAccount, ...sameMovement.map((r) => r.cash_account_id)])
-  const matches = sameMovement.filter((r) => sameCashAccount(targetAccount, r.cash_account_id, physicalKeyById))
+  const onAccount = sameMovement.filter((r) => sameCashAccount(targetAccount, r.cash_account_id, physicalKeyById))
+  // Balance guard, from any channel: a row the bank's own balances after the
+  // two rows tell apart is another booking (balancesTellApart reads the rows
+  // of their days only when two balances differ).
+  const apart = await balancesTellApart(supabase, companyId, target, onAccount)
+  const matches = onAccount.filter((r) => !apart.has(r.id))
   if (matches.length === 0) return null
 
   // Resolve booked-ness with the full is_transaction_booked semantics: the
@@ -437,32 +598,54 @@ export async function detectBookedDuplicateTransaction(
   // supplier_invoice_payments (multi-allocation). Batch-fetched only for the
   // rows whose own column is NULL. All lookups filter by company_id (defense
   // in depth alongside RLS).
+  //
+  // In slices of ID_READ_CHUNK, each paged: the window holds up to 500 rows,
+  // the ids travel in the GET query string (the gateway refuses a long one),
+  // and one split or batch-matched row carries hundreds of anchors. Each read
+  // fails on its own: one that cannot be read is logged and adds no rows, and
+  // the scan decides on the anchors that were read. A missing anchor can only
+  // hide a sibling, never make one, so a sibling booked through its own
+  // pointer, or anchored in another table, is still flagged.
   const unanchoredIds = matches.filter((r) => r.journal_entry_id == null).map((r) => r.id)
-  let paymentRows: { transaction_id: string | null; journal_entry_id: string | null }[] = []
-  let voucherLinkRows: { transaction_id: string; journal_entry_id: string }[] = []
-  if (unanchoredIds.length > 0) {
-    const [vl, ip, sp] = await Promise.all([
-      supabase
-        .from('transaction_voucher_links')
-        .select('transaction_id, journal_entry_id')
-        .eq('company_id', companyId)
-        .in('transaction_id', unanchoredIds),
-      supabase
-        .from('invoice_payments')
-        .select('transaction_id, journal_entry_id')
-        .eq('company_id', companyId)
-        .in('transaction_id', unanchoredIds),
-      supabase
-        .from('supplier_invoice_payments')
-        .select('transaction_id, journal_entry_id')
-        .eq('company_id', companyId)
-        .in('transaction_id', unanchoredIds),
+  type AnchorRow = { transaction_id: string | null; journal_entry_id: string | null }
+  const paymentRows: AnchorRow[] = []
+  const voucherLinkRows: { transaction_id: string; journal_entry_id: string }[] = []
+  for (const ids of chunk(unanchoredIds, ID_READ_CHUNK)) {
+    const [vl, ip, sp] = await Promise.allSettled([
+      fetchAllRows<{ transaction_id: string; journal_entry_id: string }>(({ from, to }) =>
+        supabase
+          .from('transaction_voucher_links')
+          .select('transaction_id, journal_entry_id')
+          .eq('company_id', companyId)
+          .in('transaction_id', ids)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<AnchorRow>(({ from, to }) =>
+        supabase
+          .from('invoice_payments')
+          .select('transaction_id, journal_entry_id')
+          .eq('company_id', companyId)
+          .in('transaction_id', ids)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
+      fetchAllRows<AnchorRow>(({ from, to }) =>
+        supabase
+          .from('supplier_invoice_payments')
+          .select('transaction_id, journal_entry_id')
+          .eq('company_id', companyId)
+          .in('transaction_id', ids)
+          .order('id', { ascending: true })
+          .range(from, to),
+      ),
     ])
-    voucherLinkRows = (vl.data ?? []) as { transaction_id: string; journal_entry_id: string }[]
-    paymentRows = [...(ip.data ?? []), ...(sp.data ?? [])] as {
-      transaction_id: string | null
-      journal_entry_id: string | null
-    }[]
+    for (const read of [vl, ip, sp]) {
+      if (read.status === 'rejected') log.warn('sibling anchors partly unreadable: deciding on the anchors read', read.reason)
+    }
+    if (vl.status === 'fulfilled') voucherLinkRows.push(...vl.value)
+    if (ip.status === 'fulfilled') paymentRows.push(...ip.value)
+    if (sp.status === 'fulfilled') paymentRows.push(...sp.value)
   }
 
   const booked = matches
@@ -620,6 +803,10 @@ export function isBankRangeAccount(account: string): boolean {
  * failure never blocks a legitimate booking. The pick is deterministic
  * (closest date, then lowest journal_entry id, then account) so a force
  * re-detect is stable.
+ *
+ * A link on another of the voucher's bank accounts is not one on this
+ * account: a second leg (readSecondLegs, the bank matcher's own answer), such
+ * as a transfer booked from its other row, stays a twin of this account's row.
  */
 export async function detectLedgerDuplicateVoucher(
   supabase: SupabaseClient,
@@ -766,28 +953,60 @@ export async function detectLedgerDuplicateVoucher(
   // sibling scan missed on date, this scan dropped the voucher as linked).
   // Such a voucher is returned as the twin WITH transaction_id set so the UI
   // can offer match/ignore instead of a blind second booking.
-  const entryIds = candidates.map((l) => l.journal_entry.id)
-  const [{ data: txLinks }, { data: payLinks }, { data: voucherLinks }] = await Promise.all([
-    supabase
-      .from('transactions')
-      .select('id, date, amount, currency, cash_account_id, journal_entry_id, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id')
-      .eq('company_id', companyId)
-      .in('journal_entry_id', entryIds),
-    supabase
-      .from('invoice_payments')
-      .select('journal_entry_id, transaction_id')
-      .eq('company_id', companyId)
-      .in('journal_entry_id', entryIds),
-    // Rows bulk-booked onto a voucher, or linked to an existing one, are
-    // anchored here and not in transactions.journal_entry_id. Unseen, such a
-    // voucher read as an orphan, and every same-amount row of the week was
-    // called its duplicate (crm#1312).
-    supabase
-      .from('transaction_voucher_links')
-      .select('transaction_id, journal_entry_id')
-      .eq('company_id', companyId)
-      .in('journal_entry_id', entryIds),
-  ])
+  //
+  // In slices of ID_READ_CHUNK, each paged: a price many customers pay puts
+  // hundreds of same-amount verifikat in the window, the ids travel in the GET
+  // query string (the gateway refuses a long one), and a batch verifikat
+  // carries hundreds of payment rows. A slice that cannot be read fails open
+  // like the line read above, out loud: an unread link reads as an orphan,
+  // and every candidate would be called this row's duplicate.
+  const entryIds = [...new Set(candidates.map((l) => l.journal_entry.id))]
+  const txLinks: LinkedTxRow[] = []
+  const payLinks: { journal_entry_id: string | null; transaction_id: string | null }[] = []
+  const voucherLinks: { transaction_id: string | null; journal_entry_id: string | null }[] = []
+  try {
+    for (const ids of chunk(entryIds, ID_READ_CHUNK)) {
+      const [tx, pay, links] = await Promise.all([
+        fetchAllRows<LinkedTxRow>(({ from, to }) =>
+          supabase
+            .from('transactions')
+            .select('id, date, amount, currency, cash_account_id, journal_entry_id, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, balance_after')
+            .eq('company_id', companyId)
+            .in('journal_entry_id', ids)
+            .order('id', { ascending: true })
+            .range(from, to),
+        ),
+        fetchAllRows<{ journal_entry_id: string | null; transaction_id: string | null }>(({ from, to }) =>
+          supabase
+            .from('invoice_payments')
+            .select('journal_entry_id, transaction_id')
+            .eq('company_id', companyId)
+            .in('journal_entry_id', ids)
+            .order('id', { ascending: true })
+            .range(from, to),
+        ),
+        // Rows bulk-booked onto a voucher, or linked to an existing one, are
+        // anchored here and not in transactions.journal_entry_id. Unseen, such a
+        // voucher read as an orphan, and every same-amount row of the week was
+        // called its duplicate (crm#1312).
+        fetchAllRows<{ transaction_id: string | null; journal_entry_id: string | null }>(({ from, to }) =>
+          supabase
+            .from('transaction_voucher_links')
+            .select('transaction_id, journal_entry_id')
+            .eq('company_id', companyId)
+            .in('journal_entry_id', ids)
+            .order('id', { ascending: true })
+            .range(from, to),
+        ),
+      ])
+      txLinks.push(...tx)
+      payLinks.push(...pay)
+      voucherLinks.push(...links)
+    }
+  } catch (err) {
+    log.warn('ledger duplicate links unreadable: no duplicate warning shown', err)
+    return null
+  }
 
   type LinkedTxRow = {
     id: string
@@ -801,7 +1020,18 @@ export async function detectLedgerDuplicateVoucher(
     bank_connection_id?: string | null
     provider_transaction_id?: string | null
     bank_file_import_id?: string | null
+    balance_after?: number | string | null
   }
+  // Which linked vouchers are a second leg on the row's own account, asked
+  // while the linked rows are read (see the survivors loop). Without a
+  // settlement account, and when the read fails, every link counts.
+  const heldIds = [...new Set([...txLinks, ...voucherLinks].map((r) => r.journal_entry_id).filter((id): id is string => !!id))]
+  const secondLegsRead: Promise<ReadonlySet<string>> = settlementAccount
+    ? readSecondLegs(supabase, companyId, settlementAccount, heldIds).catch((err) => {
+        log.warn('second legs unreadable: links on other accounts count as this one', err)
+        return new Set<string>()
+      })
+    : Promise.resolve(new Set<string>())
   // The bulk-linked rows themselves, for the twin test below (a samlingsverifikat
   // links up to 200 rows, so the id list is fetched in chunks).
   const bulkLinks = ((voucherLinks ?? []) as { transaction_id: string | null; journal_entry_id: string | null }[])
@@ -811,7 +1041,7 @@ export async function detectLedgerDuplicateVoucher(
   for (const ids of chunk(bulkLinkedIds, 100)) {
     const { data: rows } = await supabase
       .from('transactions')
-      .select('id, date, amount, currency, cash_account_id, journal_entry_id, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id')
+      .select('id, date, amount, currency, cash_account_id, journal_entry_id, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, balance_after')
       .eq('company_id', companyId)
       .in('id', ids)
     for (const r of (rows ?? []) as LinkedTxRow[]) bulkLinkedRows.set(r.id, r)
@@ -837,7 +1067,7 @@ export async function detectLedgerDuplicateVoucher(
   for (const ids of chunk(sourceRowIds, 100)) {
     const { data: rows } = await supabase
       .from('transactions')
-      .select('id, date, amount, currency, cash_account_id, journal_entry_id, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id')
+      .select('id, date, amount, currency, cash_account_id, journal_entry_id, external_id, import_source, bank_connection_id, provider_transaction_id, bank_file_import_id, balance_after')
       .eq('company_id', companyId)
       .in('id', ids)
     for (const r of (rows ?? []) as LinkedTxRow[]) sourceRows.set(r.id, r)
@@ -848,7 +1078,9 @@ export async function detectLedgerDuplicateVoucher(
     ...((txLinks ?? []) as LinkedTxRow[]).map((r) => r.cash_account_id),
     ...[...bulkLinkedRows.values(), ...sourceRows.values()].map((r) => r.cash_account_id),
   ])
-  const linkedTxMatchesTarget = (r: LinkedTxRow): boolean => {
+  // The balance half of the twin test runs once the linked rows are known
+  // (linkedTxMatchesTarget below).
+  const linkedTxLooksLikeTarget = (r: LinkedTxRow): boolean => {
     if (r.id === target.id) return false
     // Same identity guard as the sibling scan: a voucher linked to ANOTHER
     // booking of the same provider feed is reconciled to that booking, not
@@ -895,6 +1127,13 @@ export async function detectLedgerDuplicateVoucher(
   for (const r of (payLinks ?? []) as { journal_entry_id: string | null; transaction_id: string | null }[]) {
     if (r.journal_entry_id && r.transaction_id) paymentLinked.add(r.journal_entry_id)
   }
+  const secondLegs = await secondLegsRead
+  // Same balance guard as the sibling scan: a voucher linked to a row the
+  // bank's balances tell apart from this one is reconciled to that booking.
+  const lookAlikes = new Map<string, LinkedTxRow>()
+  for (const r of [...linkedTxByEntry.values()].flat()) if (linkedTxLooksLikeTarget(r)) lookAlikes.set(r.id, r)
+  const apart = await balancesTellApart(supabase, companyId, target, [...lookAlikes.values()])
+  const linkedTxMatchesTarget = (r: LinkedTxRow): boolean => linkedTxLooksLikeTarget(r) && !apart.has(r.id)
 
   const survivors: { line: (typeof candidates)[number]; twinTransactionId: string | null }[] = []
   for (const l of candidates) {
@@ -910,8 +1149,9 @@ export async function detectLedgerDuplicateVoucher(
       continue
     }
     // Linked to a non-matching transaction or to an invoice payment: genuinely
-    // reconciled to something else, not an orphan. Excluded as before.
-    if (links.length > 0 || paymentLinked.has(entryId)) continue
+    // reconciled to something else, not an orphan. Excluded as before, unless
+    // it is a second leg here.
+    if ((links.length > 0 && !secondLegs.has(entryId)) || paymentLinked.has(entryId)) continue
     survivors.push({ line: l, twinTransactionId: null })
   }
   if (survivors.length === 0) return null
@@ -1024,14 +1264,17 @@ export interface CoveringVoucherLine {
 /**
  * Pure: the verifikat among `lines` (all on the row's account, inside the
  * window) whose part in the row's direction that no transaction holds is at
- * least the row's amount. The earliest such verifikat wins (the period the
- * row most likely belongs to), then the lowest id, so a force re-detect
+ * least the row's amount. A verifikat in `otherEnds` is a transfer booked
+ * from rows on other accounts: it holds only a row whose amount is one of
+ * its ends here, never a period. The earliest such verifikat wins (the period
+ * the row most likely belongs to), then the lowest id, so a force re-detect
  * returns the candidate the user reviewed.
  */
 export function pickCoveringVoucher(
   row: { amountSek: number },
   lines: readonly CoveringVoucherLine[],
   heldByEntry: ReadonlyMap<string, number>,
+  otherEnds: ReadonlyMap<string, readonly number[]> = new Map(),
 ): { entry: CoveringVoucherLine['journal_entry']; facts: CoveringVoucherFacts } | null {
   const inbound = row.amountSek > 0
   const magnitude = roundOre(Math.abs(row.amountSek))
@@ -1046,6 +1289,8 @@ export function pickCoveringVoucher(
   }
   const fitting: { entry: CoveringVoucherLine['journal_entry']; facts: CoveringVoucherFacts }[] = []
   for (const { entry, booked } of bookedByEntry.values()) {
+    const ends = otherEnds.get(entry.id)
+    if (ends && !ends.some((end) => equalOre(end, row.amountSek))) continue
     const held = roundOre(heldByEntry.get(entry.id) ?? 0)
     const unlinked = roundOre(booked - held)
     if (magnitude <= unlinked + BANK_LEG_ROOM_TOLERANCE) {
@@ -1058,6 +1303,69 @@ export function pickCoveringVoucher(
       : a.entry.id.localeCompare(b.entry.id),
   )
   return fitting[0] ?? null
+}
+
+/**
+ * The ends on `account` of each verifikat among `entryIds` that is a transfer
+ * booked from rows on other accounts (feedBookingOnAccount 'mirror'): each
+ * row's mirror, and when it names several, their total's too (one payout
+ * that reached the bank as several rows). Read in slices of ID_READ_CHUNK;
+ * throws when a slice cannot be read.
+ */
+async function transferOtherEnds(
+  supabase: SupabaseClient,
+  companyId: string,
+  entryIds: readonly string[],
+  linesByEntry: ReadonlyMap<string, readonly CoveringVoucherLine[]>,
+  account: string,
+): Promise<Map<string, number[]>> {
+  const ends = new Map<string, number[]>()
+  for (const ids of chunk(entryIds, ID_READ_CHUNK)) {
+    const { data, error } = await supabase
+      .from('journal_entries')
+      .select('id, bank_booking_context')
+      .eq('company_id', companyId)
+      .in('id', ids)
+    if (error) throw new Error(`booked-from rows unreadable: ${error.message}`)
+    for (const entry of (data ?? []) as Array<{ id: string; bank_booking_context: BookedFromRow[] | null }>) {
+      const context = entry.bank_booking_context
+      if (feedBookingOnAccount(context, linesByEntry.get(entry.id) ?? [], account) !== 'mirror') continue
+      const mirrors = (context ?? []).map((row) => -Number(row.amount))
+      ends.set(entry.id, mirrors.length > 1 ? [...mirrors, sumOre(mirrors)] : mirrors)
+    }
+  }
+  return ends
+}
+
+/**
+ * What a provider feed marks its rows with besides its payouts
+ * (TransactionMethod, set by the Stripe sync's methodForBalanceTxn and the
+ * 20260808090100 backfill): a fee, a sale or refund on the card rail, an
+ * adjustment such as a dispute. Off a bank account none of them is ever
+ * part of a payout. On a bank account 'card' can be an acquirer's payout,
+ * so the rule is never read there.
+ */
+const NEVER_PART_OF_A_PAYOUT: ReadonlySet<TransactionMethod> = new Set<TransactionMethod>(['fee', 'card', 'adjustment'])
+
+/**
+ * Whether the row on a provider's account is marked as a movement that is
+ * never part of a payout (NEVER_PART_OF_A_PAYOUT). Such a row is held by a
+ * transfer booked from rows on other accounts only when it is the
+ * transfer's whole other end. Any other row may be one of several payouts
+ * that one bank row carried, so it is held by room as any verifikat holds
+ * it. Unmarked, missing or unreadable is false: the guard holds the row as
+ * it did before rather than miss a double booking.
+ */
+async function neverPartOfAPayout(supabase: SupabaseClient, companyId: string, transactionId: string): Promise<boolean> {
+  const { data, error } = await supabase
+    .from('transactions')
+    .select('transaction_method')
+    .eq('company_id', companyId)
+    .eq('id', transactionId)
+    .limit(1)
+  if (error) return false
+  const method = (data as Array<{ transaction_method: TransactionMethod | null }> | null)?.[0]?.transaction_method
+  return method != null && NEVER_PART_OF_A_PAYOUT.has(method)
 }
 
 /**
@@ -1080,9 +1388,17 @@ export function pickCoveringVoucher(
  * A verifikat whose part is fully held by linked rows does not hold this row
  * (seen: an agent bulk-booked each day's Stripe rows into one verifikat and
  * booked the other rows of the same days separately; none of those was a
- * double booking). The candidate is a warning like the other halves: the
- * user links the row to it, ignores the row, or books anyway with force
- * bound to it.
+ * double booking). Nor does a transfer booked from its row on another
+ * account, such as a Stripe payout booked from its 1930 row while its 1686
+ * row is not linked yet (feedBookingOnAccount 'mirror'): its part here is
+ * that one movement, so a row the provider's feed marks as a fee, a sale or
+ * an adjustment (neverPartOfAPayout) is held only when it is the transfer's
+ * other end (transferOtherEnds), never as part of a period. Any other row,
+ * and every row on a bank account, may be a part of the transfer, such as
+ * one of several payouts the one bank row carried, and is held by room as
+ * before. The
+ * candidate is a warning like the other halves: the user links the row to
+ * it, ignores the row, or books anyway with force bound to it.
  *
  * Silent (null) for a row without a settlement account, a non-SEK row (the
  * held amounts are compared in kronor), a zero row, and on any read error: a
@@ -1103,7 +1419,6 @@ export async function detectCoveringVoucher(
     if (!account || !isAccountNumber(account)) return null
     const windowEnd = coveringVoucherWindowEnd(target.date, account)
     if (!windowEnd) return null
-    const amountColumn = amountSek > 0 ? 'debit_amount' : 'credit_amount'
     const sourceTypes = [...coveringVoucherSourceTypes(account)]
     const excluded = new Set(opts?.excludeJournalEntryIds ?? [])
 
@@ -1119,13 +1434,16 @@ export async function detectCoveringVoucher(
             .in('source_type', sourceTypes)
             .gte('entry_date', target.date)
             .lte('entry_date', windowEnd),
-        filterLines: (q: EntryLinesQuery) => q.eq('account_number', account).gt(amountColumn, 0),
+        // Both directions: whether a verifikat is only a transfer here
+        // (feedBookingOnAccount) reads all its lines on the account.
+        filterLines: (q: EntryLinesQuery) => q.eq('account_number', account),
         attachEntriesAs: 'journal_entry',
       })
     ).filter((l) => l.journal_entry && !excluded.has(l.journal_entry.id))
-    if (lines.length === 0) return null
+    const inRowDirection = (l: CoveringVoucherLine) => Number(amountSek > 0 ? l.debit_amount : l.credit_amount) > 0
+    if (!lines.some(inRowDirection)) return null
 
-    const entryIds = [...new Set(lines.map((l) => l.journal_entry.id))]
+    const entryIds = [...new Set(lines.filter(inRowDirection).map((l) => l.journal_entry.id))]
     const read = await readBankLegHolders(supabase, companyId, entryIds, [target.id])
     if (!read.ok) return null
     const heldByEntry = new Map<string, number>()
@@ -1141,7 +1459,29 @@ export async function detectCoveringVoucher(
       heldByEntry.set(id, held)
     }
 
-    const pick = pickCoveringVoucher({ amountSek }, lines, heldByEntry)
+    // What a verifikat was booked from is read only for those with room for
+    // the row: a bulk book's own verifikat is fully held and never read.
+    const linesByEntry = new Map<string, CoveringVoucherLine[]>()
+    for (const l of lines) {
+      const list = linesByEntry.get(l.journal_entry.id) ?? []
+      list.push(l)
+      linesByEntry.set(l.journal_entry.id, list)
+    }
+    const roomy = entryIds.filter((id) => pickCoveringVoucher({ amountSek }, linesByEntry.get(id) ?? [], heldByEntry) !== null)
+    if (roomy.length === 0) return null
+    // Only a row on a provider's account that is never part of a payout is
+    // held by a transfer as its other end alone; any other row by room.
+    let ends: Map<string, number[]> | undefined
+    if (!isBankRangeAccount(account) && (await neverPartOfAPayout(supabase, companyId, target.id))) {
+      try {
+        ends = await transferOtherEnds(supabase, companyId, roomy, linesByEntry, account)
+      } catch (err) {
+        // Unreadable: every verifikat holds the row by room, as before.
+        log.warn('booked-from rows unreadable: covering check holds by room', err)
+      }
+    }
+
+    const pick = pickCoveringVoucher({ amountSek }, lines, heldByEntry, ends)
     if (!pick) return null
     const { entry, facts } = pick
     return {

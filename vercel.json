@@ -1,6 +1,11 @@
 {
   "buildCommand": "NODE_OPTIONS=--max-old-space-size=12288 npm run build",
   "regions": ["arn1"],
+  "git": {
+    "deploymentEnabled": {
+      "gh-readonly-queue/**": false
+    }
+  },
   "crons": [
     {
       "path": "/api/import/sie/invariants/cron",
@@ -13,6 +18,10 @@
     {
       "path": "/api/deadlines/status/cron",
       "schedule": "0 6 * * *"
+    },
+    {
+      "path": "/api/signing-requests/reminders/cron",
+      "schedule": "0 7 * * *"
     },
     {
       "path": "/api/invoices/recurring/cron",
@@ -71,6 +80,10 @@
       "schedule": "25 * * * *"
     },
     {
+      "path": "/api/spend/cron",
+      "schedule": "*/5 * * * *"
+    },
+    {
       "path": "/api/documents/verify/cron",
       "schedule": "0 3 * * *"
     },
@@ -123,6 +136,10 @@
       "schedule": "30 */2 * * *"
     },
     {
+      "path": "/api/extensions/bolagsverket/arelle-validator/cron",
+      "schedule": "8-59/15 * * * *"
+    },
+    {
       "path": "/api/webhooks/dispatch/cron",
       "schedule": "* * * * *"
     },
@@ -161,6 +178,10 @@
     {
       "path": "/api/extensions/arcim-migration/register-repair/cron",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/extensions/arcim-migration/fortnox-topup/cron",
+      "schedule": "0 2,4 * * *"
     },
     {
       "path": "/api/bookkeeping/accruals/post-due/cron",

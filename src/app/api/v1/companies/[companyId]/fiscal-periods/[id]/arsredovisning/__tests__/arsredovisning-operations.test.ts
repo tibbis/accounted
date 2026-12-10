@@ -56,7 +56,6 @@ vi.mock('@/lib/bokslut/arsredovisning/version-service', async () => {
     getAnnualReportVersion: vi.fn(),
   }
 })
-vi.mock('@/lib/bokslut/ixbrl/build-input', () => ({ buildIxbrlInput: vi.fn() }))
 vi.mock('@react-pdf/renderer', () => ({ renderToBuffer: vi.fn() }))
 vi.mock('@/lib/bokslut/arsredovisning/arsredovisning-pdf', () => ({ ArsredovisningPDF: vi.fn() }))
 vi.mock('@/lib/bokslut/arsredovisning/arsredovisning-k3-pdf', () => ({ ArsredovisningK3PDF: vi.fn() }))
@@ -69,7 +68,6 @@ import {
   getAnnualReportVersion,
   hasStatementIntegrityErrors,
 } from '@/lib/bokslut/arsredovisning/version-service'
-import { buildIxbrlInput } from '@/lib/bokslut/ixbrl/build-input'
 import { makeInput } from '@/lib/bokslut/ixbrl/__tests__/fixtures'
 import { renderToBuffer } from '@react-pdf/renderer'
 import { POST as postNarrative } from '../narrative/route'
@@ -88,6 +86,18 @@ const mockServiceClient = createServiceClientNoCookies as ReturnType<typeof vi.f
 interface TableResp {
   data?: unknown
   error?: unknown
+  /** Answer only the columns the chain's select names, as PostgREST does. */
+  projectSelect?: boolean
+}
+
+/** A row cut to the columns of a plain select list ('id, role'); '*' or no select keeps it whole. */
+function projected(resp: TableResp, selected: string | undefined): TableResp {
+  const row = resp.data
+  if (!resp.projectSelect || !selected || selected.trim() === '*' || !row || typeof row !== 'object' || Array.isArray(row)) {
+    return resp
+  }
+  const columns = new Set(selected.split(',').map((column) => column.trim()))
+  return { ...resp, data: Object.fromEntries(Object.entries(row).filter(([column]) => columns.has(column))) }
 }
 
 /**
@@ -98,7 +108,7 @@ function makeClient(byTable: Record<string, TableResp | TableResp[]>) {
   const queues = new Map<string, TableResp[]>()
   for (const [t, val] of Object.entries(byTable)) queues.set(t, Array.isArray(val) ? [...val] : [val])
   const calls: Array<{ table: string; method: string; args: unknown[] }> = []
-  const buildChain = (key: string): unknown =>
+  const buildChain = (key: string, selected?: string): unknown =>
     new Proxy(
       {},
       {
@@ -106,12 +116,12 @@ function makeClient(byTable: Record<string, TableResp | TableResp[]>) {
           if (prop === 'then') {
             return (resolve: (v: unknown) => void) => {
               const q = queues.get(key)
-              resolve(q && q.length > 1 ? q.shift()! : (q?.[0] ?? { data: null, error: null }))
+              resolve(projected(q && q.length > 1 ? q.shift()! : (q?.[0] ?? { data: null, error: null }), selected))
             }
           }
           return (...args: unknown[]) => {
             calls.push({ table: key, method: String(prop), args })
-            return buildChain(key)
+            return buildChain(key, prop === 'select' && typeof args[0] === 'string' ? args[0] : selected)
           }
         },
       },
@@ -133,8 +143,14 @@ const BOOKS = new Set([
   'annual_report_versions',
   'arsredovisning_signature_requests',
 ])
+/** RPCs that only read (STABLE in the database): a dry run may call them. */
+const READ_ONLY_RPCS = new Set(['remove_annual_report_signer_preview'])
 const wrote = (client: Client) =>
-  client.calls.some((c) => (BOOKS.has(c.table) && WRITES.has(c.method)) || (c.table === 'rpc' && !isIdempotencyClaim(c)))
+  client.calls.some(
+    (c) =>
+      (BOOKS.has(c.table) && WRITES.has(c.method)) ||
+      (c.table === 'rpc' && !isIdempotencyClaim(c) && !READ_ONLY_RPCS.has(c.method)),
+  )
 
 const COMPANY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
 const PERIOD_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
@@ -177,6 +193,11 @@ const MODEL = {
   eligibility: { k2_eligible: true, digital_filing_eligible: true, issues: [], digital_issues: [] },
   validation: { stage: 'draft', ok: true, error_count: 0, warning_count: 0, issues: [] },
   ixbrl: null,
+}
+
+/** The canonical model of the live draft with this iXBRL input: the live iXBRL files read it (file-service.ts). */
+function liveDraft(input: ReturnType<typeof makeInput>) {
+  vi.mocked(buildCanonicalAnnualReport).mockResolvedValue({ ...MODEL, ixbrl: input } as never)
 }
 
 const VERSION_ROW = {
@@ -333,8 +354,10 @@ describe('POST .../arsredovisning/narrative', () => {
       equity_movement_overrides: { 'dddddddd-dddd-4ddd-8ddd-dddddddddddd': 'rattelse_av_fel' },
     })
     expect(res.status).toBe(200)
-    const upsert = client.calls.find((c) => c.table === 'arsredovisning_narratives' && c.method === 'upsert')
-    const row = upsert?.args[0] as Record<string, unknown>
+    // Written only on the row the merge was made from (saveMergedNarrative).
+    const update = client.calls.find((c) => c.table === 'arsredovisning_narratives' && c.method === 'update')
+    expect(client.calls).toContainEqual({ table: 'arsredovisning_narratives', method: 'eq', args: ['updated_at', 'x'] })
+    const row = update?.args[0] as Record<string, unknown>
     expect(row.disclosure_answers).toEqual({
       'fb.agare': { applies: false },
       'not.handelser_efter_balansdagen': { applies: false },
@@ -343,6 +366,21 @@ describe('POST .../arsredovisning/narrative', () => {
       'cccccccc-cccc-4ccc-8ccc-cccccccccccc': 'utdelning',
       'dddddddd-dddd-4ddd-8ddd-dddddddddddd': 'rattelse_av_fel',
     })
+  })
+
+  it('409 CONFLICT when another save changed the narrative before every attempt; the confirmation stays', async () => {
+    const stored = { id: 'narr-1', company_id: COMPANY_ID, fiscal_period_id: PERIOD_ID, disclosure_answers: {}, updated_at: 'x' }
+    // Every read finds the row, every conditional write matches nothing.
+    const client = use({
+      fiscal_periods: PERIOD,
+      arsredovisning_submissions: NONE,
+      arsredovisning_narratives: Array.from({ length: 5 }, () => [{ data: stored, error: null }, NONE]).flat(),
+    })
+    const res = await post({ disclosure_answers: { 'fb.agare': { applies: false } } })
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('CONFLICT')
+    expect(client.calls.filter((c) => c.table === 'arsredovisning_narratives' && c.method === 'update')).toHaveLength(5)
+    expect(client.calls.some((c) => c.table === 'annual_report_profiles' && c.method === 'update')).toBe(false)
   })
 
   it('400 on an unknown disclosure id or an equity kind a user may not assign', async () => {
@@ -354,7 +392,7 @@ describe('POST .../arsredovisning/narrative', () => {
     expect(wrote(client)).toBe(false)
   })
 
-  describe('the stated rows of the K2 anläggningstillgångar note', () => {
+  describe('the stated rows of the anläggningstillgångar note', () => {
     const stored = {
       id: 'narr-1',
       company_id: COMPANY_ID,
@@ -374,7 +412,7 @@ describe('POST .../arsredovisning/narrative', () => {
       arsredovisning_narratives: { data: stored, error: null },
     }
     const saved = (client: Client) =>
-      (client.calls.find((c) => c.table === 'arsredovisning_narratives' && c.method === 'upsert')?.args[0] as Record<string, unknown>)
+      (client.calls.find((c) => c.table === 'arsredovisning_narratives' && c.method === 'update')?.args[0] as Record<string, unknown>)
         .fixed_asset_note_rows
 
     it('merges row by row: a row sent replaces that row and the rest of the post stays', async () => {
@@ -437,15 +475,71 @@ describe('POST .../arsredovisning/narrative', () => {
       expect(saved(client)).toEqual({ Goodwill: { 'cost.omrakningsdifferenser': 10_000 } })
     })
 
-    it('400 for a K3 year: its note is the register\'s, so a stated row would be ignored', async () => {
+    it('saves stated rows for a K3 year, whose note has the same rows per post', async () => {
       const k3Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k3', source: 'user' }, error: null }
-      const client = use({ fiscal_periods: PERIOD, arsredovisning_submissions: NONE, fiscal_period_frameworks: k3Year })
-      const res = await post({ fixed_asset_note_rows: { ByggnaderMark: { 'cost.omrakningsdifferenser': 10_000 } } })
+      const client = use({ ...WITH_STORED, fiscal_period_frameworks: k3Year })
+      const res = await post({
+        fixed_asset_note_rows: {
+          ByggnaderMark: { 'cost.omrakningsdifferenser': 250_000 },
+          BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: { 'impairment.omklassificeringar': 4_000 },
+        },
+      })
+      expect(res.status).toBe(200)
+      expect(saved(client)).toEqual({
+        ByggnaderMark: { 'cost.omrakningsdifferenser': 250_000, 'impairment.fusion': 50_000 },
+        InventarierVerktygInstallationer: { 'depreciation.omrakningsdifferenser': 20_000 },
+        BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: { 'impairment.omklassificeringar': 4_000 },
+      })
+    })
+
+    it('400 for balanserade utgifter för utvecklingsarbeten in a K2 year, which has no such post', async () => {
+      const k2Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k2', source: 'user' }, error: null }
+      const client = use({ ...WITH_STORED, fiscal_period_frameworks: k2Year })
+      const res = await post({
+        fixed_asset_note_rows: { BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: { 'cost.omrakningsdifferenser': 10_000 } },
+      })
       expect(res.status).toBe(400)
       const body = await res.json()
       expect(body.error.code).toBe('VALIDATION_ERROR')
-      expect(JSON.stringify(body)).toContain('K3')
+      expect(body.error.details.field).toBe('fixed_asset_note_rows')
+      expect(body.error.message).toContain('finns bara i en årsredovisning enligt K3')
       expect(wrote(client)).toBe(false)
+    })
+
+    it('saves the split rows of a K3 year on balanserade utgifter, signed, and refuses them on another post or in a K2 year', async () => {
+      const split = { 'k2.cost.omrakningsdifferenser': 7_000, 'k2.depreciation.omrakningsdifferenser': -2_000 }
+      const k3Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k3', source: 'user' }, error: null }
+      const k3Client = use({ ...WITH_STORED, fiscal_period_frameworks: k3Year })
+      const saved3 = await post({ fixed_asset_note_rows: { BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: split } })
+      expect(saved3.status).toBe(200)
+      expect(saved(k3Client)).toMatchObject({ BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: split })
+
+      const otherPost = use({ ...WITH_STORED, fiscal_period_frameworks: k3Year })
+      const refused = await post({ fixed_asset_note_rows: { KoncessionerPatentLicenserVarumarkenLiknandeRattigheter: split } })
+      expect(refused.status).toBe(400)
+      expect(JSON.stringify(await refused.json())).toContain('anges bara på posten Balanserade utgifter')
+      expect(wrote(otherPost)).toBe(false)
+
+      const k2Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k2', source: 'user' }, error: null }
+      const k2Client = use({ ...WITH_STORED, fiscal_period_frameworks: k2Year })
+      const inK2 = await post({ fixed_asset_note_rows: { BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: split } })
+      expect(inK2.status).toBe(400)
+      expect(wrote(k2Client)).toBe(false)
+    })
+
+    it('keeps a split row of 0, which states that nothing of the K2 years is on 1010-1019, and refuses it in a K2 year', async () => {
+      const zero = { 'k2.cost.omrakningsdifferenser': 0 }
+      const k3Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k3', source: 'user' }, error: null }
+      const k3Client = use({ ...WITH_STORED, fiscal_period_frameworks: k3Year })
+      const saved3 = await post({ fixed_asset_note_rows: { BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: zero } })
+      expect(saved3.status).toBe(200)
+      expect(saved(k3Client)).toMatchObject({ BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: zero })
+
+      const k2Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k2', source: 'user' }, error: null }
+      const k2Client = use({ ...WITH_STORED, fiscal_period_frameworks: k2Year })
+      const inK2 = await post({ fixed_asset_note_rows: { BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: zero } })
+      expect(inK2.status).toBe(400)
+      expect(wrote(k2Client)).toBe(false)
     })
 
     it('lets a K3 year clear rows: clearing states nothing', async () => {
@@ -459,6 +553,177 @@ describe('POST .../arsredovisning/narrative', () => {
       const res = await post({ fixed_asset_note_rows: { ByggnaderMark: null, InventarierVerktygInstallationer: { 'depreciation.omrakningsdifferenser': null } } })
       expect(res.status).toBe(200)
       expect(saved(client)).toEqual({})
+    })
+  })
+
+  describe("the comparison year's movements in equity an SIE balance file cannot show (K3)", () => {
+    const K3_YEAR = { data: { fiscal_period_id: PERIOD_ID, framework: 'k3', source: 'user' }, error: null }
+    // The comparison year came in as a balance file: what it does not show of each post's change.
+    const FROM_FILE = {
+      ...MODEL,
+      report: {
+        ...MODEL.report,
+        accounting_framework: 'k3',
+        equity_specification: {
+          previous: {
+            balance_file: {
+              posts: [
+                { concept: 'Aktiekapital', label: 'Aktiekapital', unexplained: 5_000, unexplained_exact: 5_000 },
+                { concept: 'BalanseratResultat', label: 'Balanserat resultat', unexplained: -2_000, unexplained_exact: -2_000 },
+              ],
+            },
+          },
+        },
+      },
+    }
+    const narrative = (rows: Record<string, unknown> = {}) => ({
+      data: { id: 'narr-1', company_id: COMPANY_ID, fiscal_period_id: PERIOD_ID, previous_year_equity_movements: rows, updated_at: 'x' },
+      error: null,
+    })
+    /** A K3 year with these rows stored. */
+    const k3Tables = (rows: Record<string, unknown> = {}) => ({
+      fiscal_periods: PERIOD,
+      arsredovisning_submissions: NONE,
+      fiscal_period_frameworks: K3_YEAR,
+      arsredovisning_narratives: narrative(rows),
+    })
+    const saved = (client: Client) =>
+      (client.calls.find((c) => c.table === 'arsredovisning_narratives' && c.method === 'update')?.args[0] as Record<string, unknown>)
+        .previous_year_equity_movements
+    const TIED = {
+      Aktiekapital: { nyemission: 5_000 },
+      BalanseratResultat: { utdelning: -12_000, aktieagartillskott: 10_000 },
+    }
+
+    beforeEach(() => {
+      vi.mocked(buildCanonicalAnnualReport).mockResolvedValue(FROM_FILE as never)
+    })
+
+    it('saves the rows of each post that ties to what the file does not show', async () => {
+      const client = use(k3Tables())
+      const res = await post({ previous_year_equity_movements: TIED })
+      expect(res.status).toBe(200)
+      expect(saved(client)).toEqual(TIED)
+      // Tied against the report as the draft stands.
+      expect(buildCanonicalAnnualReport).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, PERIOD_ID, { stage: 'draft', includeIxbrl: false })
+    })
+
+    it('ties a post once merged with its stored rows', async () => {
+      const client = use(k3Tables({ BalanseratResultat: { utdelning: -12_000 } }))
+      const res = await post({ previous_year_equity_movements: { BalanseratResultat: { aktieagartillskott: 10_000 } } })
+      expect(res.status).toBe(200)
+      expect(saved(client)).toEqual({ BalanseratResultat: { utdelning: -12_000, aktieagartillskott: 10_000 } })
+    })
+
+    it('400 does_not_tie for a post whose rows do not sum to what the file does not show, and saves nothing', async () => {
+      const client = use(k3Tables())
+      const res = await post({ previous_year_equity_movements: { ...TIED, BalanseratResultat: { utdelning: -12_000 } } })
+      expect(res.status).toBe(400)
+      const { error } = await res.json()
+      expect(error.code).toBe('VALIDATION_ERROR')
+      expect(error.details).toMatchObject({
+        field: 'previous_year_equity_movements',
+        rule: 'does_not_tie',
+        posts: [{ post: 'BalanseratResultat', unexplained: -2_000, stated: -12_000 }],
+      })
+      expect(JSON.stringify(error)).toContain('summerar till')
+      expect(wrote(client)).toBe(false)
+    })
+
+    it('ties whole kronor less than a krona from what the file leaves to the öre, and refuses a krona or more', async () => {
+      // A dividend of 2 000 kr and a debit of 0,60 kr on the same post.
+      const withOre = structuredClone(FROM_FILE)
+      withOre.report.equity_specification.previous.balance_file.posts[1] = {
+        concept: 'BalanseratResultat',
+        label: 'Balanserat resultat',
+        unexplained: -2_001,
+        unexplained_exact: -2_000.6,
+      }
+      vi.mocked(buildCanonicalAnnualReport).mockResolvedValue(withOre as never)
+      const client = use(k3Tables())
+      const tied = await post({ previous_year_equity_movements: { BalanseratResultat: { utdelning: -2_000 } } })
+      expect(tied.status).toBe(200)
+      expect(saved(client)).toEqual({ BalanseratResultat: { utdelning: -2_000 } })
+
+      const refusedClient = use(k3Tables())
+      const res = await post({ previous_year_equity_movements: { BalanseratResultat: { utdelning: -1_998 } } })
+      expect(res.status).toBe(400)
+      const { error } = await res.json()
+      expect(error.details).toMatchObject({
+        rule: 'does_not_tie',
+        posts: [{ post: 'BalanseratResultat', unexplained: -2_001, unexplained_exact: -2_000.6, stated: -1_998 }],
+      })
+      expect(JSON.stringify(error)).toContain('på mindre än en krona när')
+      expect(wrote(refusedClient)).toBe(false)
+    })
+
+    it('400 does_not_tie when a row taken away leaves the post untied', async () => {
+      const client = use(k3Tables({ BalanseratResultat: { utdelning: -12_000, aktieagartillskott: 10_000 } }))
+      const res = await post({ previous_year_equity_movements: { BalanseratResultat: { aktieagartillskott: null } } })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.details).toMatchObject({
+        rule: 'does_not_tie',
+        posts: [{ post: 'BalanseratResultat', unexplained: -2_000, stated: -12_000 }],
+      })
+      expect(wrote(client)).toBe(false)
+    })
+
+    it('400 does_not_tie for a dry run too: the preview is what a save would do', async () => {
+      const client = use(k3Tables())
+      const res = await post({ previous_year_equity_movements: { Aktiekapital: { nyemission: 4_000 } } }, '?dry_run=true')
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.details.rule).toBe('does_not_tie')
+      expect(wrote(client)).toBe(false)
+    })
+
+    it('400 k3_only on a K2 year, which does not print the comparison year\'s movements', async () => {
+      const client = use({ fiscal_periods: PERIOD, arsredovisning_submissions: NONE, arsredovisning_narratives: narrative() })
+      const res = await post({ previous_year_equity_movements: TIED })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.details).toMatchObject({ field: 'previous_year_equity_movements', rule: 'k3_only' })
+      expect(buildCanonicalAnnualReport).not.toHaveBeenCalled()
+      expect(wrote(client)).toBe(false)
+    })
+
+    it('400 not_balance_file when the comparison year was not read from a balance file', async () => {
+      vi.mocked(buildCanonicalAnnualReport).mockResolvedValue({ ...MODEL, report: { ...MODEL.report, accounting_framework: 'k3' } } as never)
+      const client = use(k3Tables())
+      const res = await post({ previous_year_equity_movements: TIED })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.details).toMatchObject({ rule: 'not_balance_file' })
+      expect(wrote(client)).toBe(false)
+    })
+
+    it("400 matrix_refuses for a decrease in a row K3's matrix takes increases only in", async () => {
+      const client = use(k3Tables())
+      const res = await post({ previous_year_equity_movements: { Overkursfond: { skatteeffekt: -1_000 } } })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.details).toMatchObject({ rule: 'matrix_refuses', post: 'Overkursfond', kind: 'skatteeffekt' })
+      expect(wrote(client)).toBe(false)
+    })
+
+    it('400 on an amount with öre, a post or a row that does not exist', async () => {
+      const client = use(k3Tables())
+      const ore = await post({ previous_year_equity_movements: { BalanseratResultat: { utdelning: -100.5 } } })
+      expect(ore.status).toBe(400)
+      expect(JSON.stringify(await ore.json())).toContain('hela kronor')
+      expect((await post({ previous_year_equity_movements: { Kassa: { utdelning: -1 } } })).status).toBe(400)
+      // Årets resultat comes from the file, Övriga förändringar is what is left: neither is stated.
+      expect((await post({ previous_year_equity_movements: { BalanseratResultat: { arets_resultat: 1 } } })).status).toBe(400)
+      expect((await post({ previous_year_equity_movements: { BalanseratResultat: { ovrigt: 1 } } })).status).toBe(400)
+      expect(wrote(client)).toBe(false)
+    })
+
+    it('clears without a check on any year: clearing states nothing', async () => {
+      const client = use({
+        fiscal_periods: PERIOD,
+        arsredovisning_submissions: NONE,
+        arsredovisning_narratives: narrative({ BalanseratResultat: { utdelning: -12_000 }, Aktiekapital: { nyemission: 5_000 } }),
+      })
+      const res = await post({ previous_year_equity_movements: { BalanseratResultat: null } })
+      expect(res.status).toBe(200)
+      expect(saved(client)).toEqual({ Aktiekapital: { nyemission: 5_000 } })
+      expect(buildCanonicalAnnualReport).not.toHaveBeenCalled()
     })
   })
 })
@@ -593,6 +858,7 @@ describe('POST .../arsredovisning/versions', () => {
 
   it('finalize passes the signer and runs through the trusted service client', async () => {
     const client = use({ fiscal_periods: PERIOD, ...leaseRpcs })
+    vi.mocked(createAnnualReportVersion).mockResolvedValue({ ...VERSION_ROW, status: 'ready_for_signature', finalized_at: '2027-03-01T08:05:00Z' } as never)
     const res = await post({ action: 'finalize', certificate_signer: { first_name: 'Anna', last_name: 'Andersson', role: 'VD' } })
     expect(res.status).toBe(201)
     expect(buildCanonicalAnnualReport).toHaveBeenCalledWith(
@@ -603,6 +869,16 @@ describe('POST .../arsredovisning/versions', () => {
     )
     expect(serviceClientMock).toHaveBeenCalledOnce()
     expect(createAnnualReportVersion).toHaveBeenCalledWith(client, 'user-1', MODEL, true)
+  })
+
+  it('409 ARSREDOVISNING_CONTENT_MATCHES_EARLIER_VERSION when finalize gives back a superseded version: nothing was locked', async () => {
+    use({ fiscal_periods: PERIOD, ...leaseRpcs })
+    vi.mocked(createAnnualReportVersion).mockResolvedValue({ ...VERSION_ROW, status: 'superseded', finalized_at: '2027-03-01T08:05:00Z' } as never)
+    const res = await post({ action: 'finalize' })
+    expect(res.status).toBe(409)
+    const error = (await res.json()).error
+    expect(error.code).toBe('ARSREDOVISNING_CONTENT_MATCHES_EARLIER_VERSION')
+    expect(error.details).toMatchObject({ annual_report_version_id: VERSION_ID, version_number: 1, status: 'superseded' })
   })
 })
 
@@ -640,12 +916,61 @@ describe('.../arsredovisning/signatures', () => {
     expect(wrote(client)).toBe(false)
   })
 
-  it('POST 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS for the same unbound role and name', async () => {
-    const client = use({ fiscal_periods: PERIOD, arsredovisning_signature_requests: { data: { id: 'sig-0' }, error: null } })
+  it('POST 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS for a role and name already on the roster, in any case', async () => {
+    const client = use({ fiscal_periods: PERIOD, arsredovisning_signature_requests: { data: [signatureRow()], error: null } })
+    const res = await post({ role: 'Styrelseledamot', signer_name: ' anna ANDERSSON ' })
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ALREADY_EXISTS')
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('POST 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS for a person the last locked version has bound', async () => {
+    // Nothing has changed since the lock: the roster is the locked version's
+    // slots, and the next lock binds that person once.
+    const client = use({
+      fiscal_periods: PERIOD,
+      arsredovisning_signature_requests: { data: [signatureRow({ annual_report_version_id: VERSION_ID, status: 'signed' })], error: null },
+    })
     const res = await post(valid)
     expect(res.status).toBe(409)
     expect((await res.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ALREADY_EXISTS')
     expect(wrote(client)).toBe(false)
+  })
+
+  it('POST 409 for a person whose slot on the locked version was declined: a lock copies that slot too', async () => {
+    const client = use({
+      fiscal_periods: PERIOD,
+      arsredovisning_signature_requests: {
+        data: [signatureRow({ id: 'sig-declined', status: 'declined', annual_report_version_id: VERSION_ID })],
+        error: null,
+      },
+    })
+    const res = await post(valid)
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ALREADY_EXISTS')
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('POST 201 for a person whose only slot was declined while unbound: that slot is on no roster', async () => {
+    use({
+      fiscal_periods: PERIOD,
+      arsredovisning_signature_requests: [
+        { data: [signatureRow({ id: 'sig-declined', status: 'declined' })], error: null },
+        { data: signatureRow(), error: null },
+        { data: [signatureRow({ id: 'sig-declined', status: 'declined' }), signatureRow()], error: null },
+      ],
+    })
+    expect((await post(valid)).status).toBe(201)
+  })
+
+  it('POST 409 ARSREDOVISNING_SIGNER_ALREADY_EXISTS when the same person was added in between (the unique index refuses the row)', async () => {
+    use({
+      fiscal_periods: PERIOD,
+      arsredovisning_signature_requests: [NONE, { data: null, error: { code: '23505', message: 'duplicate key value' } }],
+    })
+    const res = await post(valid)
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ALREADY_EXISTS')
   })
 
   it('POST dry run writes nothing', async () => {
@@ -659,13 +984,38 @@ describe('.../arsredovisning/signatures', () => {
   it('POST 201 adds a pending slot', async () => {
     const client = use({
       fiscal_periods: PERIOD,
-      arsredovisning_signature_requests: [NONE, { data: signatureRow(), error: null }],
+      // The roster before, the inserted slot, the roster after (the slot is on it).
+      arsredovisning_signature_requests: [NONE, { data: signatureRow(), error: null }, { data: [signatureRow()], error: null }],
     })
     const res = await post(valid)
     expect(res.status).toBe(201)
     expect((await res.json()).data).toMatchObject({ signature_id: SIGNATURE_ID, status: 'pending', annual_report_version_id: null })
     const insert = client.calls.find((c) => c.table === 'arsredovisning_signature_requests' && c.method === 'insert')
     expect(insert?.args[0]).toMatchObject({ company_id: COMPANY_ID, fiscal_period_id: PERIOD_ID, status: 'pending' })
+  })
+
+  it('POST 200 with the locked slot when the add puts the roster back on the locked version', async () => {
+    // Anna was removed after the lock and is added back: the database drops
+    // the unbound slots, the new one with them, and the roster is the locked
+    // version's slots again.
+    const LOCKED_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+    use({
+      fiscal_periods: PERIOD,
+      arsredovisning_signature_requests: [
+        { data: [signatureRow({ id: 'sig-erik', role: 'VD', signer_name: 'Erik Eriksson' })], error: null },
+        { data: signatureRow(), error: null },
+        {
+          data: [
+            signatureRow({ id: LOCKED_ID, annual_report_version_id: VERSION_ID, status: 'signed' }),
+            signatureRow({ id: 'sig-erik-locked', role: 'VD', signer_name: 'Erik Eriksson', annual_report_version_id: VERSION_ID }),
+          ],
+          error: null,
+        },
+      ],
+    })
+    const res = await post(valid)
+    expect(res.status).toBe(200)
+    expect((await res.json()).data).toMatchObject({ signature_id: LOCKED_ID, annual_report_version_id: VERSION_ID, status: 'signed' })
   })
 })
 
@@ -708,10 +1058,24 @@ describe('PATCH/DELETE .../arsredovisning/signatures/:signatureId', () => {
     expect((await res.json()).error.code).toBe('SIGNATURE_INVALID_TRANSITION')
   })
 
+  it('409 ARSREDOVISNING_SIGNER_ROSTER_CHANGED for a slot still on the unbound roster: a signature binds nothing', async () => {
+    // Someone was added or removed after the version was locked. The unbound
+    // slots are the roster of the next lock, not slots of this version.
+    const client = use({
+      annual_report_versions: READY,
+      arsredovisning_signature_requests: { data: { id: SIGNATURE_ID, status: 'pending', annual_report_version_id: null }, error: null },
+    })
+    const res = await patch(signed)
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ROSTER_CHANGED')
+    expect(wrote(client)).toBe(false)
+    expect(serviceClientMock).not.toHaveBeenCalled()
+  })
+
   it('400 ARSREDOVISNING_SIGNATURE_DATE_INVALID before finalization or in the future', async () => {
     const client = use({
       annual_report_versions: { data: { ...READY.data, finalized_at: '2026-03-02T08:00:00.000Z' }, error: null },
-      arsredovisning_signature_requests: { data: { id: SIGNATURE_ID, status: 'pending', annual_report_version_id: null }, error: null },
+      arsredovisning_signature_requests: { data: { id: SIGNATURE_ID, status: 'pending', annual_report_version_id: VERSION_ID }, error: null },
     })
     const res = await patch(signed)
     expect(res.status).toBe(400)
@@ -720,10 +1084,24 @@ describe('PATCH/DELETE .../arsredovisning/signatures/:signatureId', () => {
     expect(wrote(client)).toBe(false)
   })
 
+  it('409 ARSREDOVISNING_VERSION_REPLACED on a version a later lock replaced, naming the later one', async () => {
+    const LATER_ID = 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'
+    const client = use({
+      annual_report_versions: [READY, { data: [{ id: LATER_ID, version_number: 3 }], error: null }],
+      arsredovisning_signature_requests: { data: { id: SIGNATURE_ID, status: 'pending', annual_report_version_id: VERSION_ID, role: 'Styrelseledamot' }, error: null },
+    })
+    const res = await patch(signed)
+    expect(res.status).toBe(409)
+    const error = (await res.json()).error
+    expect(error.code).toBe('ARSREDOVISNING_VERSION_REPLACED')
+    expect(error.details).toMatchObject({ replaced_by_version_id: LATER_ID, replaced_by_version_number: 3 })
+    expect(wrote(client)).toBe(false)
+  })
+
   it('a dry run of a signature checks everything and writes nothing', async () => {
     const client = use({
       annual_report_versions: READY,
-      arsredovisning_signature_requests: { data: { id: SIGNATURE_ID, status: 'pending', annual_report_version_id: null }, error: null },
+      arsredovisning_signature_requests: { data: { id: SIGNATURE_ID, status: 'pending', annual_report_version_id: VERSION_ID }, error: null },
     })
     const res = await patch(signed, '?dry_run=true')
     expect(res.status).toBe(200)
@@ -747,13 +1125,23 @@ describe('PATCH/DELETE .../arsredovisning/signatures/:signatureId', () => {
     const update = client.calls.find((c) => c.table === 'arsredovisning_signature_requests' && c.method === 'update')
     expect(update?.args[0]).toMatchObject({ status: 'signed', evidence_recorded_by: 'user-1', annual_report_version_id: VERSION_ID })
     expect(client.calls).toContainEqual({ table: 'arsredovisning_signature_requests', method: 'eq', args: ['fiscal_period_id', PERIOD_ID] })
+    // Only a slot the version has bound: the update never reaches an unbound one.
+    expect(client.calls).toContainEqual({ table: 'arsredovisning_signature_requests', method: 'eq', args: ['annual_report_version_id', VERSION_ID] })
+    expect(client.calls.some((c) => c.table === 'arsredovisning_signature_requests' && c.method === 'or')).toBe(false)
   })
 
-  it('declines a pending slot, and 409 when it is no longer pending', async () => {
-    use({ arsredovisning_signature_requests: { data: signatureRow({ status: 'declined' }), error: null } })
+  it('declines a pending slot the locked version has bound, and 409 when it is no longer pending', async () => {
+    const client = use({
+      arsredovisning_signature_requests: [
+        { data: { id: SIGNATURE_ID, annual_report_version_id: VERSION_ID }, error: null },
+        { data: signatureRow({ status: 'declined', annual_report_version_id: VERSION_ID }), error: null },
+      ],
+    })
     const res = await patch({ status: 'declined' })
     expect(res.status).toBe(200)
     expect((await res.json()).data.status).toBe('declined')
+    // The write itself never reaches a slot no version has bound.
+    expect(client.calls).toContainEqual({ table: 'arsredovisning_signature_requests', method: 'not', args: ['annual_report_version_id', 'is', null] })
 
     use({ arsredovisning_signature_requests: NONE })
     const refused = await patch({ status: 'declined' })
@@ -761,22 +1149,68 @@ describe('PATCH/DELETE .../arsredovisning/signatures/:signatureId', () => {
     expect((await refused.json()).error.code).toBe('SIGNATURE_INVALID_TRANSITION')
   })
 
-  it('DELETE removes an unbound pending slot; a dry run writes nothing; a bound slot is 409', async () => {
-    const dry = use({ arsredovisning_signature_requests: { data: { id: SIGNATURE_ID }, error: null } })
+  it('409 ARSREDOVISNING_SIGNER_ROSTER_CHANGED for a decline on a slot still on the unbound roster, dry run or not', async () => {
+    // After a roster change the unbound slots hold copies of the locked
+    // version's signers. Declined there, the person would leave the roster
+    // the next lock binds: taking someone off the roster is DELETE.
+    const unbound = { data: { id: SIGNATURE_ID, annual_report_version_id: null }, error: null }
+    const client = use({ arsredovisning_signature_requests: unbound })
+    const res = await patch({ status: 'declined' })
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ROSTER_CHANGED')
+    expect(wrote(client)).toBe(false)
+    expect(serviceClientMock).not.toHaveBeenCalled()
+
+    const dry = use({ arsredovisning_signature_requests: unbound })
+    const preview = await patch({ status: 'declined' }, '?dry_run=true')
+    expect(preview.status).toBe(409)
+    expect((await preview.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ROSTER_CHANGED')
+    expect(wrote(dry)).toBe(false)
+  })
+
+  it('DELETE takes the signer off the roster through the database; a dry run asks its read-only preview; nothing removable is 409', async () => {
+    const REMOVED = { data: [{ role: 'Styrelseledamot', signer_name: 'Anna Andersson' }], error: null }
+    const scope = { p_company_id: COMPANY_ID, p_fiscal_period_id: PERIOD_ID, p_signature_id: SIGNATURE_ID }
+
+    const dry = use({ 'rpc:remove_annual_report_signer_preview': REMOVED })
     const preview = await del('?dry_run=true')
     expect(preview.status).toBe(200)
     expect(wrote(dry)).toBe(false)
+    expect(dry.calls).toContainEqual({ table: 'rpc', method: 'remove_annual_report_signer_preview', args: [scope] })
+    expect(dry.calls.some((c) => c.table === 'rpc' && c.method === 'remove_annual_report_signer')).toBe(false)
+    // The preview names who is removed: the approver of a staged removal reads a name, not a slot id.
+    expect((await preview.json()).data.preview).toMatchObject({
+      signature_id: SIGNATURE_ID,
+      role: 'Styrelseledamot',
+      signer_name: 'Anna Andersson',
+      clears_signer_roster_confirmation: true,
+    })
 
-    const client = use({ arsredovisning_signature_requests: { data: { id: SIGNATURE_ID }, error: null } })
+    // The slot may be unbound or bound by the last locked version: the
+    // database decides, copies the locked roster when needed and deletes the
+    // person's unbound slot. No door deletes a row itself.
+    const client = use({ 'rpc:remove_annual_report_signer': REMOVED })
     const res = await del()
     expect(res.status).toBe(200)
     expect((await res.json()).data).toEqual({ signature_id: SIGNATURE_ID, deleted: true })
-    expect(client.calls.some((c) => c.table === 'arsredovisning_signature_requests' && c.method === 'delete')).toBe(true)
+    expect(client.calls).toContainEqual({
+      table: 'rpc',
+      method: 'remove_annual_report_signer',
+      args: [{ ...scope, p_user_id: 'user-1' }],
+    })
+    expect(client.calls.some((c) => c.table === 'arsredovisning_signature_requests' && c.method === 'delete')).toBe(false)
 
-    use({ arsredovisning_signature_requests: NONE })
+    // No row back: not on the roster, or its last signer whom the locked version has.
+    use({ 'rpc:remove_annual_report_signer': { data: [], error: null } })
     const locked = await del()
     expect(locked.status).toBe(409)
-    expect((await locked.json()).error.code).toBe('ARSREDOVISNING_SIGNER_ROSTER_LOCKED')
+    // v1 keeps the registry's answer; the reworded refusal is the MCP staging door's alone.
+    const lockedError = (await locked.json()).error
+    expect(lockedError.code).toBe('ARSREDOVISNING_SIGNER_ROSTER_LOCKED')
+    expect(JSON.stringify(lockedError)).not.toContain('gnubok_list_arsredovisning_signatories')
+
+    use({ 'rpc:remove_annual_report_signer': { data: null, error: { message: 'no write access' } } })
+    expect((await del()).status).toBe(500)
   })
 })
 
@@ -824,27 +1258,41 @@ describe('file routes and the iXBRL pre-flight', () => {
   })
 
   it('GET ixbrl answers the XHTML document with the dividend forwarded', async () => {
-    vi.mocked(buildIxbrlInput).mockResolvedValue(makeInput())
+    liveDraft(makeInput())
     use(leaseRpcs)
     const res = await getIxbrl(request(`${BASE}/ixbrl?proposed_dividend=50000`), periodParams)
     expect(res.status).toBe(200)
     expect(res.headers.get('Content-Type')).toContain('application/xhtml+xml')
     expect(await res.text()).toContain('ID_DATUM_UNDERTECKNANDE_FASTSTALLELSEINTYG')
-    expect(buildIxbrlInput).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, PERIOD_ID, { proposedDividend: 50000 })
+    expect(buildCanonicalAnnualReport).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, PERIOD_ID, { stage: 'draft', proposedDividend: 50000 })
   })
 
-  it('GET ixbrl/validate answers the pre-flight as JSON (issues are not failures)', async () => {
+  it('GET ixbrl/validate answers the pre-flight as JSON under the SIE lease (issues are not failures)', async () => {
     const input = makeInput()
     input.underskrifter.signers = []
-    vi.mocked(buildIxbrlInput).mockResolvedValue(input)
-    const client = use({})
+    liveDraft(input)
+    const client = use(leaseRpcs)
     const res = await validateIxbrl(request(`${BASE}/ixbrl/validate`), periodParams)
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.data.ok).toBe(false)
     expect(body.data.issues.map((issue: { code: string }) => issue.code)).toContain('1107')
     expect(body.data.annual_report_version_id).toBeNull()
-    expect(routeRpcCalls(client.rpc)).toEqual([])
+    // It builds the live draft from the books, as the live files do; it writes nothing.
+    expect(client.calls.filter((c) => c.table === 'rpc' && !isIdempotencyClaim(c)).map((c) => c.method)).toEqual([
+      'acquire_sie_period_read',
+      'finish_sie_period_read',
+    ])
+  })
+
+  it('GET ixbrl/validate waits for an unfinished SIE import: 409 SIE_IMPORT_UNFINISHED before the books are read', async () => {
+    liveDraft(makeInput())
+    // acquire_sie_period_read's own refusal (migration 20260913200705).
+    use({ 'rpc:acquire_sie_period_read': { data: null, error: { code: '55000', message: 'SIE_IMPORT_HOLD: importen pågår eller är oavslutad: fortsätt eller ångra den' } } })
+    const res = await validateIxbrl(request(`${BASE}/ixbrl/validate`), periodParams)
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('SIE_IMPORT_UNFINISHED')
+    expect(buildCanonicalAnnualReport).not.toHaveBeenCalled()
   })
 
   it('GET ixbrl/validate reports what the generator left untagged, once', async () => {
@@ -878,8 +1326,8 @@ describe('file routes and the iXBRL pre-flight', () => {
       },
     ]
     input.warnings = [...input.warnings, 'En varning som redan finns i underlaget.']
-    vi.mocked(buildIxbrlInput).mockResolvedValue(input)
-    use({})
+    liveDraft(input)
+    use(leaseRpcs)
     const res = await validateIxbrl(request(`${BASE}/ixbrl/validate`), periodParams)
     expect(res.status).toBe(200)
     const messages = ((await res.json()).data.issues as Array<{ severity: string; message: string }>)
@@ -891,8 +1339,8 @@ describe('file routes and the iXBRL pre-flight', () => {
   })
 
   it('GET ixbrl/validate 404 PERIOD_NOT_FOUND for a missing period, 400 for a malformed version id', async () => {
-    vi.mocked(buildIxbrlInput).mockRejectedValue(new Error('Fiscal period not found'))
-    use({})
+    vi.mocked(buildCanonicalAnnualReport).mockRejectedValue(new Error('Fiscal period not found'))
+    use(leaseRpcs)
     const res = await validateIxbrl(request(`${BASE}/ixbrl/validate`), periodParams)
     expect(res.status).toBe(404)
     expect((await res.json()).error.code).toBe('PERIOD_NOT_FOUND')

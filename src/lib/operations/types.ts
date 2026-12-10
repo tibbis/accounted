@@ -37,6 +37,7 @@ import type { z } from 'zod'
 import type { ApiKeyScope } from '@/lib/auth/api-keys'
 import type { StructuredErrorRemediation } from '@/lib/errors/structured-errors'
 import type { Logger } from '@/lib/logger'
+import type { StagedTitle } from '@/lib/pending-operations/staged-title'
 import type { PendingOperationType } from '@/types'
 
 export type OperationHttpMethod = 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'
@@ -54,11 +55,34 @@ export interface OperationContext {
    */
   pendingOperationId?: string
   /**
+   * Set only by the staged-operation commit path, from a person's single
+   * approval in the app: the refusal codes they read and confirmed when the
+   * first approval asked (the commit route's acknowledged_warnings). No other
+   * door sets it, so an operation reads a person's answer from here, never
+   * from its input.
+   */
+  acknowledgedWarnings?: readonly string[]
+  /**
    * Set to 'mcp' by the MCP door of a direct write (OperationMcpBinding.direct),
    * for an operation that records who wrote a row (a forecast row's source);
    * undefined on every other door.
    */
   door?: 'mcp'
+  /**
+   * The API key a v1 request came with (ApiV1Context.apiKeyId), set by the v1
+   * door only: for an operation that charges a per-key budget the MCP door
+   * charges by the same key (the register lookup's daily cap), so one key
+   * has one cap whichever door it calls.
+   */
+  apiKeyId?: string
+  /**
+   * The calling key's scopes (ApiV1Context.scopes), set by the v1 door only:
+   * for an operation whose input decides that a further scope is needed
+   * (webshop-orders.create-invoice creates a customer card only for a key
+   * that may create customers). Undefined on every other door, so an
+   * operation that asks must treat undefined as not granted.
+   */
+  keyScopes?: readonly ApiKeyScope[]
 }
 
 /** A non-blocking note about a write that went through, in both languages. */
@@ -101,6 +125,14 @@ export type OperationOutcome<O> =
        * these ids instead of 'rejected' (issue #842).
        */
       partialPostedIds?: Record<string, string>
+      /**
+       * The refusal is the approver's, not the proposal's: it came before any
+       * write, and only another approver can answer it (a person's
+       * confirmation in the app). The staged-operation commit path then puts
+       * the proposal back to 'pending' for that approver instead of using it
+       * up. Read by that path only.
+       */
+      returnToPending?: boolean
     }
 
 export interface OperationDocs {
@@ -160,7 +192,8 @@ export interface OperationMcpBinding {
    * endpoint, instead of staging: the tool replays `idempotency_key`
    * (withRetryKey) and answers the operation's output. Only for a scope in
    * DIRECT_WRITE_SCOPES (lib/auth/scope-catalog.ts), today forecast:write
-   * (the liquidity forecast's rows, decision 2026-10-28); exclusive with
+   * (the liquidity forecast's rows, decision 2026-10-28) and tasks:write (the
+   * accounting firm's recurring tasks, #4166); exclusive with
    * `stage`. operation-contract.test.ts holds both.
    */
   direct?: true
@@ -174,11 +207,13 @@ export interface OperationMcpBinding {
   stage?: {
     pendingType: PendingOperationType
     /**
-     * The one-line title the approver sees, in Swedish. `preview` is the dry
-     * run's preview the operation is staged with, for a title that names what
-     * the input only points at (the invoice number behind an id).
+     * The one-line title the approver sees, written in Swedish with the
+     * stagedTitle tag so the queue can say it in the approver's language
+     * (lib/pending-operations/staged-title.ts). `preview` is the dry run's
+     * preview the operation is staged with, for a title that names what the
+     * input only points at (the invoice number behind an id).
      */
-    title: (input: Record<string, unknown>, preview?: Record<string, unknown>) => string
+    title: (input: Record<string, unknown>, preview?: Record<string, unknown>) => StagedTitle
     /**
      * For a pending type that existed before its operation did: rewrites
      * params staged in the old shape into the operation's input, so a row
@@ -252,6 +287,18 @@ export interface Operation<I = Record<string, unknown>, O = unknown> {
   stageOnErrorCodes?: readonly string[]
   http?: OperationHttpBinding
   mcp?: OperationMcpBinding
+  /**
+   * `?stage=true` on the v1 door of a write with no MCP binding, because a
+   * hand-written MCP tool already stages its pending type in that tool's own
+   * params shape. `pinParams` turns the input and the dry run's preview into
+   * that shape, and the approval runs the type's own commit, never `run()`:
+   * operationForPendingType does not read this binding. Only the v1 stage
+   * mode reads it (./stage.ts operationStageBinding); a direct write is
+   * priced and reviewed as before.
+   */
+  v1Stage?: NonNullable<OperationMcpBinding['stage']> & {
+    pinParams: NonNullable<NonNullable<OperationMcpBinding['stage']>['pinParams']>
+  }
   /**
    * Top-level keys of the dry run's preview that its preview token leaves
    * out (./preview-token.ts): a value recomputed on every call that the

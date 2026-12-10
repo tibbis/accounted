@@ -42,7 +42,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -107,7 +107,7 @@ Request body:
   fiscal_period_id: string,
   entry_date: string,
   description: string,
-  source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "expense_claim" | "reminder_fee",
+  source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "spend_item" | "expense_claim" | "reminder_fee",
   source_id?: string,
   bank_booking_context?: { transaction_id: string, cash_account_id: string | null, target_cash_account_id?: string, settlement_account: string, date: string, amount: number, currency: string }[],
   voucher_series?: string,
@@ -164,7 +164,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -241,7 +241,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -495,7 +495,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -554,7 +554,7 @@ Flips a draft journal entry to status=cancelled through the engine. A draft hold
 - Only status=draft can be cancelled. Anything posted returns 409 CANNOT_CANCEL_NON_DRAFT with details.currentStatus; storno it instead.
 - No voucher number is released or burned: drafts never held one, so the unbroken series BFL 5 kap 7 § requires is untouched and there is no gap to document. The cancelled header stays visible via GET /{id} and via the list endpoint with status=cancelled.
 - A draft in a locked or closed period, or behind the company lock date, returns PERIOD_LOCKED: unlock the period first rather than retrying.
-- A draft that holds documents returns 409 DRAFT_HAS_DOCUMENTS with details.documents: once cancelled its documents could never be linked to another verifikat, so book the draft instead.
+- A draft that holds documents returns 409 DRAFT_HAS_DOCUMENTS with details.documents: once cancelled its documents could never be linked to another verifikat. The user deletes the draft in Accounted instead (Bokföring › the verifikat › Fler alternativ › Radera utkast), which keeps the documents so they can be linked to another verifikat, or books the draft.
 - Idempotency-Key is optional here (unlike the other journal-entries writes) because the call is idempotent by construction: a second DELETE returns the same cancelled entry.
 
 | Parameter | In | Type | Required | Notes |
@@ -589,7 +589,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -642,7 +642,7 @@ Atomically advances the voucher series and flips the draft to posted. The vouche
 Request body:
 ```ts
 {
-  acknowledged_warnings?: ("INPUT_VAT_ABOVE_RATE" | "OUTPUT_VAT_ABOVE_RATE" | "INPUT_VAT_ON_OUTPUT_ACCOUNT" | "REVERSE_CHARGE_ONE_SIDED" | "REVENUE_DEBITED_IN_PURCHASE" | "POSSIBLE_DUPLICATE_VOUCHER" | "BANK_MOVEMENT_ALREADY_BOOKED" | "VAT_PERIOD_ALREADY_FILED" | "VAT_OF_MOVED_CORRECTION")[]
+  acknowledged_warnings?: ("INPUT_VAT_ABOVE_RATE" | "OUTPUT_VAT_ABOVE_RATE" | "INPUT_VAT_ON_OUTPUT_ACCOUNT" | "REVERSE_CHARGE_ONE_SIDED" | "REVENUE_DEBITED_IN_PURCHASE" | "POSSIBLE_DUPLICATE_VOUCHER" | "BANK_MOVEMENT_ALREADY_BOOKED" | "VAT_PERIOD_ALREADY_FILED" | "VAT_OF_MOVED_CORRECTION" | "OPEN_INVOICE_COVERS_POSTING" | "REVERSE_CHARGE_BASIS_TWICE" | "FOREIGN_SELLER_REVERSE_CHARGE")[]
 }
 ```
 
@@ -671,7 +671,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -715,7 +715,9 @@ Per Bokföringslagen 5 kap 5 §, posted entries cannot be modified. This endpoin
 - A chain 3+ corrections deep returns CORRECTION_CHAIN_TOO_DEEP (409). Compute the net effect of the whole chain and book ONE correction, or pass allow_deep_chain=true to override.
 - Lines that are the original with debit and credit swapped return MEANINGLESS_CORRECTION (400, details.reason negates_original): the storno already reverses the original. To only cancel an entry use /reverse; pass sides_swapped=true only when the original itself was booked with the sides swapped.
 - Lines crediting import VAT (2615/2625/2635, boxes 60-62) need the taxable amount in box 50 (4545-4547) in the same lines, else 400 IMPORT_VAT_WITHOUT_BASE; reverse charge books its output VAT on 2614/2624/2634.
+- Lines with a 45xx/4598 basis pair beside an account that reports boxes 20-24 itself (a cost account with a reverse-charge momskod, or a basis account booked as the cost) count the purchase twice: warnings[] carries REVERSE_CHARGE_BASIS_TWICE. The correction still posts; remove the pair unless it is meant.
 - The answer carries owned_by when an invoice, credit note, supplier invoice, periodisering, asset or payroll run owns the verifikat (else null): the change is posted, but that object does not follow it, so prefer owned_by.tool (e.g. accounted_credit_supplier_invoice) or owned_by.action_href. Nothing is refused.
+- An opening balance the year names, a booked payroll run's entry or a depreciation from the asset register, in an open year, returns 409 OPENING_BALANCE_CORRECTION_OWN_FLOW, SALARY_RUN_CORRECTION_OWN_FLOW or DEPRECIATION_CORRECTION_OWN_FLOW: correct it through that register's own flow (error.recovery_hint). Refused only while that flow can act: a payroll run's entry in a locked or closed year is corrected here, moved as above.
 - An entry linked to a bank transaction keeps its amount on that transaction's bank ledger account (the account the bank says the money moved on): lines that move it to another bank account (19xx or a cash account ledger) return 409 CORRECTION_BANK_ACCOUNT_CHANGED (details.bank_account, details.moved_to). If the transaction does not belong to the entry, reverse the entry instead.
 
 | Parameter | In | Type | Required | Notes |
@@ -773,7 +775,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -817,6 +819,7 @@ Metadata rättelse (BFL 5 kap 5 § and 9 §): changes the verifikationstext and/
 - A new date outside the entry's own fiscal period answers 409 JOURNAL_RATTELSE_REFUSED: use /redate for a cross-period move.
 - Storno entries are never corrected; opening-balance, year-end and VAT-settlement entries keep their date (409 JOURNAL_RATTELSE_REFUSED).
 - Values equal to the current ones succeed with changed=false and write no log row.
+- A new date on a booked payroll run's entry returns 409 SALARY_RUN_CORRECTION_OWN_FLOW (error.details.salaryRunId): correct the run through its own correction (error.recovery_hint). Its description alone is still corrected here, and the date once another entry of the run lies in a locked or closed period, or on or before the company lock date.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -853,7 +856,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -870,6 +873,80 @@ Example response `200`:
     "new_description": "Hyra lokal september 2026",
     "old_entry_date": "2026-09-01",
     "new_entry_date": "2026-09-01"
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `PUT /api/v1/companies/{companyId}/journal-entries/{id}/eu-sale-buyer`
+
+**Name the buyer of an EU sale booked without a customer invoice, so the periodisk sammanställning files it.**
+`scope:bookkeeping:write · risk:high · idempotent · dry-run · reversible`
+
+The periodisk sammanställning lists EU sales per buyer VAT number (SFL 35 kap 2 §) and finds the buyer through the invoice register. A sale booked by hand, imported with SIE or migrated from another system has none, so it is reported as an UNATTRIBUTED_EU_SALE warning. This names a customer (another EU country and a VAT number on the customer card) as the buyer of that verifikat, under kontantmetoden and faktureringsmetoden alike; the sammanställning then files the sale under the customer. The buyer is stored beside the verifikat, which is not changed, on the original of its storno/rättelse chain, so a storno and its correction follow it. null removes the buyer. Idempotent. Dry-runnable.
+
+**Use when:** An UNATTRIBUTED_EU_SALE warning in the periodisk sammanställning names a verifikat, and the user says who the buyer is.
+**Do not use for:** A sale booked from a customer invoice in Accounted (the invoice's customer is the buyer: EU_SALE_BUYER_INVOICE_LINKED), or rebooking the sale: the amounts and the period stay the ledger's.
+
+**Pitfalls:**
+- Use the journalEntryId of the UNATTRIBUTED_EU_SALE warning.
+- The customer needs a country in the EU outside Sweden and a VAT number (EU_SALE_BUYER_CUSTOMER_NOT_EU): set them on the customer first.
+- One buyer per sale: a sale that was several buyers' cannot be split here.
+- The buyer belongs to the whole rättelse chain and is stored on its original: when the dry run's sale_entry_date is in an earlier period whose sammanställning was filed, tell the user to file a correction for that period too.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `id` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+| `stage` | query | `string` | no | true stages the write for approval instead of committing it: 202 with the pending operation to approve via POST /pending-operations/{id}/approve. Absent or false commits; other values are 400. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
+
+Request body:
+```ts
+{ customer_id: string | null }
+```
+
+Example request:
+```json
+{
+  "customer_id": "4f1a…"
+}
+```
+
+Response `200`:
+```ts
+{
+  data: {
+    journal_entry_id: string,
+    sale_journal_entry_id: string,
+    customer_id: string | null,
+    customer_name: string | null
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "journal_entry_id": "0e9c…",
+    "sale_journal_entry_id": "0e9c…",
+    "customer_id": "4f1a…",
+    "customer_name": "Beispiel GmbH"
   },
   "meta": {
     "request_id": "req_…",
@@ -921,7 +998,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -973,7 +1050,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1045,7 +1122,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1100,7 +1177,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1203,7 +1280,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1284,7 +1361,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1317,17 +1394,19 @@ Example response `200`:
 **Strike lines of a posted verifikat and add replacement lines inside the same verifikat (inline rättelse).**
 `scope:bookkeeping:write · risk:high · idempotent · dry-run`
 
-Line rättelse (BFL 5 kap 5 §): removes the listed lines from a posted verifikat and adds replacement lines in the same verifikat, without a rättelseverifikation and without a new voucher number. The correct_entry_lines_inline RPC enforces the envelope (posted, open and unlocked period, after the company lock date, at least two lines left, balanced to the öre, SEK only) and snapshots the struck originals with who and when to the immutable rättelse log, so the original stays readable. Standard BAS accounts missing from the chart are added first. Idempotent. Dry-runnable: the dry run shows the struck, added and resulting lines and writes nothing.
+Line rättelse (BFL 5 kap 5 §): removes the listed lines from a posted verifikat and adds replacement lines in the same verifikat, without a rättelseverifikation and without a new voucher number. The correct_entry_lines_inline RPC enforces the envelope (posted, open and unlocked period, after the company lock date, at least two lines left, balanced to the öre) and snapshots the struck originals with who and when to the immutable rättelse log, so the original stays readable. Amounts are kronor; a replacement line in a foreign currency also carries its currency, amount_in_currency and exchange_rate. Standard BAS accounts missing from the chart are added first. Idempotent. Dry-runnable: the dry run shows the struck, added and resulting lines and writes nothing.
 
-**Use when:** A posted verifikat in an open, unlocked period was booked on the wrong account or with a wrong amount split, e.g. 5410 that should have been 5420, and the user wants it fixed inside the verifikat the way Fortnox "ändra verifikat" does.
-**Do not use for:** Locked or closed periods (storno: POST /journal-entries/{id}/correct), foreign-currency lines, lines with a linked underlag, storno/year-end/VAT-settlement entries, drafts (PATCH /journal-entries/{id}), or cancelling a whole verifikat (/reverse).
+**Use when:** A posted verifikat in an open, unlocked period was booked on the wrong account or with a wrong amount split, e.g. 5410 that should have been 5420, or a line's kronor are right but its currency, amount in the currency or rate is missing or wrong, and the user wants it fixed inside the verifikat the way Fortnox "ändra verifikat" does.
+**Do not use for:** Locked or closed periods (storno: POST /journal-entries/{id}/correct), lines with a linked underlag, storno/year-end/VAT-settlement entries, drafts (PATCH /journal-entries/{id}), or cancelling a whole verifikat (/reverse).
 
 **Pitfalls:**
 - Inline rättelse is only for an open, unlocked period after the company lock date: otherwise 409 JOURNAL_RATTELSE_PERIOD_LOCKED, and storno (POST /journal-entries/{id}/correct) is the only lawful path (BFL 5 kap 5 §).
 - The resulting verifikat must balance (sum debit = sum credit > 0): 400 JOURNAL_ENTRY_NOT_BALANCED otherwise. Amounts are SEK with at most two decimals; account numbers are 4-digit strings.
-- strike_line_ids must be ids of this verifikat's lines (GET /journal-entries/{id}); a line in foreign currency or with a linked underlag cannot be struck (409 JOURNAL_RATTELSE_REFUSED).
+- strike_line_ids must be ids of this verifikat's lines (GET /journal-entries/{id}); a line with a linked underlag cannot be struck (409 JOURNAL_RATTELSE_REFUSED).
+- A line in a foreign currency needs currency (three letters), amount_in_currency and exchange_rate, both above zero; a line with no currency, or SEK, is kronor and stores neither. Striking a foreign-currency line needs currency on every added line (its code, or SEK to put it in kronor): 409 JOURNAL_RATTELSE_REFUSED otherwise.
 - A verifikat linked to a bank transaction may only change its bank-account net to the linked bank amount; linked customer/supplier payments keep their 15xx/24xx net. The dry run flags bank_anchor_check; the commit is authoritative.
-- Striking and re-adding identical lines answers 400 MEANINGLESS_CORRECTION.
+- Striking and re-adding identical lines, currency facts included, answers 400 MEANINGLESS_CORRECTION.
+- A booked payroll run's entry returns 409 SALARY_RUN_CORRECTION_OWN_FLOW (error.details.salaryRunId): correct the run through its own correction (error.recovery_hint). Refused only while that correction can act: once another entry of the run lies in a locked or closed period, or on or before the company lock date, the lines are struck here.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1340,7 +1419,7 @@ Request body:
 ```ts
 {
   strike_line_ids?: string[],
-  lines?: { account_number: string, debit_amount?: number, credit_amount?: number, line_description?: string, dimensions?: Record<string, string> }[]
+  lines?: { account_number: string, debit_amount?: number, credit_amount?: number, line_description?: string, dimensions?: Record<string, string>, currency?: string, amount_in_currency?: number, exchange_rate?: number }[]
 }
 ```
 
@@ -1376,7 +1455,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1427,7 +1506,7 @@ Bulk-create endpoint mirroring /invoices/bulk-create and /suppliers/bulk-create.
 Request body:
 ```ts
 {
-  journal_entries: { fiscal_period_id: string, entry_date: string, description: string, source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "expense_claim" | "reminder_fee", source_id?: string, bank_booking_context?: { transaction_id: string, cash_account_id: string | null, target_cash_account_id?: string, settlement_account: string, date: string, amount: number, currency: string }[], voucher_series?: string, notes?: string, lines: { account_number: string, debit_amount?: number, credit_amount?: number, line_description?: string, currency?: string, amount_in_currency?: number, exchange_rate?: number, tax_code?: string, dimensions?: Record<string, string>, cost_center?: string, project?: string, vat_code?: { kind: "eu_goods" | "eu_services" | "non_eu_services" | "domestic_services", rate: 0.25 | 0.12 | 0.06 } | null }[] }[],
+  journal_entries: { fiscal_period_id: string, entry_date: string, description: string, source_type?: "manual" | "bank_transaction" | "inbox_item" | "invoice_created" | "invoice_paid" | "invoice_cash_payment" | "supplier_invoice_registered" | "supplier_invoice_paid" | "supplier_invoice_cash_payment" | "supplier_invoice_privately_paid" | "salary_payment" | "webshop_order" | "pos_daily_sales" | "spend_item" | "expense_claim" | "reminder_fee", source_id?: string, bank_booking_context?: { transaction_id: string, cash_account_id: string | null, target_cash_account_id?: string, settlement_account: string, date: string, amount: number, currency: string }[], voucher_series?: string, notes?: string, lines: { account_number: string, debit_amount?: number, credit_amount?: number, line_description?: string, currency?: string, amount_in_currency?: number, exchange_rate?: number, tax_code?: string, dimensions?: Record<string, string>, cost_center?: string, project?: string, vat_code?: { kind: "eu_goods" | "eu_services" | "non_eu_services" | "domestic_services", rate: 0.25 | 0.12 | 0.06 } | null }[] }[],
   all_or_nothing?: boolean
 }
 ```
@@ -1469,7 +1548,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1550,7 +1629,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1568,6 +1647,79 @@ Example response `200`:
     "skipped_ids": [
       "7b3a…"
     ]
+  },
+  "meta": {
+    "request_id": "req_…",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `POST /api/v1/companies/{companyId}/journal-entries/no-document-required/by-filter`
+
+**Mark every verifikat missing underlag in a period, series or date range as "Inget underlag krävs", in one call.**
+`scope:bookkeeping:write · risk:medium · idempotent · dry-run · reversible`
+
+BFL 5 kap 6 § requires a verifikation for every affärshändelse; where no external underlag exists (avskrivning, periodisering, internal transfer) the verifikation itself is the documentation. The flag records that judgement and removes the entry from the missing-underlag worklist. It is stored beside the verifikat, which is not changed, and the audit log records who set it. The set is the one the verifikat list shows under Visa saknade underlag, narrowed by period, series and dates and taken across every page: the list's Markera alla utan underlag for an agent, where the id batch takes at most 500 ids. Imported verifikat, whose underlag is expected where the earlier books were kept, are not in the set unless include_imported. At least one of period_id, series, date_from or date_to. Idempotent. Dry-runnable: the dry run counts what would be marked.
+
+**Use when:** The user has confirmed that every verifikat missing underlag in a range has none by nature (bokslutsposter, periodiseringar, transfers between own accounts) and wants them out of the worklist without approving page after page of ids.
+**Do not use for:** Waiving receipts that are missing (find and attach them), or imported verifikat: their underlag is expected where the earlier books were kept, so they need no mark.
+
+**Pitfalls:**
+- Dry-run first and tell the user the count (data.would_exempt) before staging it.
+- The write reads the set again when it runs: a verifikat booked into the range after the dry run is marked too.
+- Undo per verifikat with DELETE /journal-entries/{id}/no-document-required.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+| `dry_run` | query | `string` | no | true (any case) previews the write without committing it, like the X-Dry-Run: true header. Any other value commits. |
+| `stage` | query | `string` | no | true stages the write for approval instead of committing it: 202 with the pending operation to approve via POST /pending-operations/{id}/approve. Absent or false commits; other values are 400. A `reason` in the body (why you propose it, at most 500 characters) is shown to the approver as agent_reason and kept with the decision. |
+
+Request body:
+```ts
+{
+  period_id?: string,
+  series?: string,
+  date_from?: string,
+  date_to?: string,
+  include_imported?: boolean,
+  reason?: string | null
+}
+```
+
+Example request:
+```json
+{
+  "period_id": "3f1a…",
+  "series": "C",
+  "reason": "Bokslutsposter, egen handling"
+}
+```
+
+Response `200`:
+```ts
+{
+  data: { exempted: number },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "exempted": 42
   },
   "meta": {
     "request_id": "req_…",
@@ -1639,7 +1791,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }

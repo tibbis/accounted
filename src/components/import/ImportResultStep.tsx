@@ -21,7 +21,9 @@ import { FiscalYearGapNotice } from '@/components/import/FiscalYearGapNotice'
 import { OpeningBalanceDifferencesTable } from '@/components/import/OpeningBalanceDifferencesTable'
 import type { ImportPreview, ImportResult } from '@/lib/import/types'
 import { resolveNotices } from '@/lib/import/notices'
+import { skippedVouchersAdjusted } from '@/lib/import/skipped-vouchers'
 import { ImportNotices } from '@/components/import/ImportNotices'
+import { MigrationRestartOffer } from '@/components/import/MigrationRestartOffer'
 import type { TheaterModel } from '@/lib/import/theater-model'
 
 /** The lead of a skipped-voucher line: its count and kind, set apart. */
@@ -62,6 +64,7 @@ export default function ImportResultStep({
       title: t('sie_history_undo_confirm_title'),
       description: t('sie_job.undoConfirm'),
       confirmLabel: t('sie_history_undo_confirm_label'),
+      children: <MigrationRestartOffer />,
     })
     if (!ok) return
     await onUndo(result.importId)
@@ -70,16 +73,23 @@ export default function ImportResultStep({
   const skipped = result.details?.skippedVouchers
   const untransferred = result.details?.untransferredResults
   const ibDifferences = result.details?.openingBalanceDifferences ?? []
+  // The omföring of last year's result the import booked the way the file's
+  // #IB has it (sie-result-transfer.ts).
+  const resultTransfer = result.details?.resultTransfer
   // The books open on the file's own previous year on every account: the
   // file's #IB is the side that is off (booksMatchFilePreviousYear).
   const ibFileOff = (result.notices ?? []).some((n) => n.code === 'sie_ib_file_differs_from_previous_year')
   // Outcome rows that show beside the reveal too (the reveal carries the counts).
   const hasOutcomeRows =
-    !!result.nextPeriodIBResync || !!result.dimensionsImported || (!!skipped && skipped.total > 0)
+    !!result.nextPeriodIBResync ||
+    !!result.dimensionsImported ||
+    !!resultTransfer ||
+    (!!skipped && skipped.total > 0)
 
-  // The skipped-voucher, untransferred-result, IB-difference and IB-resync
-  // rows and lines below render those facts with their own explanations, so their
-  // notice codes are excluded here by code, never by matching Swedish sentences.
+  // The skipped-voucher, untransferred-result, IB-difference, IB-resync and
+  // result-transfer rows and lines below render those facts with their own
+  // explanations, so their notice codes are excluded here by code, never by
+  // matching Swedish sentences.
   const notices = resolveNotices(result, [
     'sie_vouchers_skipped',
     'sie_untransferred_result',
@@ -87,6 +97,7 @@ export default function ImportResultStep({
     'sie_ib_file_differs_from_previous_year',
     'sie_next_ib_resynced',
     'sie_next_period_locked',
+    'sie_result_transferred',
   ])
 
   return (
@@ -230,6 +241,32 @@ export default function ImportResultStep({
             </DefRow>
           )}
 
+          {/* Last year's result moved the way the file's #IB has it: a
+              verifikat the import booked, so the row names it. */}
+          {resultTransfer && (
+            <DefRow
+              labelWidth={180}
+              label={
+                <span className="inline-flex items-center gap-2">
+                  {t('result_transfer_label')}
+                  <HelpPopover className="shrink-0">
+                    {tStep('result_transfer_help', {
+                      from: resultTransfer.from,
+                      to: resultTransfer.to,
+                      date: resultTransfer.date,
+                    })}
+                  </HelpPopover>
+                </span>
+              }
+            >
+              {t('result_transfer_value', {
+                amount: formatCurrency(resultTransfer.amount, 'SEK', { minimumFractionDigits: 2 }),
+                to: resultTransfer.to,
+                voucher: resultTransfer.voucher,
+              })}
+            </DefRow>
+          )}
+
           {/* Dimensions detected (lossless SIE round-trip, dimensions plan PR5) */}
           {result.dimensionsImported && (
             <DefRow
@@ -283,6 +320,8 @@ export default function ImportResultStep({
                       {skipped.unmapped > 0 && (
                         <p>{tStep.rich('skipped_unmapped', { count: skipped.unmapped, b: strong })}</p>
                       )}
+                      {/* Only when the import booked the omföringsverifikation. */}
+                      {skippedVouchersAdjusted(result.details) && <p>{tStep('skipped_adjusted')}</p>}
                     </div>
                   </HelpPopover>
                 </span>

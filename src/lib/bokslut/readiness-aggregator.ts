@@ -7,12 +7,22 @@ import { resolveCashAccountScope } from '@/lib/reconciliation/cash-account-scope
 import { generateARReconciliation } from '@/lib/reports/ar-reconciliation'
 import { generateReconciliation as generateAPReconciliation } from '@/lib/reports/supplier-reconciliation'
 import { computeEfDeclarationPreview } from '@/lib/bokslut/enskild-firma/ef-declaration-preview'
+import { assetRegisterDifferences } from '@/lib/bokslut/assets/register-ledger-tie-out'
+import { bankRowsBookedTwice } from '@/lib/bokslut/bank-rows-booked-twice'
+import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
+import { voucherPageHref } from '@/lib/bookkeeping/voucher-peek'
+import { formatCurrency } from '@/lib/utils'
 import { createLogger } from '@/lib/logger'
 import { codedRefusal } from '@/lib/errors/refusal'
 import { describeFiscalYearGap, findFiscalYearGaps, type PeriodLike } from '@/lib/bookkeeping/fiscal-year-gaps'
 import { listReconciliationAccounts } from '@/lib/reconciliation/service'
 import type { YearEndBlocker, YearEndValidation } from '@/types'
 import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { frameworkForYear } from '@/lib/bokslut/framework-for-year'
+import { loadK3FirstYearTransition } from '@/lib/bokslut/arsredovisning/k3-first-year'
+import { loadK3DeferredTaxRefusals } from '@/lib/bokslut/arsredovisning/k3-deferred-tax'
+import { isOutsideSupportCode } from '@/lib/bokslut/arsredovisning/flow/issues'
+import { k3TransitionHref } from '@/lib/bokslut/k3-transition/transition'
 
 const log = createLogger('bokslut-readiness')
 
@@ -220,7 +230,138 @@ async function startPeriodChecks(
 
   const gapWarningsRead = fiscalYearGapWarnings(supabase, companyId)
 
-  return { period, entityType, reconciliationRead, tieOutsRead, bilagorReminderRead, efPreviewRead, gapWarningsRead }
+  // The anläggningsregister against its asset accounts. Planenlig avskrivning
+  // is proposed from the register, so a register that does not match the
+  // balance sheet is worth knowing before the avskrivning is booked. Advisory:
+  // a failed read costs only this reminder.
+  const assetRegisterReminderRead = (async (): Promise<BokslutReminder | null> => {
+    try {
+      const differences = await assetRegisterDifferences(supabase, companyId, period)
+      if (differences.length === 0) return null
+      const named = differences
+        .slice(0, 3)
+        .map(
+          (d) =>
+            `konto ${d.account_number} har ${formatCurrency(d.register_cost)} i registret och ${formatCurrency(d.ledger_balance)} i bokföringen`,
+        )
+        .join('; ')
+      const more = differences.length > 3 ? ` (och ${differences.length - 3} konton till)` : ''
+      return {
+        code: 'asset_register_mismatch',
+        severity: 'warning',
+        message: `Anläggningsregistret stämmer inte med bokföringen: ${named}${more}. Avskrivningarna föreslås från registret: rätta registret eller bokföringen innan de bokförs.`,
+        href: '/assets',
+      }
+    } catch (err) {
+      log.warn('asset register reminder failed', { companyId, fiscalPeriodId, error: err instanceof Error ? err.message : String(err) })
+      return null
+    }
+  })()
+
+  // Bank rows booked twice in the year: two or more verifikat booked from one
+  // row that stand with the same lines, so the bank account carries the row
+  // more than once. The extra copies are named by voucher number, so the owner
+  // can reverse them. Advisory: a failed read costs only this reminder.
+  const bankRowsBookedTwiceReminderRead = (async (): Promise<BokslutReminder | null> => {
+    try {
+      const rows = await bankRowsBookedTwice(supabase, companyId, fiscalPeriodId)
+      const extras = rows
+        .flatMap((row) => row.extras)
+        .sort(
+          (a, b) =>
+            (a.voucher_series ?? 'A').localeCompare(b.voucher_series ?? 'A') ||
+            (a.voucher_number ?? 0) - (b.voucher_number ?? 0),
+        )
+      if (extras.length === 0) return null
+      const named = extras.slice(0, 3).map((e) => formatVoucher(e)).join(', ')
+      const more = extras.length > 3 ? ` (och ${extras.length - 3} till)` : ''
+      const head = rows.length === 1 ? '1 banktransaktion är bokförd' : `${rows.length} banktransaktioner är bokförda`
+      const copies =
+        extras.length === 1
+          ? `verifikat ${named} är en extra kopia. Återför den med en storno`
+          : `verifikat ${named}${more} är extra kopior. Återför varje extra kopia med en storno`
+      return {
+        code: 'bank_row_booked_twice',
+        severity: 'warning',
+        message: `${head} mer än en gång med samma rader: ${copies}, så att bankkontot stämmer med banken.`,
+        href: voucherPageHref(extras[0].journal_entry_id),
+      }
+    } catch (err) {
+      log.warn('bank rows booked twice reminder failed', { companyId, fiscalPeriodId, error: err instanceof Error ? err.message : String(err) })
+      return null
+    }
+  })()
+
+  // A K3 year still open, read once for the two K3 reminders below. Once
+  // the year is closed or locked, the årsredovisning's own findings lead
+  // the way back.
+  const openK3YearRead: Promise<boolean> =
+    period.is_closed || period.locked_at
+      ? Promise.resolve(false)
+      : frameworkForYear(supabase, companyId, fiscalPeriodId).then((framework) => framework === 'k3')
+
+  // A first K3 year after K2 is reported on its transition to K3 (K3
+  // kapitel 35), booked on the year's first day from this step, and the
+  // årsredovisning refuses the year without it (AR-K3-TRANSITION-MISSING).
+  // The same decision (k3-first-year.ts), read while the year is open, so
+  // the year is not closed without it. A warning, never a blocker: a failed
+  // read costs only this reminder.
+  const k3TransitionReminderRead = (async (): Promise<BokslutReminder | null> => {
+    try {
+      if (!(await openK3YearRead)) return null
+      const { transition, issue } = await loadK3FirstYearTransition(supabase, companyId, period)
+      if (issue?.code !== 'AR-K3-TRANSITION-MISSING') return null
+      // Made on another year, or booked with a voucher dated another day than
+      // the transition date: how to put it right is the årsredovisning's remediation.
+      const moveIt = transition && (!transition.this_year || transition.committed) ? issue.remediation : null
+      return {
+        code: 'k3_transition_missing',
+        severity: 'warning',
+        message: [issue.message, moveIt, 'Bokför övergången innan räkenskapsåret stängs: årsredovisningen enligt K3 kräver den.']
+          .filter(Boolean)
+          .join(' '),
+        href: k3TransitionHref(fiscalPeriodId),
+      }
+    } catch (err) {
+      log.warn('K3 transition reminder failed', { companyId, fiscalPeriodId, error: err instanceof Error ? err.message : String(err) })
+      return null
+    }
+  })()
+
+  // A K3 year's uppskjuten skatt is held against what the year-end's own
+  // step computes for the year (Dispositioner), and the årsredovisning
+  // refuses the year otherwise (AR-K3-DEFERRED-TAX-NOT-COMPUTED,
+  // AR-K3-DEFERRED-TAX-MISMATCH, AR-K3-TAX-PLAN-MISSING), a first K3 year
+  // after K2 included, whose transition books the opening deferred tax
+  // unless the 35.27 relief is chosen, and which is outside what Accounted
+  // supports when it chose the relief and carries deferred tax
+  // (k3-deferred-tax.ts). The same decision, read while the year is open, so
+  // the year is not closed past it, nor its deferred tax posted unawares. A
+  // warning, never a blocker: a failed read costs only this reminder.
+  const k3DeferredTaxReminderRead = (async (): Promise<BokslutReminder | null> => {
+    try {
+      if (!(await openK3YearRead)) return null
+      const refusals = await loadK3DeferredTaxRefusals(supabase, companyId, period)
+      if (refusals.length === 0) return null
+      return {
+        code: 'k3_deferred_tax',
+        severity: 'warning',
+        message: [
+          ...refusals.flatMap((issue) => [issue.message, issue.remediation]),
+          refusals.every((issue) => isOutsideSupportCode(issue.code))
+            ? 'Ta ställning till det innan räkenskapsåret stängs: bokslutet föreslår årets uppskjutna skatt i steget Dispositioner och bokför den över resultaträkningen.'
+            : 'Gör det innan räkenskapsåret stängs: årsredovisningen enligt K3 kräver det.',
+        ]
+          .filter(Boolean)
+          .join(' '),
+      }
+    } catch (err) {
+      log.warn('K3 deferred tax reminder failed', { companyId, fiscalPeriodId, error: err instanceof Error ? err.message : String(err) })
+      return null
+    }
+  })()
+
+  return { period, entityType, reconciliationRead, tieOutsRead, bilagorReminderRead, efPreviewRead, gapWarningsRead, assetRegisterReminderRead, bankRowsBookedTwiceReminderRead, k3TransitionReminderRead, k3DeferredTaxReminderRead }
 }
 
 /**
@@ -325,11 +466,18 @@ export async function buildBokslutReadinessReport(
   if (!periodResult.data || !checks) {
     throw codedRefusal('PERIOD_NOT_FOUND', 'Fiscal period not found')
   }
-  const { period, entityType, reconciliationRead, tieOutsRead, bilagorReminderRead, efPreviewRead, gapWarningsRead } =
+  const { period, entityType, reconciliationRead, tieOutsRead, bilagorReminderRead, efPreviewRead, gapWarningsRead, assetRegisterReminderRead, bankRowsBookedTwiceReminderRead, k3TransitionReminderRead, k3DeferredTaxReminderRead } =
     checks
 
   const reconciliation = await reconciliationRead
   const reminders: BokslutReminder[] = []
+
+  // The transition is the year's opening balance, so it comes first, and
+  // the deferred tax it may book is held with the year's own after it.
+  const k3TransitionReminder = await k3TransitionReminderRead
+  if (k3TransitionReminder) reminders.push(k3TransitionReminder)
+  const k3DeferredTaxReminder = await k3DeferredTaxReminderRead
+  if (k3DeferredTaxReminder) reminders.push(k3DeferredTaxReminder)
 
   if (reconciliation && !reconciliation.is_reconciled) {
     reminders.push({
@@ -342,6 +490,9 @@ export async function buildBokslutReadinessReport(
       href: '/reconciliation',
     })
   }
+
+  const bankRowsBookedTwiceReminder = await bankRowsBookedTwiceReminderRead
+  if (bankRowsBookedTwiceReminder) reminders.push(bankRowsBookedTwiceReminder)
 
   if (tieOutsRead) {
     const [arResult, apResult] = await tieOutsRead
@@ -387,6 +538,9 @@ export async function buildBokslutReadinessReport(
 
   const bilagorReminder = await bilagorReminderRead
   if (bilagorReminder) reminders.push(bilagorReminder)
+
+  const assetRegisterReminder = await assetRegisterReminderRead
+  if (assetRegisterReminder) reminders.push(assetRegisterReminder)
 
   if (efPreviewRead) {
     // Surface a soft warning when kapitalunderlag is missing AND the booked

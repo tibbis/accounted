@@ -16,6 +16,7 @@ import { bookSupplierInvoice } from '@/lib/supplier-invoices/book-service'
 import type { Invoice, SupplierInvoice } from '@/types'
 import { formatAmount } from '@/lib/utils'
 import { defineOperation } from './types'
+import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
 
 /**
  * The approval title of a staged supplier-invoice Bokför, from the dry run's
@@ -24,14 +25,14 @@ import { defineOperation } from './types'
  * of them in /pending could not tell them apart (feedback seq 930807). Parts
  * the preview lacks are left out, never guessed.
  */
-export function bookSupplierInvoiceTitle(preview?: Record<string, unknown>): string {
+export function bookSupplierInvoiceTitle(preview?: Record<string, unknown>): StagedTitle {
   const text = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : null)
   const invoiceNumber = text(preview?.supplier_invoice_number)
   const supplierName = text(preview?.supplier_name)
   const total = typeof preview?.total === 'number' && Number.isFinite(preview.total) ? preview.total : null
   const amount = total === null ? null : `${formatAmount(total)} ${text(preview?.currency) ?? 'SEK'}`
   const details = [supplierName, amount].filter((part): part is string => part !== null)
-  return `Bokför leverantörsfaktura${invoiceNumber ? ` ${invoiceNumber}` : ''}${details.length > 0 ? ` (${details.join(', ')})` : ''}`
+  return stagedTitle('book_supplier_invoice')`Bokför leverantörsfaktura${invoiceNumber ? ` ${invoiceNumber}` : ''}${details.length > 0 ? ` (${details.join(', ')})` : ''}`
 }
 
 const META_EXAMPLE = { request_id: 'req_…', api_version: '2026-05-12' }
@@ -164,7 +165,7 @@ export const invoicesBook = defineOperation({
     description:
       'Stage the deferred Bokför step for a sent customer invoice that has no verifikat yet (defer_invoice_booking companies). The preview shows the exact revenue lines. Refused for drafts, paid invoices, kontantmetoden and locked periods.',
     keywords: ['bokför faktura', 'bokför kundfaktura', 'registrera men bokför inte', 'obokförd faktura', 'defer_invoice_booking'],
-    stage: { pendingType: 'book_invoice', title: () => 'Bokför kundfaktura' },
+    stage: { pendingType: 'book_invoice', title: () => stagedTitle('book_invoice')`Bokför kundfaktura` },
   },
   run: async (ctx, { invoice_id }, { dryRun }) => {
     const outcome = await bookInvoice(ctx, invoice_id, { dryRun })
@@ -205,7 +206,7 @@ export const invoicesBulkBook = defineOperation({
     pitfalls: [
       'Check data.summary.failed and each data.results[].error_code: a 200 does not mean every invoice was booked.',
       'Under kontantmetoden the whole request answers 400 INVOICE_BOOK_CASH_METHOD.',
-      'Per-item codes mirror POST /invoices/{id}/book (INVOICE_NOT_FOUND, INVOICE_BOOK_ALREADY_BOOKED, INVOICE_BOOK_INVALID_STATUS, INVOICE_BOOK_NOT_BOOKABLE, INVOICE_BOOK_DEFERRED_DRAFT, PERIOD_LOCKED, INVOICE_BOOK_NO_FISCAL_PERIOD, INVOICE_BOOK_CONFLICT) plus the issuance codes for drafts (INVOICE_SEND_PAYMENT_ACCOUNT_MISSING, INVOICE_SEND_VAT_NUMBER_MISSING, INVOICE_MARK_SENT_*).',
+      'Per-item codes mirror POST /invoices/{id}/book (INVOICE_NOT_FOUND, INVOICE_BOOK_ALREADY_BOOKED, INVOICE_BOOK_INVALID_STATUS, INVOICE_BOOK_NOT_BOOKABLE, INVOICE_BOOK_DEFERRED_DRAFT, PERIOD_LOCKED, INVOICE_BOOK_NO_FISCAL_PERIOD, INVOICE_BOOK_CONFLICT) plus the issuance codes for drafts (INVOICE_SEND_PAYMENT_ACCOUNT_MISSING, INVOICE_SEND_VAT_NUMBER_MISSING, INVOICE_SEND_SELLER_ADDRESS_MISSING, INVOICE_SEND_BUYER_ADDRESS_MISSING, INVOICE_MARK_SENT_*).',
       'A draft that is issued consumes its F-number even if a later step fails; a locked period is checked first, so a lock never costs a number.',
       'A retried call with a new Idempotency-Key is safe: booked invoices answer INVOICE_BOOK_ALREADY_BOOKED per item.',
     ],
@@ -251,7 +252,7 @@ export const invoicesBulkBook = defineOperation({
       pendingType: 'bulk_book_invoices',
       title: (input) => {
         const n = new Set(Array.isArray(input.invoice_ids) ? input.invoice_ids : []).size
-        return n === 1 ? 'Bokför 1 kundfaktura' : `Bokför ${n} kundfakturor`
+        return n === 1 ? stagedTitle('bulk_book_invoices_one')`Bokför 1 kundfaktura` : stagedTitle('bulk_book_invoices')`Bokför ${n} kundfakturor`
       },
     },
   },

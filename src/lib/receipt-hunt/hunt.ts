@@ -37,6 +37,8 @@ import {
   type HuntProposal,
   type HuntTransaction,
 } from './select'
+import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
+import { titleI18nColumn, writeWithTitleMessages } from '@/lib/pending-operations/staged-title-column'
 
 /**
  * Smallest purchase worth hunting a receipt for, in kronor.
@@ -254,7 +256,7 @@ export async function fetchCandidateTransactions(
 async function fetchPool(
   supabase: SupabaseClient,
   companyId: string,
-): Promise<{ pool: HuntPoolItem[]; fileNames: Map<string, string> }> {
+): Promise<{ pool: HuntPoolItem[]; fileNames: Map<string, string | null> }> {
   const attachments = await fetchAllRows<{ id: string; file_name: string | null }>((range) =>
     supabase
       .from('document_attachments')
@@ -267,8 +269,10 @@ async function fetchPool(
       .order('id', { ascending: true })
       .range(range.from, range.to),
   )
-  const fileNames = new Map<string, string>()
-  for (const a of attachments) fileNames.set(a.id, a.file_name ?? 'underlag')
+  // Null for a document without a name: the preview says "underlag", the
+  // title says it in the approver's language (buildTitle).
+  const fileNames = new Map<string, string | null>()
+  for (const a of attachments) fileNames.set(a.id, a.file_name ?? null)
 
   const items = await fetchAllRows<HuntPoolItem>((range) =>
     whereInboxItemOpen(
@@ -294,20 +298,39 @@ async function fetchPool(
  * is exactly the durable "no" the hunt must respect.
  */
 async function fetchSuppression(supabase: SupabaseClient, companyId: string) {
-  const rows = await fetchAllRows<{
+  type SuppressionRow = {
     id: string
     status: string
     params: { transaction_id?: string; document_id?: string } | null
-  }>((range) =>
-    supabase
-      .from('pending_operations')
-      .select('id, status, params')
-      .eq('company_id', companyId)
-      .eq('operation_type', OPERATION_TYPE)
-      .in('status', [...CLAIMED_STATUSES, 'rejected'])
-      .order('id', { ascending: true })
-      .range(range.from, range.to),
-  )
+  }
+  const [attaches, bookings] = await Promise.all([
+    fetchAllRows<SuppressionRow>((range) =>
+      supabase
+        .from('pending_operations')
+        .select('id, status, params')
+        .eq('company_id', companyId)
+        .eq('operation_type', OPERATION_TYPE)
+        .in('status', [...CLAIMED_STATUSES, 'rejected'])
+        .order('id', { ascending: true })
+        .range(range.from, range.to),
+    ),
+    // A waiting booking that pins its document (categorize_transaction with
+    // document_id) claims the row and the document as a waiting attach does.
+    // Its rejection says nothing about the pair (it may be the account), and
+    // once committed the row is booked and out of the hunt.
+    fetchAllRows<SuppressionRow>((range) =>
+      supabase
+        .from('pending_operations')
+        .select('id, status, params')
+        .eq('company_id', companyId)
+        .eq('operation_type', 'categorize_transaction')
+        .in('status', ['pending', 'committing'])
+        .not('params->>document_id', 'is', null)
+        .order('id', { ascending: true })
+        .range(range.from, range.to),
+    ),
+  ])
+  const rows = [...attaches, ...bookings]
 
   const claimedTransactionIds = new Set<string>()
   const claimedDocumentIds = new Set<string>()
@@ -353,9 +376,10 @@ async function resolveOwnerUserId(
   return owner?.user_id ?? (data[0] as { user_id: string }).user_id
 }
 
-function buildTitle(proposal: HuntProposal, fileName: string, tx: HuntTransaction): string {
-  const counterparty = proposal.merchant_name || tx.merchant_name || tx.description || 'okänd motpart'
-  return `Koppla underlag: ${fileName} → ${counterparty}`
+function buildTitle(proposal: HuntProposal, fileName: string | null | undefined, tx: HuntTransaction): StagedTitle {
+  const counterparty =
+    proposal.merchant_name || tx.merchant_name || tx.description || stagedTitle('unknown_counterparty')`okänd motpart`
+  return stagedTitle('attach_hunted_document')`Koppla underlag: ${fileName ?? stagedTitle('document_fallback')`underlag`} → ${counterparty}`
 }
 
 /**
@@ -494,7 +518,7 @@ export async function huntCompany(
               currency: p.currency,
               sekTotal: p.sek_total ?? null,
               date: p.receipt_date,
-              fileName: fileNames.get(p.document_id) ?? null,
+              fileName: fileNames.get(p.document_id) ?? 'underlag',
             },
             confidence: p.confidence,
             matchReasons: p.matchReasons,
@@ -524,15 +548,18 @@ export async function huntCompany(
   const byId = new Map(transactions.map((t) => [t.id, t]))
   const riskLevel = getRiskLevel(OPERATION_TYPE)
 
-  const rowsWith = (traceId: string | null) => proposals.map((proposal) => {
+  const rowsWith = (traceId: string | null, withTitleMessages: boolean) => proposals.map((proposal) => {
     const tx = byId.get(proposal.transaction_id) as HuntTransaction
     const fileName = fileNames.get(proposal.document_id) ?? 'underlag'
     const hunted = proposal.mailProvenance != null
+    const title = buildTitle(proposal, fileNames.get(proposal.document_id), tx)
     return {
       company_id: companyId,
       user_id: userId,
       operation_type: OPERATION_TYPE,
-      title: buildTitle(proposal, fileName, tx),
+      title: title.text,
+      // The title in the approver's language (lib/pending-operations/staged-title.ts).
+      ...titleI18nColumn(withTitleMessages ? title.message : null),
       params: {
         transaction_id: proposal.transaction_id,
         document_id: proposal.document_id,
@@ -564,7 +591,9 @@ export async function huntCompany(
     }
   })
 
-  const { error } = await writeWithTraceId((traceId) => supabase.from('pending_operations').insert(rowsWith(traceId)))
+  const { error } = await writeWithTraceId((traceId) =>
+    writeWithTitleMessages((withTitleMessages) => supabase.from('pending_operations').insert(rowsWith(traceId, withTitleMessages))),
+  )
   if (error) throw new Error(`Failed to stage receipt-hunt proposals: ${error.message}`)
 
   return { ...base, proposed: proposals.length }
@@ -774,18 +803,4 @@ async function harvestReceiptsFromMail(
     if (ingested) summary.ingested++
   }
   return summary
-}
-
-/**
- * Companies the hunt may run for.
- *
- * An explicit allowlist while the feature is piloted, and fail-safe by
- * construction: an unset variable hunts nobody rather than everybody.
- */
-export function resolveAllowlist(raw: string | undefined): string[] {
-  if (!raw) return []
-  return raw
-    .split(',')
-    .map((id) => id.trim())
-    .filter((id) => id.length > 0)
 }

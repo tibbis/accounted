@@ -11,6 +11,10 @@
 
 export const API_KEY_SCOPES = {
   'transactions:read':  { label: 'Transaktioner: läs',  description: 'Lista transaktioner, mallförslag, kategoriförslag' },
+  // The signatory link alone (bank-feed.invite), for a portal that hands the
+  // firmatecknare the link to connect the bank and must not book, ignore,
+  // match, sync or disconnect anything. Included in transactions:write.
+  'transactions:bank_invite': { label: 'Transaktioner: bankinbjudan', description: 'Skapa länken där firmatecknaren kopplar, byter eller förnyar banken med BankID; inget annat i transaktioner' },
   'transactions:write': { label: 'Transaktioner: skriv', description: 'Kategorisera, av-kategorisera, ignorera, kvittomatchning, koppling mot faktura' },
   'customers:read':     { label: 'Kunder: läs',         description: 'Lista kunder' },
   'customers:write':    { label: 'Kunder: skriv',       description: 'Skapa och uppdatera kunder' },
@@ -65,6 +69,11 @@ export const API_KEY_SCOPES = {
   // write directly (decision 2026-10-28) and it is not a STAGING_SCOPE. The
   // forecast and the rows are read with reports:read.
   'forecast:write':     { label: 'Likviditetsprognos: skriv', description: 'Lägg till, uppdatera och stryk rader i likviditetsprognosen (skrivs direkt, når aldrig bokföringen)' },
+  // The accounting firm's recurring tasks per client (lib/byra/tasks, #4166):
+  // the firm's planning, never bookkeeping, so REST and MCP both write
+  // directly, as the forecast's rows, and never in the client's own approval
+  // list. The week is read with companies:read.
+  'tasks:write':        { label: 'Byråuppgifter: skriv', description: 'Lägg upp, ändra, ta bort och bocka av byråns återkommande uppgifter per klient (skrivs direkt, når aldrig bokföringen)' },
 } as const
 
 export type ApiKeyScope = keyof typeof API_KEY_SCOPES
@@ -81,6 +90,7 @@ export const ALL_SCOPES: ApiKeyScope[] = Object.keys(API_KEY_SCOPES) as ApiKeySc
 export const SCOPE_INCLUDED_IN: Readonly<Partial<Record<ApiKeyScope, readonly ApiKeyScope[]>>> = {
   'invoices:draft': ['invoices:write'],
   'suppliers:register': ['suppliers:write'],
+  'transactions:bank_invite': ['transactions:write'],
   'dimensions:read': ['reports:read', 'invoices:read'],
 }
 
@@ -152,6 +162,7 @@ export const DEFAULT_OAUTH_SCOPES: ApiKeyScope[] = [
  * classification.
  */
 export const STAGING_SCOPES: ApiKeyScope[] = [
+  'transactions:bank_invite',
   'transactions:write',
   'customers:write',
   'articles:write',
@@ -179,10 +190,11 @@ export const STAGING_SCOPES: ApiKeyScope[] = [
  * person's approval (OperationMcpBinding.direct). Only data that never
  * reaches the books belongs here: forecast:write writes the liquidity
  * forecast's rows, planning data that no verifikat reads (decision
- * 2026-10-28). Every scope that creates or changes räkenskapsinformation
- * stages (STAGING_SCOPES).
+ * 2026-10-28), and tasks:write the accounting firm's recurring tasks, its
+ * own planning of the work (#4166). Every scope that creates or changes
+ * räkenskapsinformation stages (STAGING_SCOPES).
  */
-export const DIRECT_WRITE_SCOPES: readonly ApiKeyScope[] = ['forecast:write']
+export const DIRECT_WRITE_SCOPES: readonly ApiKeyScope[] = ['forecast:write', 'tasks:write']
 
 /**
  * Detect a segregation-of-duties conflict between staging and approval scopes
@@ -218,7 +230,7 @@ export type ScopeGroup = {
 
 export const SCOPE_GROUPS: readonly ScopeGroup[] = [
   { domain: 'companies',          label: 'Företag',             scopes: ['companies:read', 'companies:write'] },
-  { domain: 'transactions',       label: 'Transaktioner',       scopes: ['transactions:read', 'transactions:write'] },
+  { domain: 'transactions',       label: 'Transaktioner',       scopes: ['transactions:read', 'transactions:bank_invite', 'transactions:write'] },
   { domain: 'reconciliation',     label: 'Avstämning',          scopes: ['reconciliation:read', 'reconciliation:write', 'reconciliation:signoff'] },
   { domain: 'customers',          label: 'Kunder',              scopes: ['customers:read', 'customers:write'] },
   { domain: 'articles',           label: 'Artiklar',            scopes: ['articles:read', 'articles:write'] },
@@ -227,6 +239,7 @@ export const SCOPE_GROUPS: readonly ScopeGroup[] = [
   { domain: 'dimensions',         label: 'Dimensioner',         scopes: ['dimensions:read'] },
   { domain: 'reports',            label: 'Rapporter',           scopes: ['reports:read'] },
   { domain: 'forecast',           label: 'Likviditetsprognos',  scopes: ['forecast:write'] },
+  { domain: 'tasks',              label: 'Byråuppgifter',       scopes: ['tasks:write'] },
   { domain: 'bookkeeping',        label: 'Bokföring',           scopes: ['bookkeeping:write'] },
   { domain: 'payroll',            label: 'Löner',               scopes: ['payroll:read', 'payroll:write'] },
   { domain: 'documents',          label: 'Dokument',            scopes: ['documents:read', 'documents:write'] },
@@ -264,6 +277,13 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   // checks the inner tool's own scope per call, and stage_across_companies
   // requires the inner write tool's scope on top of this one.
   gnubok_client_overview:                 'companies:read',
+  // The accounting firm's recurring tasks: the week across its clients is a
+  // company-less read like the overview; the writes are per client (#4166).
+  gnubok_list_byra_tasks:                 'companies:read',
+  gnubok_create_byra_task:                'tasks:write',
+  gnubok_update_byra_task:                'tasks:write',
+  gnubok_remove_byra_task:                'tasks:write',
+  gnubok_complete_byra_task:              'tasks:write',
   gnubok_portfolio_readiness:             'reports:read',
   gnubok_run_across_companies:            'companies:read',
   gnubok_stage_across_companies:          'companies:read',
@@ -299,6 +319,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_match_transaction_to_invoice:        'transactions:write',
   gnubok_link_transaction_to_journal_entry:   'transactions:write',
   gnubok_match_batch_allocate:                'transactions:write',
+  // Att bokföra's ready-made supplier payments under one approval (lib/invoices/ready-supplier-payments.ts).
+  gnubok_match_ready_supplier_payments:       'transactions:write',
   // Reconciliation (account-keyed). gnubok_get_reconciliation_status keeps its
   // historical reports:read so existing keys are not cut off.
   gnubok_list_reconciliation_items:           'reconciliation:read',
@@ -323,10 +345,14 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_create_customer:                 'customers:write',
   gnubok_update_customer:                 'customers:write',
   gnubok_merge_customers:                 'customers:write',
+  // Archive one customer or up to 200 under one approval (lib/customers/archive-many.ts).
+  gnubok_archive_customers:               'customers:write',
   // Articles (artikelregister)
   gnubok_list_articles:                   'articles:read',
   gnubok_create_article:                  'articles:write',
   gnubok_update_article:                  'articles:write',
+  // Deactivate one article or up to 200 under one approval (lib/articles/deactivate-many.ts).
+  gnubok_deactivate_articles:             'articles:write',
   // Invoices
   gnubok_list_invoices:                   'invoices:read',
   gnubok_get_invoice:                     'invoices:read',
@@ -336,9 +362,11 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   // Drafts only (the update refuses anything past draft): invoices:draft,
   // which invoices:write includes. Every door out of draft stays on write.
   gnubok_create_invoice:                  'invoices:draft',
+  gnubok_create_self_billed_invoice:      'invoices:write',
   gnubok_update_invoice:                  'invoices:draft',
   gnubok_delete_draft_invoice:            'invoices:write',
   gnubok_send_invoice:                    'invoices:write',
+  gnubok_bulk_send_invoices:              'invoices:write',
   gnubok_attach_invoice_underlag:         'invoices:write',
   gnubok_detach_invoice_underlag:         'invoices:write',
   gnubok_mark_invoice_as_paid:            'invoices:write',
@@ -376,6 +404,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_update_account:                  'bookkeeping:write',
   // Verifikat annotation (notes-only edit: allowed on posted entries)
   gnubok_set_voucher_note:                'bookkeeping:write',
+  gnubok_set_eu_sale_buyer:               'bookkeeping:write',
   // Cancel an uncommitted draft (no voucher number, row kept as cancelled)
   gnubok_cancel_draft_entry:              'bookkeeping:write',
   gnubok_get_balance_sheet:               'reports:read',
@@ -409,9 +438,12 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_update_arsredovisning_narrative: 'bookkeeping:write',
   gnubok_update_arsredovisning_compliance: 'bookkeeping:write',
   gnubok_create_arsredovisning_version: 'bookkeeping:write',
+  gnubok_file_arsredovisning: 'bookkeeping:write',
   gnubok_add_arsredovisning_signature: 'bookkeeping:write',
+  gnubok_remove_arsredovisning_signature: 'bookkeeping:write',
   gnubok_list_arsredovisning_signatories: 'reports:read',
   gnubok_validate_arsredovisning_ixbrl: 'reports:read',
+  gnubok_get_arsredovisning_status: 'reports:read',
   gnubok_set_opening_balances_manual: 'bookkeeping:write',
   gnubok_correct_opening_balances: 'bookkeeping:write',
   gnubok_preview_opening_balance_split: 'reports:read',
@@ -432,6 +464,13 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_get_oss_underlag: 'reports:read',
   // Dröjsmålsränta per customer invoice (lib/operations/late-payment-interest.ts).
   gnubok_get_late_payment_interest: 'invoices:read',
+  gnubok_list_spend_connections: 'transactions:read',
+  gnubok_disconnect_spend_connection: 'companies:write',
+  gnubok_update_spend_settings: 'companies:write',
+  gnubok_list_spend_items: 'transactions:read',
+  gnubok_get_spend_item: 'transactions:read',
+  gnubok_book_spend_item: 'bookkeeping:write',
+  gnubok_book_spend_items: 'bookkeeping:write',
   // Collections (served while COLLECTIONS_ENABLED is set).
   gnubok_list_collection_candidates: 'invoices:read',
   gnubok_get_collection_case: 'invoices:read',
@@ -442,6 +481,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_book_collection_settlement: 'bookkeeping:write',
   // Kundförlust (served while CUSTOMER_LOSS_ENABLED is set).
   gnubok_record_customer_loss: 'invoices:write',
+  // Riksbanken's SEK rate for a currency on a date (lib/operations/exchange-rates.ts).
+  gnubok_get_exchange_rate: 'reports:read',
   gnubok_list_inventory_counts: 'reports:read',
   gnubok_get_inventory_count: 'reports:read',
   gnubok_save_inventory_count: 'bookkeeping:write',
@@ -453,9 +494,11 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_uncredit_supplier_invoice: 'suppliers:write',
   gnubok_update_supplier_invoice: 'suppliers:write',
   gnubok_update_supplier_invoice_item_account: 'suppliers:write',
+  gnubok_change_supplier_invoice_supplier: 'suppliers:write',
   gnubok_agi_validate_huvuduppgift: 'compliance:read',
   // Operation registry, wave 3: documents, transactions, rättelse, filing.
   gnubok_delete_document: 'documents:write',
+  gnubok_strike_document_link: 'documents:write',
   gnubok_set_document_type: 'documents:write',
   gnubok_detach_document_from_transaction: 'transactions:write',
   gnubok_delete_inbox_item: 'documents:write',
@@ -481,6 +524,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_commit_k3_transition: 'bookkeeping:write',
   gnubok_redate_entry: 'bookkeeping:write',
   gnubok_mark_no_document_required: 'bookkeeping:write',
+  gnubok_mark_no_document_required_by_filter: 'bookkeeping:write',
   gnubok_get_rattelse_log: 'reports:read',
   gnubok_get_ink2_declaration: 'reports:read',
   gnubok_get_ink3_underlag: 'reports:read',
@@ -506,9 +550,18 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_withdraw_not_momsredovisning: 'bookkeeping:write',
   gnubok_mark_agi_period_filed: 'payroll:write',
   gnubok_complete_deadline: 'bookkeeping:write',
+  // Remove a deadline from the list (lib/deadlines/removal.ts), the scope of ticking one off.
+  gnubok_delete_deadline: 'bookkeeping:write',
+  // Add a deadline by hand (lib/deadlines/creation.ts), the scope of ticking one off.
+  gnubok_create_deadline: 'bookkeeping:write',
+  // Rename, pause, resume or always review a learned booking rule (lib/operations/counterparty-templates.ts).
+  gnubok_rename_counterparty_template: 'bookkeeping:write',
+  gnubok_update_counterparty_template: 'bookkeeping:write',
   // Operation registry, wave 2: booking, payment files, utlägg, payroll.
   gnubok_send_payslips: 'payroll:write',
   gnubok_revert_salary_run: 'payroll:write',
+  // Approval without booking (lib/operations/salary-run-lifecycle.ts).
+  gnubok_approve_salary_run: 'payroll:write',
   gnubok_unapprove_salary_run: 'payroll:write',
   gnubok_attach_salary_expense_claims: 'payroll:write',
   // Payroll over MCP, run structure (lib/operations/salary-run-structure.ts).
@@ -519,6 +572,10 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_delete_payslip_line: 'payroll:write',
   gnubok_correct_salary_run: 'payroll:write',
   gnubok_mark_salary_run_paid: 'payroll:write',
+  // The review step's adjustment of skatt and avgifter (lib/operations/salary-run-adjustment.ts).
+  gnubok_set_payslip_adjustment: 'payroll:write',
+  // A salary run's net pay as draft bank payments (lib/operations/salary-run-bank-payment.ts).
+  gnubok_prepare_salary_payments: 'payroll:write',
   gnubok_list_salary_payment_files: 'payroll:read',
   // Fora's monthly report, summary only (lib/operations/salary-fora-report.ts).
   gnubok_get_fora_report: 'payroll:read',
@@ -564,6 +621,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_list_company_roles: 'companies:read',
   gnubok_add_company_role: 'companies:write',
   gnubok_end_company_role: 'companies:write',
+  gnubok_correct_company_role: 'companies:write',
+  gnubok_remove_company_role: 'companies:write',
   gnubok_set_signatory_rule: 'companies:write',
   gnubok_get_beneficial_owners: 'companies:read',
   gnubok_confirm_beneficial_owners: 'companies:write',
@@ -573,6 +632,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_create_dividend: 'companies:write',
   gnubok_book_dividend: 'bookkeeping:write',
   gnubok_pay_dividend: 'bookkeeping:write',
+  gnubok_cancel_dividend: 'bookkeeping:write',
+  gnubok_record_ledger_dividend: 'companies:write',
   gnubok_create_shareholder_contribution: 'bookkeeping:write',
   gnubok_create_capital_change: 'companies:write',
   gnubok_book_capital_change: 'bookkeeping:write',
@@ -618,7 +679,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_get_bank_feed_bank: 'transactions:read',
   gnubok_bank_feed_overview: 'transactions:read',
   gnubok_bank_feed_switch_progress: 'transactions:read',
-  gnubok_bank_feed_connect_link: 'transactions:write',
+  gnubok_bank_feed_connect_link: 'transactions:bank_invite',
   gnubok_book_invoice: 'invoices:write',
   gnubok_bulk_book_invoices: 'invoices:write',
   gnubok_book_supplier_invoice: 'suppliers:write',
@@ -677,6 +738,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_upload_document:                 'transactions:write',
   gnubok_list_inbox_items:                'transactions:read',
   gnubok_get_inbox_item:                  'transactions:read',
+  // The received-mail history, the Inkorg's Inkomna mejl panel (operation inbox-items.list-inbound-mail).
+  gnubok_list_inbound_mail:               'documents:read',
   // The purchase-category taxonomy inbox items read as purchase_category.
   gnubok_list_purchase_categories:        'transactions:read',
   gnubok_list_unmatched_documents:        'transactions:read',
@@ -841,6 +904,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_validate_arsredovisning:              'reports:read',
   gnubok_list_arsredovisning_versions:         'reports:read',
   gnubok_get_arsredovisning_filing_status:     'reports:read',
+  gnubok_get_arsredovisning_files:             'reports:read',
   gnubok_preview_ef_declaration:               'reports:read',
   // The underskottsregister, IL 40 kap. (lib/operations/tax-loss-carryforwards.ts).
   gnubok_list_tax_loss_carryforwards:          'reports:read',

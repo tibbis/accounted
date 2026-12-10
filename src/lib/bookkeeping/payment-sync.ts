@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createLogger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
-import { invoiceCustomerOutstanding } from '@/lib/bookkeeping/customer-share'
+import { invoiceOpenAmount, type CreditNoteAgainstInvoice } from '@/lib/bookkeeping/invoice-open-amount'
+import { settleOriginalAfterPartialCredit } from '@/lib/bookkeeping/settle-original-after-credit'
 import type { JournalEntry } from '@/types'
 import { scheduleCollectionForwardDrain } from '@/lib/collections/forward-hook'
 import { isPastDue, todayIsoStockholm } from '@/lib/dates/iso'
@@ -46,6 +47,19 @@ export interface PaymentEntryLinks {
   paymentRows: Array<{ id: string; amount: number; transaction_id: string | null; source?: string | null }>
   /** Bank rows whose journal_entry_id pointer names the entry. */
   transactionIds: string[]
+  /**
+   * A payment verifikat with no source_id: the samlingsverifikat
+   * match_batch_allocate posts for one bank row paying one or more invoices,
+   * all customer or all supplier (it refuses a mix). It names no invoice, so
+   * its payment rows do: each invoice it paid, with its own rows on the entry.
+   * paymentRows is empty then.
+   */
+  batchInvoices?: BatchInvoiceLinks[]
+}
+
+export interface BatchInvoiceLinks {
+  invoiceId: string
+  paymentRows: PaymentEntryLinks['paymentRows']
 }
 
 /**
@@ -63,9 +77,11 @@ export async function loadPaymentEntryLinks(
   companyId: string,
   entry: Pick<JournalEntry, 'id' | 'source_type' | 'source_id'>
 ): Promise<PaymentEntryLinks | null> {
-  if (!isPaymentSourceType(entry.source_type) || !entry.source_id) return null
+  if (!isPaymentSourceType(entry.source_type)) return null
 
   const isSupplier = entry.source_type.startsWith('supplier_invoice')
+  if (!entry.source_id) return loadBatchPaymentEntryLinks(supabase, companyId, entry.id, isSupplier)
+
   // Scoped to THIS invoice: a batch voucher (match_batch_allocate) carries one
   // payment row per invoice under the same journal_entry_id, and this call only
   // restores the source invoice's status (PR #666 review, SOC 2 CC6.3).
@@ -89,17 +105,80 @@ export async function loadPaymentEntryLinks(
   // revert the whole paid_amount and strand the row once the entry is gone.
   if (paymentRowsError) throw paymentRowsError
 
-  const { data: transactions, error: transactionsError } = await supabase
+  return {
+    paymentRows: (paymentRows ?? []) as PaymentEntryLinks['paymentRows'],
+    transactionIds: await loadEntryTransactionIds(supabase, companyId, entry.id),
+  }
+}
+
+/**
+ * The links of a samlingsverifikat: every payment row on the entry, grouped
+ * by the invoice each row paid. The side is the source_type's, as for a
+ * verifikat of one invoice: match_batch_allocate books a supplier batch as
+ * supplier_invoice_paid and a customer batch as invoice_paid or
+ * invoice_cash_payment.
+ */
+async function loadBatchPaymentEntryLinks(
+  supabase: SupabaseClient,
+  companyId: string,
+  entryId: string,
+  isSupplier: boolean,
+): Promise<PaymentEntryLinks> {
+  const { data, error } = isSupplier
+    ? await supabase
+        .from('supplier_invoice_payments')
+        .select('id, amount, transaction_id, invoice_id:supplier_invoice_id')
+        .eq('journal_entry_id', entryId)
+        .eq('company_id', companyId)
+    : await supabase
+        .from('invoice_payments')
+        .select('id, amount, transaction_id, source, invoice_id')
+        .eq('journal_entry_id', entryId)
+        .eq('company_id', companyId)
+  if (error) throw error
+
+  const batchInvoices = new Map<string, BatchInvoiceLinks>()
+  for (const { invoice_id: invoiceId, ...row } of (data ?? []) as Array<
+    PaymentEntryLinks['paymentRows'][number] & { invoice_id: string }
+  >) {
+    const invoice = batchInvoices.get(invoiceId) ?? { invoiceId, paymentRows: [] }
+    invoice.paymentRows.push(row)
+    batchInvoices.set(invoiceId, invoice)
+  }
+
+  return {
+    paymentRows: [],
+    transactionIds: await loadEntryTransactionIds(supabase, companyId, entryId),
+    batchInvoices: [...batchInvoices.values()],
+  }
+}
+
+/** Bank rows whose journal_entry_id pointer names the entry. */
+async function loadEntryTransactionIds(supabase: SupabaseClient, companyId: string, entryId: string): Promise<string[]> {
+  const { data: transactions, error } = await supabase
     .from('transactions')
     .select('id')
     .eq('company_id', companyId)
-    .eq('journal_entry_id', entry.id)
-  if (transactionsError) throw transactionsError
+    .eq('journal_entry_id', entryId)
+  if (error) throw error
+  return ((transactions ?? []) as Array<{ id: string }>).map((t) => t.id)
+}
 
-  return {
-    paymentRows: (paymentRows ?? []) as PaymentEntryLinks['paymentRows'],
-    transactionIds: ((transactions ?? []) as Array<{ id: string }>).map((t) => t.id),
-  }
+export interface PaymentSyncOptions {
+  /**
+   * Leave the payment rows the collections provider collected (source
+   * 'collections'): the collections rebook removes them itself, inside the
+   * window block_delete_collected_payment opens for it.
+   */
+  leaveCollectedPaymentRows?: boolean
+  /**
+   * Change nothing unless a payment row of the invoice names the entry: the
+   * storno of a correction, whose payment rows followed it from the
+   * original (lib/core/bookkeeping/correction-payment-relink.ts). A row
+   * left on the reversed original means the payment did not follow, and
+   * the full paid amount a voucher without a row reverts is not this one's.
+   */
+  requirePaymentRow?: boolean
 }
 
 /**
@@ -120,16 +199,10 @@ export async function syncInvoiceStatusFromPaymentEntry(
   companyId: string,
   entry: Pick<JournalEntry, 'id' | 'source_type' | 'source_id'>,
   links?: PaymentEntryLinks | null,
-  options: {
-    /**
-     * Leave the payment rows the collections provider collected (source
-     * 'collections'): the collections rebook removes them itself, inside the
-     * window block_delete_collected_payment opens for it.
-     */
-    leaveCollectedPaymentRows?: boolean
-  } = {},
+  options: PaymentSyncOptions = {},
 ): Promise<void> {
-  if (!isPaymentSourceType(entry.source_type) || !entry.source_id) return
+  if (!isPaymentSourceType(entry.source_type)) return
+  if (!entry.source_id) return syncBatchPaymentEntry(supabase, companyId, entry, links, options)
 
   const entryId = entry.id
   let resolved = links ?? null
@@ -147,6 +220,7 @@ export async function syncInvoiceStatusFromPaymentEntry(
     }
   }
   if (!resolved) return
+  if (options.requirePaymentRow && resolved.paymentRows.length === 0) return
   const paymentRowIds = resolved.paymentRows.map((r) => r.id)
   // null when the entry has no payment row: cash entries book none.
   const reversedAmount = resolved.paymentRows.length > 0
@@ -243,7 +317,9 @@ export async function syncInvoiceStatusFromPaymentEntry(
   } else {
     const { data: customerInvoice, error: customerInvoiceError } = await supabase
       .from('invoices')
-      .select('paid_amount, total, due_date, deduction_total, deduction_reclaimed_total, credited_invoice_id')
+      .select(
+        'paid_amount, total, due_date, deduction_total, deduction_reclaimed_total, credited_invoice_id, credit_notes:invoices!credited_invoice_id(status, creation_complete, total, deduction_total, paid_amount)',
+      )
       .eq('id', entry.source_id)
       .eq('company_id', companyId)
       .single()
@@ -259,6 +335,8 @@ export async function syncInvoiceStatusFromPaymentEntry(
       return
     }
 
+    // The original of a credit note whose refund this storno undid.
+    let creditBackTo: string | null = null
     if (customerInvoice && (customerInvoice as { credited_invoice_id?: string | null }).credited_invoice_id) {
       // A refund of a kreditfaktura (lib/invoices/refund-credit-note.ts): the
       // credit note keeps its status, and its paid_amount (negative, like its
@@ -281,6 +359,7 @@ export async function syncInvoiceStatusFromPaymentEntry(
           })
           return
         }
+        creditBackTo = (customerInvoice as { credited_invoice_id: string }).credited_invoice_id
       }
     } else if (customerInvoice) {
       // For a partial reversal we take the exact amount from the payment row.
@@ -313,30 +392,47 @@ export async function syncInvoiceStatusFromPaymentEntry(
       // the customer is the customer's again: without this term a storno of
       // any payment on a reopened invoice wrote a remaining short by the
       // reclaimed share and no path could settle it (skeptic #2397 R1).
-      const { deduction_total: deductionTotal = 0, deduction_reclaimed_total: reclaimedTotal = 0 } =
-        customerInvoice as { deduction_total?: number | null; deduction_reclaimed_total?: number | null }
+      // A partial credit stays out of it: the open amount nets the active
+      // credit notes (invoice-open-amount.ts), so a storno of a payment on a
+      // partly credited invoice reopens what was paid, not the credited part.
+      const {
+        deduction_total: deductionTotal = 0,
+        deduction_reclaimed_total: reclaimedTotal = 0,
+        credit_notes: creditNotes = null,
+      } = customerInvoice as {
+        deduction_total?: number | null
+        deduction_reclaimed_total?: number | null
+        credit_notes?: CreditNoteAgainstInvoice[] | null
+      }
       const newRemaining = Math.max(
         0,
-        invoiceCustomerOutstanding(
+        invoiceOpenAmount(
           {
             total: customerInvoice.total,
             deduction_total: deductionTotal ?? 0,
             deduction_reclaimed_total: reclaimedTotal ?? 0,
           },
           safePaidAmount,
+          creditNotes,
         ),
       )
-      const revertStatus = newPaidAmount > 0
-        ? 'partially_paid'
-        : customerInvoice.due_date && isPastDue(customerInvoice.due_date, todayIsoStockholm())
-          ? 'overdue'
-          : 'sent'
+      // What is open decides, not what is paid alone: the payments left and
+      // the credit notes can still settle the invoice together (a credit
+      // issued after it was paid), and then it stays paid, paid_at kept.
+      const stillSettled = safePaidAmount > 0 && newRemaining <= 0
+      const revertStatus = stillSettled
+        ? 'paid'
+        : newPaidAmount > 0
+          ? 'partially_paid'
+          : customerInvoice.due_date && isPastDue(customerInvoice.due_date, todayIsoStockholm())
+            ? 'overdue'
+            : 'sent'
 
       const { error: customerUpdateError } = await supabase
         .from('invoices')
         .update({
           status: revertStatus,
-          paid_at: null,
+          ...(stillSettled ? {} : { paid_at: null }),
           paid_amount: safePaidAmount,
           remaining_amount: newRemaining,
         })
@@ -365,6 +461,60 @@ export async function syncInvoiceStatusFromPaymentEntry(
     if (removedPaymentRowIds.length > 0) scheduleCollectionForwardDrain(companyId)
 
     await releaseLinkedTransactions(supabase, companyId, entryId, releaseTransactionIds, 'invoice_id')
+
+    // The credit is the customer's again, so it lowers what is open on the
+    // original again (invoice-open-amount.ts). Nothing moves while payments
+    // cover the original; after a payment storno it does.
+    if (creditBackTo) {
+      const settle = await settleOriginalAfterPartialCredit(supabase, companyId, creditBackTo)
+      if (settle.error) {
+        log.error('Failed to write the open amount of the original after a refund reversal', settle.error, {
+          companyId,
+          journalEntryId: entryId,
+          invoiceId: creditBackTo,
+        })
+      }
+    }
+  }
+}
+
+/**
+ * A samlingsverifikat names no invoice (source_id is null), so each invoice
+ * its payment rows paid is reverted on its own, by exactly its rows' share,
+ * through the single-invoice path above: the same status, amount and bank
+ * row rules as a payment verifikat of one invoice. Without this, its storno
+ * left every invoice paid with a payment row on a reversed verifikat, and the
+ * bank row could not be matched again (the row still named the old invoice).
+ */
+async function syncBatchPaymentEntry(
+  supabase: SupabaseClient,
+  companyId: string,
+  entry: Pick<JournalEntry, 'id' | 'source_type' | 'source_id'>,
+  links: PaymentEntryLinks | null | undefined,
+  options: PaymentSyncOptions,
+): Promise<void> {
+  let resolved = links ?? null
+  if (!resolved) {
+    try {
+      resolved = await loadPaymentEntryLinks(supabase, companyId, entry)
+    } catch (loadError) {
+      log.error('Failed to read payment links for batch payment reversal: aborting status sync', loadError, {
+        companyId,
+        journalEntryId: entry.id,
+      })
+      return
+    }
+  }
+  if (!resolved?.batchInvoices) return
+  // One at a time: every invoice's release updates the same bank row.
+  for (const invoice of resolved.batchInvoices) {
+    await syncInvoiceStatusFromPaymentEntry(
+      supabase,
+      companyId,
+      { id: entry.id, source_type: entry.source_type, source_id: invoice.invoiceId },
+      { paymentRows: invoice.paymentRows, transactionIds: resolved.transactionIds },
+      options,
+    )
   }
 }
 

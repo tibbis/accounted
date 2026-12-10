@@ -154,6 +154,7 @@ describe('POST /import-documents', () => {
       dryRun: true,
       customerInvoicePdfs: { scanned: 2, linked: 1, invoiceOnly: 1, skipped: 0, locked: 0, failed: 0, refused: 0 },
       unmatchedSamples: [],
+      failedSamples: [],
     })
 
     const response = await handler(request(true), buildContext())
@@ -194,6 +195,7 @@ describe('POST /import-documents', () => {
       failed: 0,
       dryRun: false,
       unmatchedSamples: [],
+      failedSamples: [],
       total: 113,
       partial: true,
       nextCursor: 'file-18',
@@ -274,6 +276,7 @@ describe('POST /import-documents keeps the run outcome (crm#1410)', () => {
     lockedPeriods: [],
     dryRun: false,
     unmatchedSamples: [],
+    failedSamples: [],
     total: 3003,
     partial: true,
     nextCursor: 'file-40',
@@ -327,6 +330,27 @@ describe('POST /import-documents keeps the run outcome (crm#1410)', () => {
 
     expect(status).toBe(200)
     expect(body).toMatchObject({ success: true, result: { linked: 39 } })
+  })
+
+  it('answers a slice stopped by a switch of the active company as the tab guard does, and keeps nothing', async () => {
+    ;(importProviderDocuments as Mock).mockResolvedValue({
+      ...realSlice,
+      scanned: 3,
+      linked: 3,
+      unmatched: 0,
+      nextCursor: 'file-3',
+      companyContextRefused: true,
+    })
+    const { ctx, set } = contextWithSettings()
+
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(
+      await handler(request(false), ctx),
+    )
+
+    // A 409 the page does not retry: it stops instead of passing the files by.
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('ACTIVE_COMPANY_CHANGED')
+    expect(set).not.toHaveBeenCalled()
   })
 
   it('records the connection the slice read and the tab as its driver (crm#1581)', async () => {
@@ -384,7 +408,7 @@ describe('POST /import-documents while the server carries the run on (crm#1581)'
   /** A first slice of a run started from the top. */
   const freshSlice = {
     provider: 'fortnox', scanned: 300, linked: 90, skipped: 0, unmatched: 210, failed: 0, locked: 0,
-    lockedPeriods: [], dryRun: false, unmatchedSamples: [], total: 17219, partial: true,
+    lockedPeriods: [], dryRun: false, unmatchedSamples: [], failedSamples: [], total: 17219, partial: true,
     nextCursor: 'file-300', unreachableSources: [],
   }
 
@@ -485,7 +509,7 @@ describe('POST /import-documents while the server carries the run on (crm#1581)'
     const stored = kept({ updatedAt: minutesAgo(30) })
     ;(importProviderDocuments as Mock).mockResolvedValue({
       provider: 'fortnox', scanned: 200, linked: 60, skipped: 0, unmatched: 140, failed: 0, locked: 0,
-      lockedPeriods: [], dryRun: false, unmatchedSamples: [], total: 17219, partial: true,
+      lockedPeriods: [], dryRun: false, unmatchedSamples: [], failedSamples: [], total: 17219, partial: true,
       nextCursor: 'file-7940', unreachableSources: [],
     })
     const { ctx, set } = contextWithRun(stored)
@@ -559,6 +583,7 @@ describe('POST /import-documents continues from the point the saved run reached 
     lockedPeriods: [],
     dryRun: false,
     unmatchedSamples: [],
+    failedSamples: [],
     total: 17219,
     partial: true,
     nextCursor: 'file-2940',
@@ -762,6 +787,24 @@ describe('POST /import-documents stops once on a refused connection (B11)', () =
     expect(set).not.toHaveBeenCalled()
   })
 
+  // Seen in production: the tab's connection was deleted while its slice
+  // started, resolveConsent threw its plain 404, and the slice answered a 500
+  // that the page retried three times before it gave up.
+  it('answers a connection that no longer exists with PROVIDER_CONSENT_NOT_FOUND, not a 5xx the page retries', async () => {
+    ;(importProviderDocuments as Mock).mockRejectedValue({ status: 404, message: 'Consent not found' })
+    const { ctx, set, log } = contextWithRun()
+
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(
+      await handler(slice('file-1200'), ctx),
+    )
+
+    expect(status).toBe(404)
+    expect(body.error.code).toBe('PROVIDER_CONSENT_NOT_FOUND')
+    expect(set).not.toHaveBeenCalled()
+    expect(log.warn).toHaveBeenCalledTimes(1)
+    expect(log.error).not.toHaveBeenCalled()
+  })
+
   it('answers a refresh the provider failed transiently with a 5xx the page retries, the run untouched', async () => {
     ;(importProviderDocuments as Mock).mockRejectedValue(
       new ProviderCallError('PROVIDER_UPSTREAM_ERROR', 'fortnox', 'refresh 503', { status: 503 }),
@@ -912,6 +955,35 @@ describe('POST /submit-token Björn Lundén error mapping', () => {
     expect(body.error.code).toBe('BL_COMPANY_KEY_NOT_FOUND')
     expect(body.error.message).toContain('hittade inget företag')
     expect(body.error.message_en).toContain('found no company')
+  })
+})
+
+describe('POST /submit-token WINT error mapping', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    eventBus.clear()
+  })
+
+  // What a user who types their WINT login now reads. Prod, 2026-11-19: a
+  // login WINT refused for BankID read "Kontrollera integrationsuppgifterna
+  // och försök igen", which no retry could satisfy.
+  it('answers what is no WINT API key with what the key is and where to find it', async () => {
+    ;(submitProviderToken as Mock).mockRejectedValue(
+      new ProviderTokenInvalidError('WINT API key holds no UUID', 'api-key-invalid'),
+    )
+
+    const response = await submitTokenHandler(submitTokenRequest(), buildContext())
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; message_en?: string }
+    }>(response)
+
+    expect(status).toBe(422)
+    expect(body.error.code).toBe('WINT_API_KEY_INVALID')
+    expect(body.error.message).toContain('under Integrationer i WINT:s inställningar')
+    expect(body.error.message).toContain('Lösenordet')
+    expect(body.error.message).toContain('SIE-fil')
+    expect(body.error.message).not.toContain('avvisade autentiseringen')
+    expect(body.error.message_en).toContain('under Integrations in the WINT settings')
   })
 })
 

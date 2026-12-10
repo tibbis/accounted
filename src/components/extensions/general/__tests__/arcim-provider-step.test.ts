@@ -325,8 +325,8 @@ describe('ProviderStep, underlag left on reversed copies by a re-run migration (
 
   it('shows nothing before a ledger import, or without a connection that serves underlag', () => {
     expect(attnLine(render({ ...status(false), underlagOnReplacedCopies: 12 }))).toBeNull()
-    const visma = { ...FORTNOX_CONSENT, id: 'consent-3', provider: 'visma' as const }
-    expect(attnLine(render({ ...status(true, [visma]), underlagOnReplacedCopies: 12 }))).toBeNull()
+    const briox = { ...FORTNOX_CONSENT, id: 'consent-3', provider: 'briox' as const }
+    expect(attnLine(render({ ...status(true, [briox]), underlagOnReplacedCopies: 12 }))).toBeNull()
   })
 
   it('stays quiet while a run is moving on that connection', () => {
@@ -374,5 +374,30 @@ describe('deep-linked provider preselect (PH 245)', () => {
     )
     const stop = effect.slice(effect.indexOf('connectionStatus.consents.some'))
     expect(stop.indexOf('preselectedRef.current = true\n      return')).toBeGreaterThan(-1)
+  })
+})
+
+// A migration that brought every verifikat and no underlag (no run ever
+// fetched them) read as the bookkeeping not having come over: the connection
+// now says how many verifikat wait for their files and the two ways on.
+describe('ProviderStep, underlag no run fetched', () => {
+  it('names the count, the fetch and the files under the connection', () => {
+    const html = render({ ...status(true), underlagNotFetched: { provider: 'fortnox', vouchers: 1240 } })
+    expect(html).toContain('Underlag från Fortnox har inte hämtats: de 1')
+    expect(html).toContain('240 importerade verifikationerna finns i bokföringen men saknar underlag')
+    expect(html).toContain(sv.extensions.ext_arcim_documents_not_fetched_files.replace('{provider}', 'Fortnox'))
+    expect(html).toContain('href="/import?mode=underlag"')
+    expect(html).toContain(fetchDocuments)
+  })
+
+  it('says it in English', () => {
+    const html = render({ ...status(true), underlagNotFetched: { provider: 'fortnox', vouchers: 1 } }, 'en')
+    expect(html).toContain('the imported voucher is in the books but has no document')
+  })
+
+  it('says nothing for another provider\'s connection, or without the field', () => {
+    expect(render({ ...status(true, [BOKIO_CONSENT]), underlagNotFetched: { provider: 'fortnox', vouchers: 1240 } }))
+      .not.toContain('har inte hämtats')
+    expect(render(status(true))).not.toContain('har inte hämtats')
   })
 })

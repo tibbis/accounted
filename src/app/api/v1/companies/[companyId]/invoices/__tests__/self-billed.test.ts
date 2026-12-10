@@ -34,6 +34,7 @@ vi.mock('@/lib/invoices/self-billed-sale', () => ({
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { resolveSelfBilledSaleDraft, createSelfBilledSaleInvoice } from '@/lib/invoices/self-billed-sale'
+import { INVOICER_ROUTE_REFUSAL } from '@/lib/auth/invoicer-role'
 import { POST as createInvoice } from '../route'
 import { createTableMockSupabase } from '@/tests/helpers'
 
@@ -140,6 +141,15 @@ describe('POST /api/v1/.../invoices with is_self_billed', () => {
     expect(mockCreate).not.toHaveBeenCalled()
   })
 
+  it('400 when the external invoice number is only whitespace', async () => {
+    const res = await createInvoice(
+      makePost({ ...VALID_BODY, external_invoice_number: ' \t ' }),
+      companyParams(COMPANY_ID),
+    )
+    expect(res.status).toBe(400)
+    expect(mockCreate).not.toHaveBeenCalled()
+  })
+
   it('dry-run validates + previews without creating', async () => {
     mockResolve.mockResolvedValue({ ok: true, draft: DRAFT })
     const res = await createInvoice(makePost(VALID_BODY, { dryRun: true }), companyParams(COMPANY_ID))
@@ -152,15 +162,27 @@ describe('POST /api/v1/.../invoices with is_self_billed', () => {
     expect(json.data.preview.total).toBe(12500)
   })
 
-  it('201 registers the self-billed invoice on the happy path', async () => {
-    mockCreate.mockResolvedValue({ ok: true, invoice: CREATED_INVOICE })
-    const res = await createInvoice(makePost(VALID_BODY), companyParams(COMPANY_ID))
+  it('201 registers the self-billed invoice with a trimmed external number', async () => {
+    mockCreate.mockResolvedValue({ ok: true, invoice: CREATED_INVOICE, journalEntryId: null })
+    const res = await createInvoice(
+      makePost({ ...VALID_BODY, external_invoice_number: '\tKUND-55012 ' }),
+      companyParams(COMPANY_ID),
+    )
     expect(res.status).toBe(201)
     expect(mockCreate).toHaveBeenCalledTimes(1)
+    expect(mockCreate.mock.calls[0][3]).toMatchObject({ external_invoice_number: 'KUND-55012' })
     const json = await res.json()
     expect(json.data.is_self_billed).toBe(true)
     expect(json.data.external_invoice_number).toBe('KUND-55012')
     expect(json.data.status).toBe('sent')
+  })
+
+  it('409 when the customer invoice number is already registered', async () => {
+    mockCreate.mockResolvedValue({ ok: false, failure: { code: 'duplicate' } })
+    const res = await createInvoice(makePost(VALID_BODY), companyParams(COMPANY_ID))
+    expect(res.status).toBe(409)
+    const json = await res.json()
+    expect(json.error.code).toBe('SELF_BILLED_INVOICE_DUPLICATE')
   })
 
   it('404 when the service reports customer_not_found', async () => {
@@ -221,5 +243,46 @@ describe('POST /api/v1/.../invoices with is_self_billed', () => {
     await createInvoice(makePost(normal), companyParams(COMPANY_ID)).catch(() => undefined)
     expect(mockCreate).not.toHaveBeenCalled()
     expect(mockResolve).not.toHaveBeenCalled()
+  })
+})
+
+// The dashboard registers a received självfaktura at POST
+// /api/invoices/self-billed, which the invoicing role does not reach
+// (lib/auth/invoicer-role.ts): v1 refuses the role the same sale, booked at
+// once, before anything is read.
+describe('POST /api/v1/.../invoices with is_self_billed for a key of the invoicing role', () => {
+  function asRole(role: string) {
+    const mock = createTableMockSupabase({ company_members: { data: { company_id: COMPANY_ID, role }, error: null } })
+    mockServiceClient.mockReturnValue(mock.supabase)
+    return mock
+  }
+
+  it.each([
+    ['the commit', false],
+    ['the dry run', true],
+  ])('refuses %s with the dashboard 403 before the books are read', async (_door, dryRun) => {
+    const { calls } = asRole('invoicer')
+
+    const res = await createInvoice(makePost(VALID_BODY, { dryRun }), companyParams(COMPANY_ID))
+
+    expect(res.status).toBe(403)
+    const json = await res.json()
+    expect(json.error.code).toBe('FORBIDDEN')
+    expect(json.error.details.code).toBe(INVOICER_ROUTE_REFUSAL.code)
+    // Only the wrapper's own reads: the membership and the Idempotency-Key cache.
+    const wrapperTables = ['company_members', 'idempotency_keys', 'rpc:claim_idempotency_key']
+    expect(calls.filter((c) => !wrapperTables.includes(c.table))).toEqual([])
+    expect(mockResolve).not.toHaveBeenCalled()
+    expect(mockCreate).not.toHaveBeenCalled()
+  })
+
+  it.each(['owner', 'admin', 'member'])('leaves the self-billed sale to a key of the %s role', async (role) => {
+    asRole(role)
+    mockCreate.mockResolvedValue({ ok: true, invoice: CREATED_INVOICE })
+
+    const res = await createInvoice(makePost(VALID_BODY), companyParams(COMPANY_ID))
+
+    expect(res.status).toBe(201)
+    expect(mockCreate).toHaveBeenCalledTimes(1)
   })
 })

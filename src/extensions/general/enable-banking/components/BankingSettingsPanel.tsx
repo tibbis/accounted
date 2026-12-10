@@ -28,7 +28,8 @@ import { UpgradeNote } from '@/components/billing/UpgradeNote'
 import { useBankLedgerSuggestionNotice } from '@/components/transactions/BankLedgerSuggestionNotice'
 import { useBankSwitchCampaign } from '@/components/bank-feed/use-bank-switch-campaign'
 import { useOpenPaymentsAvailability } from '@/components/bank-feed/use-open-payments-availability'
-import { bankCoveredByOpenPayments, enableBankingOffers } from '@/lib/bank-feed/bank-coverage'
+import { enableBankingOffers, enableBankingWayOn } from '@/lib/bank-feed/bank-coverage'
+import { BANK_FILE_IMPORT_PATH } from '@/lib/bank-feed/switch-link'
 import {
   SettingsGroup,
   SettingsRow,
@@ -139,9 +140,21 @@ export default function BankingSettingsPanel() {
   // where the campaign applies (the door is open, so the switch can be
   // made): elsewhere nothing changes.
   const switchCampaign = useBankSwitchCampaign()
-  const sunsetActive = Boolean(switchCampaign.progress?.campaign.passed && switchCampaign.progress.company)
+  const campaignApplies = Boolean(switchCampaign.progress?.company)
+  const sunsetActive = Boolean(switchCampaign.progress?.campaign.passed && campaignApplies)
   const sunsetFor = (connection: { bank_name: string | null }): SunsetPath | null =>
-    sunsetActive ? (bankCoveredByOpenPayments(connection.bank_name) ? 'switch' : 'import') : null
+    sunsetActive ? enableBankingWayOn(connection.bank_name, campaignApplies) : null
+  // Once the switch campaign is on, Enable Banking takes no new connection,
+  // renewal or reuse (lib/bank-feed/switch-campaign.ts
+  // enableBankingClosedToNew; the routes refuse them too). The connect-new
+  // surface and the reuse offer give way to one line saying where a bank
+  // goes now. A row whose consent has run out or is about to offers that way
+  // on instead of a renewal (the switch where it can be made, the file import
+  // elsewhere), and no row starts a login there: a new attempt or a renewed
+  // login would only be refused.
+  const ebClosedToNew = Boolean(switchCampaign.progress?.campaign.on)
+  const renewalClosedFor = (connection: { bank_name: string | null }): SunsetPath | null =>
+    ebClosedToNew ? enableBankingWayOn(connection.bank_name, campaignApplies) : null
   // No bank_sync capability (a trial that ended, no subscription; self-hosted,
   // no connector key): the sync cron skips the company and Synka is refused,
   // so every row and the page's sentence say why instead of "kör Synka".
@@ -830,7 +843,7 @@ export default function BankingSettingsPanel() {
   const visibleConnections = sortConnectionsByPrecedence(
     bankConnections
       .filter((c) => c.status !== 'revoked')
-      .map((c) => ({ ...c, sunset: sunsetFor(c), paused: syncPause })),
+      .map((c) => ({ ...c, sunset: sunsetFor(c), paused: syncPause, renewal_closed: renewalClosedFor(c) })),
     stateNow,
   )
   const hasVisibleConnections = visibleConnections.length > 0
@@ -839,7 +852,7 @@ export default function BankingSettingsPanel() {
   const pageAttention = selectPageAttention(visibleConnections, stateNow)
   // With zero connections the bank list IS the page; with any connection it
   // collapses behind one button.
-  const connectNewExpanded = connectNewOpen || !hasVisibleConnections
+  const connectNewExpanded = !ebClosedToNew && (connectNewOpen || !hasVisibleConnections)
 
   const pickerConnection = pickerConnectionId
     ? bankConnections.find(c => c.id === pickerConnectionId)
@@ -910,7 +923,7 @@ export default function BankingSettingsPanel() {
           accounts={pickerAccounts}
           isInitialSelection={pickerConnection.status === 'pending_selection'}
           newAccountsSyncFrom={hasBankSync ? nextScheduledSyncFrom(pickerConnection, stateNow) : null}
-          onReauthorize={() => {
+          onReauthorize={ebClosedToNew ? undefined : () => {
             setPickerConnectionId(null)
             handleRetryConnect(pickerConnection)
           }}
@@ -971,10 +984,11 @@ export default function BankingSettingsPanel() {
               connection={connection}
               sunset={connection.sunset}
               paused={connection.paused}
+              renewalClosed={connection.renewal_closed}
               onSync={handleSyncTransactions}
               onDisconnect={handleDisconnectBank}
               onReconnect={handleReconnect}
-              onRetry={handleRetryConnect}
+              onRetry={ebClosedToNew ? undefined : handleRetryConnect}
               onManageAccounts={(connectionId) => setPickerConnectionId(connectionId)}
               isSyncing={syncingConnectionId === connection.id}
             />
@@ -1048,8 +1062,19 @@ export default function BankingSettingsPanel() {
           nothing is connected yet. Companies without the capability still see
           the group, but the bank list is replaced by an upgrade
           note: the server gate would 403 the connect anyway. The former "Om
-          bankintegration (PSD2)" card lives on as group-level help. */}
-      {!connectNewExpanded ? (
+          bankintegration (PSD2)" card lives on as group-level help. Nothing
+          shows here until the switch campaign has answered, so the bank list
+          never flashes up where the campaign has closed it. */}
+      {!switchCampaign.loaded ? null : ebClosedToNew ? (
+        <p className="px-1 pt-8 text-xs leading-relaxed text-muted-foreground">
+          {openPayments.status === 'available'
+            ? t('eb_closed_to_new', { button: t('op_connect_button'), group: t('op_group') })
+            : t('eb_closed_to_new_file')}{' '}
+          <Link href={BANK_FILE_IMPORT_PATH} className="underline underline-offset-2 hover:text-foreground">
+            {t('eb_closed_to_new_import')}
+          </Link>
+        </p>
+      ) : !connectNewExpanded ? (
         <div className="px-1 pt-8">
           <Button variant="outline" onClick={() => setConnectNewOpen(true)} disabled={!canWrite} title={lockedTitle}>
             {/* While the BankID connection is open to the company this list

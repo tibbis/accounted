@@ -63,8 +63,9 @@ export interface DisclosureChoice {
  *   - not_first: the previous year was prepared under K3;
  *   - new_company: the company's first financial report (no earlier year
  *     under any framework);
- *   - after_k2: the previous year was prepared under K2 (not supported yet:
- *     AR-K3-FIRST-YEAR-UNSUPPORTED);
+ *   - after_k2: the previous year was prepared under K2: the year needs the
+ *     transition to K3 committed on it (eligibility.ts,
+ *     AR-K3-TRANSITION-MISSING), whose facts its note states;
  *   - unknown: neither the records nor the profile say.
  */
 export type K3FirstYearStatus = 'not_first' | 'new_company' | 'after_k2' | 'unknown'
@@ -85,7 +86,11 @@ export interface DisclosureRequirement {
   code: string
   /** The heading (förvaltningsberättelse), note title or principle label, as printed. */
   title: string
-  /** The K3 taxonomy (fdr) concept the printed text is tagged with in iXBRL, where one exists. */
+  /**
+   * The K3 taxonomy concept the printed text is tagged with in iXBRL, where
+   * one exists: the förvaltningsberättelse's (fdr), or the principles' and
+   * notes' (fdisc).
+   */
   concept?: string
   /** The law and the K3 points behind it. */
   sources: readonly string[]
@@ -117,7 +122,9 @@ export interface DisclosureRequirement {
   renderNone?: string | null
   /**
    * Not supported yet: when this holds the requirement blocks the version
-   * with this code, whatever the answer (fail closed).
+   * with this code, whatever the answer (fail closed). The code ends in
+   * -UNSUPPORTED, which is how the nine steps know no answer settles it
+   * (flow/issues.ts, isOutsideSupportCode).
    */
   unsupported?: {
     code: string

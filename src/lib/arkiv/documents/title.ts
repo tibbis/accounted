@@ -83,6 +83,12 @@ export function documentTitle(input: { docType: string | null; fileName: string;
       return ['Styrelseprotokoll', settled(p, 'meeting_date')].filter(Boolean).join(' ')
     case 'minutes.agm':
       return [settled(p, 'meeting_kind') === 'extra' ? 'Extra bolagsstämma' : 'Bolagsstämma', settled(p, 'meeting_date')].filter(Boolean).join(' ')
+    case 'share_register':
+      return 'Aktiebok'
+    case 'payslip': {
+      const month = settled(p, 'period_end', 'pay_date')
+      return ['Lönebesked', settled(p, 'employee_name'), month && ISO_DATE_RE.test(month) ? month.slice(0, 7) : null].filter(Boolean).join(' ')
+    }
     case 'share_subscription_list':
       return ['Teckningslista', settled(p, 'decision_date')].filter(Boolean).join(' ')
     case 'annual_report': {
@@ -144,11 +150,13 @@ export function documentDate(docType: string | null, payload: Payload | null): s
     customer_invoice: ['invoice_date'],
     bank_statement: ['period_end'],
     tax_account_statement: ['period_end'],
+    payslip: ['pay_date', 'period_end'],
     'registration.bolagsverket': ['issued_on', 'registration_date'],
     'filing.bolagsverket': ['filed_on'],
     'decision.skatteverket': ['decision_date'],
     'minutes.board': ['meeting_date'],
     'minutes.agm': ['meeting_date'],
+    share_register: ['as_of_date'],
     share_subscription_list: ['decision_date'],
     annual_report: ['signed_on', 'fiscal_year_end'],
   }

@@ -3,7 +3,7 @@ import { SE_EKONOMISK_FORENING } from './se-ekonomisk-forening'
 
 /**
  * Bostadsrättsförening: an ekonomisk förening whose purpose is to grant its
- * members bostadsrätt (BRL 1 kap. 2 §), so the profile starts from the
+ * members bostadsrätt (BRL 1 kap. 1 §), so the profile starts from the
  * ekonomisk förening's and states only what differs. Members, not owners;
  * the result closes to 2099 and carries to 2098; bundet eget kapital is the
  * members' insatser (2083) and the fond för yttre underhåll (2088), its own
@@ -21,7 +21,11 @@ import { SE_EKONOMISK_FORENING } from './se-ekonomisk-forening'
  *   INK2 the product builds from the whole result would be wrong:
  *   `incomeReturn` is null and the year-end books no tax and proposes no
  *   periodiseringsfond. An oäkta förening is taxed like an ekonomisk
- *   förening; that branch waits for the äkta/oäkta profile.
+ *   förening; that branch waits for the äkta/oäkta profile. The duty to
+ *   file does not wait ("Alla bostadsrättsföreningar ska lämna in
+ *   Inkomstdeklaration 2", Skatteverket): the deadline list carries the
+ *   INK2 row, marked as prepared outside Accounted, with the
+ *   föreningsstämma and the Bolagsverket filing (identity.companyLaw).
  * - Upplåtelseavgifter have no BAS account and are not seeded.
  *
  * Behind NEXT_PUBLIC_BOSTADSRATTSFORENING_ENABLED (default off) until the

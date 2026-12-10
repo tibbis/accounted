@@ -34,7 +34,7 @@ import {
   type UnderlagAnchoringResult,
 } from '@/lib/transactions/inbox-underlag'
 import type { InvoiceExtractionResult } from '@/types'
-import { INBOX_DOCUMENT_KINDS } from '@/lib/documents/inbox-kind'
+import { INBOX_DOCUMENT_KINDS, ownSalesReading } from '@/lib/documents/inbox-kind'
 import {
   INBOX_ITEM_DOCUMENT_HOLD,
   isOpenInboxItem,
@@ -53,7 +53,7 @@ import { resolveInboxPurchaseCategories, type InboxPurchaseCategory } from '@/li
 import type { DocumentReadingLoader } from '@/lib/documents/reading/load'
 import type { ReadingItemRow } from '@/lib/documents/reading/resolve'
 import type { DocumentReading } from '@/lib/documents/reading/types'
-import { readInboxBankMatch, type BankMatch, type BankMatchItemRow } from '@/lib/documents/inbox-bank-match'
+import { readInboxBankMatch, storedNoMatchReason, type BankMatch, type BankMatchItemRow, type BankMatchNoMatchReason } from '@/lib/documents/inbox-bank-match'
 
 type Failure = Extract<OperationOutcome<never>, { ok: false }>
 
@@ -136,7 +136,10 @@ export type InboxBookedStateRow = Pick<
 export interface InboxBookedState {
   /** The verifikat that books the item's matched transaction, when it is booked. */
   journalEntryId: string | null
-  /** Whether THIS item's document reached that verifikat; null when nothing to judge. */
+  /**
+   * Whether THIS item's document reached that verifikat, directly or as the
+   * underlag of the supplier invoice it pays; null when nothing to judge.
+   */
   underlag: UnderlagStatus | null
 }
 
@@ -277,6 +280,7 @@ interface InboxItemDetailRow extends InboxItemSummaryRow {
   bank_match_basis: string | null
   bank_match_evidence_level: string | null
   bank_match_source_key: string | null
+  bank_match_no_match_reason: string | null
 }
 
 export interface InboxItemDetail extends InboxItemSummary {
@@ -293,6 +297,8 @@ export interface InboxItemDetail extends InboxItemSummary {
   reading?: DocumentReading
   /** Match on arrival: the bank row it looks already paid by, a proposal (lib/documents/inbox-bank-match.ts). */
   bank_match: BankMatch | null
+  /** Why the last check proposed nothing, while that still holds (storedNoMatchReason); null otherwise. */
+  bank_match_no_match_reason: BankMatchNoMatchReason | null
 }
 
 /**
@@ -309,7 +315,7 @@ export async function getInboxItem(
   if (!UUID_RE.test(inboxItemId)) return NOT_FOUND
   const { data, error } = await ctx.supabase
     .from('invoice_inbox_items')
-    .select(`id, status, source, created_at, updated_at, document_id, extracted_data, extraction_skipped, matched_supplier_id, matched_transaction_id, created_supplier_invoice_id, created_journal_entry_id, email_from, email_subject, email_received_at, email_body_text, error_message, kind_hint, channel_context, routed_to_arkiv_at, bank_match_transaction_id, bank_match_basis, bank_match_evidence_level, bank_match_source_key, ${INBOX_ITEM_DOCUMENT_HOLD}`)
+    .select(`id, status, source, created_at, updated_at, document_id, extracted_data, extraction_skipped, matched_supplier_id, matched_transaction_id, created_supplier_invoice_id, created_journal_entry_id, email_from, email_subject, email_received_at, email_body_text, error_message, kind_hint, channel_context, routed_to_arkiv_at, bank_match_transaction_id, bank_match_basis, bank_match_evidence_level, bank_match_source_key, bank_match_no_match_reason, ${INBOX_ITEM_DOCUMENT_HOLD}`)
     .eq('id', inboxItemId)
     .eq('company_id', ctx.companyId)
     .maybeSingle()
@@ -325,6 +331,10 @@ export async function getInboxItem(
   } catch (err) {
     ctx.log.warn('inbox item bank match read failed', { inboxItemId, reason: err instanceof Error ? err.message : String(err) })
   }
+  // Why the last check found none, while that still holds, as stored too. A
+  // proposal read away now (its row booked since) leaves no reason: the next
+  // check writes one.
+  const noMatchReason = bankMatch ? null : storedNoMatchReason({ ...row } as BankMatchItemRow)
 
   let fileName: string | null = null
   let uploadSource: string | null = null
@@ -374,6 +384,7 @@ export async function getInboxItem(
       }),
       ...(reading ? { reading } : {}),
       bank_match: bankMatch,
+      bank_match_no_match_reason: noMatchReason,
     },
   }
 }
@@ -608,6 +619,12 @@ export const UpdateInboxItemFieldsSchema = z.object({
   // normal invoice for a credit note (or the reverse) is corrected here.
   // Negative totals still read as a credit note until they are corrected.
   documentKind: z.enum(INBOX_DOCUMENT_KINDS).nullable().optional(),
+  // The seller on the document is the company itself, as a person says it:
+  // a självfaktura its customer issued in its name (ML 17 kap. 15 §), read
+  // with the customer as the seller. True makes the reading the company's own
+  // sales document (ownSalesReading): no purchase, no payee. False only
+  // clears the mark. Either way it is the person's, and a new reading keeps it.
+  sellerIsOwnCompany: z.boolean().optional(),
   supplier: z
     .object({
       name: NullableString,
@@ -676,6 +693,9 @@ export function mergeInboxItemFields(
   if (body.documentKind !== undefined) {
     merged.documentKind = body.documentKind
   }
+  // Last, so the mark wins over a kind or a seller named beside it.
+  if (body.sellerIsOwnCompany === true) return withPersonFields(ownSalesReading(merged), correctionPaths(body))
+  if (body.sellerIsOwnCompany === false) merged.sellerIsOwnCompany = false
   return withPersonFields(merged, correctionPaths(body))
 }
 

@@ -23,12 +23,17 @@ import { isRegisterBookedInvoiceParams } from '@/lib/invoices/register-booked-in
 import { AttachDocumentPreview } from '@/components/bookkeeping/AttachDocumentPreview'
 import { MatchTransactionInvoicePreview } from '@/components/bookkeeping/MatchTransactionInvoicePreview'
 import { LinkDocumentsPreview } from './LinkDocumentsPreview'
+import { BulkSendInvoicesPreview } from './BulkSendInvoicesPreview'
+import { ReadySupplierPaymentsPreview } from './ReadySupplierPaymentsPreview'
 import { ReconciliationMatchPreview, hasReconciliationMatchDetails } from './ReconciliationMatchPreview'
 import { PurchaseCategoryPreview } from './PurchaseCategoryPreview'
+import { SalaryPayeeList, stagedSalaryPayees } from '@/components/salary/SalaryPayeeList'
+import { SupplierPayeeList, stagedSupplierPayees } from '@/components/payments/SupplierPayeeList'
 import { ProposalDocument } from './ProposalDocument'
 import { proposalDocumentRef } from './proposal-document'
 import { DocumentViewButton } from '@/components/bookkeeping/DocumentViewButton'
 import { VoucherLinesTable } from '@/components/bookkeeping/VoucherLinesTable'
+import { formatPeriodMonth } from '@/components/bookkeeping/AccrualPeriodControl'
 import { voucherLineViews, type PostingLineLike } from '@/lib/bookkeeping/voucher-line-view'
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import { complianceWarningOf, type ComplianceWarning } from './vocabulary'
@@ -231,10 +236,11 @@ function VatWarningLines({ data }: { data: Record<string, unknown> }) {
   )
 }
 
-function InvoicePreview({ data }: { data: Record<string, unknown> }) {
+function InvoicePreview({ data, selfBilled = false }: { data: Record<string, unknown>; selfBilled?: boolean }) {
   const template = useIsTemplate()
+  const t = useTranslations('pending')
   const items = isPreviewInvoiceLines(data.items) ? data.items : []
-  const [head = [], totals = []] = proposalFacts('create_invoice', data) ?? []
+  const [head = [], totals = []] = proposalFacts(selfBilled ? 'create_self_billed_invoice' : 'create_invoice', data) ?? []
 
   return (
     <div className="space-y-3 text-sm">
@@ -244,6 +250,11 @@ function InvoicePreview({ data }: { data: Record<string, unknown> }) {
         <div className={cn(!template && 'border-t pt-2')}>
           <InvoiceLineRows items={items} currency={(data.currency as string) || 'SEK'} />
         </div>
+      )}
+      {selfBilled && typeof data.posts_on_approval === 'boolean' && (
+        <p className="text-muted-foreground">
+          {t(data.posts_on_approval ? 'preview_self_billed_posts' : 'preview_self_billed_cash')}
+        </p>
       )}
       <div className={cn(!template && 'border-t pt-2')}>
         <FactRows groups={[totals]} totalsFrom={0} />
@@ -368,7 +379,7 @@ function SupplierInvoicePreview({ data }: { data: Record<string, unknown> }) {
   const tLines = useTranslations('voucher_lines')
   const accountNames = useContext(AccountNamesContext)
   const currency = (data.currency as string) || 'SEK'
-  const [head = [], totals = []] = proposalFacts('create_supplier_invoice_from_inbox', data) ?? []
+  const [head = [], totals = [], slp = []] = proposalFacts('create_supplier_invoice_from_inbox', data) ?? []
   const items = Array.isArray(data.items_preview) ? (data.items_preview as PreviewSupplierInvoiceLine[]) : []
   return (
     <div className="space-y-3 text-sm">
@@ -404,7 +415,90 @@ function SupplierInvoicePreview({ data }: { data: Record<string, unknown> }) {
           </tbody>
         </table>
       )}
+      <AccrualFacts data={data} />
       <FactRows groups={[totals]} totalsFrom={0} />
+      {slp.length > 0 && <FactRows groups={[slp]} />}
+    </div>
+  )
+}
+
+interface PreviewAccrualLine {
+  line_number: number
+  account_number: string
+  balance_account: string
+  period_start: string
+  period_end: string
+  months: Array<{ month: string; amount_sek: number }> | null
+  source?: string
+}
+
+/** Months listed in full up to this many; a longer plan shows its first ones and a count. */
+const ACCRUAL_MONTHS_SHOWN = 12
+
+interface PreviewAccruals {
+  lines: PreviewAccrualLine[]
+  skipped: Array<{ line_number: number; reason: string }>
+  /** The invoice is in another currency: the months, in kronor, say so. */
+  foreign: boolean
+}
+
+/**
+ * The periodisering the staged lines carry (preview.accruals, lib/operations/
+ * stated-period-defaults.ts): each line's period and balance account, and
+ * the kronor each month books, the split the schedule is created with.
+ * Nothing, and no hooks, when the preview names none.
+ */
+function AccrualFacts({ data }: { data: Record<string, unknown> }) {
+  const accruals = (data.accruals ?? null) as { lines?: unknown; skipped?: unknown } | null
+  const lines = Array.isArray(accruals?.lines) ? (accruals.lines as PreviewAccrualLine[]) : []
+  const skipped = Array.isArray(accruals?.skipped) ? (accruals.skipped as PreviewAccruals['skipped']) : []
+  const foreign = !isLedgerCurrency(typeof data.currency === 'string' ? data.currency : null)
+  return lines.length === 0 && skipped.length === 0 ? null : <AccrualFactsList lines={lines} skipped={skipped} foreign={foreign} />
+}
+
+function AccrualFactsList({ lines, skipped, foreign }: PreviewAccruals) {
+  const tAccrual = useTranslations('stated_period_accrual')
+  const locale = useLocale()
+  return (
+    <div className="space-y-2" data-ph-mask="">
+      <p className="text-xs font-medium text-muted-foreground">{tAccrual('heading')}</p>
+      {lines.map((line) => (
+        <div key={line.line_number} className="space-y-1">
+          <p>
+            {tAccrual(line.source === 'underlag' ? 'line_from_invoice' : 'line', {
+              line: line.line_number,
+              account: line.account_number,
+              balance: line.balance_account,
+              first: formatPeriodMonth(line.period_start, locale),
+              last: formatPeriodMonth(line.period_end, locale),
+            })}
+          </p>
+          {line.months ? (
+            <table className="w-full border-collapse text-[13px]" aria-label={tAccrual('months_label', { line: line.line_number })}>
+              <tbody>
+                {line.months.slice(0, ACCRUAL_MONTHS_SHOWN).map((month) => (
+                  <tr key={month.month}>
+                    <td className={cn(VTD_CLASS, 'text-muted-foreground')}>{formatPeriodMonth(`${month.month}-01`, locale)}</td>
+                    <td className={cn(VTD_CLASS, 'whitespace-nowrap pr-0 text-right tabular-nums')}>
+                      {foreign ? formatCurrency(month.amount_sek, 'SEK') : formatAmount(month.amount_sek)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          ) : (
+            <p className="text-xs text-muted-foreground">{tAccrual('months_unknown')}</p>
+          )}
+          {line.months && line.months.length > ACCRUAL_MONTHS_SHOWN && (
+            <p className="text-xs text-muted-foreground">{tAccrual('more_months', { count: line.months.length - ACCRUAL_MONTHS_SHOWN })}</p>
+          )}
+        </div>
+      ))}
+      {skipped.map((skip) => (
+        <p key={`skipped-${skip.line_number}`} className="text-xs text-muted-foreground">
+          {tAccrual(skip.reason === 'period_refused' ? 'skipped_period_refused' : 'skipped_months_closed', { line: skip.line_number })}
+        </p>
+      ))}
     </div>
   )
 }
@@ -529,14 +623,17 @@ function UpdateInvoicePreview({ data }: { data: Record<string, unknown> }) {
 const LEDGER_NARROW_CLASS =
   '@max-[460px]:[&_td:nth-child(2):nth-last-child(3)]:invisible @max-[460px]:[&_td:nth-child(2):nth-last-child(3)]:max-w-0 @max-[460px]:[&_td:nth-child(2):nth-last-child(3)]:overflow-hidden @max-[460px]:[&_td:nth-child(2):nth-last-child(3)]:whitespace-nowrap @max-[460px]:[&_td:nth-child(2):nth-last-child(3)]:px-0 @max-[460px]:[&_th:nth-child(2):nth-last-child(3)]:invisible @max-[460px]:[&_th:nth-child(2):nth-last-child(3)]:max-w-0 @max-[460px]:[&_th:nth-child(2):nth-last-child(3)]:overflow-hidden @max-[460px]:[&_th:nth-child(2):nth-last-child(3)]:whitespace-nowrap @max-[460px]:[&_th:nth-child(2):nth-last-child(3)]:px-0'
 
-function StagedLinesTable({
+export function StagedLinesTable({
   lines,
   showTotals = false,
   label,
+  maxRows,
 }: {
   lines: readonly PostingLineLike[]
   showTotals?: boolean
   label?: string
+  /** Lists at most this many rows, then counts the rest; the Summa row still adds up every row. */
+  maxRows?: number
 }) {
   const accountNames = useContext(AccountNamesContext)
   // The review of one proposal reads the lines as a ledger: plain amounts
@@ -563,13 +660,15 @@ function StagedLinesTable({
       // out of view. The cell is the second of four; the Summa row has three.
       className={template ? LEDGER_NARROW_CLASS : undefined}
       lines={views}
+      maxRows={maxRows}
     />
   )
 }
 
 // showSeries: false for a toEntryPreview payload, which carries no series;
 // the engine picks it per source type at commit, so defaulting to A here
-// would state a series the verifikat may not get. The missing-underlag
+// would state a series the verifikat may not get. A payload that states the
+// series the engine will pick (mark_invoice_paid's) shows it. The missing-underlag
 // warning (BFL 5 kap 6 §) is read by complianceWarningOf and rendered by
 // OperationPreview above every preview type, not here.
 function VoucherPreview({ data, showSeries = true }: { data: Record<string, unknown>; showSeries?: boolean }) {
@@ -726,6 +825,12 @@ const GENERIC_PREVIEW_SKIPPED_KEYS = new Set(['period_status', 'compliance_warni
 // One verifikat per row (journal_entries): each a toEntryPreview payload.
 function isEntryPreviewList(value: unknown): value is Record<string, unknown>[] {
   return Array.isArray(value) && value.length > 0 && value.every(isEntryPreview)
+}
+
+// An entry payload that names its verifikationsserie: the staging tool
+// resolved it as the engine will at approval.
+function statesSeries(entry: Record<string, unknown>): boolean {
+  return typeof entry.voucher_series === 'string' && entry.voucher_series !== ''
 }
 
 // A plain value the card can state on one line: text, a number, yes/no, or a
@@ -925,7 +1030,7 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
   return (
     <div className="space-y-3">
       {entryPreviews.map(([key, value]) => (
-        <VoucherPreview key={key} data={value as Record<string, unknown>} showSeries={false} />
+        <VoucherPreview key={key} data={value as Record<string, unknown>} showSeries={statesSeries(value as Record<string, unknown>)} />
       ))}
       {entryLists.map(([key, value]) => {
         const list = value as Record<string, unknown>[]
@@ -937,7 +1042,7 @@ function GenericPreview({ data, detail = false }: { data: Record<string, unknown
             </p>
             {shown.map((entry, i) => (
               <div key={i} className={cn(i > 0 && !template && 'border-t pt-3')}>
-                <VoucherPreview data={entry} showSeries={false} />
+                <VoucherPreview data={entry} showSeries={statesSeries(entry)} />
               </div>
             ))}
             {shown.length < list.length && (
@@ -1186,7 +1291,11 @@ function LinkDocumentToVoucherPreview({
 /** The warning as the approver reads it: the UI's own words where the UI owns them. */
 export function useComplianceWarningText(): (warning: ComplianceWarning) => string {
   const t = useTranslations('pending')
-  return (warning) => (warning.kind === 'missing_underlag' ? t('warning_missing_underlag') : warning.text)
+  return (warning) => {
+    if (warning.kind === 'missing_underlag') return t('warning_missing_underlag')
+    if (warning.kind === 'salary_unpaid') return t('warning_salary_unpaid')
+    return warning.text
+  }
 }
 
 /**
@@ -1217,12 +1326,19 @@ export function OperationPreview({
         return isRegisterBookedInvoiceParams(op.preview_data)
           ? <RegisterBookedInvoicePreview data={op.preview_data} />
           : <InvoicePreview data={op.preview_data} />
+      case 'create_self_billed_invoice':
+        return <InvoicePreview data={op.preview_data} selfBilled />
       case 'create_supplier_invoice_from_inbox':
         return isRegisterBookedInvoiceParams(op.preview_data)
           ? <RegisterBookedSupplierInvoicePreview data={op.preview_data} />
           : template
             ? <SupplierInvoicePreview data={op.preview_data} />
-            : <GenericPreview data={op.preview_data} />
+            : (
+                <div className="space-y-3">
+                  <GenericPreview data={op.preview_data} />
+                  <AccrualFacts data={op.preview_data} />
+                </div>
+              )
       case 'update_invoice':
         return <UpdateInvoicePreview data={op.preview_data} />
       case 'create_voucher':
@@ -1245,6 +1361,10 @@ export function OperationPreview({
         return template ? <MatchInvoiceFacts data={op.preview_data} /> : <MatchTransactionInvoicePreview data={op.preview_data} />
       case 'link_documents_to_vouchers':
         return <LinkDocumentsPreview data={op.preview_data} />
+      case 'bulk_send_invoices':
+        return <BulkSendInvoicesPreview data={op.preview_data} />
+      case 'match_ready_supplier_payments':
+        return <ReadySupplierPaymentsPreview data={op.preview_data} />
       case 'link_document_to_voucher':
         return (
           <LinkDocumentToVoucherPreview
@@ -1262,6 +1382,19 @@ export function OperationPreview({
           : <GenericPreview data={op.preview_data} detail={detail} />
       case 'set_inbox_purchase_category':
         return <PurchaseCategoryPreview data={op.preview_data} />
+      case 'prepare_salary_payment_orders': {
+        // Each payment as the run page's Betala via banken lists it: the
+        // staged preview is that dialog's dry run.
+        const salary = stagedSalaryPayees(op.preview_data)
+        return salary ? <SalaryPayeeList payees={salary.payees} total={salary.total} /> : <GenericPreview data={op.preview_data} detail={detail} />
+      }
+      case 'prepare_payment_orders': {
+        // Each supplier payment as Betala via banken lists it: the staged
+        // preview is that dialog's dry run. A payment in to the skattekonto
+        // states no lines and keeps the plain review.
+        const supplier = stagedSupplierPayees(op.preview_data)
+        return supplier ? <SupplierPayeeList payees={supplier.payees} total={supplier.total} /> : <GenericPreview data={op.preview_data} detail={detail} />
+      }
       default:
         return <GenericPreview data={op.preview_data} detail={detail} />
     }

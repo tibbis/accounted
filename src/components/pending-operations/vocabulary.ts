@@ -79,6 +79,8 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   create_dividend: 'warning_create_dividend',
   book_dividend: 'warning_book_dividend',
   pay_dividend: 'warning_pay_dividend',
+  cancel_dividend: 'warning_cancel_dividend',
+  record_ledger_dividend: 'warning_record_ledger_dividend',
   create_shareholder_contribution: 'warning_create_shareholder_contribution',
   create_capital_change: 'warning_create_capital_change',
   book_capital_change: 'warning_book_capital_change',
@@ -110,6 +112,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   create_customer: 'warning_create_customer',
   update_supplier: 'warning_update_supplier',
   archive_supplier: 'warning_archive_supplier',
+  archive_customers: 'warning_archive_customers',
   update_cash_account: 'warning_update_cash_account',
   set_primary_cash_account: 'warning_set_primary_cash_account',
   set_invoice_payee_default: 'warning_set_invoice_payee_default',
@@ -127,6 +130,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   revoke_grant: 'warning_revoke_grant',
   revoke_service_account: 'warning_revoke_service_account',
   send_payslips: 'warning_send_payslips',
+  approve_salary_run: 'warning_approve_salary_run',
   unapprove_salary_run: 'warning_unapprove_salary_run',
   attach_salary_expense_claims: 'warning_attach_salary_expense_claims',
   add_salary_run_employee: 'warning_add_salary_run_employee',
@@ -135,6 +139,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   delete_payslip_line: 'warning_delete_payslip_line',
   mark_salary_run_paid: 'warning_mark_salary_run_paid',
   correct_salary_run: 'warning_correct_salary_run',
+  set_payslip_adjustment: 'warning_set_payslip_adjustment',
   set_worked_days: 'warning_set_worked_days',
   delete_worked_days: 'warning_delete_worked_days',
   add_employee_benefit: 'warning_add_employee_benefit',
@@ -143,10 +148,14 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   add_employee_recurring_line: 'warning_add_employee_recurring_line',
   update_employee_recurring_line: 'warning_update_employee_recurring_line',
   delete_employee_recurring_line: 'warning_delete_employee_recurring_line',
+  // Without auto_send; an auto-sending schedule speaks warning_recurring_schedule_auto_send (singleActionWarning).
+  create_recurring_schedule: 'warning_create_recurring_schedule',
+  update_recurring_schedule: 'warning_update_recurring_schedule',
   delete_employee: 'warning_delete_employee',
   create_supplier_payment_batch: 'warning_create_supplier_payment_batch',
   cancel_supplier_payment_batch: 'warning_cancel_supplier_payment_batch',
   prepare_payment_orders: 'warning_prepare_payment_orders',
+  prepare_salary_payment_orders: 'warning_prepare_salary_payment_orders',
   cancel_payment_order: 'warning_cancel_payment_order',
   confirm_supplier_payee: 'warning_confirm_supplier_payee',
   bank_feed_invite: 'warning_bank_feed_invite',
@@ -160,8 +169,10 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   match_expense_payout: 'warning_match_expense_payout',
   link_transaction_journal_entry: 'warning_link_transaction_journal_entry',
   match_batch_allocate: 'warning_match_batch_allocate',
+  match_ready_supplier_payments: 'warning_match_ready_supplier_payments',
   bulk_book_transactions: 'warning_bulk_book_transactions',
   delete_document: 'warning_delete_document',
+  strike_document_link: 'warning_strike_document_link',
   set_document_type: 'warning_set_document_type',
   // The sentence for a removal that keeps nothing to put back; singleActionWarning
   // promises Senast borttagna only when the staged preview says the item can come back.
@@ -171,22 +182,30 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   correct_entry_lines_inline: 'warning_correct_entry_lines_inline',
   redate_entry: 'warning_redate_entry',
   mark_no_document_required: 'warning_mark_no_document_required',
+  mark_no_document_required_by_filter: 'warning_mark_no_document_required_by_filter',
   book_vat_settlement: 'warning_book_vat_settlement',
   mark_not_momsredovisning: 'warning_mark_not_momsredovisning',
   withdraw_not_momsredovisning: 'warning_withdraw_not_momsredovisning',
+  set_eu_sale_buyer: 'warning_set_eu_sale_buyer',
   send_invoice_peppol: 'warning_send_invoice_peppol',
   register_peppol_participant: 'warning_register_peppol_participant',
   request_peppol_access: 'warning_request_peppol_access',
   update_arsredovisning_narrative: 'warning_update_arsredovisning_narrative',
   update_arsredovisning_compliance: 'warning_update_arsredovisning_compliance',
   create_arsredovisning_version: 'warning_create_arsredovisning_version',
+  file_arsredovisning: 'warning_file_arsredovisning',
   add_arsredovisning_signature: 'warning_add_arsredovisning_signature',
+  remove_arsredovisning_signature: 'warning_remove_arsredovisning_signature',
   set_opening_balances_manual: 'warning_set_opening_balances_manual',
   correct_opening_balances: 'warning_correct_opening_balances',
   disconnect_pos_connection: 'warning_disconnect_pos_connection',
   update_pos_sales_settings: 'warning_update_pos_sales_settings',
   book_webshop_order: 'warning_book_webshop_order',
   book_pos_sales_day: 'warning_book_pos_sales_day',
+  book_spend_item: 'warning_book_spend_item',
+  book_spend_items: 'warning_book_spend_items',
+  update_spend_settings: 'warning_update_spend_settings',
+  disconnect_spend_connection: 'warning_disconnect_spend_connection',
   split_opening_balances_per_project: 'warning_split_opening_balances_per_project',
   open_collection_case: 'warning_open_collection_case',
   collection_case_action: 'warning_collection_case_action',
@@ -198,13 +217,16 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   uncredit_supplier_invoice: 'warning_uncredit_supplier_invoice',
   update_supplier_invoice: 'warning_update_supplier_invoice',
   update_supplier_invoice_item_account: 'warning_update_supplier_invoice_item_account',
+  change_supplier_invoice_supplier: 'warning_change_supplier_invoice_supplier',
   delete_dimension: 'warning_delete_dimension',
   create_invoice: 'warning_create_invoice',
+  create_self_billed_invoice: 'warning_create_self_billed_invoice',
   categorize_transaction: 'warning_categorize_transaction',
   match_transaction_invoice: 'warning_match_transaction_invoice',
   attach_document_to_transaction: 'warning_attach_document_to_transaction',
   uncategorize_transaction: 'warning_uncategorize_transaction',
   send_invoice: 'warning_send_invoice',
+  bulk_send_invoices: 'warning_bulk_send_invoices',
   mark_invoice_paid: 'warning_mark_invoice_paid',
   mark_invoice_sent: 'warning_mark_invoice_sent',
   // High risk: period/year-end/voucher edits. These are the ones the reviewer
@@ -245,17 +267,30 @@ const REGISTER_BOOKED_SENTENCE_KEYS: Record<RegisterBookedLedger, string> = {
 }
 
 /**
+ * What approving a send delivers, by the preview's document_kind (the server's
+ * sentDocumentKind): a quote, a proforma or a credit note is not "the
+ * invoice". An invoice, and a row staged before the preview carried the kind,
+ * keep the send_invoice sentence.
+ */
+const SEND_DOCUMENT_SENTENCE_KEYS: Readonly<Record<string, string>> = {
+  quote: 'warning_send_invoice_quote',
+  proforma: 'warning_send_invoice_proforma',
+  credit_note: 'warning_send_invoice_credit_note',
+}
+
+/**
  * The consequence sentence the approver consents to. Keyed on the operation
  * type; the types whose outcome depends on their params read them, so the
  * dialog never promises what the approval will not do: convert_invoice with
  * target 'order' creates a draft kundorder (no F-number, nothing booked), and
  * a create_invoice or create_supplier_invoice_from_inbox staged as the
  * registration of an already-booked invoice posts nothing (crm#1094).
- * One type reads the staged preview instead: delete_inbox_item says the item
+ * Two types read the staged preview instead: delete_inbox_item says the item
  * can be put back only when the preview's can_be_put_back is true (the
  * server's removalCanBePutBack, lib/documents/inbox-item-state.ts), and
  * says permanent for every other removal, also one staged before the
- * preview carried it.
+ * preview carried it; send_invoice names the document it delivers
+ * (SEND_DOCUMENT_SENTENCE_KEYS).
  * `t` reads the "pending" namespace.
  */
 export function singleActionWarning(
@@ -267,6 +302,12 @@ export function singleActionWarning(
   if (operationType === 'delete_inbox_item' && (preview as { can_be_put_back?: unknown } | null | undefined)?.can_be_put_back === true) {
     return t('warning_delete_inbox_item_put_back')
   }
+  if (operationType === 'send_invoice') {
+    const kind = (preview as { document_kind?: unknown } | null | undefined)?.document_kind
+    if (typeof kind === 'string' && Object.hasOwn(SEND_DOCUMENT_SENTENCE_KEYS, kind)) {
+      return t(SEND_DOCUMENT_SENTENCE_KEYS[kind])
+    }
+  }
   if (operationType === 'convert_invoice' && params?.target === 'order') {
     return t('warning_convert_invoice_order')
   }
@@ -275,6 +316,10 @@ export function singleActionWarning(
   }
   const ledger = registerBookedLedgerOf(operationType, params)
   if (ledger) return t(REGISTER_BOOKED_SENTENCE_KEYS[ledger])
+  // Payslips to a Kivra or Billo mailbox: the email link only for whoever it does not reach.
+  if (operationType === 'send_payslips' && (params?.channel === 'kivra' || params?.channel === 'billo')) {
+    return t('warning_send_payslips_mailbox')
+  }
   // A kontantfaktura (crm#1281): issued already paid, not merely sent.
   if (operationType === 'mark_invoice_sent' && params?.paid_at_issue) {
     return t('warning_mark_invoice_sent_paid_at_issue')
@@ -324,12 +369,15 @@ export function rowConsentSentence(
     status: string
     risk_level?: string | null
     params?: Record<string, unknown> | null
+    preview_data?: unknown
   },
   t: (key: string) => string,
 ): string {
   if (op.status !== 'pending') return ''
   const registration = registerBookedLedgerOf(op.operation_type, op.params) !== null
-  return op.risk_level === 'high' || registration ? singleActionWarning(op.operation_type, op.params, t) : ''
+  return op.risk_level === 'high' || registration
+    ? singleActionWarning(op.operation_type, op.params, t, op.preview_data)
+    : ''
 }
 
 /**
@@ -392,6 +440,11 @@ export function rejectionCategoryLabel(
  *   running a second, looser policy. The UI sentence stays conditional
  *   ("om ... avser en mottagen handling"): accruals and FX entries
  *   legitimately lack a kvitto.
+ * - salary_unpaid: prepare_salary_payment_orders notes, for a paid or booked
+ *   run or one with a payment file, that the person approving confirms the
+ *   pay has not left another way. The server writes it once, in Swedish, for
+ *   the agent's staging answer too; the UI says it in the viewer's language.
+ *   The type posts nothing, so no other advisory joins its note.
  * - vat: create_invoice and update_invoice stage the VAT-treatment
  *   explanation twice, English prose in compliance_warning for the agent and
  *   Swedish in vat_warnings; only the Swedish one is for the approver.
@@ -399,6 +452,7 @@ export function rejectionCategoryLabel(
  */
 export type ComplianceWarning =
   | { kind: 'missing_underlag' }
+  | { kind: 'salary_unpaid' }
   | { kind: 'vat'; text: string }
   | { kind: 'note'; text: string }
 
@@ -427,5 +481,6 @@ export function complianceWarningOf(op: {
   const note = typeof data.compliance_warning === 'string' ? data.compliance_warning.trim() : ''
   if (!note) return null
   if (op.operation_type === 'create_voucher') return { kind: 'missing_underlag' }
+  if (op.operation_type === 'prepare_salary_payment_orders') return { kind: 'salary_unpaid' }
   return { kind: 'note', text: note }
 }

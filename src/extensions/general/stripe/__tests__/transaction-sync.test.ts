@@ -3,16 +3,20 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 
 const balanceTransactionsList = vi.fn()
 const payoutsList = vi.fn()
+const checkoutSessionsList = vi.fn()
+const paymentIntentsRetrieve = vi.fn()
 
 vi.mock('@/lib/stripe/client', () => ({
   getStripe: () => ({
     balanceTransactions: { list: balanceTransactionsList },
     payouts: { list: payoutsList },
+    checkout: { sessions: { list: checkoutSessionsList } },
+    paymentIntents: { retrieve: paymentIntentsRetrieve },
   }),
 }))
 
-vi.mock('@/lib/reconciliation/gl-balance', () => ({
-  sumAccountBalance: vi.fn(),
+vi.mock('@/lib/bookkeeping/account-balance', () => ({
+  accountBalanceThrough: vi.fn(),
 }))
 
 vi.mock('@/lib/transactions/ingest', () => ({
@@ -36,17 +40,20 @@ vi.mock('@/lib/entitlements/has-capability', async (importOriginal) => {
 import { ingestTransactions } from '@/lib/transactions/ingest'
 import { ensureManualCashAccount } from '@/lib/cash-accounts/service'
 import { syncMappedAccounts } from '@/lib/import/account-sync'
-import { sumAccountBalance } from '@/lib/reconciliation/gl-balance'
+import { accountBalanceThrough } from '@/lib/bookkeeping/account-balance'
 import { eventBus } from '@/lib/events/bus'
 import {
   STRIPE_IMPORT_SOURCE,
   STRIPE_LEDGER_ACCOUNT,
   isLedgerCurrency,
   mapBalanceTransaction,
+  stripeAmountsInHundredths,
   stripeExternalId,
   STRIPE_HISTORY_TOO_LARGE_MESSAGE,
   stripeFeeExternalId,
+  stripeWithheldTaxExternalId,
   syncStripeBalanceTransactions,
+  withheldTaxOf,
   type BalanceTxnLike,
 } from '../lib/transaction-sync'
 import type { StripeConnection } from '../types'
@@ -201,7 +208,7 @@ interface CapturedQuery {
   ops: Array<{ method: string; args: unknown[] }>
 }
 
-function createCaptureSupabase(resultsByTable: Record<string, unknown[]> = {}) {
+function createCaptureSupabase(resultsByTable: Record<string, unknown[]> = {}, firstAccounts: unknown[] = []) {
   const queries: CapturedQuery[] = []
   const queues = new Map<string, unknown[]>(
     Object.entries(resultsByTable).map(([table, results]) => [table, [...results]]),
@@ -211,7 +218,20 @@ function createCaptureSupabase(resultsByTable: Record<string, unknown[]> = {}) {
       const captured: CapturedQuery = { table, ops: [] }
       queries.push(captured)
       const queue = queues.get(table)
-      const result = queue && queue.length > 0 ? queue.shift() : { data: null, error: null }
+      // Answered when awaited, so a read can be told by its chain: the read of
+      // the company's first connected Stripe account (where a balance with no
+      // account yet starts) finds none unless a test passes firstAccounts, and
+      // is kept out of `queries`, which the tests read for the connection's
+      // own reads and writes.
+      const answer = () => {
+        const firstAccountRead = table === 'stripe_connections'
+          && captured.ops.some((o) => o.method === 'order' && o.args[0] === 'connected_at')
+        if (firstAccountRead) {
+          queries.splice(queries.indexOf(captured), 1)
+          return firstAccounts.shift() ?? { data: [], error: null }
+        }
+        return queue && queue.length > 0 ? queue.shift() : { data: null, error: null }
+      }
       const chain: Record<string, unknown> = {}
       const recorder =
         (method: string) =>
@@ -221,11 +241,11 @@ function createCaptureSupabase(resultsByTable: Record<string, unknown[]> = {}) {
         }
       for (const method of [
         'select', 'update', 'insert', 'upsert', 'eq', 'neq', 'in', 'is', 'not',
-        'order', 'limit', 'range', 'gte', 'lte', 'maybeSingle', 'single',
+        'order', 'limit', 'range', 'gte', 'lte', 'like', 'maybeSingle', 'single',
       ]) {
         chain[method] = recorder(method)
       }
-      chain.then = (resolve: (v: unknown) => unknown) => Promise.resolve(result).then(resolve)
+      chain.then = (resolve: (v: unknown) => unknown) => Promise.resolve(answer()).then(resolve)
       return chain
     },
   }
@@ -256,8 +276,11 @@ beforeEach(() => {
   balanceTransactionsList.mockReset()
   stubList([])
   // Default: an empty 1686 and no payout before the connection.
-  vi.mocked(sumAccountBalance).mockResolvedValue(0)
+  vi.mocked(accountBalanceThrough).mockResolvedValue(0)
   payoutsList.mockResolvedValue({ data: [] })
+  // Default: an account that does not use Managed Payments.
+  checkoutSessionsList.mockResolvedValue({ data: [] })
+  paymentIntentsRetrieve.mockImplementation(async (id: string) => ({ id, managed_payments: null }))
   vi.mocked(ingestTransactions).mockResolvedValue({
     imported: 0,
     duplicates: 0,
@@ -285,6 +308,10 @@ describe('external id formats', () => {
 
   it('fee row id is stripe_{acct}_{txn}_fee', () => {
     expect(stripeFeeExternalId('acct_1', 'txn_abc')).toBe('stripe_acct_1_txn_abc_fee')
+  })
+
+  it('withheld-tax row id is stripe_{acct}_{txn}_withheld_tax', () => {
+    expect(stripeWithheldTaxExternalId('acct_1', 'txn_abc')).toBe('stripe_acct_1_txn_abc_withheld_tax')
   })
 
   // The booking-time duplicate guard trusts a different id between two Stripe
@@ -318,6 +345,41 @@ describe('mapBalanceTransaction', () => {
       description: 'Stripe-avgift (Stripe-betalning Anna Andersson)',
       transaction_method: 'fee',
     })
+  })
+
+  it("keeps the buyer's billing address country and card country apart on the sale row, and on no other row", () => {
+    const rows = mapBalanceTransaction(
+      'acct_1',
+      makeCharge({
+        source: {
+          id: 'ch_1',
+          object: 'charge',
+          billing_details: { name: 'Anna Andersson', address: { country: 'se' } },
+          payment_method_details: { type: 'card', card: { country: 'US' } },
+        } as unknown as BalanceTxnLike['source'],
+      }),
+    )
+    expect(rows[0]).toMatchObject({ billing_country: 'SE', card_country: 'US' })
+    // The fee is Stripe's own: no buyer.
+    expect(rows[1]).not.toHaveProperty('billing_country')
+    expect(rows[1]).not.toHaveProperty('card_country')
+    // A payout has no buyer either.
+    expect(mapBalanceTransaction('acct_1', makePayoutTxn())[0]).toMatchObject({ billing_country: null, card_country: null })
+  })
+
+  it('leaves a country empty when Stripe states none, or none in ISO form', () => {
+    const rows = mapBalanceTransaction(
+      'acct_1',
+      makeCharge({
+        source: {
+          id: 'ch_1',
+          object: 'charge',
+          billing_details: { name: 'Anna Andersson', address: { country: null } },
+          payment_method_details: { type: 'card', card: { country: 'USA' } },
+        } as unknown as BalanceTxnLike['source'],
+      }),
+    )
+    expect(rows[0]).toMatchObject({ billing_country: null, card_country: null })
   })
 
   it('uses the charge description when billing details carry no name', () => {
@@ -440,7 +502,7 @@ describe('syncStripeBalanceTransactions', () => {
       // The books hold the Stripe balance (kept by hand up to the day before):
       // the feed starts at the connection day, as the panel says, so a payment
       // made earlier that same day is not lost between the two.
-      vi.mocked(sumAccountBalance).mockResolvedValue(2116.99)
+      vi.mocked(accountBalanceThrough).mockResolvedValue(2116.99)
       stubList([makeCharge({ id: 'txn_night', created: BEFORE_CONNECTING })])
       const { supabase } = createCaptureSupabase({
         company_settings: [{ data: { bookkeeping_locked_through: null }, error: null }],
@@ -449,9 +511,8 @@ describe('syncStripeBalanceTransactions', () => {
       const summary = await syncStripeBalanceTransactions(supabase, { ...CONNECTION, ...TICKET })
 
       expect(listWindowGte()).toBe(DAY_START_SEC)
-      expect(vi.mocked(sumAccountBalance)).toHaveBeenCalledWith(supabase, 'company-1', '1686', {
-        beforeDate: '2026-10-18',
-      })
+      // The balance at the end of the day before the start day, from the latest ingående balans.
+      expect(vi.mocked(accountBalanceThrough)).toHaveBeenCalledWith(supabase, 'company-1', '1686', '2026-10-17')
       // The ledger already answers it: Stripe's payouts are never asked.
       expect(payoutsList).not.toHaveBeenCalled()
       expect(summary.fetched).toBe(1)
@@ -460,7 +521,7 @@ describe('syncStripeBalanceTransactions', () => {
     })
 
     it('treats a failed ledger read like a carried balance (never imports more than before)', async () => {
-      vi.mocked(sumAccountBalance).mockResolvedValue(null)
+      vi.mocked(accountBalanceThrough).mockResolvedValue(null)
       stubList([])
       const { supabase } = createCaptureSupabase()
 
@@ -602,7 +663,7 @@ describe('syncStripeBalanceTransactions', () => {
 
     // Empty 1686, no payout: the open-balance lookback from the connection.
     expect(listWindowGte()).toBe(CONNECTED_SEC - 90 * 86_400)
-    expect(vi.mocked(sumAccountBalance)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(accountBalanceThrough)).toHaveBeenCalledTimes(1)
   })
 
   it('clamps the overlap at the connection moment while still within a day of it', async () => {
@@ -622,7 +683,7 @@ describe('syncStripeBalanceTransactions', () => {
   const BACKFILL_SEC = Math.floor(Date.parse(BACKFILL) / 1000)
 
   it('honours a backfill day exactly when 1686 already carries the balance before it', async () => {
-    vi.mocked(sumAccountBalance).mockResolvedValue(-120.5)
+    vi.mocked(accountBalanceThrough).mockResolvedValue(-120.5)
     stubList([makeCharge()])
     const { supabase } = createCaptureSupabase({
       company_settings: [{ data: { bookkeeping_locked_through: null }, error: null }],
@@ -631,9 +692,7 @@ describe('syncStripeBalanceTransactions', () => {
     await syncStripeBalanceTransactions(supabase, { ...CONNECTION, last_balance_txn_synced_at: BACKFILL })
 
     expect(listWindowGte()).toBe(BACKFILL_SEC)
-    expect(vi.mocked(sumAccountBalance)).toHaveBeenCalledWith(supabase, 'company-1', '1686', {
-      beforeDate: '2026-01-01',
-    })
+    expect(vi.mocked(accountBalanceThrough)).toHaveBeenCalledWith(supabase, 'company-1', '1686', '2025-12-31')
     expect(payoutsList).not.toHaveBeenCalled()
   })
 
@@ -732,6 +791,8 @@ describe('syncStripeBalanceTransactions', () => {
     expect(summary).toMatchObject({ fetched: 1, imported: 2, duplicates: 0, errors: 0 })
     expect(vi.mocked(ensureManualCashAccount)).toHaveBeenCalledWith(
       supabase, 'company-1', STRIPE_LEDGER_ACCOUNT, 'SEK', 'Stripe-saldo',
+      { payment_provider: 'stripe', payment_provider_account: 'acct_1' },
+      expect.any(Function),
     )
     const [, companyId, userId, rows, options] =
       vi.mocked(ingestTransactions).mock.calls[0]
@@ -740,48 +801,145 @@ describe('syncStripeBalanceTransactions', () => {
     expect((rows as unknown[]).length).toBe(2)
     // stableExternalIds: a Stripe id names one booking for good, so a second
     // identical refund in a later ingest call is never a copy of the first.
+    // settlementCashAccountId: the account the number was read for, so a
+    // number the account has since left binds the rows to no account never.
     expect(options).toEqual({
       settlementAccount: STRIPE_LEDGER_ACCOUNT,
+      settlementCashAccountId: 'cash-account-1',
       skipAutoCategorization: true,
       stableExternalIds: true,
     })
   })
 
-  describe('non-SEK balance transactions (accounted#58 P1.10)', () => {
-    it('ingests only the SEK rows and counts the rest as foreignCurrency', async () => {
-      // A Stripe account holding a USD balance: Stripe states those balance
-      // transactions in USD and gives no kronor value, and the 1686 cash
-      // account is kept in SEK, where the bank-booking guards refuse them.
+  describe('the account the company chose for the balance', () => {
+    // A company that has always kept Stripe on 1943 moved the Stripe balance
+    // there: every read of "the balance's account" must say 1943, or rows land
+    // on a new 1686 account and the balance is split again.
+    const MOVED = { data: [{ id: 'cash-stripe', ledger_account: '1943', bank_connection_id: null, payment_provider: 'stripe' }], error: null }
+
+    it('creates nothing on 1686: settles on the chosen account and reads the start balance there', async () => {
+      stubList([makeCharge()])
+      vi.mocked(accountBalanceThrough).mockResolvedValue(48_210.5)
+      const { supabase } = createCaptureSupabase({ cash_accounts: Array.from({ length: 10 }, () => MOVED) })
+
+      await syncStripeBalanceTransactions(supabase, { ...CONNECTION, last_balance_txn_synced_at: CONNECTION.connected_at })
+
+      expect(vi.mocked(accountBalanceThrough)).toHaveBeenCalledWith(supabase, 'company-1', '1943', expect.anything())
+      // The account exists: nothing is made, on 1686 or anywhere.
+      expect(vi.mocked(ensureManualCashAccount)).not.toHaveBeenCalled()
+      expect(vi.mocked(ingestTransactions).mock.calls[0][4]).toMatchObject({
+        settlementAccount: '1943',
+        settlementCashAccountId: 'cash-stripe',
+      })
+      // The chosen account is in the chart already: 1686 is not seeded on its first run.
+      expect(vi.mocked(syncMappedAccounts)).not.toHaveBeenCalled()
+    })
+
+    it('stops when the account moved between its read and the ingest, keeping the cursor', async () => {
+      stubList([makeCharge()])
+      vi.mocked(ingestTransactions).mockRejectedValue(new Error('Ingest settlement account changed; read it again'))
+      const { supabase, cursorWrites } = createCaptureSupabase({ cash_accounts: Array.from({ length: 10 }, () => MOVED) })
+
+      await expect(syncStripeBalanceTransactions(supabase, { ...CONNECTION, last_balance_txn_synced_at: '2026-07-05T00:00:00.000Z' }))
+        .rejects.toThrow('Ingest settlement account changed')
+      expect(cursorWrites()).toEqual([])
+    })
+
+    it('stops instead of guessing 1686 when the cash accounts cannot be read', async () => {
+      stubList([makeCharge()])
+      const unreadable = { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } }
+      const { supabase } = createCaptureSupabase({ cash_accounts: [unreadable] })
+
+      await expect(syncStripeBalanceTransactions(supabase, { ...CONNECTION })).rejects.toThrow('cash accounts unreadable')
+      expect(vi.mocked(ingestTransactions)).not.toHaveBeenCalled()
+      expect(vi.mocked(ensureManualCashAccount)).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('non-SEK balance transactions: a balance account per currency', () => {
+    /** The marked USD balance account as the cash-account reads return it. */
+    const USD_BALANCE = { id: 'usd-1', ledger_account: '1935', bank_connection_id: null, payment_provider: 'stripe', currency: 'USD' }
+
+    /** The rows handed to ingest, per settlement account. */
+    function ingestCalls() {
+      return vi.mocked(ingestTransactions).mock.calls.map((call) => ({
+        currencies: [...new Set((call[3] as Array<{ currency: string }>).map((r) => r.currency))],
+        ids: (call[3] as Array<{ external_id: string }>).map((r) => r.external_id),
+        options: call[4] as { settlementAccount: string; settlementCashAccountId: string },
+      }))
+    }
+
+    it('imports a USD balance on an account of its own, made on the first free number, beside the SEK one', async () => {
+      // Stripe states a USD balance's transactions in USD with no kronor
+      // value; the SEK account cannot carry them, an account in USD can, and
+      // ingest gives each row the Riksbank rate of its day.
       stubList([
         makeCharge(),
         makeCharge({ id: 'txn_usd_1', currency: 'usd' }),
         makePayoutTxn({ id: 'txn_usd_po', currency: 'usd' }),
       ])
-      const { supabase } = createCaptureSupabase({
+      const { supabase, queriesFor, op } = createCaptureSupabase({
         company_settings: [{ data: null, error: null }],
+        // planFetch, the SEK account at the run's start, the USD lookup, the
+        // USD insert, then the SEK account for its rows.
+        cash_accounts: [{ data: [] }, { data: [] }, { data: [] }, { data: { id: 'usd-new' } }, { data: [] }],
+        chart_of_accounts: [{ data: [{ account_number: '1930' }, { account_number: '1931' }] }],
       })
-      const warn = vi.fn()
-      const log = { warn, info: vi.fn(), error: vi.fn(), debug: vi.fn() } as never
+      const info = vi.fn()
+      const log = { warn: vi.fn(), info, error: vi.fn(), debug: vi.fn() } as never
 
       const summary = await syncStripeBalanceTransactions(supabase, { ...CONNECTION }, log)
 
       expect(summary).toMatchObject({ fetched: 3, foreignCurrency: 2 })
-      const rows = vi.mocked(ingestTransactions).mock.calls[0][3] as Array<{ currency: string; external_id: string }>
-      expect(rows.map((r) => r.currency)).toEqual(['SEK', 'SEK'])
-      expect(rows.map((r) => r.external_id)).toEqual([
-        stripeExternalId('acct_1', 'txn_charge_1'),
-        stripeFeeExternalId('acct_1', 'txn_charge_1'),
+      const calls = ingestCalls()
+      expect(calls).toHaveLength(2)
+      const usd = calls.find((c) => c.currencies.includes('USD'))!
+      const sek = calls.find((c) => c.currencies.includes('SEK'))!
+      expect(usd.currencies).toEqual(['USD'])
+      expect(usd.options).toMatchObject({ settlementAccount: '1935', settlementCashAccountId: 'usd-new' })
+      expect(usd.ids).toEqual([
+        stripeExternalId('acct_1', 'txn_usd_1'),
+        stripeFeeExternalId('acct_1', 'txn_usd_1'),
+        stripeExternalId('acct_1', 'txn_usd_po'),
       ])
-      expect(warn).toHaveBeenCalledWith('non-SEK balance transactions left out of the feed', {
+      expect(sek.currencies).toEqual(['SEK'])
+      expect(sek.options).toMatchObject({ settlementAccount: STRIPE_LEDGER_ACCOUNT, settlementCashAccountId: 'cash-account-1' })
+
+      // 1931 is in the chart (an imported chart names real accounts there),
+      // and 1932-1934 are the currencies' own bank account numbers.
+      const insert = queriesFor('cash_accounts').map((q) => op(q, 'insert')).find(Boolean)
+      expect(insert?.args[0]).toEqual({
+        company_id: 'company-1',
+        ledger_account: '1935',
+        currency: 'USD',
+        name: 'Stripe-saldo USD',
+        enabled: true,
+        is_primary: false,
+        invoice_payee: false,
+        source: 'manual',
+        payment_provider: 'stripe',
+        payment_provider_account: 'acct_1',
+      })
+      expect(vi.mocked(syncMappedAccounts)).toHaveBeenCalledWith(
+        supabase,
+        'company-1',
+        'user-1',
+        [expect.objectContaining({ targetAccount: '1935' })],
+        false,
+      )
+      expect(info).toHaveBeenCalledWith('non-SEK balance transactions imported on their currency balance accounts', {
         connectionId: 'conn-1',
         currencies: { USD: 2 },
       })
     })
 
-    it('ingests nothing for a run with only non-SEK rows but still moves the cursor past them', async () => {
-      stubList([makeCharge({ id: 'txn_eur_1', currency: 'eur', created: CREATED + 4 * DAY })])
-      const { supabase, cursorWrites } = createCaptureSupabase({
+    it('puts a later run\'s USD rows on the marked USD balance account, wherever it books', async () => {
+      stubList([makeCharge({ id: 'txn_usd_2', currency: 'usd', created: CREATED + 4 * DAY, fee: 0 })])
+      const { supabase, queriesFor, op, cursorWrites } = createCaptureSupabase({
         company_settings: [{ data: null, error: null }],
+        cash_accounts: [{ data: [USD_BALANCE] }, { data: [USD_BALANCE] }, { data: [USD_BALANCE] }],
+        // The account already holds rows: its open balance was read then.
+        transactions: [{ data: [{ id: 'held-1' }] }],
       })
 
       const summary = await syncStripeBalanceTransactions(supabase, {
@@ -789,11 +947,201 @@ describe('syncStripeBalanceTransactions', () => {
         last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z',
       })
 
-      expect(summary).toMatchObject({ fetched: 1, imported: 0, foreignCurrency: 1 })
-      expect(vi.mocked(ingestTransactions)).not.toHaveBeenCalled()
-      // Left out is processed: the cursor moves on to the run start, so the
-      // next run does not list them again.
+      expect(summary).toMatchObject({ fetched: 1, foreignCurrency: 1 })
+      expect(ingestCalls()).toEqual([
+        {
+          currencies: ['USD'],
+          ids: [stripeExternalId('acct_1', 'txn_usd_2')],
+          options: expect.objectContaining({ settlementAccount: '1935', settlementCashAccountId: 'usd-1' }),
+        },
+      ])
+      expect(queriesFor('cash_accounts').some((q) => op(q, 'insert'))).toBe(false)
+      expect(payoutsList).not.toHaveBeenCalled()
       expect(Date.parse(cursorWrites().at(-1)!)).toBe(Math.floor(Date.now() / 1000) * 1000)
+    })
+
+    it('leaves a currency out, counted and told to us, when no free number is left for its account', async () => {
+      stubList([makeCharge({ id: 'txn_eur_1', currency: 'eur', created: CREATED + 4 * DAY })])
+      const everySlot = Array.from({ length: 29 }, (_, i) => ({ account_number: String(1931 + i), account_name: 'Bank' }))
+      const { supabase, cursorWrites } = createCaptureSupabase({
+        company_settings: [{ data: null, error: null }],
+        cash_accounts: [{ data: [] }, { data: [] }, { data: [] }],
+        chart_of_accounts: [{ data: everySlot }],
+      })
+      const error = vi.fn()
+      const log = { warn: vi.fn(), info: vi.fn(), error, debug: vi.fn() } as never
+
+      const summary = await syncStripeBalanceTransactions(
+        supabase,
+        { ...CONNECTION, last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z' },
+        log,
+      )
+
+      expect(summary).toMatchObject({ fetched: 1, foreignCurrency: 0, foreignCurrencyLeftOut: 1 })
+      expect(vi.mocked(ingestTransactions)).not.toHaveBeenCalled()
+      expect(error).toHaveBeenCalledWith(
+        'stripe balance transactions in a currency left out of the feed',
+        expect.objectContaining({ currency: 'EUR', count: 1, reason: expect.stringContaining('1931-1959'), alert: true }),
+      )
+      // A deliberate refusal: the rows are left out and the cursor moves on.
+      expect(Date.parse(cursorWrites().at(-1)!)).toBe(Math.floor(Date.now() / 1000) * 1000)
+    })
+
+    it('never holds up the SEK rows when the account in another currency cannot be written', async () => {
+      // Code that runs before the per-currency index: the SEK balance is
+      // marked, so the USD account is refused by the old one-per-provider
+      // index and no winner is found. The SEK rows still land, and no chart
+      // row is left behind for a number the account never got.
+      stubList([
+        makeCharge({ id: 'txn_charge_9', created: CREATED + 4 * DAY }),
+        makeCharge({ id: 'txn_usd_9', currency: 'usd', created: CREATED + 4 * DAY }),
+      ])
+      const refused = { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "cash_accounts_one_balance_per_provider"' } }
+      const { supabase, cursorWrites } = createCaptureSupabase({
+        company_settings: [{ data: null, error: null }],
+        cash_accounts: [{ data: [] }, { data: [] }, { data: [] }, refused, { data: [] }, { data: [] }],
+        chart_of_accounts: [{ data: [] }],
+      })
+
+      const summary = await syncStripeBalanceTransactions(supabase, {
+        ...CONNECTION,
+        last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z',
+      })
+
+      expect(summary).toMatchObject({ foreignCurrency: 0, foreignCurrencyLeftOut: 1 })
+      expect(ingestCalls()).toEqual([
+        {
+          currencies: ['SEK'],
+          ids: [stripeExternalId('acct_1', 'txn_charge_9'), stripeFeeExternalId('acct_1', 'txn_charge_9')],
+          options: expect.objectContaining({ settlementAccount: STRIPE_LEDGER_ACCOUNT }),
+        },
+      ])
+      expect(vi.mocked(syncMappedAccounts)).not.toHaveBeenCalled()
+      // A failed write is passing: the cursor stays before the chunk, so the
+      // next run reads the USD row again (the SEK rows are deduplicated).
+      for (const write of cursorWrites()) {
+        expect(Date.parse(write)).toBeLessThanOrEqual((CREATED + 4 * DAY) * 1000 - 1000)
+      }
+    })
+
+    it('makes the account on a chart row already named after it, without writing the chart again', async () => {
+      stubList([makeCharge({ id: 'txn_usd_4', currency: 'usd', created: CREATED + 4 * DAY, fee: 0 })])
+      const { supabase, queriesFor, op } = createCaptureSupabase({
+        company_settings: [{ data: null, error: null }],
+        cash_accounts: [{ data: [] }, { data: [] }, { data: [] }, { data: { id: 'usd-again' } }],
+        chart_of_accounts: [{ data: [{ account_number: '1931', account_name: 'Nordnet' }, { account_number: '1936', account_name: 'Stripe-saldo USD' }] }],
+      })
+
+      await syncStripeBalanceTransactions(supabase, { ...CONNECTION, last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z' })
+
+      const insert = queriesFor('cash_accounts').map((q) => op(q, 'insert')).find(Boolean)
+      expect((insert?.args[0] as { ledger_account: string }).ledger_account).toBe('1936')
+      expect(vi.mocked(syncMappedAccounts)).not.toHaveBeenCalled()
+      expect(ingestCalls().at(-1)?.options).toMatchObject({ settlementAccount: '1936', settlementCashAccountId: 'usd-again' })
+    })
+
+    it('leaves out a currency Stripe does not state in hundredths, and imports the rest', async () => {
+      // 500 in a JPY balance transaction is 500 JPY, not 5.00: amount / 100
+      // would import it a hundred times too small.
+      stubList([
+        makeCharge({ id: 'txn_charge_7', created: CREATED + 4 * DAY }),
+        makeCharge({ id: 'txn_jpy_1', currency: 'jpy', amount: 5_000, fee: 0, created: CREATED + 4 * DAY }),
+      ])
+      const { supabase } = createCaptureSupabase({ company_settings: [{ data: null, error: null }] })
+
+      const summary = await syncStripeBalanceTransactions(supabase, {
+        ...CONNECTION,
+        last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z',
+      })
+
+      expect(summary).toMatchObject({ fetched: 2, foreignCurrencyLeftOut: 1 })
+      expect(ingestCalls().map((c) => c.currencies)).toEqual([['SEK']])
+    })
+
+    it('reads the open balance of a currency that first shows up on a connection already syncing', async () => {
+      // The connection has synced for weeks; its USD balance was left out
+      // until now. The new USD account must start with the USD money still on
+      // the balance (made payable after the last USD payout), or that payout's
+      // successor carries out money the account never had.
+      const cursorSec = Date.parse('2026-07-10T00:00:00.000Z') / 1000
+      const lastUsdPayoutSec = cursorSec - 20 * DAY
+      stubList([
+        makeCharge({ id: 'txn_usd_swept', currency: 'usd', fee: 0, created: cursorSec - 40 * DAY, available_on: cursorSec - 38 * DAY }),
+        makePayoutTxn({ id: 'txn_usd_po_old', currency: 'usd', created: lastUsdPayoutSec }),
+        makeCharge({ id: 'txn_usd_open', currency: 'usd', fee: 0, created: cursorSec - 5 * DAY, available_on: cursorSec - 3 * DAY }),
+        makeCharge({ id: 'txn_usd_new', currency: 'usd', fee: 0, created: cursorSec + 2 * DAY }),
+      ])
+      payoutsList.mockResolvedValue({ data: [{ currency: 'usd', created: lastUsdPayoutSec }] })
+      const { supabase } = createCaptureSupabase({
+        company_settings: [{ data: null, error: null }],
+        cash_accounts: [{ data: [] }, { data: [] }, { data: [] }, { data: { id: 'usd-new' } }],
+        chart_of_accounts: [{ data: [] }],
+      })
+
+      const summary = await syncStripeBalanceTransactions(supabase, {
+        ...CONNECTION,
+        last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z',
+      })
+
+      const usdIds = ingestCalls().flatMap((c) => c.ids)
+      expect(usdIds).toEqual([stripeExternalId('acct_1', 'txn_usd_open'), stripeExternalId('acct_1', 'txn_usd_new')])
+      expect(ingestCalls().every((c) => c.options.settlementCashAccountId === 'usd-new')).toBe(true)
+      // The open balance is read from a month before the last USD payout up to
+      // where the run reads (the cursor less its 24h overlap).
+      expect(listWindows()).toContainEqual({ gte: lastUsdPayoutSec - 31 * DAY, lt: cursorSec - DAY })
+      expect(summary).toMatchObject({ fetched: 2, foreignCurrency: 2 })
+    })
+
+    it('reads no currency\'s open balance twice on a first run that read the balance at its feed start', async () => {
+      // An empty 1686 and no payouts: the first run reads everything still on
+      // the balance before its start, in every currency, itself.
+      const startSec = Date.parse(CONNECTION.connected_at!) / 1000
+      stubList([makeCharge({ id: 'txn_usd_pre', currency: 'usd', fee: 0, created: startSec - 2 * DAY })])
+      const { supabase } = createCaptureSupabase({
+        company_settings: [{ data: null, error: null }],
+        cash_accounts: [{ data: [] }, { data: [] }, { data: [] }, { data: { id: 'usd-first' } }],
+        chart_of_accounts: [{ data: [] }],
+      })
+
+      await syncStripeBalanceTransactions(supabase, { ...CONNECTION })
+
+      expect(ingestCalls().flatMap((c) => c.ids)).toEqual([stripeExternalId('acct_1', 'txn_usd_pre')])
+      // One payout read (the plan's), and no window before the plan's own start.
+      expect(payoutsList).toHaveBeenCalledTimes(1)
+      expect(listWindows()[0].gte).toBe(Math.min(...listWindows().map((w) => w.gte)))
+    })
+
+    it('does not read a currency\'s open balance when the books already carry one on its account', async () => {
+      stubList([makeCharge({ id: 'txn_usd_5', currency: 'usd', fee: 0, created: CREATED + 4 * DAY })])
+      vi.mocked(accountBalanceThrough).mockImplementation(async (_s, _c, ledger) => (ledger === '1935' ? 1_250 : 0))
+      const { supabase } = createCaptureSupabase({
+        company_settings: [{ data: null, error: null }],
+        cash_accounts: [{ data: [USD_BALANCE] }, { data: [USD_BALANCE] }, { data: [USD_BALANCE] }],
+      })
+
+      await syncStripeBalanceTransactions(supabase, { ...CONNECTION, last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z' })
+
+      expect(payoutsList).not.toHaveBeenCalled()
+      expect(ingestCalls().flatMap((c) => c.ids)).toEqual([stripeExternalId('acct_1', 'txn_usd_5')])
+    })
+
+    it('reads the account another run made first when its own insert loses the race', async () => {
+      stubList([makeCharge({ id: 'txn_usd_3', currency: 'usd', created: CREATED + 4 * DAY, fee: 0 })])
+      const { supabase } = createCaptureSupabase({
+        company_settings: [{ data: null, error: null }],
+        cash_accounts: [
+          { data: [] },
+          { data: [] },
+          { data: [] },
+          { data: null, error: { code: '23505', message: 'duplicate key value violates unique constraint "cash_accounts_one_balance_per_provider"' } },
+          { data: [USD_BALANCE] },
+        ],
+        chart_of_accounts: [{ data: [] }],
+      })
+
+      await syncStripeBalanceTransactions(supabase, { ...CONNECTION, last_balance_txn_synced_at: '2026-07-10T00:00:00.000Z' })
+
+      expect(ingestCalls()[0].options).toMatchObject({ settlementAccount: '1935', settlementCashAccountId: 'usd-1' })
     })
 
     it('reports zero foreignCurrency for an all-SEK run', async () => {
@@ -806,6 +1154,16 @@ describe('syncStripeBalanceTransactions', () => {
 
       expect(summary.foreignCurrency).toBe(0)
       expect(vi.mocked(ingestTransactions)).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  describe('stripeAmountsInHundredths', () => {
+    it('is true for two-decimal currencies and for the ones Stripe keeps in hundredths (HUF, ISK, TWD, UGX)', () => {
+      for (const currency of ['sek', 'USD', 'eur', 'HUF', 'ISK', 'ugx', 'twd']) expect(stripeAmountsInHundredths(currency)).toBe(true)
+    })
+
+    it('is false for zero- and three-decimal currencies', () => {
+      for (const currency of ['jpy', 'KRW', 'VND', 'KWD', 'bhd']) expect(stripeAmountsInHundredths(currency)).toBe(false)
     })
   })
 
@@ -1617,5 +1975,280 @@ describe('syncStripeBalanceTransactions', () => {
     expect(summary.fetched).toBe(0)
     expect(queries).toHaveLength(0)
     expect(balanceTransactionsList).not.toHaveBeenCalled()
+  })
+})
+
+/**
+ * A Managed Payments sale as Stripe's docs describe it: 110 kr paid, of which
+ * 22 kr is the end customer's VAT that Stripe withholds inside `fee`
+ * (fee_details type withheld_tax), beside Stripe's own 3.85 kr processing fee
+ * and 3.85 kr Managed Payments fee.
+ */
+function makeManagedSale(overrides: Partial<BalanceTxnLike> = {}): BalanceTxnLike {
+  return makeCharge({
+    id: 'txn_mp_1',
+    amount: 11_000,
+    fee: 2_970,
+    fee_details: [
+      { amount: 385, currency: 'sek', type: 'stripe_fee' },
+      { amount: 385, currency: 'sek', type: 'stripe_fee' },
+      { amount: 2_200, currency: 'sek', type: 'withheld_tax' },
+    ],
+    source: {
+      id: 'ch_mp_1',
+      object: 'charge',
+      payment_intent: 'pi_mp_1',
+      billing_details: { name: 'Lab AB', address: { country: 'DE' } },
+    } as unknown as BalanceTxnLike['source'],
+    ...overrides,
+  })
+}
+
+/** The rows handed to every ingest call, in order. */
+function ingestedRows(): Array<Record<string, unknown>> {
+  return vi.mocked(ingestTransactions).mock.calls.flatMap((call) => call[3] as unknown as Array<Record<string, unknown>>)
+}
+
+describe('Stripe Managed Payments', () => {
+  describe('mapBalanceTransaction', () => {
+    it('puts the tax Stripe withheld on a row of its own; the rows still sum to the balance movement', () => {
+      const txn = makeManagedSale()
+      const rows = mapBalanceTransaction('acct_1', txn)
+
+      expect(rows.map((r) => [r.external_id, r.amount, r.description])).toEqual([
+        ['stripe_acct_1_txn_mp_1', 110, 'Stripe-betalning Lab AB'],
+        ['stripe_acct_1_txn_mp_1_fee', -7.7, 'Stripe-avgift (Stripe-betalning Lab AB)'],
+        ['stripe_acct_1_txn_mp_1_withheld_tax', -22, 'Moms som Stripe redovisar (Stripe-betalning Lab AB)'],
+      ])
+      const sumOre = rows.reduce((sum, r) => sum + Math.round(r.amount * 100), 0)
+      expect(sumOre).toBe(txn.amount - txn.fee)
+    })
+
+    it('marks every row of the sale only when the sync says Stripe sold it', () => {
+      const unmarked = mapBalanceTransaction('acct_1', makeManagedSale())
+      expect(unmarked.some((r) => 'stripe_managed_payments' in r)).toBe(false)
+
+      const marked = mapBalanceTransaction('acct_1', makeManagedSale(), { managedPayments: true })
+      expect(marked).toHaveLength(3)
+      expect(marked.every((r) => r.stripe_managed_payments === true)).toBe(true)
+    })
+
+    it('leaves out the fee row when the whole fee is withheld tax', () => {
+      const rows = mapBalanceTransaction(
+        'acct_1',
+        makeManagedSale({ fee: 2_200, fee_details: [{ amount: 2_200, currency: 'sek', type: 'withheld_tax' }] }),
+      )
+      expect(rows.map((r) => r.external_id)).toEqual(['stripe_acct_1_txn_mp_1', 'stripe_acct_1_txn_mp_1_withheld_tax'])
+    })
+
+    it('keeps an ordinary fee whole: only withheld_tax in the transaction currency is split out', () => {
+      expect(withheldTaxOf(makeCharge({ fee_details: [{ amount: 1_450, currency: 'sek', type: 'stripe_fee' }] }))).toBe(0)
+      expect(withheldTaxOf(makeCharge({ fee_details: [{ amount: 500, currency: 'eur', type: 'withheld_tax' }] }))).toBe(0)
+      expect(mapBalanceTransaction('acct_1', makeCharge()).map((r) => r.amount)).toEqual([500, -14.5])
+    })
+  })
+
+  describe('syncStripeBalanceTransactions', () => {
+    const LATER: StripeConnection = {
+      ...CONNECTION,
+      last_balance_txn_synced_at: iso(CREATED - DAY),
+      balance_txn_feed_start: '2026-07-01T00:00:00.000Z',
+    }
+
+    it('reads no PaymentIntent for an account that does not use Managed Payments', async () => {
+      stubList([makeCharge()])
+      const { supabase } = createCaptureSupabase()
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(checkoutSessionsList).toHaveBeenCalledTimes(1)
+      expect(paymentIntentsRetrieve).not.toHaveBeenCalled()
+      expect(ingestedRows().some((r) => 'stripe_managed_payments' in r)).toBe(false)
+    })
+
+    it('asks nothing extra of Stripe on a run without a sale', async () => {
+      stubList([makePayoutTxn()])
+      const { supabase } = createCaptureSupabase()
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(checkoutSessionsList).not.toHaveBeenCalled()
+      expect(paymentIntentsRetrieve).not.toHaveBeenCalled()
+    })
+
+    it('marks the sales whose PaymentIntent has Managed Payments, and only those, on an account whose sessions use it', async () => {
+      checkoutSessionsList.mockResolvedValue({ data: [{ id: 'cs_1', managed_payments: { enabled: true } }] })
+      paymentIntentsRetrieve.mockImplementation(async (id: string) => ({
+        id,
+        managed_payments: id === 'pi_mp_1' ? { enabled: true } : null,
+      }))
+      // A sale to a business with no tax withheld is still a Managed Payments sale.
+      const noTax = makeManagedSale({ fee: 770, fee_details: [{ amount: 770, currency: 'sek', type: 'stripe_fee' }] })
+      stubList([noTax, makeCharge({ id: 'txn_own_1', created: CREATED + 60 })])
+      const { supabase } = createCaptureSupabase()
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      const rows = ingestedRows()
+      expect(rows.filter((r) => r.stripe_managed_payments === true).map((r) => r.external_id)).toEqual([
+        'stripe_acct_1_txn_mp_1',
+        'stripe_acct_1_txn_mp_1_fee',
+      ])
+      expect(rows.filter((r) => String(r.external_id).includes('txn_own_1')).every((r) => !('stripe_managed_payments' in r))).toBe(true)
+      expect(paymentIntentsRetrieve.mock.calls.map((call) => call[0]).sort()).toEqual(['pi_1', 'pi_mp_1'])
+      // Read on the connected account, as every other call of the feed.
+      expect(paymentIntentsRetrieve.mock.calls[0][2]).toEqual(expect.objectContaining({ stripeAccount: 'acct_1' }))
+    })
+
+    it('takes withheld tax as the sign of Managed Payments without the probe', async () => {
+      paymentIntentsRetrieve.mockResolvedValue({ id: 'pi_mp_1', managed_payments: { enabled: true } })
+      stubList([makeManagedSale()])
+      const { supabase } = createCaptureSupabase()
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(checkoutSessionsList).not.toHaveBeenCalled()
+      const rows = ingestedRows()
+      expect(rows).toHaveLength(3)
+      expect(rows.every((r) => r.stripe_managed_payments === true)).toBe(true)
+    })
+
+    it('goes on unmarked when the probe fails, as the feed did before Managed Payments', async () => {
+      checkoutSessionsList.mockRejectedValue(new Error('rate limited'))
+      stubList([makeCharge()])
+      const { supabase } = createCaptureSupabase()
+
+      const summary = await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(summary.errors).toBe(0)
+      expect(paymentIntentsRetrieve).not.toHaveBeenCalled()
+      expect(ingestedRows().map((r) => r.external_id)).toEqual(['stripe_acct_1_txn_charge_1', 'stripe_acct_1_txn_charge_1_fee'])
+    })
+
+    it('fails the run when a PaymentIntent cannot be read, so the sale is marked on the next run instead of never', async () => {
+      paymentIntentsRetrieve.mockRejectedValue(new Error('api down'))
+      stubList([makeManagedSale()])
+      const { supabase, cursorWrites } = createCaptureSupabase()
+
+      await expect(syncStripeBalanceTransactions(supabase, { ...LATER })).rejects.toThrow('api down')
+      expect(ingestTransactions).not.toHaveBeenCalled()
+      expect(cursorWrites()).toEqual([])
+    })
+
+    it('marks the connection revoked when a PaymentIntent read finds access gone', async () => {
+      paymentIntentsRetrieve.mockRejectedValue(
+        Object.assign(new Error('The provided key does not have access to account'), {
+          type: 'StripePermissionError',
+          code: 'account_invalid',
+        }),
+      )
+      stubList([makeManagedSale()])
+      const { supabase, queriesFor, op } = createCaptureSupabase()
+
+      const summary = await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(summary.revoked).toBe(true)
+      expect(queriesFor('stripe_connections').some((q) => (op(q, 'update')?.args[0] as { status?: string })?.status === 'revoked')).toBe(true)
+    })
+
+    it('keeps a sale imported before the split whole: no tax row beside a stored fee row that holds the tax', async () => {
+      paymentIntentsRetrieve.mockResolvedValue({ id: 'pi_mp_1', managed_payments: { enabled: true } })
+      stubList([makeManagedSale()])
+      const { supabase } = createCaptureSupabase({
+        transactions: [{ data: [{ external_id: 'stripe_acct_1_txn_mp_1_fee', amount: -29.7 }], error: null }],
+      })
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(ingestedRows().map((r) => r.external_id)).toEqual(['stripe_acct_1_txn_mp_1', 'stripe_acct_1_txn_mp_1_fee'])
+    })
+
+    it('adds the tax row when the stored fee row is already the split one', async () => {
+      paymentIntentsRetrieve.mockResolvedValue({ id: 'pi_mp_1', managed_payments: { enabled: true } })
+      stubList([makeManagedSale()])
+      const { supabase } = createCaptureSupabase({
+        transactions: [{ data: [{ external_id: 'stripe_acct_1_txn_mp_1_fee', amount: -7.7 }], error: null }],
+      })
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(ingestedRows().map((r) => r.external_id)).toContain('stripe_acct_1_txn_mp_1_withheld_tax')
+    })
+
+    it('reads no PaymentIntent for a sale whose rows are all stored (the 24h overlap)', async () => {
+      checkoutSessionsList.mockResolvedValue({ data: [{ id: 'cs_1', managed_payments: { enabled: true } }] })
+      stubList([makeManagedSale(), makeCharge({ id: 'txn_new', created: CREATED + 60, source: { id: 'ch_2', object: 'charge', payment_intent: 'pi_new' } as unknown as BalanceTxnLike['source'] })])
+      const { supabase, queriesFor, op } = createCaptureSupabase({
+        transactions: [{
+          data: [
+            { external_id: 'stripe_acct_1_txn_mp_1', amount: 110 },
+            { external_id: 'stripe_acct_1_txn_mp_1_fee', amount: -7.7 },
+            { external_id: 'stripe_acct_1_txn_mp_1_withheld_tax', amount: -22 },
+          ],
+          error: null,
+        }],
+      })
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER })
+
+      expect(paymentIntentsRetrieve.mock.calls.map((call) => call[0])).toEqual(['pi_new'])
+      // One read of what is stored, for the chunk's sales and the tax rows.
+      const read = queriesFor('transactions')[0]
+      expect(op(read, 'in')?.args[1]).toEqual(expect.arrayContaining([
+        'stripe_acct_1_txn_mp_1', 'stripe_acct_1_txn_mp_1_fee', 'stripe_acct_1_txn_mp_1_withheld_tax', 'stripe_acct_1_txn_new',
+      ]))
+    })
+
+    it('stops at the deadline before every PaymentIntent of a chunk is read: that chunk is not ingested, the cursor stays below it', async () => {
+      checkoutSessionsList.mockResolvedValue({ data: [{ id: 'cs_1', managed_payments: { enabled: true } }] })
+      // A full first chunk of ordinary sales, then nine Managed Payments
+      // sales whose reads take two minutes each: past the deadline after the
+      // first, so the rest are never read.
+      const own = Array.from({ length: 200 }, (_, i) => makeCharge({ id: `txn_own_${i}`, created: CREATED + i, fee: 0 }))
+      const managed = Array.from({ length: 9 }, (_, i) =>
+        makeManagedSale({
+          id: `txn_mp_${i}`,
+          created: CREATED + 300 + i,
+          source: { id: `ch_mp_${i}`, object: 'charge', payment_intent: `pi_mp_${i}` } as unknown as BalanceTxnLike['source'],
+        }),
+      )
+      paymentIntentsRetrieve.mockImplementation(async (id: string) => {
+        if (id.startsWith('pi_mp_')) vi.setSystemTime(new Date(Date.now() + 120_000))
+        return { id, managed_payments: id.startsWith('pi_mp_') ? { enabled: true } : null }
+      })
+      stubList([...own, ...managed])
+      const { supabase, cursorWrites } = createCaptureSupabase()
+
+      const summary = await syncStripeBalanceTransactions(supabase, { ...LATER }, undefined, Date.now() + 60_000)
+
+      expect(summary.deadlineReached).toBe(true)
+      expect(ingestTransactions).toHaveBeenCalledTimes(1)
+      expect(ingestedRows().some((r) => String(r.external_id).includes('txn_mp_'))).toBe(false)
+      expect(cursorWrites().at(-1)).toBe(iso(CREATED + 199))
+      // No read starts once the deadline has passed.
+      expect(paymentIntentsRetrieve.mock.calls.filter((call) => String(call[0]).startsWith('pi_mp_')).length).toBeLessThan(9)
+    })
+
+    it('bounds the probe and every PaymentIntent read under a deadline', async () => {
+      checkoutSessionsList.mockResolvedValue({ data: [{ id: 'cs_1', managed_payments: { enabled: true } }] })
+      stubList([makeCharge()])
+      const { supabase } = createCaptureSupabase()
+
+      await syncStripeBalanceTransactions(supabase, { ...LATER }, undefined, Date.now() + 200_000)
+
+      expect(checkoutSessionsList.mock.calls[0][1]).toEqual(expect.objectContaining({ stripeAccount: 'acct_1', timeout: 25_000, maxNetworkRetries: 1 }))
+      expect(paymentIntentsRetrieve.mock.calls[0][2]).toEqual(expect.objectContaining({ stripeAccount: 'acct_1', timeout: 25_000, maxNetworkRetries: 1 }))
+    })
+
+    it('fails rather than risk the tax twice when the stored fee rows cannot be read', async () => {
+      paymentIntentsRetrieve.mockResolvedValue({ id: 'pi_mp_1', managed_payments: { enabled: true } })
+      stubList([makeManagedSale()])
+      const { supabase } = createCaptureSupabase({
+        transactions: [{ data: null, error: { message: 'timeout' } }],
+      })
+
+      await expect(syncStripeBalanceTransactions(supabase, { ...LATER })).rejects.toThrow('stored Stripe rows could not be read')
+      expect(ingestTransactions).not.toHaveBeenCalled()
+    })
   })
 })

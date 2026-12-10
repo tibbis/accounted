@@ -15,8 +15,11 @@
  *     class 19: 1910/1920/1930/1940…) IS the payment the user already booked;
  *     linking just marks the invoice paid without a duplicate entry. A
  *     payment the owner received privately is debited to 2013 instead and
- *     settles the same way (settlesOnAccount, crm#1580). That verifikat
- *     must book the invoice's sale or receivable, never a private withdrawal
+ *     settles the same way (settlesOnAccount, crm#1580), as does a card sale
+ *     booked on the claim on the card acquirer (1686, or 1580 in a BAS 2025
+ *     ledger, or an account the company's webshop stores book a payment
+ *     method to: cardAcquirerReceivableAccounts) when the card was charged.
+ *     That verifikat must book the invoice's sale or receivable, never a private withdrawal
  *     or an owner's deposit (voucherBooksSale, #146).
  *
  * No payment entry is created in either case. Only an invoice_payments row
@@ -50,6 +53,9 @@ import { clearSettledInvoiceSuggestions } from './clear-settled-invoice-suggesti
 import { anchorCustomerInvoiceDocument } from '@/lib/core/documents/customer-invoice-underlag'
 import { releaseDoubtfulReserveAfterChange } from '@/lib/customer-loss/doubtful'
 import { documentCurrency, ledgerLineSideAmountIn } from '@/lib/bookkeeping/ledger-line-amount'
+import { carriedSekOf } from '@/lib/bookkeeping/ledger-carried-sek'
+import { bookedOreRounding } from '@/lib/bookkeeping/ore-rounding'
+import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
 import type { SqlBusinessEventLink } from '@/lib/bookkeeping/business-event-link'
 import { postingPort } from '@/lib/posting/port'
 import type { Invoice, Customer } from '@/types'
@@ -78,12 +84,16 @@ import type { VoucherNumber } from './voucher-label'
 import { roundOre } from '@/lib/money'
 import { scheduleCollectionForwardDrain } from '@/lib/collections/forward-hook'
 import {
-  SETTLEMENT_ACCOUNTS_BEYOND_PREFIX,
+  CARD_ACQUIRER_RECEIVABLE_ACCOUNTS,
+  cardAcquirerReceivableAccountsFor,
   invoiceLinePostingAccounts,
+  loadCardAcquirerReceivableAccounts,
   resolveInvoiceSettlementSide,
+  settlementAccountsBeyondPrefix,
   settlesOnAccount,
   voucherBooksSale,
   vouchersBookingSale,
+  writtenOffRemainder,
   type SaleCheckLine,
 } from './invoice-settlement-side'
 import {
@@ -165,6 +175,22 @@ export async function findMatchingVouchersForInvoice(
   // AR CREDIT (151x) for every other one: the RPC's own rule, by invoice id.
   const settlement = await resolveInvoiceSettlementSide(supabase, companyId, invoice.id)
   const logContext = { companyId, invoiceId: invoice.id }
+  // On the 19xx side a card sale settles on the claim on the card acquirer:
+  // 1686, 1580 and the accounts the company's webshop stores book a payment
+  // method to, as the RPC reads them (cardAcquirerReceivableAccounts). A
+  // failed read offers nothing.
+  let cardClaims: readonly string[] = CARD_ACQUIRER_RECEIVABLE_ACCOUNTS
+  if (settlement.side === 'bank_debit') {
+    try {
+      cardClaims = await loadCardAcquirerReceivableAccounts(supabase, companyId)
+    } catch (error) {
+      log.warn('store account read failed; no voucher candidates', {
+        ...logContext,
+        message: error instanceof Error ? error.message : String(error),
+      })
+      return []
+    }
+  }
   const byEntry = await collectSettlementVouchers({
     supabase,
     companyId,
@@ -172,7 +198,7 @@ export async function findMatchingVouchersForInvoice(
     remainingAmount,
     side: {
       accountPrefix: settlement.accountPrefix,
-      alsoAccounts: SETTLEMENT_ACCOUNTS_BEYOND_PREFIX[settlement.side],
+      alsoAccounts: settlementAccountsBeyondPrefix(settlement.side, cardClaims),
       entrySide: settlement.entrySide,
       bankSide: settlement.side === 'bank_debit',
     },
@@ -194,7 +220,7 @@ export async function findMatchingVouchersForInvoice(
   if (settlement.side === 'bank_debit') {
     let sales: Set<string>
     try {
-      sales = await vouchersBookingSale(supabase, invoice.id, Array.from(byEntry.keys()))
+      sales = await vouchersBookingSale(supabase, invoice.id, Array.from(byEntry.keys()), cardClaims)
     } catch (error) {
       log.warn('sale guard read failed; no voucher candidates', {
         ...logContext,
@@ -340,6 +366,10 @@ interface VoucherPaymentRow {
  * `amount` is the stated share of the voucher that is this invoice's, in the
  * invoice's currency (see the module header); omitted, what the voucher has
  * left must fit inside the invoice's remainder.
+ *
+ * `options.saleReceivableSek`: the link books the invoice's sale first
+ * (sale-first.ts), so no verifikat carries it yet when this runs; the SEK the
+ * sale will put on 1510 (the plan's receivableSek) is what the link clears.
  */
 export async function validateVoucherForInvoiceLink(
   supabase: SupabaseClient,
@@ -347,6 +377,7 @@ export async function validateVoucherForInvoiceLink(
   invoice: Invoice & { customer?: Customer },
   journalEntryId: string,
   amount?: number | null,
+  options: { saleReceivableSek?: number } = {},
 ): Promise<ValidateResult> {
   // A stated share is a positive amount to the öre, judged first as in the RPC.
   const statedAmount = amount == null ? null : roundOre(amount)
@@ -394,6 +425,23 @@ export async function validateVoucherForInvoiceLink(
     return { ok: false, code: 'LINK_VOUCHER_NO_AR_CREDIT' }
   }
 
+  // On the 19xx side the claim on a card acquirer settles too: 1686, 1580 and
+  // an account the company's webshop stores book a payment method to, as the
+  // RPC reads them (card_acquirer_receivable_accounts). The stores are read
+  // only when a line is on an account they could name.
+  let cardClaims: readonly string[] = CARD_ACQUIRER_RECEIVABLE_ACCOUNTS
+  if (settlement.side === 'bank_debit') {
+    try {
+      cardClaims = await cardAcquirerReceivableAccountsFor(supabase, companyId, lines as SaleCheckLine[])
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'LINK_VOUCHER_DB_ERROR',
+        details: { reason: error instanceof Error ? error.message : String(error) },
+      }
+    }
+  }
+
   // Nullable column, non-null type: see documentCurrency(). The label guard
   // below still compares the RAW invoice.currency, so a NULL row is rejected
   // exactly as it was before, rather than newly failing as "unconvertible".
@@ -415,7 +463,7 @@ export async function validateVoucherForInvoiceLink(
       currency: string | null
       amount_in_currency: number | string | null
     }
-    if (!settlesOnAccount(settlement, line.account_number)) continue
+    if (!settlesOnAccount(settlement, line.account_number, cardClaims)) continue
     // Only a line that actually moves on the matched side counts as evidence
     // of a settlement; the opposite leg is irrelevant.
     const rawSide = Number(matchedSide === 'debit' ? line.debit_amount : line.credit_amount) || 0
@@ -499,10 +547,10 @@ export async function validateVoucherForInvoiceLink(
   // the verifikat credits neither revenue nor kundfordringar.
   if (settlement.side === 'bank_debit') {
     const saleLines = lines as SaleCheckLine[]
-    let booksSale = voucherBooksSale(saleLines, [])
+    let booksSale = voucherBooksSale(saleLines, [], cardClaims)
     if (!booksSale) {
       try {
-        booksSale = voucherBooksSale(saleLines, await invoiceLinePostingAccounts(supabase, invoice.id))
+        booksSale = voucherBooksSale(saleLines, await invoiceLinePostingAccounts(supabase, invoice.id), cardClaims)
       } catch (error) {
         return {
           ok: false,
@@ -560,7 +608,45 @@ export async function validateVoucherForInvoiceLink(
   // From here on arCreditTotal is what the voucher has LEFT.
   arCreditTotal = roundOre(arCreditTotal - used)
 
-  if (statedAmount === null) {
+  // A SEK invoice whose own verifikat booked the öresavrundning (1510 at the
+  // rounded "Att betala", the öre on 3740) is settled in full by a voucher
+  // that has exactly what 151x carries for it left, as the RPC reads it
+  // (20261126170500): with no share, or a share of the whole remainder or of
+  // what 151x carries. A voucher with more or less left is judged on the
+  // remainder, as before. A sale booked first carries what its plan puts on
+  // 1510, which the RPC reads off the sale once it is booked.
+  const remaining = roundOre(remainingAmount)
+  const receivable = settlement.side === 'ar_credit' && !sekFallback && isKronorCurrency(invoice.currency)
+    ? options.saleReceivableSek !== undefined
+      ? bookedOreRounding(remaining, options.saleReceivableSek) !== 0 ? options.saleReceivableSek : null
+      : await bookedOreReceivable(supabase, companyId, invoice)
+    : null
+  const clearsCarried = receivable !== null
+    && Math.abs(arCreditTotal - receivable) <= AMOUNT_TOLERANCE
+    && (statedAmount === null
+      || Math.abs(statedAmount - remaining) <= AMOUNT_TOLERANCE
+      || Math.abs(statedAmount - receivable) <= AMOUNT_TOLERANCE)
+
+  // A SEK invoice read on the 19xx side whose verifikat received a few öre
+  // less than the remainder and wrote the gap off itself (3740, a write-off
+  // account) settles in full, as the RPC reads it (20261130035000,
+  // writtenOffRemainder): no other invoice on the verifikat, and no share, or
+  // a share of the whole remainder or of the money the verifikat holds. A gap
+  // of one krona or more links as before.
+  const clearsWrittenOff = !clearsCarried
+    && settlement.side === 'bank_debit'
+    && isKronorCurrency(invoice.currency)
+    && otherRows.length === 0
+    && (statedAmount === null
+      || Math.abs(statedAmount - remaining) <= AMOUNT_TOLERANCE
+      || Math.abs(statedAmount - arCreditTotal) <= AMOUNT_TOLERANCE)
+    && writtenOffRemainder(lines as SaleCheckLine[], remaining, arCreditTotal, cardClaims) > 0
+  const settlesInFull = clearsCarried || clearsWrittenOff
+
+  if (settlesInFull) {
+    // The voucher's rest is what 151x carries, or the money of a verifikat
+    // that wrote the rest off itself: the invoice settles in full.
+  } else if (statedAmount === null) {
     // No stated share: nothing is split on a guess. What the voucher has left
     // must fit inside the invoice's remainder.
     if (arCreditTotal > remainingAmount + AMOUNT_TOLERANCE) {
@@ -602,7 +688,11 @@ export async function validateVoucherForInvoiceLink(
     return { ok: false, code: 'LINK_VOUCHER_ALREADY_LINKED' }
   }
 
-  const paymentAmount = Math.min(statedAmount ?? arCreditTotal, arCreditTotal, roundOre(remainingAmount))
+  // A settlement in full on what 151x carries, or on a remainder the voucher
+  // wrote off itself, pays the whole remainder and takes all the voucher has
+  // left.
+  const paymentAmount = settlesInFull ? remaining : Math.min(statedAmount ?? arCreditTotal, arCreditTotal, remaining)
+  const cleared = settlesInFull ? arCreditTotal : paymentAmount
   const remainingAfter = Math.max(0, roundOre(remainingAmount - paymentAmount))
   const isFullyPaid = remainingAfter <= AMOUNT_TOLERANCE
 
@@ -614,7 +704,30 @@ export async function validateVoucherForInvoiceLink(
     remainingAfter,
     isFullyPaid,
     paymentAmount,
-    voucherRemainingAfter: roundOre(arCreditTotal - paymentAmount),
+    voucherRemainingAfter: roundOre(arCreditTotal - cleared),
+  }
+}
+
+/**
+ * What 151x carries for a SEK invoice whose issue verifikat booked the
+ * öresavrundning (carriedSekOf answers it only then), else null. A failed
+ * read answers null: the link is judged on the remainder, as before, and the
+ * RPC reads the ledger itself at commit.
+ */
+async function bookedOreReceivable(
+  supabase: SupabaseClient,
+  companyId: string,
+  invoice: Invoice,
+): Promise<number | null> {
+  try {
+    return await carriedSekOf(supabase, companyId, 'customer', invoice)
+  } catch (error) {
+    log.warn('carried SEK read failed; the link is judged on the remainder', {
+      companyId,
+      invoiceId: invoice.id,
+      message: error instanceof Error ? error.message : String(error),
+    })
+    return null
   }
 }
 
@@ -797,7 +910,7 @@ export async function linkInvoiceToVoucher(
   // kontantmetoden nothing else ever anchors it (there is no registration
   // verifikat), so without this the user re-uploads a file Accounted already
   // holds. Idempotent and never throws: the link has already committed.
-  await anchorCustomerInvoiceDocument(supabase, companyId, params.invoiceId)
+  await anchorCustomerInvoiceDocument(supabase, companyId, params.invoiceId, userId)
 
   // A befarad kundförlust reserve the payment made unnecessary comes back
   // (Dr 1519 / Cr 6352), as on every other payment path. Never throws.
@@ -885,7 +998,9 @@ async function bookSaleBeforeVoucherLink(
   if (!row) return { ok: true, journalEntryId: null }
 
   const invoice = row as unknown as Invoice & { customer?: Customer }
-  const validation = await validateVoucherForInvoiceLink(supabase, companyId, invoice, params.journalEntryId, params.amount)
+  const validation = await validateVoucherForInvoiceLink(supabase, companyId, invoice, params.journalEntryId, params.amount, {
+    saleReceivableSek: plan.receivableSek,
+  })
   if (!validation.ok) return { ok: false, code: validation.code, details: validation.details }
 
   const booked = await bookSaleBeforeSettlement(opCtx, plan)

@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
-import { conflictingVoucherClaims, loadDocumentClaims, loadDocumentClaimsAndWaitingLinks, sharedDocumentWarning } from '../document-claims'
+import { conflictingVoucherClaims, loadClaimNames, loadDocumentClaims, loadDocumentClaimsAndWaitingLinks, sharedDocumentWarning } from '../document-claims'
+import { ID_READ_CHUNK } from '@/lib/supabase/read-in-slices'
 
 const { supabase, enqueue, reset } = createQueuedMockSupabase()
 beforeEach(() => reset())
@@ -19,6 +20,18 @@ describe('loadDocumentClaims', () => {
     ])
     expect(claims.get('doc-2')).toEqual([{ document_id: 'doc-2', operation_id: 'op-b', transaction_id: null, journal_entry_id: 'je-9' }])
     expect(claims.has('doc-other')).toBe(false)
+  })
+
+  // A categorize staged with document_id pins the document on its row when
+  // approved; one without carries no document and claims nothing.
+  it('counts a waiting booking that attaches the document as a claim', async () => {
+    enqueue({ data: [
+      { id: 'op-k', operation_type: 'categorize_transaction', params: { transaction_id: 'tx-3', category: 'expense_software', document_id: 'doc-1' } },
+      { id: 'op-l', operation_type: 'categorize_transaction', params: { transaction_id: 'tx-4', category: 'expense_software' } },
+    ] })
+    enqueue({ data: [] })
+    const claims = await loadDocumentClaims(supabase as never, 'company-a', ['doc-1'])
+    expect(claims.get('doc-1')).toEqual([{ document_id: 'doc-1', operation_id: 'op-k', transaction_id: 'tx-3', journal_entry_id: null }])
   })
 
   it('asks nothing when there are no documents', async () => {
@@ -133,5 +146,30 @@ describe('conflictingVoucherClaims', () => {
       claim({ operation_id: 'op-b', transaction_id: 'tx-1' }),
       claim({ transaction_id: 'tx-2' }),
     ], 'je-target')).toEqual([])
+  })
+})
+
+describe('loadClaimNames', () => {
+  // A document pinned on many booked rows names hundreds: the ids travel in
+  // the GET query string, so the read goes in slices of ID_READ_CHUNK.
+  it('reads the bank rows in slices and names every one', async () => {
+    const claims = Array.from({ length: ID_READ_CHUNK + 1 }, (_, i) => ({
+      document_id: 'doc-1', operation_id: null, transaction_id: `tx-${i}`, journal_entry_id: null,
+    }))
+    const row = (i: number) => ({ id: `tx-${i}`, date: '2026-03-14', amount: -1.49, currency: 'SEK', description: `Avgift ${i}`, merchant_name: null })
+    enqueue({ data: Array.from({ length: ID_READ_CHUNK }, (_, i) => row(i)) })
+    enqueue({ data: [row(ID_READ_CHUNK)] })
+    const names = await loadClaimNames(supabase as never, 'company-a', claims)
+    expect(names.bankRows.size).toBe(ID_READ_CHUNK + 1)
+    expect(names.bankRows.get(`tx-${ID_READ_CHUNK}`)).toContain(`Avgift ${ID_READ_CHUNK}`)
+  })
+
+  it('reads no bank row when bank rows are not to be named', async () => {
+    const before = supabase.from.mock.calls.length
+    const names = await loadClaimNames(supabase as never, 'company-a', [
+      { document_id: 'doc-1', operation_id: null, transaction_id: 'tx-1', journal_entry_id: null },
+    ], { bankRows: false })
+    expect(names.bankRows.size).toBe(0)
+    expect(supabase.from.mock.calls.length).toBe(before)
   })
 })

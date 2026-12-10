@@ -34,7 +34,7 @@ const RESULT = computeK10({
   params: k10Parameters(2026)!,
   shares_at_start: 1_000,
   total_shares_at_start: 1_000,
-  uses_basic_amount: true,
+  other_holdings_pct: null,
   payroll_base: { amount: 0, source: 'payroll', detail_sv: '' },
   own_pay: { amount: 0, source: 'payroll', detail_sv: '' },
   cost_basis: { amount: 25_000, source: 'register', detail_sv: '' },
@@ -65,8 +65,12 @@ describe('Bolaget owner tax operations', () => {
       parameters: k10Parameters(2026),
       start_date: '2025-12-31',
       famansforetag: { value: true, confirmed: false, top_four_votes_pct: 100 },
+      applies: true,
+      not_applicable: null,
+      not_applicable_reason_sv: null,
       total_shares_at_start: 1_000,
       payroll: { year: 2025, total: 0, runs: 0, opening_balance_amount: 0, employees: 0 },
+      payroll_ledger: { salary_cost: null, group_shares: 0 },
       owners: [
         {
           party_id: PARTY,
@@ -74,14 +78,17 @@ describe('Bolaget owner tax operations', () => {
           identity: 'XXXXXXXX-1234',
           shares_at_start: 1_000,
           dividend_received: 0,
-          inputs: { saved_dividend_space: 0, cost_basis_override: null, payroll_base_override: null, own_pay_override: null, uses_basic_amount: true, note: null, updated_at: null },
+          inputs: { saved_dividend_space: 0, cost_basis_override: null, payroll_base_override: null, own_pay_override: null, other_holdings_pct: null, uses_basic_amount: true, spouse_party_id: null, qualified: null, note: null, updated_at: null },
           inputs_saved: false,
+          spouse: null,
+          qualified: { value: true, source: 'pay' },
           cost_basis: { register_amount: 25_000, contributions_amount: 0, amount: 25_000, complete: true, gaps: [], gaps_sv: [] },
           own_pay_employees: [{ employee_id: 'emp-1', name: 'Anna Ek', amount: 600_000 }],
           result: RESULT,
           warnings: [],
         },
       ],
+      unlinked_dividend_payouts: [],
       company_holders: [],
     })
     const outcome = await k10Get.run(ctx, k10Get.input.parse({ income_year: '2026' }), { dryRun: false })
@@ -89,11 +96,14 @@ describe('Bolaget owner tax operations', () => {
     const data = (outcome as { data: Record<string, unknown> }).data
     expect(k10Get.output.safeParse(data).success).toBe(true)
     expect(JSON.stringify(data)).not.toContain('own_pay_employees')
+    // The grundbelopp answer is the holdings elsewhere; the old yes or no stays inside.
+    expect(JSON.stringify(data)).toContain('"other_holdings_pct":null')
+    expect(JSON.stringify(data)).not.toContain('uses_basic_amount')
     expect(vi.mocked(loadK10Year).mock.calls[0]![1]).toBe(2026)
   })
 
   it('reads the loans and the KU20 status in their output shapes', async () => {
-    vi.mocked(loadOwnerLoansView).mockResolvedValue({ as_of: '2026-10-29', loans: [], reconciliation: [{ account: '2893', register_amount: 1, ledger_amount: 1, difference: 0, matches: true, owner_loan_ids: [] }], flagged: 0 })
+    vi.mocked(loadOwnerLoansView).mockResolvedValue({ as_of: '2026-10-29', loans: [], reconciliation: [{ account: '2893', register_amount: 1, ledger_amount: 1, difference: 0, matches: true, owner_loan_ids: [], flag: null }], flagged: 0, ledger_flagged: 0 })
     const loans = await ownerLoansGet.run(ctx, {}, { dryRun: false })
     expect(ownerLoansGet.output.safeParse((loans as { data: unknown }).data).success).toBe(true)
     vi.mocked(loadKu20Status).mockResolvedValue({
@@ -103,6 +113,7 @@ describe('Bolaget owner tax operations', () => {
       famansforetag: { value: true, confirmed: true },
       recipients: [{ party_id: PARTY, name: 'Anna Ek', identity: 'XXXXXXXX-1234', interest: 8_000, tax_withheld: 2_400, reported_interest: 8_000, reported_tax: 2_400, delagare: true, expected_tax: 2_400, reason: null }],
       legal_person_interest: 0,
+      withdrawals: [{ id: 'w1', specification_number: 3, identity: 'XXXXXXXX-5678', name: 'Bo Ek', party_id: null, last_in_file_at: '2027-01-10T09:00:00Z', withdrawn_in_file_at: null, never_filed: true }],
       contact: { name: null, phone: null, email: null },
       blockers: [{ code: 'KU20_CONTACT_MISSING', message_sv: 'x' }],
       warnings: [],
@@ -110,6 +121,10 @@ describe('Bolaget owner tax operations', () => {
     })
     const status = await ku20StatusGet.run(ctx, ku20StatusGet.input.parse({ income_year: '2026' }), { dryRun: false })
     expect(ku20StatusGet.output.safeParse((status as { data: unknown }).data).success).toBe(true)
+    // The withdrawal's row id is the app's alone (the never-filed PATCH is UI only): the machine answer leaves it out.
+    expect((status as { data: { withdrawals: unknown[] } }).data.withdrawals).toEqual([
+      { specification_number: 3, identity: 'XXXXXXXX-5678', name: 'Bo Ek', party_id: null, last_in_file_at: '2027-01-10T09:00:00Z', withdrawn_in_file_at: null, never_filed: true },
+    ])
   })
 
   it('never takes a personnummer: the inputs are strict', () => {
@@ -133,9 +148,9 @@ describe('Bolaget owner tax operations', () => {
     expect(writes.map((o) => o.mcp?.stage?.pendingType)).toEqual(['set_k10_owner_inputs', 'create_owner_loan', 'update_owner_loan', 'set_owner_loan_interest'])
     for (const op of writes) expect(operationForPendingType(op.mcp!.stage!.pendingType)).toBe(op)
     expect(writes.every((o) => o.risk !== 'high')).toBe(true)
-    expect(ownerLoansCreate.mcp?.stage?.title({ direction: 'borrows' })).toBe('Lån från ägare eller närstående')
-    expect(ownerLoansCreate.mcp?.stage?.title({ direction: 'lends', kind: 'security' })).toBe('Säkerhet för ägare eller närstående')
-    expect(k10InputsSet.mcp?.stage?.title({ income_year: 2026 })).toBe('K10-underlag 2026')
+    expect(ownerLoansCreate.mcp?.stage?.title({ direction: 'borrows' })?.text).toBe('Lån från ägare eller närstående')
+    expect(ownerLoansCreate.mcp?.stage?.title({ direction: 'lends', kind: 'security' })?.text).toBe('Säkerhet för ägare eller närstående')
+    expect(k10InputsSet.mcp?.stage?.title({ income_year: 2026 })?.text).toBe('K10-underlag 2026')
   })
 
   it('names the loan counterparty by party_id or by name', async () => {

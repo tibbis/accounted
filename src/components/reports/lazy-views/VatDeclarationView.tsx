@@ -3,6 +3,7 @@
 import React, { useState, useEffect } from 'react'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
+import { useSearchParams } from 'next/navigation'
 import { useTranslations, useLocale } from 'next-intl'
 import {
   CheckIcon,
@@ -20,7 +21,7 @@ import { useToast } from '@/components/ui/use-toast'
 import { Skeleton, LateReveal } from '@/components/ui/skeleton'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { PageHeader } from '@/components/ui/page-header'
-import { StepBar } from '@/components/ui/step-bar'
+import { StepBar, StepBarSkeleton } from '@/components/ui/step-bar'
 import { Table, TableBody } from '@/components/ui/table'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, holdEscapeWhileUnsaved, useEditedSinceOpen } from '@/components/ui/dialog'
 import {
@@ -37,19 +38,21 @@ import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
 import { useReportRowExpansion } from '@/components/reports/ReportRowExpansion'
 import { VatFilingStatusCard } from '@/components/reports/VatFilingStatusCard'
 import { VatFiledChangesLine } from '@/components/reports/VatFiledChangesLine'
+import { VatHelarsmomsDecisionsLine } from '@/components/reports/VatHelarsmomsDecisionsLine'
+import { VatMarkEarlierFiledDialog, useEarlierVatPeriods } from '@/components/reports/VatMarkEarlierFiledDialog'
 import { PayDeclarationViaBankButton } from '@/components/payments/PayDeclarationViaBankButton'
 import { VatChecksCard } from '@/components/reports/VatChecksCard'
 import { SKATTEVERKET_DIRECT_FILING, SkatteverketPanel } from '@/components/reports/SkatteverketPanel'
 import { useVatSettlementProposal } from '@/components/reports/use-vat-settlement-proposal'
 import { useCompanySettings } from '@/components/settings/useSettings'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
-import { mostRecentEndedVatPeriod } from '@/lib/vat/period-defaults'
+import { compareVatPeriods, mostRecentEndedVatPeriod, previousVatPeriod } from '@/lib/vat/period-defaults'
 import { vatLandingStep } from '@/lib/vat/landing-step'
 import { partlySettledRestBooksAlone } from '@/lib/vat/partly-settled-rest'
 import { postedVatSettlements } from '@/lib/reports/vat-settlement'
 import { resolveInitialVatPeriodSelection } from '@/lib/vat/period-selection'
 import { fiscalPeriodForVatYear } from '@/lib/reports/period-dates'
-import { fiscalYearEndMonthIn, fiscalYearEndMonthOn } from '@/lib/tax/deadline-config'
+import { fiscalYearEndMonthIn, fiscalYearEndMonthOn, fiscalYearForDeadlines } from '@/lib/tax/deadline-config'
 import {
   indexVatFilings,
   vatFilingKey,
@@ -60,7 +63,7 @@ import type { VatFilingRecordWithChange } from '@/lib/vat/filed-period-changes'
 import { cn, formatAmount, formatDate } from '@/lib/utils'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
-import { runVatDeclarationChecks } from '@/lib/reports/vat-declaration-checks'
+import { passedVatDeclarationChecks, runVatDeclarationChecks } from '@/lib/reports/vat-declaration-checks'
 import { rcInputTotalsFromDeclaration } from '@/lib/reports/vat-declaration'
 import { buildFiledAmounts } from '@/lib/reports/vat-manual-filing'
 import {
@@ -900,7 +903,7 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
   const fiscalCalendar = {
     entity_type: settings?.entity_type,
     fiscal_year_start_month: settings?.fiscal_year_start_month,
-    fiscal_years: fiscalPeriods.map((p) => ({ start: p.period_start, end: p.period_end })),
+    fiscal_years: fiscalPeriods.map(fiscalYearForDeadlines),
   }
   const fiscalYearEndMonth = fiscalYearEndMonthIn(year, fiscalCalendar)
   const runningYearEndMonth = fiscalYearEndMonthOn(todayIsoStockholm(), fiscalCalendar)
@@ -1029,9 +1032,59 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
       ? (filedByPeriod.get(vatFilingKey(periodType, year, period)) ?? null)
       : null
 
+  // Earlier periods of the books not on record as filed: a company that
+  // declared them in its previous program marks them in one step
+  // (VatMarkEarlierFiledDialog) instead of one by one. Offered in the period
+  // picker, where the periods are listed, and beside "Markera som inlämnad",
+  // only in the saved redovisningsperiod (the cadence picker can show another
+  // for a while, and the server refuses it) and only while an earlier period
+  // the server lists is unfiled: the dialog counts from that same list.
+  const [markEarlierOpen, setMarkEarlierOpen] = useState(false)
+  const onSavedCadence =
+    periodType !== null && settings?.vat_registered === true && periodType === settings.moms_period
+  const beforeSelected = periodType ? previousVatPeriod(periodType, { year, period }) : null
+  const earlierPeriods = useEarlierVatPeriods(
+    canWrite && onSavedCadence ? periodType : null,
+    `${companyKey}:${filingsRefreshKey}`,
+  )
+  const earlierUnfiled =
+    canWrite &&
+    onSavedCadence &&
+    beforeSelected !== null &&
+    (earlierPeriods.periods ?? []).some(
+      (p) => p.state === 'unfiled' && compareVatPeriods(p, beforeSelected) <= 0,
+    )
+  // The step after an import links here with ?mark_earlier_filed=1: the
+  // dialog opens once the page has settled on its period. Closing it drops
+  // the parameter, so a reload does not open it again.
+  const markEarlierRequested = useSearchParams().get('mark_earlier_filed') === '1'
+  const [markEarlierLinkHandled, setMarkEarlierLinkHandled] = useState(false)
+  if (markEarlierRequested && !markEarlierLinkHandled && !seedPending && onSavedCadence && canWrite) {
+    setMarkEarlierLinkHandled(true)
+    setMarkEarlierOpen(true)
+  }
+  const handleMarkEarlierOpenChange = (next: boolean) => {
+    setMarkEarlierOpen(next)
+    if (!next && markEarlierRequested) {
+      const url = new URL(window.location.href)
+      url.searchParams.delete('mark_earlier_filed')
+      window.history.replaceState(window.history.state, '', url)
+    }
+  }
+
   useEffect(() => {
     setChosenStep(null)
   }, [periodType, year, period, fiscalPeriodId])
+
+  // Skatteverket has the declaration on file, or a beslut was read: the filing
+  // record moves, and a beslut can move where a helårsmoms period starts
+  // (VatDeclaration.helarsmomsDecisions), so the declaration and the
+  // momsredovisning are read again.
+  const onSkatteverketAnswer = () => {
+    setFilingsRefreshKey((k) => k + 1)
+    setRetryKey((k) => k + 1)
+    setSettlementRefreshKey((k) => k + 1)
+  }
 
   useEffect(() => {
     if (!fetchKey || periodType === null) return
@@ -1169,6 +1222,7 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
           revenueAccountsWithoutRuta: data.revenueAccountsWithoutRuta,
           vatAccountsWithoutRuta: data.vatAccountsWithoutRuta,
           kontantmetodCutoff: data.kontantmetodCutoff,
+          vmbOutputVatByRate: data.vmbOutputVatByRate,
         }),
         rcBasisScan,
         data.rcBasisByRate
@@ -1186,6 +1240,14 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
   const checks =
     reviewInputs && reviewsSettled ? applyVatCheckReviews(rawChecks, checkReviews.reviews, reviewInputs) : rawChecks
   const checksBlocked = isFilingBlocked(checks)
+  // The checks that had something to check and found nothing, said as such
+  // instead of only the failures.
+  const passedChecks = data
+    ? passedVatDeclarationChecks(data.rutor, checks, {
+        ledger: data.revenueAccountsWithoutRuta !== undefined && data.vatAccountsWithoutRuta !== undefined,
+        rcBasisScanned: rcBasisScan.status === 'scanned',
+      })
+    : []
   const errorCount = checks.filter((c) => c.status === 'ERROR').length
   const warningCount = checks.filter((c) => c.status === 'WARNING' && !c.review).length
   // The per-verifikat gaps are advisory (the period matches per momssats):
@@ -1231,6 +1293,7 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
       <div className="space-y-8">
         {bareHeader}
         <ReportBodyLoading />
+        <StepBarSkeleton />
       </div>
     )
   }
@@ -1364,15 +1427,20 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
   // view a period under another granularity than the Skatt setting (a
   // company that switched cadence and still files an older period); it is
   // never persisted (the mount-time seed re-applies the setting), and it
-  // shows its value so it reads as the picker it is.
+  // shows its value so it reads as the picker it is. It only views: the
+  // list marks the saved momsperiod and links to Moms och skatt, the one
+  // place the momsperiod is set.
   const periodPickers = (
     <>
       <ContextPicker
-        items={PERIOD_TYPE_ITEMS}
+        items={PERIOD_TYPE_ITEMS.map((item) =>
+          item.id === settings?.moms_period ? { ...item, annotation: tReports('vat_cadence_saved') } : item,
+        )}
         value={periodType}
         onChange={(value) => handlePeriodTypeChange(value as VatPeriodType)}
         triggerLabel={PERIOD_TYPE_ITEMS.find((item) => item.id === periodType)?.label ?? 'Period'}
         ariaLabel="Periodicitet"
+        footerLink={{ href: '/settings/tax', label: tReports('vat_cadence_change') }}
       />
       {isYearly ? (
         // Annual VAT covers a räkenskapsår: picked here, not a
@@ -1402,6 +1470,11 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
           }}
           triggerLabel={fusedLabel}
           ariaLabel="Redovisningsperiod"
+          footerAction={
+            earlierUnfiled
+              ? { label: tReports('vat_filing_earlier_open'), onSelect: () => setMarkEarlierOpen(true) }
+              : undefined
+          }
         />
       )}
     </>
@@ -1459,12 +1532,24 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
         />
       )}
 
-      {!error && (awaitingFiscalPeriod || (loading && !data)) && <ReportBodyLoading />}
+      {!error && (awaitingFiscalPeriod || (loading && !data)) && (
+        <>
+          <ReportBodyLoading />
+          <StepBarSkeleton />
+        </>
+      )}
 
       {data && !awaitingFiscalPeriod && (
         <div
           className={`space-y-8 transition-opacity duration-150 ${loading ? 'opacity-60' : ''}`}
         >
+          {/* A helårsmoms period Skatteverket's decisions placed: where it
+              starts and why (resolvePeriodDates). Part of the declaration it
+              explains, so it dims with it while the next period loads. */}
+          {data.helarsmomsDecisions && (
+            <VatHelarsmomsDecisionsLine decisions={data.helarsmomsDecisions} periodEnd={data.period.end} />
+          )}
+
           {/* Stegen (concept): the filing pipeline as a horizontal stepper
               (kontrollera, granska, bokför, lämna in), showing one step's
               content at a time. Errors and a period with nothing in any ruta
@@ -1493,6 +1578,7 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
               reviewInputs={reviewInputs}
               rcBasisAdvisory={rcBasisAdvisory}
               onReviewsChanged={() => setReviewsRefreshKey((k) => k + 1)}
+              passed={passedChecks}
             />
             </section>
           )}
@@ -1805,7 +1891,7 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
                 }
                 hasData={data !== null}
                 localBlocked={checksBlocked}
-                onFilingConfirmed={() => setFilingsRefreshKey((k) => k + 1)}
+                onFilingConfirmed={onSkatteverketAnswer}
                 actions={
                   <>
                     <VatFilingDownloadMenu
@@ -1826,6 +1912,11 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
                         canWrite={canWrite}
                         onChanged={() => setFilingsRefreshKey((k) => k + 1)}
                       />
+                    )}
+                    {earlierUnfiled && (
+                      <Button variant="ghost" onClick={() => setMarkEarlierOpen(true)}>
+                        {tReports('vat_filing_earlier_open')}
+                      </Button>
                     )}
                   </>
                 }
@@ -1896,9 +1987,20 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
             }
             hasData={data !== null}
             localBlocked={checksBlocked}
-            onFilingConfirmed={() => setFilingsRefreshKey((k) => k + 1)}
+            onFilingConfirmed={onSkatteverketAnswer}
           />
         </section>
+      )}
+
+      {periodType && beforeSelected && (
+        <VatMarkEarlierFiledDialog
+          open={markEarlierOpen}
+          onOpenChange={handleMarkEarlierOpenChange}
+          periodType={periodType}
+          defaultThrough={beforeSelected}
+          earlier={earlierPeriods}
+          onMarked={() => setFilingsRefreshKey((k) => k + 1)}
+        />
       )}
     </div>
     </VatDrillContext.Provider>

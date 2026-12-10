@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { InvoicePreviewInput } from '@/lib/api/schemas'
 import type { InvoicePdfInvoice } from '@/lib/invoices/pdf-template'
 import type {
+  ArticleType,
   CompanySettings,
   Currency,
   Customer,
@@ -11,6 +12,7 @@ import type {
   InvoicePaymentAccount,
 } from '@/types'
 import { deriveInvoiceVatHeader, resolveInvoiceVatRules } from '@/lib/invoices/vat-rules'
+import { smallBusinessExemptionApplies } from '@/lib/invoices/small-business-exemption'
 import { normalizeCountryCode } from '@/lib/vat/country-codes'
 import { resolveInvoicePayeeChoice } from '@/lib/invoices/invoice-payee'
 import {
@@ -22,6 +24,7 @@ import { buildInvoicePaymentRows, printsPayableRow } from '@/lib/invoices/paymen
 import { computeLineDeductions } from '@/lib/bookkeeping/rot-rut-rules'
 import { computeLineNet, computeLineVat } from '@/lib/bookkeeping/invoice-line-amounts'
 import { buildCreditNoteItem } from '@/lib/invoices/build-credit-note-item'
+import { amountOnlyLineIssue } from '@/lib/invoices/amount-only-line'
 import {
   buildCreditNoteFields,
   creditNoteNumber,
@@ -122,6 +125,7 @@ export function previewPlaceholderCustomer(nowIso: string = new Date().toISOStri
     default_payment_terms: 30,
     invoice_reference: null,
     invoice_marking: null,
+    services_supplied_abroad: false,
     notes: null,
     created_at: nowIso,
     updated_at: nowIso,
@@ -215,36 +219,40 @@ function printsPayableMethod(
 }
 
 /**
- * The numbers the write path would copy onto the draft's article lines
- * (build-invoice-write.ts): from the company's own articles, and only when
- * the company prints them. A failed read previews without the numbers
- * rather than refusing the preview.
+ * What the write path reads off the draft's articles (build-invoice-write.ts),
+ * from the company's own articles: the number it copies onto a line, only
+ * when the company prints them, and the type that keeps a vara from
+ * printing amount only, only when a row asks for that. A failed read
+ * previews without them rather than refusing the preview.
  */
-async function previewArticleNumbers(
+async function previewArticleFacts(
   supabase: SupabaseClient,
   companyId: string,
   company: CompanySettings,
   rows: PreviewItemInput[],
-): Promise<Map<string, string | null>> {
+): Promise<{ numbers: Map<string, string | null>; types: Map<string, ArticleType | null> }> {
   const numbers = new Map<string, string | null>()
-  if (company.invoice_show_article_number !== true) return numbers
-  const ids = Array.from(
-    new Set(rows.filter((row) => row.line_type !== 'text').map((row) => row.article_id).filter((id): id is string => !!id)),
-  )
-  if (ids.length === 0) return numbers
+  const types = new Map<string, ArticleType | null>()
+  const productRows = rows.filter((row) => row.line_type !== 'text' && row.article_id)
+  const wantsNumbers = company.invoice_show_article_number === true
+  const wantsTypes = productRows.some((row) => row.amount_only === true)
+  if (!wantsNumbers && !wantsTypes) return { numbers, types }
+  const ids = Array.from(new Set(productRows.map((row) => row.article_id).filter((id): id is string => !!id)))
+  if (ids.length === 0) return { numbers, types }
   const { data, error } = await supabase
     .from('articles')
-    .select('id, article_number')
+    .select('id, article_number, type')
     .eq('company_id', companyId)
     .in('id', ids)
   if (error) {
-    log.warn('preview article numbers could not be read; previewing without them', { error: error.message })
-    return numbers
+    log.warn('preview article facts could not be read; previewing without them', { error: error.message })
+    return { numbers, types }
   }
-  for (const row of (data ?? []) as Array<{ id: string; article_number: string | null }>) {
-    numbers.set(row.id, row.article_number?.trim() || null)
+  for (const row of (data ?? []) as Array<{ id: string; article_number: string | null; type?: ArticleType | null }>) {
+    if (wantsNumbers) numbers.set(row.id, row.article_number?.trim() || null)
+    types.set(row.id, row.type ?? null)
   }
-  return numbers
+  return { numbers, types }
 }
 
 export async function buildInvoicePreviewDraft(params: {
@@ -429,8 +437,8 @@ async function buildDraftPreview(params: {
     : []
 
   // The article number each row would carry (crm#1084), read only when the
-  // invoice prints it.
-  const articleNumbers = await previewArticleNumbers(supabase, companyId, company, rows)
+  // invoice prints it, and the article type for an amount-only row.
+  const { numbers: articleNumbers, types: articleTypes } = await previewArticleFacts(supabase, companyId, company, rows)
 
   const nowIso = new Date().toISOString()
   const items = rows.map((item, index): InvoiceItem => {
@@ -471,6 +479,10 @@ async function buildDraftPreview(params: {
       unit: item.unit,
       unit_price: item.unit_price,
       discount_percent: discountPercent,
+      // As the write path stores it: not on goods (lib/invoices/amount-only-line.ts).
+      amount_only:
+        item.amount_only === true &&
+        amountOnlyLineIssue(item, item.article_id ? articleTypes.get(item.article_id) : null) === null,
       article_id: item.article_id ?? null,
       article_number: item.article_id ? (articleNumbers.get(item.article_id) ?? null) : null,
       line_total: roundOre(lineNet),
@@ -502,7 +514,12 @@ async function buildDraftPreview(params: {
   // Header treatment, ruta and statutory notice from the rates the lines
   // carry, as the write path derives them.
   const lineRates = [...new Set(billable.map((item) => item.vat_rate))]
-  const vatHeader = deriveInvoiceVatHeader(vatRules, lineRates, { vatRegistered: !notVatRegistered })
+  const vatHeader = deriveInvoiceVatHeader(vatRules, lineRates, {
+    vatRegistered: !notVatRegistered,
+    smallBusinessExemption: smallBusinessExemptionApplies(company.vat_small_business_exemption === true, customer, rows, {
+      documentType: docType,
+    }),
+  })
   const vatRate = isDeliveryNote ? 0 : lineRates.length > 1 ? null : (lineRates[0] ?? vatRules.rate)
 
   const invoiceDate = input.invoice_date ?? params.today
@@ -557,11 +574,14 @@ async function buildDraftPreview(params: {
     reverse_charge_text: vatHeader.reverse_charge_text,
     vat_treatment_override: vatOverride.vat_treatment,
     delivery_country: vatOverride.delivery_country,
+    is_late_interest_invoice: input.is_late_interest_invoice === true,
     your_reference: optionalTrimmed(input.your_reference),
     our_reference: optionalTrimmed(input.our_reference),
     invoice_marking: optionalTrimmed(input.invoice_marking),
     delivery_address: input.delivery_address ?? null,
     notes: input.notes || null,
+    // The project row (lib/invoices/pdf-project.ts) reads dimension 6.
+    default_dimensions: input.default_dimensions ?? {},
     payment_link_url: previewPaymentLink(input.payment_link_url),
     payment_cash_account_id: payeeChoice.fields.payment_cash_account_id,
     payment_details: payee,

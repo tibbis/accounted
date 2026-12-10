@@ -134,8 +134,11 @@ describe('registration', () => {
     expect(staging.filter((t) => t.agentReason === 'own').map((t) => t.name).sort()).toEqual([
       'gnubok_credit_invoice',
       'gnubok_mark_no_document_required',
+      'gnubok_mark_no_document_required_by_filter',
       'gnubok_post_asset_value_adjustment',
       'gnubok_reverse_journal_entry',
+      'gnubok_set_payslip_adjustment',
+      'gnubok_strike_document_link',
       'gnubok_tag_journal_lines',
       'gnubok_undo_sie_import',
     ])

@@ -1,6 +1,7 @@
 import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
+import { refusedByCompanyContext } from '@/lib/company/company-context-refusal'
 import { evaluateMappingRules } from '@/lib/bookkeeping/mapping-engine'
 import { chartVatTreatmentsLoader } from '@/lib/bookkeeping/chart-vat-treatments'
 import { createTransactionJournalEntry } from '@/lib/bookkeeping/transaction-entries'
@@ -9,7 +10,10 @@ import type { InvoiceMatchPool } from '@/lib/invoices/invoice-matching'
 import { fetchExchangeRate } from '@/lib/currency/riksbanken'
 import { logMatchEvent } from '@/lib/invoices/match-log'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { amountToOre, BANK_REDATE_MAX_DAYS, contentBucketKey, descriptionsBridge, normalizeImportedDescription, reconcileStableExternalIds } from '@/lib/transactions/external-id'
+import { dbError } from '@/lib/errors/db-error'
+import { chunk } from '@/lib/utils'
+import { ID_READ_CHUNK } from '@/lib/reconciliation/limits'
+import { amountToOre, BANK_REDATE_MAX_DAYS, bankFeedRowTitle, bridgesFormerPlaceholder, contentBucketKey, descriptionsBridge, FALLBACK_DESCRIPTION, normalizeImportedDescription, reconcileStableExternalIds } from '@/lib/transactions/external-id'
 import { addDaysIso } from '@/lib/dates/iso'
 import { classifyTransactionMethod } from '@/lib/transactions/transaction-method'
 import { isImportedTransaction } from '@/lib/transactions/origin'
@@ -17,8 +21,9 @@ import { applyTransactionSplit } from '@/lib/transactions/parts-apply'
 import { createLogger } from '@/lib/logger'
 import { INGEST_MATCHERS } from '@/lib/composition/ingest-matchers'
 import { OPEN_INVOICES } from '@/lib/composition/open-invoices'
+import { DEPOSIT_SPLIT_BOOKING } from '@/lib/composition/deposit-split-booking'
 import { INGEST_FEEDS } from '@/lib/composition/ingest-feeds'
-import { feedCarriesSplits, feedRereadsStoredRows } from '@/lib/transactions/ingest-feed'
+import { feedCarriesSplits, feedRereadsStoredRows, feedTitlesFromRemittance } from '@/lib/transactions/ingest-feed'
 import { createIngestClaims, INGEST_POOL_OWNERS, startIngestMatchers, type IngestBatch } from '@/lib/transactions/ingest-matcher'
 import {
   gateIngestMatchers,
@@ -50,6 +55,16 @@ export type BucketEntry = {
   /** Row id of the stored transaction; used to persist hand-mirror adoption. */
   id: string | null
   desc: string
+  /**
+   * The stored row's own text (its bank original), lowercased, where dedup
+   * reads the row by another (storedDedupText: a row stored under
+   * FALLBACK_DESCRIPTION that holds a remittance). Read where the old title
+   * matters: the bank-id pairing of a re-dated entry (bridgesFormerPlaceholder)
+   * and the own-feed text guard (IngestDedupState.placeholderCopyBuckets).
+   * Every text bridge keeps `desc`, so a row's former title never takes a
+   * copy that holds another row's remittance. Absent for every other row.
+   */
+  originalDesc?: string
   cashAccountId: string | null
   source: string | null
   isImportFeed: boolean
@@ -144,11 +159,15 @@ function addToBucket(
   bankConnectionId: string | null,
   providerTransactionId: string | null,
   notBooked: boolean,
+  originalDescription: string = description,
 ): string {
   const key = contentBucketKey(date, amount)
+  const desc = description.toLowerCase().trim()
+  const originalDesc = originalDescription.toLowerCase().trim()
   const entry: BucketEntry = {
     id,
-    desc: description.toLowerCase().trim(),
+    desc,
+    ...(originalDesc !== desc ? { originalDesc } : {}),
     cashAccountId,
     source,
     isImportFeed,
@@ -198,6 +217,35 @@ type StoredDedupRow = {
   currency: string | null
   external_id: string | null
   provider_transaction_id?: string | null
+  /** The counterparty's name and the structured remittance, as the feed stored them (storedDedupText). */
+  merchant_name?: string | null
+  reference?: string | null
+}
+
+/**
+ * A stored row's own text: its immutable bank original, not the
+ * user-editable description, so a title edit never makes the dedup bridge
+ * miss a genuine re-import (description only for rows predating the
+ * original_description column).
+ */
+function storedBankOriginal(tx: StoredDedupRow): string {
+  return normalizeImportedDescription(tx.original_description ?? tx.description)
+}
+
+/**
+ * The text a stored row is compared by: its own text (storedBankOriginal),
+ * except for a row a feed stored under FALLBACK_DESCRIPTION before the feed
+ * titled a row from the counterparty's name or the structured remittance
+ * (IngestFeed.titlesFromRemittance: Open Payments). Such a row is compared by
+ * the title the feed gives it now (bankFeedRowTitle), read from the name and
+ * the remittance stored beside it. Its re-read carries that title, and a row
+ * the bank sent no text for is not its copy: compared by the placeholder,
+ * such a row could take a fee's copy in the fee's place, and the fee then a
+ * bank file's copy of itself, so the new row was never imported.
+ */
+function storedDedupText(tx: StoredDedupRow, original: string): string {
+  if (!feedTitlesFromRemittance(INGEST_FEEDS, tx.import_source)) return original
+  return normalizeImportedDescription(bankFeedRowTitle({ message: original, counterpartyName: tx.merchant_name, reference: tx.reference }))
 }
 
 /**
@@ -251,7 +299,7 @@ export async function buildExistingTransactionMaps(
     const bookedRows = await fetchAllRows<StoredDedupRow>(({ from, to }) =>
       supabase
         .from('transactions')
-        .select('id, date, amount, original_description, description, cash_account_id, import_source, bank_connection_id, currency, external_id, provider_transaction_id')
+        .select('id, date, amount, original_description, description, cash_account_id, import_source, bank_connection_id, currency, external_id, provider_transaction_id, merchant_name, reference')
         .eq('company_id', companyId)
         .not('journal_entry_id', 'is', null)
         .gte('date', dateFrom)
@@ -262,10 +310,9 @@ export async function buildExistingTransactionMaps(
 
     for (const tx of bookedRows) {
       // Key off the immutable bank original, not the user-editable
-      // description: a title edit must never make the dedup bridge miss a
-      // genuine re-import. Falls back to description for rows predating the
-      // original_description column.
-      const text = normalizeImportedDescription(tx.original_description ?? tx.description)
+      // description (storedBankOriginal, storedDedupText).
+      const original = storedBankOriginal(tx)
+      const text = storedDedupText(tx, original)
       const key = addToBucket(
         booked,
         tx.id ?? null,
@@ -280,6 +327,7 @@ export async function buildExistingTransactionMaps(
         tx.bank_connection_id ?? null,
         tx.provider_transaction_id?.trim() || null,
         isNotBooked?.(text) === true,
+        original,
       )
       if (tx.external_id) bucketKeyByExternalId.set(tx.external_id, key)
     }
@@ -296,7 +344,7 @@ export async function buildExistingTransactionMaps(
     const unbookedRows = await fetchAllRows<StoredDedupRow>(({ from, to }) =>
       supabase
         .from('transactions')
-        .select('id, date, amount, original_description, description, cash_account_id, import_source, bank_connection_id, currency, external_id, provider_transaction_id')
+        .select('id, date, amount, original_description, description, cash_account_id, import_source, bank_connection_id, currency, external_id, provider_transaction_id, merchant_name, reference')
         .eq('company_id', companyId)
         .is('journal_entry_id', null)
         .not('import_source', 'is', null)
@@ -311,7 +359,8 @@ export async function buildExistingTransactionMaps(
     for (const tx of unbookedRows) {
       // See booked-map note: dedup on the immutable bank original so a
       // user title edit cannot reopen the duplicate-import window.
-      const text = normalizeImportedDescription(tx.original_description ?? tx.description)
+      const original = storedBankOriginal(tx)
+      const text = storedDedupText(tx, original)
       const key = addToBucket(
         unbookedImported,
         tx.id ?? null,
@@ -326,6 +375,7 @@ export async function buildExistingTransactionMaps(
         tx.bank_connection_id ?? null,
         tx.provider_transaction_id?.trim() || null,
         isNotBooked?.(text) === true,
+        original,
       )
       if (tx.external_id) bucketKeyByExternalId.set(tx.external_id, key)
     }
@@ -364,6 +414,8 @@ export type DedupRow = {
   bank_connection_id?: string | null
   /** The bank's own id for the row, when the feed sent one. */
   provider_transaction_id?: string | null
+  /** RawTransaction.was_placeholder_titled */
+  was_placeholder_titled?: boolean
 }
 
 /**
@@ -390,6 +442,7 @@ export function rekeyIncomingExternalIds<T extends DedupRow>(
       source: raw.import_source ?? null,
       bankConnectionId: raw.bank_connection_id ?? null,
       providerTransactionId: raw.provider_transaction_id ?? null,
+      wasPlaceholderTitled: raw.was_placeholder_titled === true,
     })),
     [...existingMaps.booked.values(), ...existingMaps.unbookedImported.values()].flat(),
   )
@@ -398,8 +451,48 @@ export function rekeyIncomingExternalIds<T extends DedupRow>(
 }
 
 /**
+ * A uuid in an `.in()` list in the query string: its 36 characters and the
+ * encoded comma (%2C) after it. ID_READ_CHUNK of them are the room one read
+ * may take.
+ */
+const UUID_IN_LIST_LENGTH = 39
+
+/**
+ * What one value takes in an `.in()` list in the query string: supabase-js
+ * quotes a value holding a comma or a parenthesis, and the list is
+ * form-encoded, its commas included.
+ */
+function inListLength(value: string): number {
+  const listed = /[,()]/.test(value) ? `"${value}"` : value
+  return new URLSearchParams({ v: `${listed},` }).toString().length - 'v='.length
+}
+
+/**
+ * A batch's external_ids in slices of one `.in()` read each. The ids travel
+ * in the GET query string, and the gateway refuses a long one before
+ * PostgREST sees it (ID_READ_CHUNK in lib/reconciliation/limits.ts). An
+ * external_id is no uuid: a bank feed's runs to some 80 characters and the v1
+ * API takes 200, so a slice holds as many as fit the room ID_READ_CHUNK uuids
+ * take, counted by the batch's longest id, and never more than ID_READ_CHUNK.
+ */
+function externalIdSlices(externalIds: readonly string[]): string[][] {
+  const longest = externalIds.reduce((max, id) => Math.max(max, inListLength(id)), UUID_IN_LIST_LENGTH)
+  return chunk(externalIds, Math.max(1, Math.floor((ID_READ_CHUNK * UUID_IN_LIST_LENGTH) / longest)))
+}
+
+/**
  * Which of these external_ids are already stored for the company (Layer 1),
- * mapped to the stored row's id. Chunked to stay clear of URL length limits.
+ * mapped to the stored row's id. Read in slices (externalIdSlices); a slice
+ * answers at most one row per id (the unique index on (company_id,
+ * external_id)), so none comes near PostgREST's 1000-row cap.
+ *
+ * Throws when a slice cannot be read, before any row is decided. Its rows
+ * would otherwise count as new while their stored twins stay in the content
+ * buckets (buildIngestDedupState reserves only the stored rows found here):
+ * a genuinely new row of the same day, amount and text could then be taken
+ * for one of those twins and never be imported, and the unique index only
+ * turns back the re-read row itself. A bank sync whose batch fails keeps its
+ * window, so the next sync reads the same rows again.
  */
 export async function fetchStoredExternalIds(
   supabase: SupabaseClient,
@@ -407,13 +500,13 @@ export async function fetchStoredExternalIds(
   externalIds: string[],
 ): Promise<Map<string, string | null>> {
   const stored = new Map<string, string | null>()
-  for (let i = 0; i < externalIds.length; i += 500) {
-    const chunk = externalIds.slice(i, i + 500)
-    const { data } = await supabase
+  for (const ids of externalIdSlices(externalIds)) {
+    const { data, error } = await supabase
       .from('transactions')
       .select('id, external_id')
       .eq('company_id', companyId)
-      .in('external_id', chunk)
+      .in('external_id', ids)
+    if (error) throw dbError(error, 'Stored external_id read failed')
     data?.forEach((r) => stored.set(r.external_id, r.id ?? null))
   }
   return stored
@@ -504,6 +597,16 @@ export interface IngestDedupState {
   unmatchedIncomingByBucket: Map<string, number>
   /** Guarded booked hand-entered candidates per bucket (import-feed batches only). */
   bookedHandEnteredByBucket: Map<string, number>
+  /**
+   * Buckets where the books held, on the batch's account and before any row
+   * was decided, a row stored under FALLBACK_DESCRIPTION (its own text,
+   * BucketEntry.originalDesc), from any channel, whatever remittance it holds
+   * beside it. Read only for a row titled from its remittance
+   * (RawTransaction.was_placeholder_titled): such a row may be that copy's
+   * entry, stored before the bank sent the text, under a remittance the bank
+   * has since changed, or by a bank file without it (decideIngestRow).
+   */
+  placeholderCopyBuckets: ReadonlySet<string>
 }
 
 /**
@@ -570,6 +673,20 @@ export function buildIngestDedupState(input: {
     }
   }
 
+  // Read before Layer 1 takes any stored row out, so a copy an id claims
+  // still counts (IngestDedupState.placeholderCopyBuckets).
+  const placeholderCopyBuckets = new Set<string>()
+  if (rows.some((raw) => raw.was_placeholder_titled === true)) {
+    for (const bucket of [existingMaps.booked, existingMaps.unbookedImported]) {
+      for (const [k, entries] of bucket) {
+        const placeholderCopy = entries.some((entry) =>
+          descriptionsBridge(FALLBACK_DESCRIPTION, entry.originalDesc ?? entry.desc) &&
+          sameCashAccount(cashAccountId, entry.cashAccountId, physicalKeyById))
+        if (placeholderCopy) placeholderCopyBuckets.add(k)
+      }
+    }
+  }
+
   // A stored row an incoming id names is accounted for by Layer 1: take it out
   // of the content buckets BEFORE any row is decided, so no other incoming row
   // (earlier in the batch or later) can also be deduped against it. Counting
@@ -629,6 +746,7 @@ export function buildIngestDedupState(input: {
     crossSourceStoredByBucket,
     unmatchedIncomingByBucket,
     bookedHandEnteredByBucket,
+    placeholderCopyBuckets,
   }
 }
 
@@ -759,6 +877,18 @@ export type IngestRowDecision =
  * cross-channel mirror twin and is not counted for the mirror's symmetry. Only
  * a bridging text can still take it, as when the hold itself is read again.
  *
+ * Own-feed text guard: a row titled from its remittance
+ * (RawTransaction.was_placeholder_titled) in a bucket where the books held a
+ * row stored under the placeholder (IngestDedupState.placeholderCopyBuckets)
+ * takes by that new text only a row of its own feed. That stored row may be
+ * its copy (stored before the bank sent the remittance, under one the bank
+ * has since changed, or by a bank file without it), and another row of the
+ * batch may have taken it; a bank file's copy of the fee taken as well would
+ * skip both rows, and one of them would never be imported. Other channels'
+ * rows it reaches as its former title did: the placeholder and the mirrors.
+ * Where the stored row is another movement, this leaves a visible duplicate,
+ * never a lost row.
+ *
  * @param description the row's normalized description (normalizeImportedDescription)
  */
 export function decideIngestRow(
@@ -792,11 +922,14 @@ export function decideIngestRow(
     batchIsImportFeed &&
     (bookedHandEnteredByBucket.get(bucketKey) ?? 0) > 0 &&
     unmatchedIncomingByBucket.get(bucketKey) === bookedHandEnteredByBucket.get(bucketKey)
-  const consumeBridgingTwin = (bucket: DescBucket): BucketEntry | null => {
+  // Own-feed text guard (see above).
+  const textInOwnFeedOnly = raw.was_placeholder_titled === true && state.placeholderCopyBuckets.has(bucketKey)
+  const consumeBridgingTwin = (bucket: DescBucket, ownTextOnly = false): BucketEntry | null => {
     const entries = bucket.get(bucketKey)
     if (!entries || entries.length === 0) return null
     let bestIdx = -1
     let bestLen = -1
+    let formerIdx = -1
     let crossIdx = -1
     let handIdx = -1
     for (let i = 0; i < entries.length; i++) {
@@ -821,9 +954,17 @@ export function decideIngestRow(
       // booking. Dropping the incoming row against it would lose a real
       // movement, so it is not a candidate on any path.
       if (isOtherBookingOfSameFeed(state, raw, entry)) continue
-      if (descriptionsBridge(description, entry.desc) && entry.desc.length > bestLen) {
+      const textReaches = !textInOwnFeedOnly || entry.source === batchSource
+      if (textReaches && descriptionsBridge(description, entry.desc) && entry.desc.length > bestLen) {
         bestIdx = i
         bestLen = entry.desc.length
+      }
+      if (ownTextOnly) continue
+      // A row titled from its structured remittance still bridges a copy
+      // stored under its former placeholder title, when no stored row
+      // carries its own text (bridgesFormerPlaceholder).
+      if (formerIdx === -1 && bridgesFormerPlaceholder(raw.was_placeholder_titled, entry.desc)) {
+        formerIdx = i
       }
       // Text-independent fallback: in a cross-channel mirror bucket a stored
       // entry from a different feed is the same transaction even when the
@@ -840,13 +981,24 @@ export function decideIngestRow(
         handIdx = i
       }
     }
-    const idx = bestIdx !== -1 ? bestIdx : crossIdx !== -1 ? crossIdx : handIdx
+    const idx = bestIdx !== -1 ? bestIdx : formerIdx !== -1 ? formerIdx : crossIdx !== -1 ? crossIdx : handIdx
     if (idx === -1) return null
     const [consumed] = entries.splice(idx, 1)
     return consumed
   }
-  const bookedTwin = consumeBridgingTwin(existingMaps.booked)
-  const twin = bookedTwin ?? consumeBridgingTwin(existingMaps.unbookedImported)
+  // A row titled from its structured remittance first looks for a stored row
+  // carrying its own text in both maps, so a copy stored under its former
+  // placeholder title is taken only when neither holds one.
+  let bookedTwin: BucketEntry | null = null
+  let twin: BucketEntry | null = null
+  if (raw.was_placeholder_titled === true) {
+    bookedTwin = consumeBridgingTwin(existingMaps.booked, true)
+    twin = bookedTwin ?? consumeBridgingTwin(existingMaps.unbookedImported, true)
+  }
+  if (!twin) {
+    bookedTwin = consumeBridgingTwin(existingMaps.booked)
+    twin = bookedTwin ?? consumeBridgingTwin(existingMaps.unbookedImported)
+  }
   if (!twin) return { skip: false }
   return {
     skip: true,
@@ -892,7 +1044,8 @@ export type EnrichmentPatch = Partial<
 /**
  * The stored rows the batch's external ids name, whole, for the update on
  * re-read. Only read for an Open Payments batch, and only for the ids Layer 1
- * found stored. Chunked like fetchStoredExternalIds.
+ * found stored. Read in slices like fetchStoredExternalIds, and throws like
+ * it when a slice cannot be read.
  */
 export async function fetchStoredEnrichmentRows(
   supabase: SupabaseClient,
@@ -900,13 +1053,13 @@ export async function fetchStoredEnrichmentRows(
   externalIds: string[],
 ): Promise<Map<string, Transaction>> {
   const rows = new Map<string, Transaction>()
-  for (let i = 0; i < externalIds.length; i += 500) {
-    const chunk = externalIds.slice(i, i + 500)
-    const { data } = await supabase
+  for (const ids of externalIdSlices(externalIds)) {
+    const { data, error } = await supabase
       .from('transactions')
       .select('*')
       .eq('company_id', companyId)
-      .in('external_id', chunk)
+      .in('external_id', ids)
+    if (error) throw dbError(error, 'Stored row read for the re-read failed')
     for (const row of (data ?? []) as Transaction[]) {
       if (row.external_id) rows.set(row.external_id, row)
     }
@@ -1265,11 +1418,20 @@ export async function ingestTransactions(
   // The stored rows an Open Payments re-read may update (see enrichmentPatch):
   // whole, for the ids Layer 1 found stored. Other feeds skip their Layer-1
   // duplicates exactly as before and never pay for this read.
+  // A failed read costs the update only: the re-read rows are skipped as the
+  // duplicates they are, unchanged, and the next sync re-reads the same window.
   const storedIdsOfBatch = externalIds.filter((id) => storedExternalIds.has(id))
-  const enrichable =
-    feedRereadsStoredRows(INGEST_FEEDS, rawTransactions[0]?.import_source) && storedIdsOfBatch.length > 0
-      ? await fetchStoredEnrichmentRows(supabase, companyId, storedIdsOfBatch)
-      : new Map<string, Transaction>()
+  let enrichable = new Map<string, Transaction>()
+  if (feedRereadsStoredRows(INGEST_FEEDS, rawTransactions[0]?.import_source) && storedIdsOfBatch.length > 0) {
+    try {
+      enrichable = await fetchStoredEnrichmentRows(supabase, companyId, storedIdsOfBatch)
+    } catch (error) {
+      log.warn('stored rows of the re-read unreadable: the re-read rows stay as stored', {
+        storedIds: storedIdsOfBatch.length,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
 
   // Resolve the cash account this batch settled on, once (readBatchCashAccount).
   const batchAccount = await readBatchCashAccount(supabase, companyId, options?.settlementAccount)
@@ -1277,6 +1439,9 @@ export async function ingestTransactions(
     throw new Error(`Bank ingest account read failed: ${batchAccount.error.message}`)
   }
   const { cashAccountId, physicalKeyById } = batchAccount
+  if (options?.settlementCashAccountId && cashAccountId !== options.settlementCashAccountId) {
+    throw new Error('Ingest settlement account changed; read it again')
+  }
   if (options?.settlementAccount) {
     // Every ingest caller binds here, including the ones that never run
     // ensureManualCashAccount (the v1 ingest endpoint). An account the company
@@ -1327,6 +1492,17 @@ export async function ingestTransactions(
     return pending
   }
 
+  // The company's auto_book_customer_payments switch, read on the batch's
+  // first deposit split it could book (DEPOSIT_SPLIT_BOOKING, crm#2226).
+  let autoBookSwitch: Promise<boolean> | null = null
+  const customerPaymentAutoBook = (): Promise<boolean> =>
+    (autoBookSwitch ??= DEPOSIT_SPLIT_BOOKING.isOn(supabase, companyId).catch((error: unknown) => {
+      log.warn('auto-book switch unreadable; deposit splits stay suggestions', {
+        error: error instanceof Error ? error.message : String(error),
+      })
+      return false
+    }))
+
   /**
    * The Bankgirot split of an Open Payments row (raw.parts), applied through
    * applyTransactionSplit (lib/transactions/parts-apply.ts, shared with the
@@ -1338,8 +1514,10 @@ export async function ingestTransactions(
    * hint it carried is cleared: the row pays several invoices, so the
    * one-click single match would only be refused. True exactly then, so the
    * caller skips the single-invoice passes and the mapping engine. A single
-   * part keeps today's single-invoice path. Suggestion only: nothing here
-   * books, and a failure leaves the row as it was and never fails the batch.
+   * part keeps today's single-invoice path. A deposit whose every part names
+   * its invoice by OCR is booked as one samlingsverifikat when the company
+   * switched auto_book_customer_payments on; everything else is a
+   * suggestion. A failure leaves the row as it was and never fails the batch.
    */
   const storePartsForRow = async (tx: Transaction, raw: RawTransaction): Promise<boolean> => {
     const parts = raw.parts
@@ -1374,6 +1552,7 @@ export async function ingestTransactions(
       }
       result.auto_matched_invoices++
       tallyPass('bankgiro-split', 'explained')
+      if (customerPool) await autoBookSplit(tx, parts, suggestions, customerPool.invoices)
       return true
     } catch (error) {
       tallyPass('bankgiro-split', 'failed')
@@ -1383,6 +1562,39 @@ export async function ingestTransactions(
         error: error instanceof Error ? error.message : String(error),
       })
       return false
+    }
+  }
+
+  /**
+   * Book a complete deposit split whose every part names its invoice by OCR,
+   * as one samlingsverifikat nobody confirmed, when the company asked for it.
+   * A refusal or a failure leaves the split's suggestion as it is.
+   */
+  const autoBookSplit = async (
+    tx: Transaction,
+    parts: NonNullable<RawTransaction['parts']>,
+    suggestions: Parameters<typeof DEPOSIT_SPLIT_BOOKING.allocations>[1],
+    invoices: InvoiceMatchPool['invoices'],
+  ): Promise<void> => {
+    try {
+      const allocations = DEPOSIT_SPLIT_BOOKING.allocations(parts, suggestions, invoices)
+      if (!allocations || !(await customerPaymentAutoBook())) return
+      const booked = await DEPOSIT_SPLIT_BOOKING.book({ supabase, companyId, userId, log }, tx.id, allocations)
+      if (booked.ok) {
+        result.auto_booked_payments = (result.auto_booked_payments ?? 0) + 1
+        log.info('deposit split booked by its OCR references', {
+          transactionId: tx.id,
+          journalEntryId: booked.journalEntryId,
+          parts: allocations.length,
+        })
+      } else {
+        log.info('deposit split left as a suggestion', { transactionId: tx.id, code: booked.code })
+      }
+    } catch (error) {
+      log.warn('deposit split auto-booking failed; the suggestion stands', {
+        transactionId: tx.id,
+        error: error instanceof Error ? error.message : String(error),
+      })
     }
   }
 
@@ -1622,6 +1834,12 @@ export async function ingestTransactions(
         provider_transaction_id: raw.provider_transaction_id || null,
         raw_document_id: raw.raw_document_id || null,
         counterparty_org_number: raw.counterparty_org_number || null,
+        billing_country: raw.billing_country || null,
+        card_country: raw.card_country || null,
+        // Named only on a Managed Payments row: every other row takes the
+        // column default (false), so no feed write fails in the minutes the
+        // code runs before migration 20261129163917.
+        ...(raw.stripe_managed_payments === true ? { stripe_managed_payments: true } : {}),
         instructed_amount: foreignPurchase ? raw.instructed_amount : null,
         instructed_currency: foreignPurchase ? instructedCurrency : null,
         balance_after: raw.balance_after ?? null,
@@ -1657,6 +1875,14 @@ export async function ingestTransactions(
           cashAccountId,
         })
         continue
+      }
+      // The database refused the session, not the row: its active company
+      // was switched in another tab. Every row left would be refused the
+      // same way, so the batch stops here instead of counting each as an
+      // error with the database's text (IngestOptions.stopAtCompanySwitch).
+      if (options?.stopAtCompanySwitch && refusedByCompanyContext(insertError)) {
+        result.rows_left_at_company_switch = rawTransactions.length - index
+        break
       }
       result.errors++
       if (!result.first_error && insertError) {

@@ -102,13 +102,30 @@ describe('POST /import-sie: job refusals', () => {
   // SIE_IMPORT_UNEXPECTED the wizard got a 500 "kunde inte bekräftas".
   it('400 with the sentence when the file\'s fiscal year overlaps a company year without matching it', async () => {
     const sentence = 'SIE-filens räkenskapsår (2026-09-21 till 2027-12-31) överlappar men matchar inte ett befintligt räkenskapsår i Accounted ' +
-      '(Första räkenskapsåret 2026/2027: 2026-10-05 till 2027-12-31). Justera räkenskapsåret i Inställningar → Företag så att det matchar ' +
+      '(Första räkenskapsåret 2026/2027: 2026-10-05 till 2027-12-31). Justera räkenskapsåret i Inställningar → Bokföring → Räkenskapsår så att det matchar ' +
       'SIE-filen exakt, eller importera en SIE-fil som täcker exakt samma period.'
     ;(submitSIEJob as Mock).mockRejectedValueOnce(userFacing(new Error(sentence)))
     const { status, body } = await parseJsonResponse<Envelope>(await post(BODY))
     expect(status).toBe(400)
     expect(body.error.message).toBe(sentence)
     expect(body.error.code).not.toBe('SIE_IMPORT_UNEXPECTED')
+    expect(ctx.log.error).not.toHaveBeenCalled()
+  })
+
+  // 2026-12-01: a person created a second company in another tab while the
+  // migration imported its next year. Creating it made the new one active, so
+  // the year's räkenskapsår insert ran in another company's session and the
+  // database refused it (42501). Nothing started, but the wizard said the
+  // outcome could not be confirmed, and that year was never imported.
+  it('409 ACTIVE_COMPANY_CHANGED when the database refuses the session because the active company was switched', async () => {
+    ;(submitSIEJob as Mock).mockRejectedValueOnce({
+      code: '42501', details: null, hint: null,
+      message: 'new row violates row-level security policy for table "fiscal_periods"',
+    })
+    const { status, body } = await parseJsonResponse<Envelope>(await post(BODY))
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('ACTIVE_COMPANY_CHANGED')
+    expect(body.error.message).not.toContain('kunde inte bekräftas')
     expect(ctx.log.error).not.toHaveBeenCalled()
   })
 
@@ -156,7 +173,7 @@ describe('POST /import-sie: job refusals', () => {
     const { status, body } = await parseJsonResponse<Envelope>(await post(BODY))
     expect(status).toBe(409)
     expect(body.error.code).toBe('SIE_IMPORT_UNFINISHED')
-    expect(body.error.message).toMatch(/^En annan SIE-import för företaget är inte klar än\./)
+    expect(body.error.message).toMatch(/^En SIE-import för företaget är inte klar än\./)
   })
 
   it('503 TRANSIENT_ERROR for a lock that is not available: a retry, not an existing import', async () => {

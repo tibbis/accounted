@@ -1,6 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { ACCOUNT_TO_BOX, BOX_LABELS, isDeclarationVatAccount, type MomsBox } from '@/lib/vat/moms-box-mapping'
+import { ACCOUNT_TO_BOX, BOX_LABELS, isDeclarationVatAccount, vmbSoldGoodsAccount, type MomsBox } from '@/lib/vat/moms-box-mapping'
 import { isAccountVatBox, isVatBoxAccount, vatBoxRutaMapping } from '@/lib/vat/account-vat-box'
 import {
   defaultRateForVatTreatment,
@@ -71,6 +71,17 @@ export function resolveEffectiveVatRate(row: VatAccountClassificationRow): numbe
     return configured ?? inferDomesticSalesRate(row.account_number, row.account_name)
   }
   return configured
+}
+
+/**
+ * Whether a class 3 account is unclassified for VAT: no momskod and no
+ * momssats, configured or inferred from its number and name. The test
+ * fetchDynamicVatAccounts applies before it lists an account in
+ * unconfiguredRevenueAccounts, for a caller that holds one row.
+ */
+export function isUnclassifiedRevenueAccount(row: VatAccountClassificationRow): boolean {
+  if (accountClassOf(row) !== 3 || isAccountVatTreatment(row.default_vat_treatment)) return false
+  return resolveEffectiveVatRate(row) === null
 }
 
 /**
@@ -146,19 +157,22 @@ const emptyDynamicVatAccounts = (): DynamicVatAccounts => ({
   unconfiguredVatAccounts: new Map(),
 })
 
+/** A chart_of_accounts row as the VAT classification reads it. */
+export interface DynamicVatAccountRow {
+  account_number: string
+  account_name: string
+  account_class: number
+  default_vat_rate: number | string | null
+  default_vat_treatment: string | null
+  vat_box?: string | null
+}
+
 /** Explicit account treatments win; accounts without one keep BAS fallback. */
 export async function fetchDynamicVatAccounts(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<DynamicVatAccounts> {
-  const rows = await fetchAllRows<{
-    account_number: string
-    account_name: string
-    account_class: number
-    default_vat_rate: number | string | null
-    default_vat_treatment: string | null
-    vat_box?: string | null
-  }>(
+  const rows = await fetchAllRows<DynamicVatAccountRow>(
     ({ from, to }) => supabase.from('chart_of_accounts')
       .select('account_number, account_name, account_class, default_vat_rate, default_vat_treatment, vat_box')
       .eq('company_id', companyId)
@@ -168,9 +182,19 @@ export async function fetchDynamicVatAccounts(
       .order('account_number', { ascending: true })
       .range(from, to),
   )
+  return dynamicVatAccountsFromRows(rows)
+}
 
+/**
+ * The company's VAT classification from chart rows already read, for a caller
+ * that holds the whole chart (the kontoplan export): the resolution
+ * fetchDynamicVatAccounts applies to the rows it reads. Rows outside classes 2
+ * to 6 classify nothing, as the read above never selects them.
+ */
+export function dynamicVatAccountsFromRows(rows: readonly DynamicVatAccountRow[]): DynamicVatAccounts {
   const result = emptyDynamicVatAccounts()
   for (const row of rows) {
+    if (row.account_class < 2 || row.account_class > 6) continue
     const account = row.account_number
 
     if (row.account_class === 2) {
@@ -234,5 +258,23 @@ export async function fetchDynamicVatAccounts(
     result.mappingByAccount.set(account, { box: 'ruta05', side: 'credit' })
     result.rateByAccount.set(account, rate)
   }
+  addVmbSoldGoodsAccounts(result)
   return result
+}
+
+/**
+ * Ruta 07 is the margin, not the sale: a VMB sales account in ruta 07 brings
+ * the BAS account its sold goods are costed on (3211: 4211, vmbSoldGoodsAccount)
+ * into the same ruta on the credit side, so the purchase price lowers the box.
+ * Run after every row is read: the cost account sorts after its sales account,
+ * and one with a momskod of its own keeps it.
+ */
+function addVmbSoldGoodsAccounts(result: DynamicVatAccounts): void {
+  for (const [account, mapping] of [...result.mappingByAccount]) {
+    if (mapping.box !== 'ruta07') continue
+    const soldGoods = vmbSoldGoodsAccount(account)
+    if (!soldGoods || result.explicitAccounts.has(soldGoods) || result.mappingByAccount.has(soldGoods)) continue
+    result.mappingByAccount.set(soldGoods, { box: 'ruta07', side: 'credit' })
+    result.accounts.push(soldGoods)
+  }
 }

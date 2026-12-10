@@ -32,6 +32,10 @@ vi.mock('../engine', () => ({
       updated_at: '2024-12-31T00:00:00Z',
     })
   ),
+  // The storno of a month end's half left standing (stornoMonthEndHalvesLeftStanding).
+  reverseEntry: vi.fn().mockImplementation(async (_supabase: unknown, _companyId: string, _userId: string, entryId: string) => ({
+    id: `storno-of-${entryId}`,
+  })),
 }))
 
 // Mock supabase server
@@ -39,11 +43,23 @@ vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(),
 }))
 
+// The valutakonton's assessment reads the ledger and the bank reconciliation
+// (its own tests: cash-account-revaluation.test.ts). Here it answers what a
+// test sets, nothing by default; the valuation itself runs for real.
+vi.mock('../cash-account-revaluation', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../cash-account-revaluation')>()),
+  assessForeignCashAccounts: vi.fn(),
+}))
+
 const { fetchExchangeRate } = await import('@/lib/currency/riksbanken')
 const mockedFetchRate = vi.mocked(fetchExchangeRate)
 
-const { createJournalEntry } = await import('../engine')
+const { createJournalEntry, reverseEntry } = await import('../engine')
 const mockedCreateEntry = vi.mocked(createJournalEntry)
+const mockedReverseEntry = vi.mocked(reverseEntry)
+
+const { assessForeignCashAccounts } = await import('../cash-account-revaluation')
+const mockedAssessCashAccounts = vi.mocked(assessForeignCashAccounts)
 
 const {
   getOpenForeignCurrencyReceivables,
@@ -76,6 +92,12 @@ interface MockTablesConfig {
   invoicePayments?: Record<string, unknown>[]
   supplierInvoicePayments?: Record<string, unknown>[]
   existingRevaluation?: boolean
+  /**
+   * The posted and stornoed currency_revaluation verifikat of the year the
+   * idempotency check reads (status posted unless given);
+   * existingRevaluation stands for one revaluation of its own.
+   */
+  yearRevaluations?: Array<{ id: string; source_id: string | null; status?: string; entry_date?: string }>
 }
 
 function buildFromMap(config: MockTablesConfig): Record<string, unknown[]> {
@@ -87,6 +109,8 @@ function buildFromMap(config: MockTablesConfig): Record<string, unknown[]> {
     company_settings: [config.settings ?? { company_id: 'company-1', accounting_method: 'accrual' }],
     invoice_payments: config.invoicePayments || [],
     supplier_invoice_payments: config.supplierInvoicePayments || [],
+    // The year the tests value: its balansdag is 2024-12-31.
+    fiscal_periods: [{ id: 'period-1', company_id: 'company-1', period_start: '2024-01-01', period_end: '2024-12-31' }],
   }
 }
 
@@ -202,14 +226,21 @@ function createFullMockSupabase(config: MockTablesConfig) {
   const supabase: any = {
     from: vi.fn().mockImplementation((table: string) => {
       if (table === 'journal_entries') {
+        const rows = (config.yearRevaluations ?? (config.existingRevaluation ? [{ id: 'reval-1', source_id: null }] : []))
+          .map((row) => ({ status: 'posted', entry_date: '2024-06-30', ...row }))
         const countResult = {
-          count: config.existingRevaluation ? 1 : 0,
+          data: rows,
+          count: rows.length,
           error: null,
         }
         const journalChain: Record<string, unknown> = {}
         journalChain.select = vi.fn().mockReturnValue(journalChain)
         journalChain.eq = vi.fn().mockReturnValue(journalChain)
+        journalChain.in = vi.fn().mockReturnValue(journalChain)
         journalChain.is = vi.fn().mockReturnValue(journalChain)
+        // readYearRevaluations reads its pages through fetchAllRows: one page here.
+        journalChain.order = vi.fn().mockReturnValue(journalChain)
+        journalChain.range = vi.fn().mockReturnValue(journalChain)
         journalChain.then = (resolve: (val: unknown) => void) => {
           resolve(countResult)
         }
@@ -227,6 +258,7 @@ function createFullMockSupabase(config: MockTablesConfig) {
 describe('currency-revaluation', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mockedAssessCashAccounts.mockResolvedValue({ revaluable: [], excluded: [] })
   })
 
   describe('getOpenForeignCurrencyReceivables', () => {
@@ -933,6 +965,183 @@ describe('currency-revaluation', () => {
       expect(mockedCreateEntry).not.toHaveBeenCalled()
     })
 
+    it('values the balansdag over month ends turned back in the year and the previous year\'s återföring', async () => {
+      const eurInvoice = makeInvoice({
+        status: 'sent',
+        currency: 'EUR',
+        exchange_rate: 11.0,
+        total: 1000,
+        invoice_number: 'F-001',
+      })
+      mockRates({ EUR: 11.5 })
+      const supabase = createFullMockSupabase({
+        invoices: [eurInvoice],
+        yearRevaluations: [
+          // The återföring of the previous year's balansdag revaluation.
+          { id: 'reversal-of-last-year', source_id: 'revaluation-last-year' },
+          // June's pair (currency-revaluation-monthly.ts).
+          { id: 'june', source_id: null },
+          { id: 'june-reversal', source_id: 'june' },
+        ],
+      })
+
+      const result = await executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1')
+
+      expect(result).not.toBeNull()
+      expect(mockedCreateEntry).toHaveBeenCalledOnce()
+      // Both pairs stand whole: nothing to storno.
+      expect(mockedReverseEntry).not.toHaveBeenCalled()
+    })
+
+    it('a revaluation no återföring of the year names is the year\'s own, and blocks', async () => {
+      const supabase = createFullMockSupabase({ yearRevaluations: [{ id: 'june', source_id: null }] })
+
+      await expect(
+        executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1')
+      ).rejects.toThrow('Currency revaluation already exists for this period')
+      expect(mockedCreateEntry).not.toHaveBeenCalled()
+      expect(mockedReverseEntry).not.toHaveBeenCalled()
+    })
+
+    describe('a month end\'s pair with one half stornoed by hand', () => {
+      const eurInvoice = () =>
+        makeInvoice({ status: 'sent', currency: 'EUR', exchange_rate: 11.0, total: 1000, invoice_number: 'F-001' })
+
+      it('the revaluation stornoed: its återföring is stornoed on the balansdag, then the balansdag is valued', async () => {
+        mockRates({ EUR: 11.5 })
+        const supabase = createFullMockSupabase({
+          invoices: [eurInvoice()],
+          yearRevaluations: [
+            { id: 'june', source_id: null, status: 'reversed', entry_date: '2024-06-30' },
+            { id: 'june-reversal', source_id: 'june', status: 'posted', entry_date: '2024-07-01' },
+          ],
+        })
+
+        const result = await executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1')
+
+        expect(mockedReverseEntry).toHaveBeenCalledOnce()
+        expect(mockedReverseEntry).toHaveBeenCalledWith(supabase, 'company-1', 'company-1', 'june-reversal', '2024-12-31', {
+          monthEndPairRepair: true,
+        })
+        expect(mockedReverseEntry.mock.invocationCallOrder[0]).toBeLessThan(mockedCreateEntry.mock.invocationCallOrder[0]!)
+        expect(result?.preview.netEffect).toBe(500)
+      })
+
+      it('the återföring stornoed: the revaluation is not the year\'s own, and is stornoed on the balansdag', async () => {
+        mockRates({ EUR: 11.5 })
+        const supabase = createFullMockSupabase({
+          invoices: [eurInvoice()],
+          yearRevaluations: [
+            { id: 'june', source_id: null, status: 'posted', entry_date: '2024-06-30' },
+            { id: 'june-reversal', source_id: 'june', status: 'reversed', entry_date: '2024-07-01' },
+          ],
+        })
+
+        const result = await executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1', 'user-1')
+
+        expect(mockedReverseEntry).toHaveBeenCalledOnce()
+        expect(mockedReverseEntry).toHaveBeenCalledWith(supabase, 'company-1', 'user-1', 'june', '2024-12-31', {
+          monthEndPairRepair: true,
+        })
+        expect(mockedCreateEntry).toHaveBeenCalledOnce()
+        expect(result).not.toBeNull()
+      })
+
+      it('stornoes the half left standing also when nothing is open to value on the balansdag', async () => {
+        mockRates({ EUR: 11.5 })
+        const supabase = createFullMockSupabase({
+          yearRevaluations: [
+            { id: 'june', source_id: null, status: 'reversed', entry_date: '2024-06-30' },
+            { id: 'june-reversal', source_id: 'june', status: 'posted', entry_date: '2024-07-01' },
+          ],
+        })
+
+        expect(await executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1')).toBeNull()
+        expect(mockedReverseEntry).toHaveBeenCalledWith(supabase, 'company-1', 'company-1', 'june-reversal', '2024-12-31', {
+          monthEndPairRepair: true,
+        })
+        expect(mockedCreateEntry).not.toHaveBeenCalled()
+      })
+
+      // A half is stornoed off its own date only on the balansdag of its year:
+      // the year's revaluation on another day (v1 as_of_date, MCP closing_date)
+      // is refused before any write while a half stands alone on or before it.
+      it.each([
+        ['its återföring, the revaluation stornoed', 'reversed', 'posted', 'june-reversal', '2024-07-01'],
+        ['the revaluation, its återföring stornoed', 'posted', 'reversed', 'june', '2024-06-30'],
+      ])('on a day that is not the balansdag, %s, refuses the run before any write, naming the half', async (_label, revaluationStatus, reversalStatus, standing, standingDate) => {
+        mockRates({ EUR: 11.5 })
+        const supabase = createFullMockSupabase({
+          invoices: [eurInvoice()],
+          yearRevaluations: [
+            { id: 'june', source_id: null, status: revaluationStatus, entry_date: '2024-06-30' },
+            { id: 'june-reversal', source_id: 'june', status: reversalStatus, entry_date: '2024-07-01' },
+          ],
+        })
+
+        const refused = await executeCurrencyRevaluation(supabase, 'company-1', '2024-09-30', 'period-1').catch((e: unknown) => e)
+
+        expect(refused).toMatchObject({
+          name: 'MonthlyRevaluationHalfStandsError',
+          code: 'FX_MONTHLY_REVALUATION_HALF_STANDS',
+          journalEntryId: standing,
+          entryDate: standingDate,
+          monthEnd: '2024-06-30',
+          closingDate: '2024-09-30',
+        })
+        expect(mockedReverseEntry).not.toHaveBeenCalled()
+        expect(mockedCreateEntry).not.toHaveBeenCalled()
+      })
+
+      it('a half standing alone after the day valued is outside the run: it values that day and stornoes nothing', async () => {
+        mockRates({ EUR: 11.5 })
+        const supabase = createFullMockSupabase({
+          invoices: [eurInvoice()],
+          yearRevaluations: [
+            { id: 'october', source_id: null, status: 'reversed', entry_date: '2024-10-31' },
+            { id: 'october-reversal', source_id: 'october', status: 'posted', entry_date: '2024-11-01' },
+          ],
+        })
+
+        const result = await executeCurrencyRevaluation(supabase, 'company-1', '2024-09-30', 'period-1')
+
+        expect(result?.preview.netEffect).toBe(500)
+        expect(mockedReverseEntry).not.toHaveBeenCalled()
+        expect(mockedCreateEntry).toHaveBeenCalledOnce()
+      })
+
+      it('a refusal stornoes nothing: the year already holds its revaluation', async () => {
+        const supabase = createFullMockSupabase({
+          yearRevaluations: [
+            { id: 'december', source_id: null, status: 'posted', entry_date: '2024-12-31' },
+            { id: 'june', source_id: null, status: 'reversed', entry_date: '2024-06-30' },
+            { id: 'june-reversal', source_id: 'june', status: 'posted', entry_date: '2024-07-01' },
+          ],
+        })
+
+        await expect(
+          executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1')
+        ).rejects.toThrow('Currency revaluation already exists for this period')
+        expect(mockedReverseEntry).not.toHaveBeenCalled()
+      })
+
+      it('a rate that is missing stornoes nothing: the valuation is refused first', async () => {
+        mockRates({})
+        const supabase = createFullMockSupabase({
+          invoices: [eurInvoice()],
+          yearRevaluations: [
+            { id: 'june', source_id: null, status: 'reversed', entry_date: '2024-06-30' },
+            { id: 'june-reversal', source_id: 'june', status: 'posted', entry_date: '2024-07-01' },
+          ],
+        })
+
+        await expect(
+          executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1')
+        ).rejects.toThrow(/No Riksbanken exchange rate/)
+        expect(mockedReverseEntry).not.toHaveBeenCalled()
+      })
+    })
+
     it('books the receivable gain to 1510 / 3960 with a real Riksbanken rate', async () => {
       const eurInvoice = makeInvoice({
         status: 'sent',
@@ -1538,6 +1747,139 @@ describe('currency-revaluation', () => {
 
       expect(result).toBeNull()
       expect(mockedCreateEntry).not.toHaveBeenCalled()
+    })
+  })
+  describe('valutakonton (ÅRL 4 kap. 13 §, 8331/8336)', () => {
+    const eurAccount = {
+      cash_account_id: 'ca-eur',
+      name: 'Bankkonto EUR',
+      ledger_account: '1932',
+      currency: 'EUR' as const,
+    }
+
+    it('values an avstämt EUR account in the same verifikat as the invoices, against 8331', async () => {
+      mockRates({ EUR: 11.5 })
+      mockedAssessCashAccounts.mockResolvedValue({
+        revaluable: [{ ...eurAccount, balance_in_currency: 2000, balance_sek: 22400 }],
+        excluded: [],
+      })
+      const invoice = makeInvoice({ id: 'inv-c1', status: 'sent', currency: 'EUR', exchange_rate: 11.0, total: 1000 })
+      const supabase = createMockSupabase({ invoices: [invoice] })
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const preview = await previewCurrencyRevaluation(supabase as any, 'company-1', '2024-12-31')
+
+      expect(preview.items.map((i) => [i.type, i.difference_sek])).toEqual([
+        ['receivable', 500],
+        ['cash_account', 600],
+      ])
+      expect(preview.lines).toContainEqual({
+        account_number: '1932',
+        debit_amount: 600,
+        credit_amount: 0,
+        line_description: 'Omvärdering valutakonto EUR: orealiserad kursvinst',
+        currency: 'EUR',
+        amount_in_currency: 0,
+      })
+      expect(preview.lines.find((l) => l.account_number === '8331')?.credit_amount).toBe(600)
+      expect(preview.lines.find((l) => l.account_number === '3960')?.credit_amount).toBe(500)
+      // The result effect counts both: what the close sweeps and the IB projection read.
+      expect(preview.totalGain).toBe(1100)
+      expect(preview.netEffect).toBe(1100)
+      const debit = preview.lines.reduce((sum, l) => sum + l.debit_amount, 0)
+      const credit = preview.lines.reduce((sum, l) => sum + l.credit_amount, 0)
+      expect(Math.round(debit * 100)).toBe(Math.round(credit * 100))
+      expect(mockedAssessCashAccounts).toHaveBeenCalledWith(supabase, 'company-1', '2024-12-31')
+    })
+
+    it('values a valutakonto when there is no open invoice at all', async () => {
+      mockRates({ USD: 10.5 })
+      mockedAssessCashAccounts.mockResolvedValue({
+        revaluable: [{ ...eurAccount, ledger_account: '1933', currency: 'USD', balance_in_currency: 1000, balance_sek: 10800 }],
+        excluded: [],
+      })
+      const supabase = createMockSupabase({})
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const preview = await previewCurrencyRevaluation(supabase as any, 'company-1', '2024-12-31')
+
+      expect(preview.lines.map((l) => [l.account_number, l.debit_amount, l.credit_amount])).toEqual([
+        ['1933', 0, 300],
+        ['8336', 300, 0],
+      ])
+      expect(preview.totalLoss).toBe(300)
+      expect(preview.netEffect).toBe(-300)
+      expect(preview.closingRates).toEqual({ USD: 10.5 })
+    })
+
+    it('returns the accounts it leaves out, and values none of them', async () => {
+      mockRates({ EUR: 11.5 })
+      const excluded = { ...eurAccount, reason: 'not_reconciled' as const, balance_sek: 48250 }
+      mockedAssessCashAccounts.mockResolvedValue({ revaluable: [], excluded: [excluded] })
+      const supabase = createMockSupabase({})
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const preview = await previewCurrencyRevaluation(supabase as any, 'company-1', '2024-12-31')
+
+      expect(preview.items).toEqual([])
+      expect(preview.lines).toEqual([])
+      expect(preview.excludedCashAccounts).toEqual([excluded])
+      expect(mockedFetchRate).not.toHaveBeenCalled()
+    })
+
+    it('leaves the valutakonton out when asked (the monthly revaluation)', async () => {
+      mockRates({ EUR: 11.5 })
+      mockedAssessCashAccounts.mockResolvedValue({
+        revaluable: [{ ...eurAccount, balance_in_currency: 2000, balance_sek: 22400 }],
+        excluded: [],
+      })
+      const supabase = createMockSupabase({})
+
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const preview = await previewCurrencyRevaluation(supabase as any, 'company-1', '2024-12-31', { cashAccounts: false })
+
+      expect(preview.items).toEqual([])
+      expect(mockedAssessCashAccounts).not.toHaveBeenCalled()
+    })
+
+    it('refuses to post when a valutakonto has no closing rate, and posts nothing', async () => {
+      mockRates({})
+      mockedAssessCashAccounts.mockResolvedValue({
+        revaluable: [{ ...eurAccount, balance_in_currency: 2000, balance_sek: 22400 }],
+        excluded: [],
+      })
+      const supabase = createFullMockSupabase({ existingRevaluation: false })
+
+      await expect(
+        executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1'),
+      ).rejects.toMatchObject({ code: 'FX_CLOSING_RATE_UNAVAILABLE' })
+      expect(mockedCreateEntry).not.toHaveBeenCalled()
+    })
+
+    it('posts the valutakonto lines through the engine on balansdagen', async () => {
+      mockRates({ EUR: 11.5 })
+      mockedAssessCashAccounts.mockResolvedValue({
+        revaluable: [{ ...eurAccount, balance_in_currency: 2000, balance_sek: 23400 }],
+        excluded: [],
+      })
+      const supabase = createFullMockSupabase({ existingRevaluation: false })
+
+      const result = await executeCurrencyRevaluation(supabase, 'company-1', '2024-12-31', 'period-1')
+
+      expect(result?.preview.netEffect).toBe(-400)
+      const input = mockedCreateEntry.mock.calls[0][3]
+      expect(input.source_type).toBe('currency_revaluation')
+      expect(input.lines).toEqual([
+        {
+          account_number: '1932',
+          debit_amount: 0,
+          credit_amount: 400,
+          line_description: 'Omvärdering valutakonto EUR: orealiserad kursförlust',
+          currency: 'EUR',
+          amount_in_currency: 0,
+        },
+        { account_number: '8336', debit_amount: 400, credit_amount: 0, line_description: 'Orealiserade valutakursförluster, valutakonton' },
+      ])
     })
   })
 })

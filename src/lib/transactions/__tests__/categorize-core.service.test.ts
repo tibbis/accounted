@@ -8,16 +8,19 @@
  * an invoice where the seller charged moms.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createTableMockSupabase, makeCategorizationTemplate } from '@/tests/helpers'
+import { createTableMockSupabase, makeCategorizationTemplate, type TableMockResolver } from '@/tests/helpers'
 
-const { createTxJE, propagate, saveRule, intercept, lock, covered } = vi.hoisted(() => ({
+const { createTxJE, propagate, saveRule, intercept, lock, covered, linkOther } = vi.hoisted(() => ({
   createTxJE: vi.fn(),
   propagate: vi.fn(),
   saveRule: vi.fn(),
   intercept: vi.fn(),
   lock: vi.fn(),
   covered: vi.fn(),
+  linkOther: vi.fn(),
 }))
+
+vi.mock('@/lib/reconciliation/voucher-bank-link', () => ({ linkOtherAccountRows: linkOther }))
 
 vi.mock('@/lib/bookkeeping/ledger-coverage', () => ({ ledgerCoverage: covered }))
 
@@ -97,6 +100,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   createTxJE.mockResolvedValue({ id: 'je-1', lines: [] })
   propagate.mockResolvedValue(undefined)
+  linkOther.mockResolvedValue({ linked: 0, suggested: 0 })
   saveRule.mockResolvedValue(undefined)
   intercept.mockResolvedValue(null)
   lock.mockResolvedValue({ locked: false })
@@ -147,6 +151,26 @@ describe('categorizeTransaction: dry run', () => {
     expect(outcome.ok && outcome.dryRun).toBe(true)
     if (!outcome.ok || !outcome.dryRun) return
     expect(outcome.preview.underlag).toMatchObject({ document_id: 'doc-1', matches_row_amount: matches })
+  })
+
+  // An agent's categorize with document_id: the approval pins that document
+  // before it books, so the preview reads it as the row's underlag.
+  it('reads the document the approval pins first as the row\'s underlag', async () => {
+    const { supabase, findCall } = ledger({
+      transactions: { data: row({ document_id: null }), error: null },
+      document_attachments: { data: { id: 'doc-2', extracted_data: { totals: { total: 1250 }, invoice: { currency: 'SEK' } } }, error: null },
+    })
+
+    const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, business, {
+      ...live,
+      dryRun: true,
+      pinDocumentId: 'doc-2',
+    })
+
+    expect(outcome.ok && outcome.dryRun).toBe(true)
+    if (!outcome.ok || !outcome.dryRun) return
+    expect(outcome.preview.underlag).toMatchObject({ document_id: 'doc-2', total: 1250, matches_row_amount: true })
+    expect(findCall('document_attachments', 'eq')).toEqual(['id', 'doc-2'])
   })
 
   it('refuses a Stripe feed row on a day the ledger already covers, in the dry run too, naming the day and what holds it', async () => {
@@ -333,6 +357,27 @@ describe('categorizeTransaction: after the booking', () => {
     expect(propagate).toHaveBeenCalledWith(supabase, COMPANY_ID, TX_ID, 'je-1')
   })
 
+  it("asks the bank matcher about the verifikat's other bank-fed accounts, the row's own left out", async () => {
+    const { supabase } = ledger()
+
+    const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, business, live)
+
+    expect(outcome.ok).toBe(true)
+    expect(linkOther).toHaveBeenCalledTimes(1)
+    expect(linkOther).toHaveBeenCalledWith(
+      supabase, COMPANY_ID, 'user-1', expect.objectContaining({ journalEntryId: 'je-1', lines: [] }), ['1930'], expect.anything(),
+    )
+  })
+
+  it('asks nothing for a booking that lost its write', async () => {
+    const { supabase } = ledger({ transactions: [{ data: row(), error: null }, { data: [], error: null }] })
+
+    const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, business, live)
+
+    expect(outcome).toMatchObject({ ok: false, code: 'TX_CATEGORIZE_RACE' })
+    expect(linkOther).not.toHaveBeenCalled()
+  })
+
   it('learns the merchant rule only from a booking that won its write', async () => {
     const won = await categorizeTransaction(ledger().supabase as never, 'user-1', COMPANY_ID, TX_ID, business, live)
     expect(won.ok).toBe(true)
@@ -373,15 +418,41 @@ describe('categorizeTransaction: after the booking', () => {
       expect.objectContaining({ id: TX_ID }),
       expect.objectContaining({ debit_account: '5410' }),
       'user_approved',
-      { bookedOnTemplateId: 'tmpl-1' },
+      // The company's registration rides along: a booking without moms
+      // corrects a rated template only for a VAT-registered company.
+      { bookedOnTemplateId: 'tmpl-1', vatRegistered: true },
     )
+  })
+
+  it('refuses to book a template whose moms is unknown as the template: its replay has no moms line for it', async () => {
+    const template = makeCategorizationTemplate({
+      id: 'tmpl-1',
+      company_id: COMPANY_ID,
+      debit_account: '5410',
+      credit_account: '1930',
+      vat_treatment: 'unknown',
+      vat_account: '2641',
+    })
+    const { supabase } = ledger({ categorization_templates: { data: template, error: null } })
+
+    const outcome = await categorizeTransaction(
+      supabase as never,
+      'user-1',
+      COMPANY_ID,
+      TX_ID,
+      { is_business: true, counterparty_template_id: 'tmpl-1' },
+      live,
+    )
+
+    expect(outcome).toMatchObject({ ok: false, code: 'TX_CATEGORIZE_TEMPLATE_VAT_UNKNOWN' })
+    expect(createTxJE).not.toHaveBeenCalled()
   })
 
   it('names no template to the learner for a category booking', async () => {
     const booked = await categorizeTransaction(ledger().supabase as never, 'user-1', COMPANY_ID, TX_ID, business, live)
 
     expect(booked.ok).toBe(true)
-    expect(vi.mocked(upsertCounterpartyTemplate).mock.calls[0]?.[5]).toEqual({ bookedOnTemplateId: undefined })
+    expect(vi.mocked(upsertCounterpartyTemplate).mock.calls[0]?.[5]).toEqual({ bookedOnTemplateId: undefined, vatRegistered: true })
   })
 })
 
@@ -918,7 +989,11 @@ describe('categorizeTransaction: the reverse-charge box at an agent or API door'
       { ...software, category: 'expense_equipment', confirm_foreign_seller_vat: true },
       api,
     )
-    expect(outcome).toMatchObject({ ok: false, code: 'TX_CATEGORIZE_REVERSE_CHARGE_BOX_UNKNOWN', details: { reason: 'seller_country_unknown' } })
+    expect(outcome).toMatchObject({
+      ok: false,
+      code: 'TX_CATEGORIZE_REVERSE_CHARGE_BOX_UNKNOWN',
+      details: { reason: 'goods_under_swedish_vat_number' },
+    })
   })
 
   it('boxes a confirmed service from a Swedish VAT number with an address abroad by the address', async () => {
@@ -1047,6 +1122,115 @@ describe('categorizeTransaction: the reverse-charge box at an agent or API door'
     })
   })
 
+  // A card of type eu_business says where the seller is, not that the goods
+  // were sent here from another member state (ruta 20).
+  it('lets no supplier card box goods from a Swedish VAT number with an address abroad, on either underlag, flag or not', async () => {
+    const shapes = [
+      // The row's own document has the number; the item the booking started from reads nothing.
+      { rowDocument: swedishNumberAbroad, itemReading: {} },
+      // The row has no document; the item has the number.
+      { rowDocument: null, itemReading: { supplier: swedishNumberAbroad } },
+    ]
+    for (const { rowDocument, itemReading } of shapes) {
+      for (const confirm of [true, false]) {
+        const { supabase } = ledger({
+          ...(rowDocument
+            ? {
+                transactions: [{ data: row({ document_id: 'doc-1' }), error: null }],
+                document_attachments: { data: { id: 'doc-1', extracted_data: { supplier: rowDocument, totals: { total: 1250, vatAmount: 0 } } }, error: null },
+              }
+            : {}),
+          invoice_inbox_items: { data: { extracted_data: itemReading, matched_supplier_id: 'sup-1' }, error: null },
+          suppliers: { data: { supplier_type: 'eu_business' }, error: null },
+        })
+        const outcome = await categorizeTransaction(
+          supabase as never,
+          'user-1',
+          COMPANY_ID,
+          TX_ID,
+          { ...software, category: 'expense_equipment', inbox_item_id: 'item-1', confirm_foreign_seller_vat: confirm },
+          api,
+        )
+        expect(outcome).toMatchObject({
+          ok: false,
+          code: 'TX_CATEGORIZE_REVERSE_CHARGE_BOX_UNKNOWN',
+          details: { reason: 'goods_under_swedish_vat_number', parameter: 'reverse_charge_kind' },
+        })
+        if (!outcome.ok) expect(outcome.message?.sv).toMatch(/ruta 23/)
+      }
+    }
+  })
+
+  it('leaves goods unboxed when any underlag matched to the row shows a Swedish VAT number abroad, in any order', async () => {
+    const reading = (supplier: Record<string, unknown>) => ({ supplier, totals: { total: 1250, vatAmount: 0 } })
+    const german = { document_id: 'doc-7', extracted_data: reading({ vatNumber: 'DE123456789' }) }
+    const abroad = { document_id: 'doc-8', extracted_data: reading(swedishNumberAbroad) }
+    const shapes = [
+      // No document on the row and no item named, as the agent door sends it: the items matched to the row, both orders.
+      { rowDocument: null, matched: [german, abroad] },
+      { rowDocument: null, matched: [abroad, german] },
+      // The row's own document names a German seller; an item matched to the row has the number.
+      { rowDocument: reading({ vatNumber: 'DE123456789' }), matched: [abroad] },
+    ]
+    for (const { rowDocument, matched } of shapes) {
+      const { supabase } = ledger({
+        ...(rowDocument
+          ? {
+              transactions: [{ data: row({ document_id: 'doc-1' }), error: null }],
+              document_attachments: { data: { id: 'doc-1', extracted_data: rowDocument }, error: null },
+            }
+          : {}),
+        invoice_inbox_items: { data: matched, error: null },
+      })
+      const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, { ...software, category: 'expense_equipment' }, api)
+      expect(outcome).toMatchObject({ ok: false, details: { reason: 'goods_under_swedish_vat_number' } })
+    }
+  })
+
+  // The underlag check reads the inbox item first and refuses on its own when that read fails; here only the box's
+  // own read of the item (its reading and supplier card) fails.
+  const itemUnreadForTheBox: TableMockResolver = (chain) =>
+    chain.some((call) => call.method === 'select' && call.args[0] === 'extracted_data, matched_supplier_id')
+      ? { data: null, error: { message: 'connection reset' } }
+      : { data: null, error: null }
+
+  it('takes no box for goods when the inbox item could not be read, whatever the row\'s document says', async () => {
+    const { supabase } = ledger({
+      transactions: [{ data: row({ document_id: 'doc-1' }), error: null }],
+      document_attachments: { data: { id: 'doc-1', extracted_data: { supplier: { vatNumber: 'DE123456789' }, totals: { total: 1250, vatAmount: 0 } } }, error: null },
+      invoice_inbox_items: itemUnreadForTheBox,
+    })
+    const outcome = await categorizeTransaction(
+      supabase as never,
+      'user-1',
+      COMPANY_ID,
+      TX_ID,
+      { ...software, category: 'expense_equipment', inbox_item_id: 'item-1' },
+      api,
+    )
+    // A failure of ours to retry: no box, and no refusal that says the underlag named no country.
+    expect(outcome).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' })
+  })
+
+  it('boxes a service by the row\'s document without reading the inbox item, which cannot change it', async () => {
+    const { supabase } = ledger({
+      transactions: [{ data: row({ document_id: 'doc-1' }), error: null }],
+      document_attachments: { data: { id: 'doc-1', extracted_data: { supplier: { vatNumber: 'DE123456789' }, totals: { total: 1250, vatAmount: 0 } } }, error: null },
+      invoice_inbox_items: itemUnreadForTheBox,
+    })
+    const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, { ...software, inbox_item_id: 'item-1' }, api)
+    expect(outcome.ok && outcome.dryRun && outcome.preview.reverse_charge_kind).toBe('eu_services')
+  })
+
+  it('still boxes a service from the same seller by its supplier card', async () => {
+    const { supabase } = ledger({
+      invoice_inbox_items: { data: { extracted_data: { supplier: swedishNumberAbroad }, matched_supplier_id: 'sup-1' }, error: null },
+      suppliers: { data: { supplier_type: 'eu_business' }, error: null },
+    })
+    const outcome = await categorizeTransaction(supabase as never, 'user-1', COMPANY_ID, TX_ID, { ...software, inbox_item_id: 'item-1' }, api)
+    expect(outcome.ok && outcome.dryRun && outcome.preview.reverse_charge_kind).toBe('eu_services')
+  })
+
   it('keeps a box the caller named, and refuses a category that says neither goods nor service', async () => {
     const named = await categorizeTransaction(ledger().supabase as never, 'user-1', COMPANY_ID, TX_ID, { ...software, reverse_charge_kind: 'eu_goods' }, api)
     expect(accounts(named)).toContain('4515')
@@ -1130,8 +1314,8 @@ describe('categorizeTransaction: the decision record', () => {
     vi.mocked(detectBookingDuplicate).mockResolvedValue(null)
   })
 
-  it('hands the row\'s provider identity to the duplicate guard (crm#1271)', async () => {
-    const stripeRow = { external_id: 'stripe_acct_A_txn_1_fee', import_source: 'stripe', bank_connection_id: null }
+  it('hands the row\'s provider identity and bank balance to the duplicate guard (crm#1271)', async () => {
+    const stripeRow = { external_id: 'stripe_acct_A_txn_1_fee', import_source: 'stripe', bank_connection_id: null, balance_after: 10_000 }
     const { supabase } = ledger({
       transactions: [{ data: row(stripeRow), error: null }, { data: [row({ ...stripeRow, journal_entry_id: 'je-1' })], error: null }],
     })

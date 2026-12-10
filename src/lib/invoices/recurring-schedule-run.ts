@@ -23,6 +23,7 @@ import {
   type ExecuteResult,
 } from '@/lib/invoices/recurring-schedule-service'
 import { advancePeriodStart } from '@/lib/invoices/recurring-placeholders'
+import { runDateAfterEnd } from '@/lib/invoices/recurring-run-date'
 import {
   claimRecurringScheduleRun,
   heldWarning,
@@ -41,7 +42,13 @@ export interface RecurringRunOptions {
   now: Date
   /** The route-level sandbox flag (ASVS V2.3), passed on to the service. */
   suppressAutoSend: boolean
-  /** Written with the record. Absent, the record leaves next_run_date as it is. */
+  /** The service-role client an automatic send as e-faktura or to Kivra or Billo needs, passed on to the service. */
+  service?: SupabaseClient
+  /**
+   * Written with the record. Absent, the record leaves next_run_date as it
+   * is. Past the schedule's end_date (runDateAfterEnd), the run pauses the
+   * schedule once its record has landed: this run billed its last date.
+   */
   nextRunDate?: string
   /**
    * The warning a run that is given back leaves: nothing was created, or
@@ -68,7 +75,7 @@ export async function runRecurringSchedule(
   schedule: RecurringInvoiceSchedule & { items: RecurringInvoiceScheduleItem[] },
   options: RecurringRunOptions,
 ): Promise<RecurringRunOutcome> {
-  const { now, suppressAutoSend, nextRunDate, givenBackWarning, log } = options
+  const { now, suppressAutoSend, service, nextRunDate, givenBackWarning, log } = options
   const day = getStockholmDateHour(now).date
 
   // Atomic claim (claimRecurringScheduleRun): of two runs that read the same
@@ -83,10 +90,36 @@ export async function runRecurringSchedule(
   }
 
   const provisionalWarning = schedule.auto_send && !suppressAutoSend ? SEND_NOT_CONFIRMED_WARNING : null
+  // The run that bills the schedule's last date on or before its end date
+  // stops it once its record has moved next_run_date past the end.
+  const endsWithThisRun = !!nextRunDate && runDateAfterEnd(nextRunDate, schedule.end_date)
   /** The token the record left on last_run_at once it landed: the schedule is this run's while it stays. */
   let recordedAt: string | null = null
   /** The latest token this run has written, or sent, to last_run_at: the claim, the record's, the hold's. */
   let latestToken = claimTs
+
+  // The pause at the end is a write of its own, made once the record has
+  // landed and only while the end date is the one this run read: a person who
+  // moved it while the run was on its way keeps the schedule running (in the
+  // record itself the pause overrode their new end date). One that does not
+  // land leaves an active schedule whose next run is past its end, which the
+  // hourly run pauses on that date without creating anything (cron step 1b).
+  // Never throws: the record has landed, and the invoice is recorded.
+  const pauseAtEnd = async (recordToken: string) => {
+    if (!endsWithThisRun) return
+    const pause = await writeUnlessRunSince(
+      supabase,
+      { id: schedule.id, company_id: schedule.company_id, last_run_at: recordToken },
+      { status: 'paused' },
+      { endDate: schedule.end_date ?? null },
+    ).catch((err: unknown) => ({ written: false, error: err instanceof Error ? err.message : String(err) }))
+    if (pause.error) {
+      log.warn('the run that billed the last date before the end date could not pause the schedule; the hourly run pauses it on its next run date', {
+        scheduleId: schedule.id,
+        error: pause.error,
+      })
+    }
+  }
 
   // Record the invoice on the schedule the moment it exists, before the
   // send, and only while this run holds the claim (last_run_at = claimTs).
@@ -139,6 +172,7 @@ export async function runRecurringSchedule(
       .select('id')
     if (!updateError && Array.isArray(landed) && landed.length > 0) {
       recordedAt = recordTs
+      await pauseAtEnd(recordTs)
       return
     }
     if (!updateError) {
@@ -161,6 +195,7 @@ export async function runRecurringSchedule(
         error: updateError.message,
       })
       recordedAt = recordTs
+      await pauseAtEnd(recordTs)
       return
     }
     throw new Error(`the record of invoice ${invoiceId} on the schedule is not confirmed (${hold}): ${updateError.message}`)
@@ -170,6 +205,7 @@ export async function runRecurringSchedule(
   try {
     result = await executeRecurringSchedule(supabase, schedule, now, {
       suppressAutoSend,
+      service,
       onInvoiceCreated: recordInvoice,
     })
   } catch (err) {

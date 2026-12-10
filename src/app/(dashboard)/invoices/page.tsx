@@ -12,6 +12,7 @@ import { createClient } from '@/lib/supabase/client'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { Button } from '@/components/ui/button'
 import { PageHeader } from '@/components/ui/page-header'
+import { ReskontraTieSentence, useReskontraTie } from '@/components/reports/ReskontraTie'
 import { BulkSelectionBar } from '@/components/ui/bulk-selection-bar'
 import { Badge } from '@/components/ui/badge'
 import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
@@ -19,7 +20,7 @@ import { RowStatus, type RowStatusDescriptor } from '@/components/ui/row-status'
 import { AttnLine } from '@/components/ui/attn-line'
 import { IntentLink } from '@/components/ui/intent-link'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
-import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { DataListEmpty } from '@/components/ui/data-list'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import {
@@ -39,8 +40,9 @@ import { useUiState } from '@/lib/hooks/use-ui-state'
 import { resolveInitialMode } from '@/lib/ui-state/client'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { legacyListEditorHref, newEditorHref } from '@/lib/invoices/editor/new-editor-params'
-import { formatDate, formatRowAmount } from '@/lib/utils'
+import { formatDate, formatRowAmount, listMixesCurrencies } from '@/lib/utils'
 import { cn } from '@/lib/utils'
 import { invoiceDisplayNumber } from '@/lib/invoices/display'
 import { getDisplayTotal } from '@/lib/bookkeeping/invoice-rounding'
@@ -123,10 +125,11 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import { StartCard } from '@/components/dashboard/StartCard'
-import { useCompany } from '@/contexts/CompanyContext'
+import { FiscalYearEmpty, useEmptyYearOffer } from '@/components/common/FiscalYearEmpty'
+import { useCompany, useEmailSending } from '@/contexts/CompanyContext'
 import { useIsInvoicer } from '@/lib/hooks/use-is-invoicer'
+import type { BulkSendInvoice } from '@/components/invoices/BulkSendInvoicesDialog'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
-import type { FiscalPeriod } from '@/types'
 import { invoiceRowStatus } from '@/lib/invoices/status-display'
 import { todayIsoStockholm, isPastDue } from '@/lib/dates/iso'
 
@@ -135,6 +138,8 @@ const RotRutPayoutDialog = dynamic(
 )
 // "Skicka till inkasso (N)" opens on a click: loaded then, not with the list.
 const BulkHandoverDialog = dynamic(() => import('@/components/collections/BulkHandoverDialog').then((m) => m.BulkHandoverDialog))
+// "Bokför och skicka (N)" opens on a click: loaded then, not with the list.
+const BulkSendInvoicesDialog = dynamic(() => import('@/components/invoices/BulkSendInvoicesDialog').then((m) => m.BulkSendInvoicesDialog))
 
 
 const CREATE_MODES = ['faktura', 'aterkommande', 'sjalvfaktura'] as const
@@ -288,7 +293,9 @@ export default function InvoicesPage() {
           collectionAttention: collectionAttention.all,
           today,
         })
-  const { company } = useCompany()
+  const { company, isSandbox } = useCompany()
+  // Bokför och skicka emails the customers: never from a sandbox, and only with the plan's email sending.
+  const canEmail = useEmailSending() && !isSandbox
   // The invoicing-only role reaches the invoice list, not the reminder
   // overview or the Peppol failures (lib/auth/invoicer-role.ts): those reads
   // are left out for it instead of being refused on every visit (for #206).
@@ -319,6 +326,9 @@ export default function InvoicesPage() {
   const shiftHeld = useRef(false)
   const [showBulkBookConfirm, setShowBulkBookConfirm] = useState(false)
   const [isBulkBooking, setIsBulkBooking] = useState(false)
+  // The invoices "Bokför och skicka" / "Skicka" was opened for, fixed while its
+  // dialog is open: the selection and the list change under it as they go out.
+  const [bulkSendInvoices, setBulkSendInvoices] = useState<BulkSendInvoice[] | null>(null)
   const [isLoading, setIsLoading] = useState(true)
   // The last read failed. With no rows on screen the list says so in place
   // of them; rows already on screen stay, with one line above them.
@@ -364,6 +374,7 @@ export default function InvoicesPage() {
   // Fiscal-year scope (convention 8): null = all years.
   // The year is app-wide context (the sidebar); "all years" lists everything.
   const { period: fyPeriod, ready: fyReady } = useFiscalScope()
+  const emptyYear = useEmptyYearOffer(fyPeriod?.id ?? null)
   // The rows are read for this scope: the chosen fiscal year, or every year.
   const scopeKey = fyPeriod ? `${fyPeriod.period_start}..${fyPeriod.period_end}` : 'all'
   const { toast } = useToast()
@@ -378,6 +389,13 @@ export default function InvoicesPage() {
   // Reminders (accounted#104): the offer or the status control, read once
   // after the list has loaded and only while REMINDERS_SENDING_ENABLED is on.
   const reminders = useInvoiceListReminders(!isQuotesList && !isLoading && !isInvoicer)
+  // The kundreskontra against 1510, in the top bar: read once the list is on
+  // screen, nothing until it has arrived (lib/reports/reskontra-tie.ts). The
+  // invoicing-only role reaches no reports, and a quote is no receivable.
+  const { tie: reskontraTie, expected: reskontraExpected } = useReskontraTie('customer', {
+    enabled: !isQuotesList && !isInvoicer && !isLoading,
+    accountingMethod: companySettings ? (companySettings.accounting_method ?? null) : undefined,
+  })
 
   // "Ny faktura" (and offert, proforma, självfaktura, copy) is its own page,
   // the one-screen editor at /invoices/new. Old links that opened the list's
@@ -556,7 +574,7 @@ export default function InvoicesPage() {
         const query = supabase
           .from('invoices')
           .select(
-            'id, customer_id, invoice_number, external_invoice_number, is_self_billed, document_type, status, quote_status, invoice_date, due_date, valid_until, subtotal, total, total_sek, currency, ore_rounding, credited_invoice_id, remaining_amount, paid_at, deduction_total, journal_entry_id, customer:customers(name)',
+            'id, customer_id, invoice_number, external_invoice_number, is_self_billed, document_type, status, quote_status, invoice_date, due_date, valid_until, subtotal, total, total_sek, currency, ore_rounding, credited_invoice_id, credit_undone_at, remaining_amount, paid_at, deduction_total, journal_entry_id, customer:customers(name)',
           )
           .eq('company_id', company.id)
         // /quotes asks the database for quotes only instead of paging
@@ -800,6 +818,8 @@ export default function InvoicesPage() {
   }, [groupMode, sortedInvoices])
 
   const visibleRows = flatRows.slice(0, visibleCount)
+  // Krona rows say "kr" only while the rows on screen also show another currency.
+  const mixesCurrencies = listMixesCurrencies(visibleRows.map(({ row }) => row.currency))
   // Status sections only earn headers when there is more than one of them;
   // customer/month grouping is an explicit ask, so headers always show.
   const showGroupHeaders = groupMode !== 'none' && (groupMode !== 'status' || groupMeta.size > 1)
@@ -915,28 +935,45 @@ export default function InvoicesPage() {
   }
 
   // Bulk Bokför eligibility. Kontantmetoden books at payment, so no row is
-  // selectable (the checkbox column is hidden entirely). Accrual companies
-  // that book at issue select drafts ("Bokför och markera som skickade");
-  // deferred companies (#967) select sent/overdue invoices that lack a
-  // verifikat (worklist-canonical predicate: journal_entry_id IS NULL).
+  // bookable. Accrual companies that book at issue book drafts ("Bokför och
+  // markera som skickade"); deferred companies (#967) book sent/overdue
+  // invoices that lack a verifikat (worklist-canonical predicate:
+  // journal_entry_id IS NULL).
   const bulkMode: 'issue' | 'deferred' | null =
     accountingMethod !== 'accrual' ? null : deferInvoiceBooking ? 'deferred' : 'issue'
   // Förfallna, collections ready: the checkboxes pick invoices to send to
   // the provider ("Skicka till inkasso (N)") instead of bulk Bokför.
   const collectionsBulk =
     collectionsShown && collectionsAvailability?.start === 'ready' && canWrite && activeTab === 'overdue' && !!collectionsToday
-  const showSelection = canWrite && !isQuotesList && (bulkMode !== null || collectionsBulk)
+  const showSelection = canWrite && !isQuotesList && (bulkMode !== null || collectionsBulk || canEmail)
   const [showBulkHandover, setShowBulkHandover] = useState(false)
 
-  const isBulkSelectable = (invoice: ListInvoice): boolean => {
-    if (collectionsBulk && collectionsToday) {
-      return bulkSendable(invoice, { today: collectionsToday, openCaseIds: new Set(collectionCases.keys()) })
-    }
+  const isBulkBookable = (invoice: ListInvoice): boolean => {
     if (!bulkMode) return false
     const docType = invoice.document_type || 'invoice'
     if (docType !== 'invoice' || isCreditNoteDocument(invoice)) return false
     if (bulkMode === 'issue') return invoice.status === 'draft'
     return ['sent', 'overdue'].includes(invoice.status) && !invoice.journal_entry_id
+  }
+  // The list's send ("Bokför och skicka", "Skicka"), in every booking mode: a
+  // draft of a faktura, or an unpaid one, which may have been only marked
+  // sent. The way each goes, and whether one already went out, is the send
+  // plan's answer (GET /api/invoices/send-plan); this only says which rows
+  // offer it. The invoicing role reaches the email send of a draft only
+  // (lib/auth/invoicer-role.ts), so it is offered drafts only.
+  const isListSendable = (invoice: ListInvoice): boolean => {
+    if (!canEmail) return false
+    const docType = invoice.document_type || 'invoice'
+    if (docType !== 'invoice' || isCreditNoteDocument(invoice)) return false
+    if (isInvoicer) return invoice.status === 'draft'
+    return ['draft', 'sent', 'overdue'].includes(invoice.status)
+  }
+
+  const isBulkSelectable = (invoice: ListInvoice): boolean => {
+    if (collectionsBulk && collectionsToday) {
+      return bulkSendable(invoice, { today: collectionsToday, openCaseIds: new Set(collectionCases.keys()) })
+    }
+    return isBulkBookable(invoice) || isListSendable(invoice)
   }
 
   const selectableInvoices = filteredInvoices.filter(isBulkSelectable)
@@ -962,20 +999,28 @@ export default function InvoicesPage() {
   }
 
   const selectedInvoices = invoices.filter((inv) => selectedIds.has(inv.id))
-  const selectedDraftCount = selectedInvoices.filter((inv) => inv.status === 'draft').length
-  const selectedSentCount = selectedInvoices.length - selectedDraftCount
+  // Each action takes the ticked rows it applies to: a ticked invoice only
+  // marked sent is no draft to book, and a booked one can still be sent.
+  const selectedBookable = selectedInvoices.filter(isBulkBookable)
+  const selectedDraftCount = selectedBookable.filter((inv) => inv.status === 'draft').length
+  const selectedSentCount = selectedBookable.length - selectedDraftCount
+  const selectedSendable = selectedInvoices.filter(isListSendable)
 
   async function handleBulkBook() {
-    if (selectedIds.size === 0) return
+    const ids = selectedBookable.map((inv) => inv.id)
+    if (ids.length === 0) return
     setIsBulkBooking(true)
     try {
       const res = await fetch('/api/invoices/bulk-book', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: Array.from(selectedIds) }),
+        body: JSON.stringify({ ids }),
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) throw new Error(getErrorMessage(json, { statusCode: res.status }))
+      // A batch a company switch in another tab stopped part-way: the tab
+      // guard checks which company is active and raises its dialog.
+      noteActiveCompanyChanged(json.data?.stopped)
 
       const summary = json.data?.summary as { booked: number; failed: number } | undefined
       const results = (json.data?.results ?? []) as Array<{ id: string; status: string; error?: string }>
@@ -1011,18 +1056,15 @@ export default function InvoicesPage() {
         toast({
           title: t('bulk_book_success_title'),
           description: t('bulk_book_success_description', {
-            count: summary?.booked ?? selectedIds.size,
+            count: summary?.booked ?? ids.length,
           }),
         })
       }
       setShowBulkBookConfirm(false)
       // Only the booked rows leave the selection: the failed ones stay ticked
-      // so they can be found, fixed and booked again.
-      if (failedResults.length > 0) {
-        selection.deselect(results.filter((r) => r.status === 'booked').map((r) => r.id))
-      } else {
-        selection.clear()
-      }
+      // so they can be found, fixed and booked again, and so do the ticked
+      // rows Bokför does not take.
+      selection.deselect(failedResults.length > 0 ? results.filter((r) => r.status === 'booked').map((r) => r.id) : ids)
       fetchInvoices()
     } catch (err) {
       toast({
@@ -1034,6 +1076,13 @@ export default function InvoicesPage() {
       setIsBulkBooking(false)
     }
   }
+
+  // No quote at all, in any year: the first-time EmptyState below stands
+  // alone, with no toolbar, as there is nothing to filter (design.md
+  // convention 17). A view or a search without hits keeps the toolbar, so
+  // the filter can be cleared. The same test as that EmptyState's.
+  const noQuotesYet =
+    isQuotesList && !isLoading && !loadFailed && !searchTerm && invoices.length === 0 && !registerFacts?.anyRow
 
   // The toolbar's views: segments first, the rest behind the Status picker.
   const segmentTabs: readonly ListTab[] = isQuotesList
@@ -1144,7 +1193,11 @@ export default function InvoicesPage() {
   return (
     <div className="space-y-8">
       {/* Page header (concept scene 15): title + invoice actions */}
-      <PageHeader title={t(isQuotesList ? 'title_quotes' : 'title')} action={<>
+      <PageHeader
+        title={t(isQuotesList ? 'title_quotes' : 'title')}
+        meta={reskontraTie ? <ReskontraTieSentence tie={reskontraTie} ledger="customer" /> : undefined}
+        reserveMeta={reskontraExpected && !isQuotesList && !isInvoicer}
+        action={<>
           {isQuotesList ? (
             // One way to make a quote, so a plain button: no modes to remember.
             <Button size="toolbar"
@@ -1170,7 +1223,7 @@ export default function InvoicesPage() {
           Alla last), the remaining status views in the Status picker, then
           the filters; sök and Mer at the right end. The year is the
           sidebar's. A view has one door: segment or picker, never both. */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div className={cn('flex flex-wrap items-center gap-2', noQuotesYet && 'hidden')}>
         {/* The segments scroll sideways on a phone instead of pushing the page wide. */}
         <div className="max-w-full overflow-x-auto rounded-lg">
           <SegmentedControl<ListTab>
@@ -1288,7 +1341,8 @@ export default function InvoicesPage() {
       {/* Coverage boundary (convention 6: one page-domain attn line). Shown
           only when posted AR verifikat predate covers_from, the date from
           which the register is complete: the list is then silently
-          incomplete for that period. */}
+          incomplete for that period. Quotes are never booked, so the
+          Offerter list does not carry it. */}
       {/* A failed refetch takes the place of the softer coverage line:
           one attention line per page. */}
       {loadFailed && invoices.length > 0 ? (
@@ -1296,6 +1350,9 @@ export default function InvoicesPage() {
           {tCommon('refresh_failed')}
         </AttnLine>
       ) : (
+        // With the rows, not before them: it moved the list's skeleton.
+        !isLoading &&
+        !isQuotesList &&
         registerCoverage.has_pre_register_invoices &&
         registerCoverage.covers_from && (
           <p className="attn text-xs">
@@ -1317,7 +1374,9 @@ export default function InvoicesPage() {
         </AttnLine>
       )}
 
-      {reminders.offerShown && canWrite && (
+      {/* The reminder offer is this page's attention line; a failed load's
+          line takes its place (convention 6: one per page). */}
+      {reminders.offerShown && canWrite && !loadFailed && olderRows !== 'failed' && (
         <RemindersOfferRow count={reminders.offerCount} onOpen={reminders.openSheet} onDismiss={reminders.dismiss} />
       )}
 
@@ -1334,11 +1393,40 @@ export default function InvoicesPage() {
             {tCollections('bulk_send', { count: selectedIds.size })}
           </Button>
         ) : (
-          <Button onClick={() => setShowBulkBookConfirm(true)}>
-            {bulkMode === 'issue'
-              ? t('bulk_book_and_send_action', { count: selectedIds.size })
-              : t('bulk_book_action', { count: selectedIds.size })}
-          </Button>
+          <>
+            {selectedBookable.length > 0 && (
+              <Button onClick={() => setShowBulkBookConfirm(true)}>
+                {bulkMode === 'issue'
+                  ? t('bulk_book_and_send_action', { count: selectedBookable.length })
+                  : t('bulk_book_action', { count: selectedBookable.length })}
+              </Button>
+            )}
+            {selectedSendable.length > 0 && (
+              <Button
+                variant={selectedBookable.length > 0 ? 'outline' : 'default'}
+                onClick={() =>
+                  setBulkSendInvoices(
+                    selectedSendable.map((inv) => ({
+                      id: inv.id,
+                      invoiceNumber: inv.invoice_number,
+                      customerName: (inv.customer as { name: string } | null)?.name ?? null,
+                      invoiceDate: inv.invoice_date,
+                      // The amount the row shows (öresavrundning applied).
+                      shownAmount: getDisplayTotal(
+                        { total: Number(inv.total), currency: inv.currency, ore_rounding: inv.ore_rounding },
+                        { ore_rounding: oreRounding },
+                      ).displayed,
+                      currency: inv.currency,
+                    })),
+                  )
+                }
+              >
+                {bulkMode === 'issue' && selectedSendable.every((inv) => inv.status === 'draft')
+                  ? t('bulk_send_action', { count: selectedSendable.length })
+                  : t('bulk_send_action_plain', { count: selectedSendable.length })}
+              </Button>
+            )}
+          </>
         )}
       </BulkSelectionBar>
 
@@ -1359,17 +1447,16 @@ export default function InvoicesPage() {
       )}
 
       {isLoading ? (
-        <LateReveal>
-          {[1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="flex h-11 items-center gap-8 border-b-hairline">
-              <Skeleton className="h-3.5 w-12" />
-              <Skeleton className="h-3.5 w-48" />
-              <Skeleton className="ml-auto hidden h-3.5 w-20 sm:block" />
-              <Skeleton className="h-3.5 w-20" />
-              <Skeleton className="h-3.5 w-16" />
-            </div>
-          ))}
-        </LateReveal>
+        <TableSkeleton
+          rows={6}
+          columns={[
+            { bar: 'w-12' },
+            { bar: 'w-48', cell: 'w-full' },
+            { bar: 'w-20', cell: 'hidden sm:table-cell', right: true },
+            { bar: 'w-20', right: true },
+            { bar: 'w-16', right: true },
+          ]}
+        />
       ) : loadFailed && invoices.length === 0 ? (
         <LoadError
           title={t(isQuotesList ? 'quotes_load_failed_title' : 'load_failed_title')}
@@ -1412,6 +1499,16 @@ export default function InvoicesPage() {
             description={t('quotes_empty_description')}
             actionLabel={canWrite ? t('create_quote') : undefined}
             onAction={canWrite ? openNewQuote : undefined}
+          />
+        ) : invoices.length === 0 && emptyYear ? (
+          // Nothing in the chosen räkenskapsår, rows in others: name the year
+          // and offer the current one, never "try another tab".
+          <FiscalYearEmpty
+            offer={emptyYear}
+            icon={<DocumentTextIcon className="h-6 w-6" />}
+            title={(year) => t(isQuotesList ? 'quotes_empty_year_title' : 'empty_year_title', { year })}
+            description={t(isQuotesList ? 'quotes_empty_year_description' : 'empty_year_description')}
+            onScopeChange={resetPaging}
           />
         ) : (
           <DataListEmpty
@@ -1590,11 +1687,12 @@ export default function InvoicesPage() {
                       )}
                       title={
                         invoice.currency !== 'SEK' && invoice.total_sek
-                          ? formatRowAmount(Number(invoice.total_sek))
+                          ? // The krona figure of a foreign-currency row: always "kr".
+                            formatRowAmount(Number(invoice.total_sek), 'SEK', { listMixesCurrencies: true })
                           : undefined
                       }
                     >
-                      {formatRowAmount(displayedTotal, invoice.currency)}
+                      {formatRowAmount(displayedTotal, invoice.currency, { listMixesCurrencies: mixesCurrencies })}
                     </td>
                     {showRotRut && (
                       <td className={cn(TD_CLASS, 'whitespace-nowrap')}>
@@ -1648,7 +1746,7 @@ export default function InvoicesPage() {
         }}
         onConfirm={handleBulkBook}
         isSubmitting={isBulkBooking}
-        title={t('bulk_book_confirm_title', { count: selectedIds.size })}
+        title={t('bulk_book_confirm_title', { count: selectedBookable.length })}
         warningText={t('bulk_book_confirm_warning')}
         confirmLabel={t('bulk_book_confirm_label')}
       >
@@ -1661,6 +1759,26 @@ export default function InvoicesPage() {
           )}
         </div>
       </ConfirmationDialog>
+
+      {/* "Bokför och skicka", "Skicka": each ticked invoice goes the way its
+          customer card says, through its own send route; the dialog lists the
+          way of each before anything goes out, and what came of each after. */}
+      {bulkSendInvoices && (
+        <BulkSendInvoicesDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setBulkSendInvoices(null)
+          }}
+          invoices={bulkSendInvoices}
+          booksAtIssue={bulkMode === 'issue'}
+          onCompanyChanged={noteActiveCompanyChanged}
+          onDone={(sentIds) => {
+            // What went out leaves the selection; the rest stays ticked so it can be found and fixed.
+            selection.deselect(sentIds)
+            void fetchInvoices()
+          }}
+        />
+      )}
 
       {/* "Skicka till inkasso (N)": each ticked invoice with its bank check
           and first step; the ones that need a person are held with why. */}

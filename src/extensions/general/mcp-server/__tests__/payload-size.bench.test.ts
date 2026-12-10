@@ -15,6 +15,7 @@ const FULL_CATALOG_CEILING = 67_600
 const SIMPLE_CATALOG_CEILING = 63_150
 const DEFAULT_CATALOG_TOOL_LIMIT = 140
 import { projectToolReferences } from '../tool-namespace'
+import { publicToolAnnotations } from '../tool-effects'
 
 // Mirror the real tools/list serializer, including the derived staging _meta
 // (requires_approval / approve_tool / preflight) merged over any literal
@@ -37,7 +38,7 @@ function serializeCatalog(
       description: t.description,
       inputSchema: projectToolInputSchema(t, { omitCompanyId: simple }),
       ...(t.outputSchema ? { outputSchema: t.outputSchema } : {}),
-      annotations: t.annotations,
+      annotations: publicToolAnnotations(t.annotations),
       ...(Object.keys(meta).length > 0 ? { _meta: meta } : {}),
     }
     return namespace === 'accounted'
@@ -796,6 +797,41 @@ describe('tools/list payload size guard', () => {
     //     "samlingsbetalning" and two "the"s to stay under 280. +81, measured
     //     66 322 (single-company 61 892). Ceiling unchanged.
     //   * FROZEN at 67 600 on 2026-11-06: see FULL_CATALOG_CEILING.
+    //   * 2026-11-24: the guard measured each tool's `effect`, which
+    //     tools/list never sends (publicToolAnnotations strips it), about 720
+    //     tokens; it now measures the annotations tools/list sends. In the
+    //     same change every enum names its type (default_vat_treatment and
+    //     vat_box on create_account and update_account, on_existing_year on
+    //     import_sie), which a connector directory review requires: +29.
+    //     Measured 66 882 (main 67 575 with `effect`). Ceiling unchanged.
+    //   * 2026-12-04: amount_only on gnubok_update_invoice's lines (the row
+    //     prints its description and amount only), paid for on the same
+    //     tool's lines: shorter article_id and line_type descriptions.
+    //     gnubok_create_invoice accepts the field without listing it, like
+    //     its deduction and accrual fields. Ceiling unchanged.
+    //   * 2026-12-07: document_id and mismatch_reason on
+    //     gnubok_categorize_transaction (one proposal pins the underlag and
+    //     books the row), bare and named in the description, paid for on the
+    //     same tool: the description's account_override sentence (its own
+    //     parameter says it) and the notes example (in examples) go.
+    //     Measured 67 543 (main 67 535). Ceiling unchanged.
+    //   * 2026-12-07: _meta["accounted/money_destination"] on the tools whose
+    //     inputs change where money goes (../money-destination.ts), five of
+    //     them listed. Wire data on existing tools, paid for on three of
+    //     them: gnubok_create_supplier's field descriptions (their patterns
+    //     carry the formats) and the approve sentence of the two employee
+    //     tools (_meta.approve_tool carries it). Measured 67 532 (main
+    //     67 548). Ceiling unchanged.
+    //   * 2026-12-10: ap_credit in the settlement_side enum of
+    //     gnubok_find_voucher_candidates_for_supplier_invoice (an invoice
+    //     below zero settles on the 244x credit), paid for in the
+    //     description of gnubok_link_supplier_invoice_to_voucher. Measured
+    //     67 555 (main 67 556). Ceiling unchanged.
+    //   * 2026-12-10: pension_premiums (NE R38) on
+    //     gnubok_preview_ef_declaration, bare and named in the description,
+    //     paid for on the same tool: "Read-only" (the annotations say it),
+    //     a shorter category note and periodiseringsfond note. Measured
+    //     67 556 (main 67 555). Ceiling unchanged.
     expect(approxTokens).toBeLessThan(FULL_CATALOG_CEILING)
   })
 
@@ -1032,6 +1068,34 @@ describe('tools/list payload size guard', () => {
     // part on the same tool (a shorter description that also names the new
     // field); the rest is the field's own schema, and the tool's other listed
     // bytes are the shared staging fields. Measured 63 147 (main 63 098).
+    // 2026-11-24: measured without `effect`, which tools/list never sends,
+    // and with a type on every enum (+29, see the full catalog case).
+    // Measured 62 473 (main 63 146 with `effect`). Ceiling unchanged.
+    // 2026-11-24: channel (email, kivra or billo) on gnubok_send_invoice, the
+    // invoice page's send to the customer's Kivra or Billo mailbox. Bare and
+    // named in the description, paid for on the same tool (a shorter title
+    // and description, a bare invoice_id). Measured 63 145 (full catalog
+    // 67 574; main 63 146 and 67 575). Ceiling unchanged.
+    // 2026-11-25: limit and offset on gnubok_get_general_ledger, which pages
+    // a ledger too large for one answer by line, as the register lists page:
+    // bare, with the four page fields in its output schema and one clause in
+    // its description. Wire data on an existing tool. Measured 62 529 (full
+    // catalog 66 938; main 62 472 and 66 881). Ceiling unchanged.
+    // 2026-12-07: document_id and mismatch_reason on
+    // gnubok_categorize_transaction, paid for on the same tool (see the full
+    // catalog case). Measured 63 134 (main 63 126). Ceiling unchanged.
+    // 2026-12-07: the money-destination mark on five listed tools, paid for
+    // on three of them (see the full catalog case). Measured 63 124 (main
+    // 63 140). Ceiling unchanged.
+    // 2026-12-08: a link of bank rows in one other currency on
+    // gnubok_bulk_book_transactions, paid for in its own description.
+    // Measured 63 134. Ceiling unchanged.
+    // 2026-12-10: ap_credit in a settlement_side enum, paid for in the
+    // description of gnubok_link_supplier_invoice_to_voucher (see the full
+    // catalog case). Measured 63 146 (main 63 147). Ceiling unchanged.
+    // 2026-12-10: pension_premiums on gnubok_preview_ef_declaration, paid
+    // for on the same tool (see the full catalog case). Measured 63 148
+    // (main 63 146). Ceiling unchanged.
     expect(simple).toBeLessThan(SIMPLE_CATALOG_CEILING)
   })
 

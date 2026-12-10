@@ -19,7 +19,9 @@
  * A rolling-window cumulative limit is the primitive that actually bounds
  * exposure; it is deliberately a separate change.
  */
+import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
+import { roundOre } from '@/lib/money'
 
 /**
  * Every operation type that posts money, with the preview_data field carrying
@@ -33,7 +35,7 @@ import { lineBalance } from '@/lib/bookkeeping/line-balance'
  *   categorize_transaction            amount              2003 rows
  *   create_supplier_invoice_from_inbox total               228 rows
  *   link_transaction_journal_entry    transaction_amount  1369 rows
- *   bulk_book_transactions            tx_sum               273 rows
+ *   bulk_book_transactions            tx_sum               273 rows (bulkBookPrice)
  *   link_supplier_invoice_voucher     payment_amount        55 rows
  *   match_batch_allocate              total_allocated       24 rows (a floor: batchAllocationPrice)
  *   mark_invoice_paid                 total                  3 rows
@@ -63,13 +65,15 @@ const PRICEABLE_OPERATIONS: Readonly<Record<string, readonly string[]>> = {
   categorize_transaction: ['amount'],
   create_supplier_invoice_from_inbox: ['total'],
   link_transaction_journal_entry: ['transaction_amount'],
-  bulk_book_transactions: ['tx_sum'],
+  // bulk_book_transactions: PRICED_BY_PREVIEW below.
   link_supplier_invoice_voucher: ['payment_amount'],
   // match_batch_allocate: PRICED_BY_PREVIEW below.
   mark_invoice_paid: ['total'],
+  create_self_billed_invoice: ['total_sek'],
   // Operation registry, wave 2. Dotted paths read a nested preview field.
   book_invoice: ['journal_entry.total_debit'],
   bulk_book_invoices: ['total_debit'],
+  // bulk_send_invoices: PRICED_BY_PREVIEW below.
   book_supplier_invoice: ['journal_entry.total_debit'],
   create_supplier_payment_batch: ['total_amount'],
   create_expense_claim: ['amount_sek'],
@@ -95,6 +99,8 @@ const PRICEABLE_OPERATIONS: Readonly<Record<string, readonly string[]>> = {
   // SEK for most), read so they are not left unpriced.
   approve_supplier_invoice: ['total_sek', 'total'],
   book_webshop_day: ['journal_entry.total_debit'],
+  book_spend_item: ['journal_entry.total_debit'],
+  book_spend_items: ['total_debit'],
 }
 
 /**
@@ -103,6 +109,63 @@ const PRICEABLE_OPERATIONS: Readonly<Record<string, readonly string[]>> = {
  */
 const PRICED_BY_PREVIEW: Readonly<Record<string, (record: Record<string, unknown>) => number | null>> = {
   match_batch_allocate: batchAllocationPrice,
+  bulk_send_invoices: bulkSendPrice,
+  match_ready_supplier_payments: readySupplierPaymentsPrice,
+  bulk_book_transactions: bulkBookPrice,
+}
+
+/**
+ * The price of an amount that cannot be stated in SEK, for a type that must
+ * be priced: over any ceiling (fail closed). Unlike null, which leaves an
+ * unpriceable type unchecked.
+ */
+const UNKNOWN_PRICE = Number.POSITIVE_INFINITY
+
+/**
+ * bulk_send_invoices (gnubok_bulk_send_invoices): the drafts' total in SEK,
+ * total_sek, which the staging writes for every batch and leaves null when a
+ * draft's amount in kronor is unknown (a foreign draft without a rate,
+ * lib/invoices/bulk-send-price.ts). A batch that emails customers and issues
+ * invoices is never sent by a key on a guess: an unknown or missing total is
+ * over any ceiling, so a person approves it. At dispatch the batch is priced
+ * again on the drafts as they are then (commit.ts, bulkSendPriceAtDispatch).
+ */
+function bulkSendPrice(record: Record<string, unknown>): number {
+  return readAmount(record, 'total_sek') ?? UNKNOWN_PRICE
+}
+
+/**
+ * bulk_book_transactions (gnubok_bulk_book_transactions): the rows' signed
+ * sum, tx_sum, in the preview's currency. Rows in another currency (only
+ * ever a link to a posted verifikat) have no price in kronor here, so they
+ * are over any ceiling and a person approves them. A preview staged before
+ * it carried a currency was kronor.
+ */
+function bulkBookPrice(record: Record<string, unknown>): number | null {
+  if (typeof record.currency === 'string' && !isLedgerCurrency(record.currency)) return UNKNOWN_PRICE
+  return readAmount(record, 'tx_sum')
+}
+
+/**
+ * match_ready_supplier_payments (gnubok_match_ready_supplier_payments): the
+ * bank rows it books, each a payment verifikat of the row's amount. Their sum
+ * when every one is in SEK; a pair in another currency, or one without an
+ * amount, has no price in kronor here and puts the whole proposal over any
+ * ceiling (a person approves it).
+ */
+function readySupplierPaymentsPrice(record: Record<string, unknown>): number | null {
+  const payments = Array.isArray(record.payments) ? record.payments : []
+  const booked = payments.filter(
+    (row): row is Record<string, unknown> => row !== null && typeof row === 'object' && (row as Record<string, unknown>).outcome === 'match',
+  )
+  if (booked.length === 0) return null
+  let total = 0
+  for (const row of booked) {
+    const amount = readAmount(row, 'amount')
+    if (typeof row.currency !== 'string' || !isLedgerCurrency(row.currency) || amount === null) return UNKNOWN_PRICE
+    total = roundOre(total + amount)
+  }
+  return total
 }
 
 /**
@@ -166,7 +229,9 @@ function readAmount(record: Record<string, unknown>, field: string): number | nu
  * before dispatch.
  *
  * Null always means "do not enforce". Every parse failure, missing field and
- * unknown operation type lands here on purpose.
+ * unknown operation type lands here on purpose. The one exception is a type
+ * whose price function fails closed (bulk_send_invoices): its unknown amount
+ * is Infinity, over any ceiling.
  */
 export function priceOperation(
   operationType: string,
@@ -208,7 +273,8 @@ export function unattendedCeiling(
  *
  * Written NULL-first in every clause. Absence of a limit, absence of a price,
  * and any actor that is not a key credential (unattendedCeiling) all return
- * false.
+ * false. An amount a fail-closed type cannot state in SEK is over the
+ * ceiling, answered with attempted null: no number to show.
  */
 export function exceedsUnattendedLimit(params: {
   actorType: string | undefined
@@ -229,5 +295,5 @@ export function exceedsUnattendedLimit(params: {
   const attempted = priceOperation(params.operationType, params.previewData)
   if (attempted === null) return { exceeded: false, attempted: null, limit: ceiling }
 
-  return { exceeded: attempted > ceiling, attempted, limit: ceiling }
+  return { exceeded: attempted > ceiling, attempted: Number.isFinite(attempted) ? attempted : null, limit: ceiling }
 }

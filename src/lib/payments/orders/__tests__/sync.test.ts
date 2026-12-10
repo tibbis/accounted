@@ -23,10 +23,22 @@ vi.mock('@/lib/core/documents/supplier-invoice-underlag', () => ({ anchorSupplie
 vi.mock('@/lib/invoices/clear-settled-invoice-suggestions', () => ({ clearSettledInvoiceSuggestions: vi.fn() }))
 const mockStoredBatchSigner = vi.fn()
 vi.mock('@/lib/auth/resource-psu', () => ({ storedBatchSigner: (...args: unknown[]) => mockStoredBatchSigner(...args) }))
+// A manual payment's debit is booked once linked (manual-booking.test.ts covers the booking itself).
+const mockBookManual = vi.hoisted(() => vi.fn())
+vi.mock('../manual-booking', () => ({ bookManualOrderDebit: mockBookManual }))
 const NO_SIGNER = { psuId: null, ipAddress: null }
 
-import { isDueForStatusRead, SIGNING_PASS_RESERVE_MS, syncPaymentOrderStatuses, UNANSWERED_READS_PER_BANK, UNANSWERED_SIGNING_MINUTES } from '../sync'
+import {
+  isDueForStatusRead,
+  SIGNING_PASS_RESERVE_MS,
+  STATUS_RUN_EVERY_MS,
+  syncPaymentOrderStatuses,
+  UNANSWERED_READ_BACKOFF_MS,
+  UNANSWERED_READS_PER_BANK,
+  UNANSWERED_SIGNING_MINUTES,
+} from '../sync'
 import { SCHEDULED_PAYMENT_READ_EVERY_MS } from '../status'
+import { SCHEDULED_JOBS } from '@/lib/cron/scheduled-jobs.generated'
 import { runBudget } from '@/lib/api/run-budget'
 import { skattekontoPaymentsCovering } from '../skattekonto-underway'
 import type { PaymentOrderBatchRow, PaymentOrderRow } from '../types'
@@ -244,9 +256,35 @@ describe('syncPaymentOrderStatuses', () => {
       const result = await run()
 
       expect(result).toMatchObject({ abandoned: 1 })
-      expect(orders[0]).toMatchObject({ status: 'submitted', batch_id: 'batch-1', provider_payment_id: 'pay-o1' })
+      // The bank's own code for the BankID stays on the order it holds: a later rejection may name none.
+      expect(orders[0]).toMatchObject({ status: 'submitted', batch_id: 'batch-1', provider_payment_id: 'pay-o1', provider_error_code: 'USER_CANCEL' })
       expect(signing.status).toBe('failed')
       expect(events()).toContainEqual(expect.objectContaining({ payment_order_id: 'o1', event_type: 'error', detail: expect.objectContaining({ code: 'BANK_CANCEL_NOT_CONFIRMED' }) }))
+    })
+
+    it('and a payment to the skattekonto it keeps that way covers nothing there, so Hem and the Skattekonto page ask for the money again', async () => {
+      // A BankID found failed days after it started, and a cancel the bank
+      // wants signed while it holds the payment unsigned (ACTC).
+      const cancelPayment = vi.fn().mockResolvedValue({ outcome: 'needs_authorisation', providerStatus: 'ACTC' })
+      registerPaymentInitiationProvider(fakeProvider({ pollSigning: bankId('failed', 'FORMAT_ERROR'), cancelPayment }))
+      const orders = [order('tax', { purpose: 'skattekonto', supplier_invoice_id: null, amount: 7500 })]
+      const signing = held(orders)
+      // What Hem, the payment dialog, the Skattekonto page and the forecast read: the order with its signing.
+      const cover = () =>
+        skattekontoPaymentsCovering(
+          orders.map((o) => ({ ...o, signing: { status: signing.status, signing_started_at: signing.signing_started_at } })),
+          null,
+        )
+      // Days past UNANSWERED_SIGNING_MINUTES with its BankID unfinished: no cover already.
+      expect(cover()).toBe(0)
+
+      const result = await run()
+
+      expect(result).toMatchObject({ abandoned: 1 })
+      expect(orders[0]).toMatchObject({ status: 'submitted', batch_id: 'batch-1', provider_payment_id: 'pay-tax' })
+      expect(signing.status).toBe('failed')
+      // The stop never makes it count again: nothing signs it, and the bank pays nothing unsigned.
+      expect(cover()).toBe(0)
     })
 
     it('never cancels a signing whose BankID finalised while the bank still answers RCVD: it is signed, and the bank is confirming it', async () => {
@@ -872,7 +910,39 @@ describe('syncPaymentOrderStatuses: the link sweep for orders without an invoice
         expect.objectContaining({ event_type: 'matched', from_status: 'awaiting_signature', to_status: 'executed', provider_status: 'RCVD' }),
       )
       expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+      expect(mockBookManual).not.toHaveBeenCalled()
       expect(db.findCalls('transactions', 'update')).toEqual([])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('books the debit of a manual payment against its counter account once it links it', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-30T08:00:00Z'))
+    try {
+      seedRcvd()
+      const manual = rcvdTaxOrder({ purpose: 'manual', payee_source: 'manual', reference_type: 'message', reference: 'Amortering', counter_account: '2393' })
+      db.setTable('payment_orders', [
+        { data: [manual] },
+        { data: [{ id: RCVD_TAX.orderId }] },
+        { data: [] },
+        { data: [manual] },
+        { data: manual },
+        { data: [] },
+        { data: [{ id: RCVD_TAX.orderId }] },
+      ])
+      db.setTable('transactions', [{ data: [rcvdTaxDebit({ journal_entry_id: null })] }, { data: rcvdTaxDebit({ journal_entry_id: null }) }])
+      mockBookManual.mockResolvedValueOnce({ ok: true, journalEntryId: 'je-1' })
+
+      const result = await run()
+
+      expect(result).toMatchObject({ linkedByDebit: 1, errors: 0 })
+      expect(mockBookManual).toHaveBeenCalledWith(db.supabase, {
+        order: expect.objectContaining({ id: RCVD_TAX.orderId, purpose: 'manual' }),
+        transaction: expect.objectContaining({ id: RCVD_TAX.transactionId }),
+        log,
+      })
     } finally {
       vi.useRealTimers()
     }
@@ -1247,6 +1317,70 @@ describe('syncPaymentOrderStatuses: what bounds a run', () => {
     })
   })
 
+  describe('a payment whose status the bank has not given for half a day', () => {
+    // What the bank answers about it on every run: its refusal (422), asked the same way, is the same every time.
+    const blocked = () => new PaymentProviderError('Open Payments GET 400 RESOURCE_BLOCKED', 'RESOURCE_BLOCKED', false, 422)
+    const refusing = () => vi.fn().mockRejectedValue(blocked())
+    async function runAt(iso: string, orders: PaymentOrderRow[], getPaymentState: PaymentInitiationProvider['getPaymentState']) {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      try {
+        vi.setSystemTime(new Date(iso))
+        registerPaymentInitiationProvider(provider(getPaymentState))
+        db.setTable('payment_orders', [{ data: orders }, { data: [] }])
+        return await run()
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+    // Signed, planned for the 7th; the bank last answered at 20:00:41 on the 30th and has refused every read since.
+    const plannedBlocked = order('blocked', { status: 'accepted', requested_execution_date: '2026-12-07', provider_status_at: '2026-11-30T20:00:41Z' })
+
+    it('is not asked again on every run while the bank refuses it', async () => {
+      const getPaymentState = refusing()
+
+      // 14.5 hours after its last answer.
+      await runAt('2026-12-01T10:30:33Z', [plannedBlocked, unsigned('o1')], getPaymentState)
+
+      expect(reads(getPaymentState)).toEqual(['o1'])
+    })
+
+    it('is still asked once every six hours, counted from its last answer, so an answer the bank gives again is seen', async () => {
+      for (const [at, read] of [
+        ['2026-12-01T08:00:50Z', true], // 12 h
+        ['2026-12-01T08:15:50Z', false],
+        ['2026-12-01T14:00:50Z', true], // 18 h
+        ['2026-12-01T14:15:50Z', false],
+        ['2026-12-01T20:00:50Z', true], // 24 h
+      ] as const) {
+        const getPaymentState = refusing()
+        await runAt(at, [plannedBlocked], getPaymentState)
+        expect(reads(getPaymentState), at).toEqual(read ? ['blocked'] : [])
+      }
+    })
+
+    it('is asked on every run for the first twelve hours, as before', async () => {
+      const getPaymentState = refusing()
+
+      await runAt('2026-12-01T07:45:50Z', [plannedBlocked], getPaymentState)
+
+      expect(reads(getPaymentState)).toEqual(['blocked'])
+    })
+
+    it('is no longer asked at all once its execution date is two weeks past, and keeps its status', async () => {
+      // Unsigned, for 10 November; the bank last answered on 30 October and has refused every read since.
+      const stale = order('stale', { status: 'submitted', purpose: 'skattekonto', supplier_invoice_id: null, requested_execution_date: '2026-11-10', provider_status_at: '2026-10-30T01:31:56Z' })
+      const lastDay = order('last-day', { ...stale, id: 'last-day', provider_payment_id: 'pay-last-day', requested_execution_date: '2026-11-17' })
+      const getPaymentState = refusing()
+
+      // A run in both orders' six-hourly slot (32 days and 6 hours after their last answer), on 1 December in Stockholm.
+      const result = await runAt('2026-12-01T07:32:30Z', [stale, lastDay], getPaymentState)
+
+      expect(reads(getPaymentState)).toEqual(['last-day'])
+      expect(result).toMatchObject({ checked: 1, moved: 0 })
+      expect(patches('payment_orders')).toEqual([])
+    })
+  })
+
   describe('the debit sweeps', () => {
     function seedExecutedOrder() {
       registerPaymentInitiationProvider(provider(vi.fn()))
@@ -1303,6 +1437,40 @@ describe('isDueForStatusRead', () => {
   it('reads a planned payment on every run while a cancel of it is asked for', () => {
     expect(isDueForStatusRead(row('accepted', '2027-04-01', answered(15 * 60_000)), NOW, true)).toBe(true)
     expect(isDueForStatusRead(row('accepted', '2027-04-01', answered(15 * 60_000)), NOW, false)).toBe(false)
+  })
+
+  it('reads a payment the bank has not answered about for twelve hours once every six hours, whatever its status', () => {
+    for (const status of ['submitted', 'awaiting_signature', 'awaiting_second_signer', 'accepted'] as const) {
+      expect(isDueForStatusRead(row(status, '2026-11-12', answered(UNANSWERED_READ_BACKOFF_MS - 1)), NOW)).toBe(true)
+      expect(isDueForStatusRead(row(status, '2026-11-12', answered(UNANSWERED_READ_BACKOFF_MS)), NOW)).toBe(true)
+      expect(isDueForStatusRead(row(status, '2026-11-12', answered(UNANSWERED_READ_BACKOFF_MS + STATUS_RUN_EVERY_MS)), NOW)).toBe(false)
+      expect(isDueForStatusRead(row(status, '2026-11-12', answered(UNANSWERED_READ_BACKOFF_MS + SCHEDULED_PAYMENT_READ_EVERY_MS - STATUS_RUN_EVERY_MS)), NOW)).toBe(false)
+      expect(isDueForStatusRead(row(status, '2026-11-12', answered(UNANSWERED_READ_BACKOFF_MS + SCHEDULED_PAYMENT_READ_EVERY_MS)), NOW)).toBe(true)
+    }
+    // Counted in cron ticks: however long after its start a run gets here, one run in six hours reads it.
+    const lastAnswer = answered(UNANSWERED_READ_BACKOFF_MS + 7 * 60_000)
+    const runs = Array.from({ length: 24 }, (_, i) => new Date(NOW.getTime() + i * STATUS_RUN_EVERY_MS + ((i * 7) % 13) * 60_000))
+    expect(runs.filter((at) => isDueForStatusRead(row('submitted', '2026-11-12', lastAnswer), at))).toHaveLength(1)
+    // One whose cancel someone asked for is still read on every run.
+    expect(isDueForStatusRead(row('accepted', '2027-04-01', answered(UNANSWERED_READ_BACKOFF_MS + STATUS_RUN_EVERY_MS)), NOW, true)).toBe(true)
+  })
+
+  it('stops reading a payment the bank has not answered about for two weeks once its date is two weeks past', () => {
+    const silent = answered(30 * 86_400_000)
+    expect(isDueForStatusRead(row('submitted', '2026-10-29', silent), NOW)).toBe(true)
+    expect(isDueForStatusRead(row('submitted', '2026-10-28', silent), NOW)).toBe(false)
+    expect(isDueForStatusRead(row('accepted', '2026-10-28', silent), NOW)).toBe(false)
+    // One the bank was down for half a day is still read once every six hours: only two weeks of silence end it.
+    expect(isDueForStatusRead(row('submitted', '2026-10-28', answered(UNANSWERED_READ_BACKOFF_MS + SCHEDULED_PAYMENT_READ_EVERY_MS)), NOW)).toBe(true)
+    // One the bank answers about is read as before, however old its date.
+    expect(isDueForStatusRead(row('submitted', '2026-10-28', answered(60_000)), NOW)).toBe(true)
+    // One never answered about is read on every run.
+    expect(isDueForStatusRead(row('submitted', '2026-10-28', null), NOW)).toBe(true)
+  })
+
+  it('counts its six hours in runs of the status cron', () => {
+    expect(SCHEDULED_JOBS.find((job) => job.path === '/api/payments/orders/status/cron')?.schedule).toBe('*/15 * * * *')
+    expect(STATUS_RUN_EVERY_MS).toBe(15 * 60_000)
   })
 
   it('counts the day on the Swedish calendar', () => {

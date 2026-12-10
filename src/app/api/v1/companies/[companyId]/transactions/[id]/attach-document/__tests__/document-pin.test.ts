@@ -217,6 +217,7 @@ describe('POST /transactions/:id/attach-document', () => {
       previous_document_id: null,
       journal_entry_id: JE_ID,
       moved_from_transaction_ids: [],
+      copy_of_document_id: null,
     })
     const docUpdates = client.calls.filter((c) => c.table === 'document_attachments' && c.method === 'update')
     expect(docUpdates[0]?.args[0]).toEqual({
@@ -445,6 +446,7 @@ describe('POST /transactions/:id/attach-document', () => {
       previous_document_id: null,
       journal_entry_id: JE_ID,
       moved_from_transaction_ids: [],
+      copy_of_document_id: null,
     })
     const docUpdate = client.calls.find((c) => c.table === 'document_attachments' && c.method === 'update')
     expect(docUpdate?.args[0]).toEqual({
@@ -480,6 +482,8 @@ describe('POST /transactions/:id/attach-document', () => {
     expect(res.status).toBe(200)
     const preview = (await res.json()).data.preview
     expect(preview.moves_from_transaction_ids).toEqual([OTHER_TX_ID])
+    // By id prefix: this door needs transactions:write, not transactions:read,
+    // so the other row's date, amount and text are never read for the warning.
     expect(preview.shared_document_warning).toContain(`banktransaktion ${OTHER_TX_ID.slice(0, 8)}`)
     expect(preview.shared_document_warning).toContain('flyttas underlaget hit')
     expect(preview.shared_document_warning).not.toMatch(/Godkänn båda/)
@@ -533,6 +537,7 @@ describe('POST /transactions/:id/attach-document', () => {
       previous_document_id: null,
       journal_entry_id: JE_ID,
       moved_from_transaction_ids: [OTHER_TX_ID],
+      copy_of_document_id: null,
     })
     const writes = client.calls.filter((c) => c.method === 'update' && BOOKS.has(c.table))
     // Once the document is a verifikat's underlag the trigger keeps every pin on it.

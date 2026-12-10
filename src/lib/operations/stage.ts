@@ -19,8 +19,9 @@
 import { z } from 'zod'
 import type { PeriodStatusForDate } from '@/lib/core/bookkeeping/period-status'
 import { AGENT_REASON_ARG, splitAgentReason } from '@/lib/pending-operations/agent-reason'
-import { stagedFiledVatNote } from '@/lib/pending-operations/filed-vat-note'
+import { stagedAdvisories } from '@/lib/pending-operations/staged-advisories'
 import { insertStagedOperation, stagedRiskLevel } from '@/lib/pending-operations/stage'
+import type { StagedTitle } from '@/lib/pending-operations/staged-title'
 import {
   checkTransactionClaims,
   supersedeTransactionClaims,
@@ -38,9 +39,17 @@ import type {
 
 export type OperationStageBinding = NonNullable<OperationMcpBinding['stage']>
 
+/**
+ * The binding a write stages under: its MCP tool's, else its v1 door's own
+ * (types.ts v1Stage). Undefined for a read or a write that never stages.
+ */
+export function operationStageBinding(op: AnyOperation): OperationStageBinding | undefined {
+  return op.kind === 'write' ? (op.mcp?.stage ?? op.v1Stage) : undefined
+}
+
 export interface StagePlan {
   pendingType: PendingOperationType
-  title: string
+  title: StagedTitle
   params: Record<string, unknown>
   preview: Record<string, unknown>
   extras: OperationStageExtras
@@ -126,8 +135,8 @@ export async function stageOperation(
   actor: { type: PendingOperationActorType; id?: string | null; label?: string | null },
   options: { dryRun: boolean; previewToken?: string | null; agentReason?: string | null },
 ): Promise<StageOperationResult> {
-  const stage = op.mcp?.stage
-  if (op.kind !== 'write' || !stage) throw new Error(`operation ${op.id} has no staging binding`)
+  const stage = operationStageBinding(op)
+  if (!stage) throw new Error(`operation ${op.id} has no staging binding`)
 
   const preview = await op.run(ctx, input, { dryRun: true })
   if (!preview.ok) return { ok: false, outcome: preview }
@@ -151,17 +160,15 @@ export async function stageOperation(
     // The proposal as its approver would read it: the advisories staging
     // folds into preview_data.compliance_warning (insertStagedOperation),
     // the filed-momsperiod note among them.
-    const filedVatNote = await stagedFiledVatNote(
-      ctx.supabase,
-      ctx.companyId,
+    const { preview } = await stagedAdvisories(
+      ctx,
       { operation_type: plan.pendingType, params: plan.params, preview_data: plan.preview },
-      ctx.log,
+      plan.extras.complianceNote,
     )
-    const complianceNote = [plan.extras.complianceNote, filedVatNote].filter((note): note is string => !!note).join(' ')
     return {
       ok: true,
       dryRun: true,
-      plan: complianceNote ? { ...plan, preview: { ...plan.preview, compliance_warning: complianceNote } } : plan,
+      plan: { ...plan, preview },
       riskLevel: stagedRiskLevel(plan.pendingType, plan.params),
       previewToken,
       ...(toSupersede.length > 0 ? { wouldSupersedeOperationIds: toSupersede.map((operation) => operation.id) } : {}),

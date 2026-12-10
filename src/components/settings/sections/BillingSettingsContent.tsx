@@ -28,6 +28,7 @@ import { useBranding } from '@/lib/branding/brand-context'
 import { useSigningAvailability } from '@/components/signing/use-signing-availability'
 import { BuyPaymentPacksDialog, usePaymentPacks } from '@/components/payments/BankPaymentsAllowance'
 import { UsagePanel } from '@/components/settings/UsagePanel'
+import { FREE_EMAILS_PER_MONTH } from '@/lib/usage/kinds'
 import { useCapability } from '@/contexts/CompanyContext'
 import { isSelfHosted } from '@/lib/env/public-flags'
 import { UPGRADE_REASONS, type UpgradeReason } from '@/lib/entitlements/upgrade-reason'
@@ -51,9 +52,10 @@ const UNLOCK_KEYS = ['unlock_bank', 'unlock_bank_payments', 'unlock_skv', 'unloc
 const UNLOCK_COLLECTIONS_KEY = 'unlock_collections'
 const UNLOCK_SIGNING_KEY = 'unlock_signing'
 
-// What stays without a subscription (the free plan card). Retention is the
-// last item and carries its own gloss.
-const FREE_KEYS = ['free_bookkeeping', 'free_invoices', 'free_reports'] as const
+// What stays without a subscription (the free plan card): none of these has
+// a capability key. The MCP door and retention follow with their own gloss,
+// retention last.
+const FREE_KEYS = ['free_bookkeeping', 'free_invoices', 'free_payroll', 'free_reports', 'free_annual_report'] as const
 
 // Mirrors the checkout route's deferred-first-charge condition (Stripe's 48h
 // trial_end floor plus clock margin). Above this, checkout collects the card
@@ -92,6 +94,25 @@ interface BillingView {
    * this state has paid, so the sell view is never rendered for them.
    */
   agreement: { until: string | null } | null
+  /**
+   * The company's byrå asked it to pay its own subscription (lib/byra-billing):
+   * the sell view shows even while the byrå's test covers the company.
+   */
+  byraRequest: { teamName: string; testEndsAt: string | null } | null
+  /**
+   * The date the first charge waits for: the end of the trial, or of the
+   * byrå's test for a company its byrå asked to pay itself. Null when the
+   * charge comes at checkout.
+   */
+  chargeFrom: string | null
+  /**
+   * A company inside a byrå is sold the byrå price per company
+   * (lib/byra-billing/client-price.ts) instead of the list prices: its plan
+   * and what it costs per interval, SEK exkl. moms. 'unknown' when it could
+   * not be read: checkout refuses then, so nothing is offered. Null for
+   * everyone else.
+   */
+  byraClientPrice: { plan: BillingPlan; amountExVat: number } | 'unknown' | null
   /**
    * Paying card: what the company's own subscription costs per interval, SEK
    * exkl. moms. A subscription started before the 2026-10-22 price change
@@ -287,6 +308,8 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
           renewsAt?: unknown
           isDemo?: unknown
           teamAgreement?: unknown
+          byraRequest?: unknown
+          byraClientPrice?: unknown
           coverage?: unknown
           subscriptionPlan?: unknown
           subscriptionAmountExVat?: unknown
@@ -298,10 +321,32 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
           return
         }
         const trialEndsAt = typeof d.trialEndsAt === 'string' ? d.trialEndsAt : null
+        const rawRequest = d.byraRequest as { teamName?: unknown; testEndsAt?: unknown; chargeFrom?: unknown } | null | undefined
+        const byraRequest =
+          rawRequest && typeof rawRequest.teamName === 'string' && rawRequest.teamName.length > 0
+            ? {
+                teamName: rawRequest.teamName,
+                testEndsAt: typeof rawRequest.testEndsAt === 'string' ? rawRequest.testEndsAt : null,
+                chargeFrom: typeof rawRequest.chargeFrom === 'string' ? rawRequest.chargeFrom : null,
+              }
+            : null
         // Compute time-derived state here (effect), not during render, to keep render pure.
-        const msLeft = trialEndsAt ? new Date(trialEndsAt).getTime() - Date.now() : null
+        // The trial notes are the trial's own: a company its byrå asked to pay
+        // itself is told about the byrå instead, so it counts no trial days.
+        const msLeft = trialEndsAt && !byraRequest ? new Date(trialEndsAt).getTime() - Date.now() : null
         const daysLeft = msLeft !== null ? Math.max(0, Math.ceil(msLeft / 86_400_000)) : null
-        const chargeDeferred = msLeft !== null && msLeft > DEFER_THRESHOLD_MS
+        // The byrå's test defers the first charge as a trial does, and
+        // checkout waits for the later of the two (billing/checkout).
+        const chargeFrom =
+          byraRequest?.chargeFrom && trialEndsAt
+            ? new Date(byraRequest.chargeFrom).getTime() > new Date(trialEndsAt).getTime()
+              ? byraRequest.chargeFrom
+              : trialEndsAt
+            : (byraRequest?.chargeFrom ?? trialEndsAt)
+        const msToCharge = chargeFrom ? new Date(chargeFrom).getTime() - Date.now() : null
+        // The byrå's date is one checkout already waits for (Stripe's floor
+        // applied on the server): deferred, however near it reads here.
+        const chargeDeferred = Boolean(byraRequest?.chargeFrom) || (msToCharge !== null && msToCharge > DEFER_THRESHOLD_MS)
         const firstChargeAt = typeof d.firstChargeAt === 'string' ? d.firstChargeAt : null
         const renewsAt = typeof d.renewsAt === 'string' ? d.renewsAt : null
         // Set by the checkout success redirect. Provisioning happens via the
@@ -311,17 +356,32 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
         // read-only agreement state: anything else falls back to the normal view.
         const rawAgreement = d.teamAgreement as { teamName?: unknown } | null | undefined
         const teamAgreement =
-          rawAgreement && typeof rawAgreement.teamName === 'string' && rawAgreement.teamName.length > 0
+          !byraRequest && rawAgreement && typeof rawAgreement.teamName === 'string' && rawAgreement.teamName.length > 0
             ? { teamName: rawAgreement.teamName }
             : null
         const rawCoverage = d.coverage as { kind?: unknown; coveredUntil?: unknown } | null | undefined
+        // Asked by its byrå to pay itself, the company's cover through the
+        // byrå's test is no reason to hide the plan.
         const agreement =
-          rawCoverage && (rawCoverage.kind === 'agreement' || rawCoverage.kind === 'team')
+          rawCoverage && (rawCoverage.kind === 'agreement' || (rawCoverage.kind === 'team' && !byraRequest))
             ? { until: typeof rawCoverage.coveredUntil === 'string' ? rawCoverage.coveredUntil : null }
             : null
-        // A paying company's card shows the interval it actually pays.
+        const rawByraPrice = d.byraClientPrice as { plan?: unknown; amountExVat?: unknown } | null | undefined
+        const byraPlan: BillingPlan | null =
+          rawByraPrice?.plan === 'monthly' || rawByraPrice?.plan === 'yearly' ? rawByraPrice.plan : null
+        const byraAmount = rawByraPrice?.amountExVat
+        const byraClientPrice =
+          d.byraClientPrice === 'unknown'
+            ? 'unknown'
+            : byraPlan && typeof byraAmount === 'number' && Number.isFinite(byraAmount) && byraAmount > 0
+              ? { plan: byraPlan, amountExVat: byraAmount }
+              : null
+        // A paying company's card shows the interval it actually pays; a
+        // byrå's client is sold the byrå price's.
         if (d.subscriptionPlan === 'monthly' || d.subscriptionPlan === 'yearly') {
           setPlan(d.subscriptionPlan)
+        } else if (byraClientPrice && byraClientPrice !== 'unknown') {
+          setPlan(byraClientPrice.plan)
         }
         setView({
           isPaying: d.isPaying,
@@ -335,6 +395,9 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
           isDemo: d.isDemo === true,
           teamAgreement,
           agreement,
+          byraRequest: byraRequest ? { teamName: byraRequest.teamName, testEndsAt: byraRequest.testEndsAt } : null,
+          chargeFrom,
+          byraClientPrice,
           subscriptionAmountExVat:
             typeof d.subscriptionAmountExVat === 'number' &&
             Number.isFinite(d.subscriptionAmountExVat) &&
@@ -363,7 +426,9 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
 
   if (!view) {
     return (
-      <div>
+      // flow-root: the first block's margin stayed outside the page otherwise,
+      // and the whole section moved up 8px when the plan was there.
+      <div className="flow-root">
         {header}
         {/* Live region always mounted so the failure is announced when it
             appears, not merely inserted. */}
@@ -400,13 +465,17 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
     !view.isDemo &&
     (view.isPaying || view.paidJustNow || view.teamAgreement !== null || view.agreement !== null)
   const selling = !view.isDemo && !covered
-  const { trialEndsAt, daysLeft, chargeDeferred } = view
+  const { daysLeft, chargeDeferred, chargeFrom } = view
   // Two prices, never mixed. A company that is not paying sees the list
   // price, written like the website's price page: the monthly figure large
   // and how it is billed underneath. A paying company sees what its own
   // subscription costs, which for anyone who subscribed before 2026-10-22 is
   // the old price. When that amount is unknown no amount is shown.
-  const listPrice = PLAN_PRICES[plan]
+  // A byrå's client is sold the byrå price per company, on its one plan;
+  // when that price could not be read, no price and no checkout.
+  const byraPriceUnknown = view.byraClientPrice === 'unknown'
+  const byraClientPrice = view.byraClientPrice === 'unknown' ? null : view.byraClientPrice
+  const listPrice = byraClientPrice ? planPrice(byraClientPrice.plan, byraClientPrice.amountExVat) : PLAN_PRICES[plan]
   const listNote =
     plan === 'yearly'
       ? t('price_note_yearly_billed', { ex: formatCurrency(listPrice.exVat), inc: formatCurrency(listPrice.incVat) })
@@ -459,6 +528,8 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
           : t('agreement_note_open')}
       </p>
     )
+  } else if (byraPriceUnknown) {
+    paidFooter = <p className="text-center text-xs text-muted-foreground">{t('byra_price_unknown')}</p>
   } else {
     paidFooter = (
       <div className="space-y-3">
@@ -467,11 +538,12 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
           configured={view.configured}
           plan={plan}
           firstChargeDeferred={chargeDeferred}
+          priceExVat={byraClientPrice?.amountExVat}
           className="sm:w-full"
         />
         <p className="text-center text-xs text-muted-foreground">
-          {chargeDeferred && trialEndsAt
-            ? t('first_charge_on', { date: formatDateLong(trialEndsAt) })
+          {chargeDeferred && chargeFrom
+            ? t('first_charge_on', { date: formatDateLong(chargeFrom) })
             : t('terms_now')}
         </p>
       </div>
@@ -491,6 +563,7 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
               {FREE_KEYS.map((key) => (
                 <CheckItem key={key} label={t(key)} />
               ))}
+              <CheckItem label={t('free_agents')} gloss={t('free_agents_gloss')} />
               <CheckItem label={t('free_retention')} gloss={t('free_retention_gloss')} />
             </>
           }
@@ -502,7 +575,8 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
           title={t('paid_title')}
           current={covered}
           headerEnd={
-            selling ? (
+            // A byrå's client has the byrå price alone: nothing to choose.
+            selling && view.byraClientPrice === null ? (
               <SettingsSeg
                 value={plan}
                 onChange={setPlan}
@@ -520,10 +594,12 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
             ? paidPrice && paidNote
               ? { price: paidPrice.exVat, period: t(`period_${plan}`), note: paidNote }
               : {}
-            : { price: listPrice.perMonthEquivalent, period: t('period_monthly'), note: listNote })}
+            : byraPriceUnknown
+              ? {}
+              : { price: listPrice.perMonthEquivalent, period: t('period_monthly'), note: listNote })}
           items={
             <>
-              <CheckItem label={t('includes_free')} />
+              <CheckItem label={t('includes_free')} gloss={t('includes_free_gloss')} />
               {UNLOCK_KEYS.map((key) => (
                 <CheckItem key={key} label={t(key)} gloss={t(`${key}_gloss`)} />
               ))}
@@ -601,12 +677,25 @@ function BillingCoreContent({ reason }: { reason: UpgradeReason | null }) {
 
       {/* An expired trial is consequential: one attn-tone sentence. The
           running countdown lives in the subscription card's footer. */}
+      {/* The company's byrå asked it to pay itself: say who asked, and while
+          the byrå's test runs, until when the byrå covers it. */}
+      {selling && view.byraRequest && (
+        <p className="mt-3 text-[13px] text-muted-foreground">
+          {view.byraRequest.testEndsAt && chargeFrom
+            ? t('byra_request_note_until', {
+                teamName: view.byraRequest.teamName,
+                until: formatDateLong(view.byraRequest.testEndsAt),
+                date: formatDateLong(chargeFrom),
+              })
+            : t('byra_request_note', { teamName: view.byraRequest.teamName })}
+        </p>
+      )}
       {selling && daysLeft === 0 && <AttnLine className="mt-3">{t('trial_ended')}</AttnLine>}
       {/* A running trial: say plainly what happens when it ends (crm#1502).
           The trial is a capability grant, not a Stripe subscription, so
           nothing renews: only a checkout the owner starts creates one. */}
       {selling && daysLeft !== null && daysLeft > 0 && (
-        <p className="mt-3 text-[13px] text-muted-foreground">{t('trial_end_free_note')}</p>
+        <p className="mt-3 text-[13px] text-muted-foreground">{t('trial_end_free_note', { included: FREE_EMAILS_PER_MONTH })}</p>
       )}
 
       <SegmentedControl<BillingTab>

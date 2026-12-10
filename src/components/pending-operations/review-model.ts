@@ -6,8 +6,10 @@
  * and the order the proposals are walked in.
  *
  * Pure: nothing here renders, fetches or decides what an approval does. Every
- * value comes from fields the staged operation already carries; a part the
- * operation has no data for is null or empty, never invented.
+ * value comes from fields the staged operation already carries (or, for the
+ * rows an approval builds at the click, from what the server built: see
+ * approvalPreviewOf); a part the operation has no data for is null or empty,
+ * never invented.
  */
 
 import type { PendingOperation } from '@/types'
@@ -18,6 +20,8 @@ import { isUuid } from '@/lib/invariants/uuid'
 import { isRegisterBookedInvoiceParams } from '@/lib/invoices/register-booked-invoice-mode'
 import { isHandledElsewhere } from '@/lib/pending-operations/handled-elsewhere'
 import { closedByRefusalReason } from '@/lib/pending-operations/approval-refusal'
+import { approvalOf, type Approval } from '@/lib/pending-operations/approver'
+import { batchInOneCurrency } from '@/lib/payments/orders/batch-currency'
 import { currencyForField } from './preview-facts'
 import { bankRowDocumentRef, proposalDocumentRef, type DocumentFileRef, type ProposalDocumentRef } from './proposal-document'
 import { complianceWarningOf, type ComplianceWarning } from './vocabulary'
@@ -201,7 +205,7 @@ function supplierInvoiceFacts(data: Data): FactRow[][] {
     head.push(row('payment_reference', field('payment_reference'), { kind: 'code', text: str(data.payment_reference) }))
   }
   if (text(data.invoice_account)) head.push(row('invoice_account', field('invoice_account'), { kind: 'code', text: str(data.invoice_account) }))
-  return [
+  const groups = [
     head,
     [
       row('subtotal', field('subtotal'), { kind: 'money', amount: finite(data.subtotal), currency }),
@@ -209,6 +213,26 @@ function supplierInvoiceFacts(data: Data): FactRow[][] {
       row('total', field('total'), { kind: 'money', amount: finite(data.total), currency }, true),
     ],
   ]
+  // The särskild löneskatt pair the approval books on top of the invoice
+  // (preview.slp): without it the rows read as if the tax were missing. With
+  // no exchange rate yet its amount is null: the approval sets it in kronor.
+  const slp = record(data.slp)
+  const slpAmount = finite(slp.amount)
+  if (text(slp.debit_account) && text(slp.credit_account)) {
+    const accounts = { debit: str(slp.debit_account), credit: str(slp.credit_account) }
+    if (slpAmount !== null) {
+      groups.push([
+        row('slp', field('slp'), {
+          kind: 'message',
+          key: 'preview_slp_value',
+          values: { amount: formatCurrency(slpAmount, 'SEK'), ...accounts },
+        }),
+      ])
+    } else if (slp.amount === null) {
+      groups.push([row('slp', field('slp'), { kind: 'message', key: 'preview_slp_value_at_approval', values: accounts })])
+    }
+  }
+  return groups
 }
 
 /** The invoice a bank row is matched to; the bank row itself is the proposal's underlag. */
@@ -250,6 +274,25 @@ export function proposalFacts(operationType: string, previewData: unknown): Fact
       return bulkBookFacts(data)
     case 'create_invoice':
       return isRegisterBookedInvoiceParams(data) ? null : invoiceFacts(data)
+    case 'create_self_billed_invoice': {
+      const [head, totals] = invoiceFacts(data)
+      head.push(
+        row('external_invoice_number', { key: 'preview_external_invoice_number' }, { kind: 'code', text: str(data.external_invoice_number) }),
+        row('received_date', { key: 'preview_received_date' }, { kind: 'code', text: str(data.received_date) }),
+      )
+      if (text(data.self_billing_agreement_ref)) {
+        head.push(row('self_billing_agreement_ref', { key: 'preview_self_billing_agreement_ref' }, {
+          kind: 'code', text: str(data.self_billing_agreement_ref),
+        }))
+      }
+      const currency = text(data.currency)
+      if (currency && !isLedgerCurrency(currency)) {
+        totals.push(row('total_sek', { key: 'preview_self_billed_total_sek' }, {
+          kind: 'money', amount: finite(data.total_sek), currency: 'SEK',
+        }))
+      }
+      return [head, totals]
+    }
     case 'create_supplier_invoice_from_inbox':
       return isRegisterBookedInvoiceParams(data) ? null : supplierInvoiceFacts(data)
     case 'match_transaction_invoice':
@@ -287,22 +330,99 @@ export function stagedPostingLines(previewData: unknown): Data[] {
   return []
 }
 
+/**
+ * Where a staged preview states a verifikat its approval posts, in the order
+ * the approval posts them: an invoice's registration or sale before the
+ * payment that clears it (registration_entry, sale_entry, and per invoice of
+ * a batch registration_entries and sale_entries), a storno before the copy it
+ * re-posts. A key holds the rows themselves, one verifikat ({ lines }) or a
+ * list of them ({ lines } or { journal_entry: { lines } } each). Never read
+ * as posted: the verifikat a rättelse or a storno replaces (original), the
+ * one a registration is tied to and that is booked already (voucher_lines), a
+ * categorisation's moms rows a second time (vat_lines), and an inline
+ * rättelse's struck, added and resulting rows, which change a verifikat in
+ * place. A kontantmetod cutoff is not read: it also posts corrections staged
+ * in a shape of their own, and half of what it posts would read as all of
+ * it. preview_data is jsonb, which keeps its keys sorted by length, so "the
+ * first rows the preview carries" is no order at all.
+ */
+const POSTED_VERIFIKAT_KEYS = [
+  'registration_entry',
+  'registration_entries',
+  'sale_entry',
+  'sale_entries',
+  'storno',
+  'correction',
+  'reversal',
+  'corrected',
+  'journal_entry',
+  'journal_entry_preview',
+  'verifikat',
+  'lines',
+  'preview_lines',
+  'expected_lines',
+  'journal_entries',
+] as const
+
+/** One verifikat as a preview states it: its rows, { lines }, or { journal_entry: { lines } }. */
+function verifikatRows(value: unknown): Data[] | null {
+  if (isPostingLines(value)) return value
+  const entry = record(value)
+  if (isPostingLines(entry.lines)) return entry.lines
+  const nested = record(entry.journal_entry).lines
+  return isPostingLines(nested) ? nested : null
+}
+
+/**
+ * Every verifikat approving a proposal posts, each as the rows its preview
+ * states, in the order they are posted. Empty when the preview states none.
+ * A rättelse's storno of the original is not staged as rows: its sentence
+ * says it is posted.
+ */
+export function postedVerifikat(previewData: unknown): Data[][] {
+  const data = record(previewData)
+  const verifikat: Data[][] = []
+  for (const key of POSTED_VERIFIKAT_KEYS) {
+    const value = data[key]
+    for (const entry of Array.isArray(value) && !isPostingLines(value) ? value : [value]) {
+      const rows = verifikatRows(entry)
+      if (rows) verifikat.push(rows)
+    }
+  }
+  return verifikat
+}
+
 // The preview's own statement of what the proposal is worth, in the order a
 // reader means it: the total of a document, the amount of a bank row or a
 // payment, the sum of a batch.
 const HEADLINE_KEYS = ['total', 'amount', 'transaction_amount', 'payment_amount', 'total_amount', 'tx_sum'] as const
 
+// Proposals that move no money, so a figure in their preview is never their
+// headline: a pairing of documents with verifikat states how many files it
+// links (read as kronor, "2 kr" for two files), and removing an inbox item
+// states the amount read off its document to tell one item from another
+// (as a headline it read as something to book). That amount stays a line of
+// the proposal.
+const NO_AMOUNT_TYPES: ReadonlySet<string> = new Set(['link_documents_to_vouchers', 'delete_inbox_item'])
+
 /**
  * The headline number of a proposal: the amount its preview states, else the
  * debit total of the verifikat it posts (always SEK). Null when it names no
- * amount (a new customer). `currency` is null when the preview names some
- * other field's currency only: the figure then shows without a unit.
+ * amount (a new customer, a pairing of documents), and when the sum of a batch
+ * would add up amounts in more than one currency (batchInOneCurrency): each
+ * line states its own. `currency` is null when the preview names some other
+ * field's currency only: the figure then shows without a unit.
  */
-export function headlineAmount(op: Pick<PendingOperation, 'preview_data'>): { value: number; currency: string | null } | null {
+export function headlineAmount(
+  op: Pick<PendingOperation, 'preview_data'> & Partial<Pick<PendingOperation, 'operation_type'>>,
+): { value: number; currency: string | null } | null {
+  if (op.operation_type && NO_AMOUNT_TYPES.has(op.operation_type)) return null
   const data = record(op.preview_data)
   for (const key of HEADLINE_KEYS) {
     const value = finite(data[key])
-    if (value !== null) return { value, currency: currencyForField(key, data) }
+    if (value === null) continue
+    if (key === 'total_amount' && !batchInOneCurrency(data)) return null
+    return { value, currency: currencyForField(key, data) }
   }
   const stated = finite(data.total_debit)
   if (stated !== null) return { value: stated, currency: 'SEK' }
@@ -313,6 +433,70 @@ export function headlineAmount(op: Pick<PendingOperation, 'preview_data'>): { va
   if (lines.length === 0) return null
   const debit = lines.reduce((sum, line) => sum + (Number(line.debit_amount ?? line.debit) || 0), 0)
   return debit > 0 ? { value: roundOre(debit), currency: 'SEK' } : null
+}
+
+/* ------------------------------------------------------- approval preview */
+
+/**
+ * The most verifikat rows the preview beside a row's Godkänn lists, over all
+ * the verifikat it posts; the rest are counted and left to the review.
+ */
+export const APPROVAL_PREVIEW_ROWS = 8
+
+export interface ApprovalPreview {
+  /**
+   * What the proposal concerns: its first group of typed fields (a bank
+   * row's date, an invoice's party, number and dates), and the total a later
+   * group adds up to (an invoice's Totalt).
+   */
+  facts: FactRow[]
+  /**
+   * The verifikat approving it posts that the preview has room for, in the
+   * order they are posted: each with every row it posts (its Summa adds up
+   * all of them) and how many of those rows are listed.
+   */
+  verifikat: Array<{ lines: Data[]; listed: number }>
+  /** Verifikat it posts past the room: counted, listed in the review. */
+  hiddenVerifikat: number
+  /** Something it posts is left to the review: rows past the room, or whole verifikat. */
+  truncated: boolean
+}
+
+/**
+ * What the preview beside a row's Godkänn states before the click, where the
+ * click is the approval for low and medium risk. Read from the staged preview:
+ * nothing is fetched here, and the rows are the ones it posts as staged
+ * (postedVerifikat), never worked out a second time. A proposal whose rows
+ * the approval builds at the click (verifikatBuiltAtApproval) stages none:
+ * `builtAtApproval` holds the rows of each verifikat the server worked out
+ * with the approval's own code, and they are listed in their place.
+ */
+export function approvalPreviewOf(
+  op: Pick<PendingOperation, 'operation_type' | 'preview_data'>,
+  builtAtApproval?: readonly Data[][],
+): ApprovalPreview {
+  const [first = [], ...rest] = proposalFacts(op.operation_type, op.preview_data) ?? []
+  const verifikat: ApprovalPreview['verifikat'] = []
+  let room = APPROVAL_PREVIEW_ROWS
+  let hiddenVerifikat = 0
+  let truncated = false
+  for (const lines of builtAtApproval ?? postedVerifikat(op.preview_data)) {
+    if (room === 0) {
+      hiddenVerifikat += 1
+      truncated = true
+      continue
+    }
+    const listed = Math.min(lines.length, room)
+    if (listed < lines.length) truncated = true
+    verifikat.push({ lines, listed })
+    room -= listed
+  }
+  return {
+    facts: [...first, ...rest.flat().filter((fact) => fact.strong)],
+    verifikat,
+    hiddenVerifikat,
+    truncated,
+  }
 }
 
 /* ---------------------------------------------------------------- underlag */
@@ -604,6 +788,11 @@ const REQUIRED: Record<string, Requirement[]> = {
     { label: 'Kund', present: hasText('customer_name') },
     { label: 'Totalt', present: hasNumber('total') },
   ],
+  create_self_billed_invoice: [
+    { label: 'Kund', present: hasText('customer_name') },
+    { label: { key: 'preview_external_invoice_number' }, present: hasText('external_invoice_number') },
+    { label: { key: 'preview_self_billed_total_sek' }, present: hasNumber('total_sek') },
+  ],
   create_voucher: [{ label: { key: 'preview_account' }, present: hasKontering }],
   categorize_transaction: [{ label: { key: 'preview_account' }, present: hasKontering }],
 }
@@ -629,7 +818,8 @@ export function isAutoExpired(op: Pick<PendingOperation, 'status' | 'result_data
 export type HistoryEvent =
   | { kind: 'staged'; at: string }
   | { kind: 'instructions'; slugs: string[] }
-  | { kind: 'approved'; at: string | null }
+  /** `by`: who approved it, as the commit recorded it (lib/pending-operations/approver.ts); null on one approved before that. */
+  | { kind: 'approved'; at: string | null; by: Approval | null }
   | { kind: 'rejected'; at: string | null; category: PendingOperation['rejection_category']; reason: string | null }
   | { kind: 'expired'; at: string | null }
   | { kind: 'handled_elsewhere'; at: string | null }
@@ -639,8 +829,9 @@ export type HistoryEvent =
 
 /**
  * Who did what to a proposal, oldest first, from what the row stores: when it
- * was staged, the instructions the agent retrieved, and how it was resolved.
- * A pending operation cannot be edited, so there are no edits to list.
+ * was staged, the instructions the agent retrieved, and how it was resolved
+ * and by whom. A pending operation cannot be edited, so there are no edits to
+ * list.
  */
 export function reviewHistory(
   op: Pick<
@@ -653,7 +844,7 @@ export function reviewHistory(
   if (slugs.length > 0) events.push({ kind: 'instructions', slugs })
   const at = op.resolved_at
   const refusal = closedByRefusalReason(op)
-  if (op.status === 'committed') events.push({ kind: 'approved', at })
+  if (op.status === 'committed') events.push({ kind: 'approved', at, by: approvalOf(op.result_data) })
   else if (op.status === 'failed_partial') events.push({ kind: 'failed_partial', at })
   else if (op.status === 'unknown') events.push({ kind: 'unknown', at })
   else if (op.status === 'rejected') {

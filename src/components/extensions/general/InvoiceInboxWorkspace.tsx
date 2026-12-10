@@ -71,6 +71,7 @@ import { fetchWithTimeout } from '@/lib/http/fetch-with-timeout'
 import { copyInboxAddress, type AddressCopyState } from '@/components/extensions/general/inbox-address-copy'
 import { useAssistantAvailable, useAssistantChatEnabled, useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { RemovedItemsLink } from '@/components/inkorg/RemovedItems'
+import { UnsavedArrivalsLine } from '@/components/inkorg/UnsavedArrivalsLine'
 import { useUndoRemoval } from '@/components/inkorg/use-undo-removal'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import { useBranding } from '@/lib/branding/brand-context'
@@ -84,6 +85,7 @@ import {
   isOwnIssuedInvoice,
   resolveInboxKind,
 } from '@/lib/documents/inbox-kind'
+import { newEditorHref } from '@/lib/invoices/editor/new-editor-params'
 import BookDirectlyDialog from '@/components/extensions/general/BookDirectlyDialog'
 import RegisterExpenseDialog, { type ExpensePayer } from '@/components/extensions/general/RegisterExpenseDialog'
 import { PayerChoiceSelect, type PayerChoice } from '@/components/expenses/PayerChoiceSelect'
@@ -110,6 +112,7 @@ import { shrinkImageForUpload } from '@/lib/documents/shrink-image'
 import { uploadViaSignedUrl } from '@/lib/documents/direct-upload'
 import { sendPacedUpload } from '@/lib/documents/upload-pacing'
 import { INBOX_UPLOAD_ACCEPT } from '@/lib/documents/upload-types'
+import { inboxErrorText } from '@/lib/documents/inbox-error-text'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { documentPreviewKind } from '@/lib/documents/preview-kind'
 import { DocumentPreview as DocumentPreviewBody } from '@/components/bookkeeping/DocumentPreview'
@@ -1555,6 +1558,8 @@ export default function InvoiceInboxWorkspace(_props: WorkspaceComponentProps) {
         </div>
       </header>
 
+      {/* Mailed files that were not saved, and why (the Inkorg page shows the same line). */}
+      <UnsavedArrivalsLine className="mx-4 mt-3" onOpenItem={(id) => void handleSelect(id)} />
       {routedToArkiv.length > 0 && (
         <div className="mx-4 mt-3">
           <AttnLine action={arkivSection ? { label: tArkiv('underlag_routed_open'), href: '/arkiv' } : undefined}>
@@ -2967,6 +2972,38 @@ function FieldsRail({
     setFieldsExpanded(false)
   }, [item.id])
   const t = useTranslations('inbox_workspace')
+  const tInkorg = useTranslations('inkorg')
+  const { dialogProps: markDialogProps, confirm: confirmMark } = useDestructiveConfirm()
+  // A självfaktura read with its customer as the seller: the person says the
+  // seller is the company itself (PATCH /items/:id/fields, sellerIsOwnCompany),
+  // which empties the seller on the reading, so it asks first. The rail then
+  // shows it as the company's own invoice.
+  const markSelfBilled = () =>
+    confirmMark(
+      {
+        title: tInkorg('mark_self_billed_confirm_title'),
+        description: tInkorg('mark_self_billed_confirm_body'),
+        confirmLabel: tInkorg('mark_self_billed_confirm_label'),
+        variant: 'warning',
+      },
+      async () => {
+        const res = await fetch(`/api/extensions/ext/invoice-inbox/items/${item.id}/fields`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ sellerIsOwnCompany: true }),
+        })
+        if (!res.ok) {
+          const failure = await resolveFailure(res)
+          toast({ variant: 'destructive', title: tInkorg('mark_self_billed_failed'), description: failure.message })
+          throw new Error('mark self-billed failed')
+        }
+        const json = await res.json()
+        if (json.data?.extracted_data) onFieldsUpdated(json.data.extracted_data as InvoiceExtractionResult)
+        toast({ title: tInkorg('marked_self_billed') })
+      },
+    )
+  // A stored error the reader cannot use as written (English, a raw file type) in plain words.
+  const errorText = inboxErrorText(item.error_message)
   // "Vem betalade?": the one question that decides how an unmatched underlag
   // is booked. Company money is matched against the bank line; a person's
   // money books cost + moms against that person's liability account and puts
@@ -3181,8 +3218,8 @@ function FieldsRail({
           <div className="flex items-start gap-2">
             <ExclamationTriangleIcon className="h-3.5 w-3.5 text-destructive shrink-0 mt-0.5" />
             <div>
-              <p className="font-medium">Fel vid bearbetning</p>
-              <p className="text-muted-foreground mt-0.5">{item.error_message}</p>
+              <p className="font-medium">{t('error_heading')}</p>
+              <p className="text-muted-foreground mt-0.5">{errorText ? t(errorText.key, 'values' in errorText ? errorText.values : undefined) : item.error_message}</p>
             </div>
           </div>
           {item.document_id && (
@@ -3485,6 +3522,15 @@ function FieldsRail({
                 answer keeps BFL 5 kap 6-7 § intact (the underlag is booked
                 as a verifikat, never forced into a supplier invoice), and the
                 verifikat editor stays reachable below as the escape hatch. */}
+            {/* The company's own invoice may be a självfaktura its customer
+                issued in its name (PH 325): registered as the sale, the
+                document on its verifikat. Faktureringsmetoden only, where
+                the registration posts one. */}
+            {isOwnIssuedInvoice(data) && accountingMethod === 'accrual' && (
+              <Button asChild variant="outline" className="w-full">
+                <Link href={newEditorHref({ type: 'self_billed', inboxItemId: item.id })}>{t('register_self_billed')}</Link>
+              </Button>
+            )}
             <PayerChoiceSelect value={payer} onChange={setPayer} accountingMethod={accountingMethod} />
             {payer === 'company' ? (
               <Button variant="default" className="w-full" onClick={onMatchTransaction}>
@@ -3506,6 +3552,15 @@ function FieldsRail({
             >
               {t('payer_open_editor')}
             </button>
+            {resolvedKind === 'supplier_invoice' && (
+              <button
+                type="button"
+                onClick={() => void markSelfBilled()}
+                className="w-full text-xs text-muted-foreground hover:text-foreground hover:underline pt-1"
+              >
+                {tInkorg('action_mark_self_billed')}
+              </button>
+            )}
           </>
         )}
         <Button
@@ -3614,6 +3669,7 @@ function FieldsRail({
           />
         </DialogContent>
       </Dialog>
+      <DestructiveConfirmDialog {...markDialogProps} />
     </div>
   )
 }

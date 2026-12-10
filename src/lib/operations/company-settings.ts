@@ -41,10 +41,11 @@ import {
 import { defineOperation, type OperationContext, type OperationOutcome, type OperationWarning } from './types'
 import { filedVatPeriodsReopenedBy } from '@/lib/vat/filed-periods-reopened'
 import { parseEntityType, usesPersonnummerAsOrgNumber } from '@/lib/company/entity-type'
-import { INVOICE_QR_MODES } from '@/types'
+import { INVOICE_LAYOUTS, INVOICE_QR_MODES } from '@/types'
 import { maskPersonnummer } from '@/lib/salary/personnummer-format'
 import { vacationYearAgreementWarnings } from '@/lib/salary/vacation-year'
 import { resolveInboxAddress } from '@/lib/documents/inbox-address'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const S = UpdateSettingsSchema.shape
 
@@ -82,6 +83,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_payment_accounts',
   'invoice_prefix',
   'next_invoice_number',
+  'next_quote_number',
   'next_arrival_number',
   'invoice_default_days',
   'invoice_default_notes',
@@ -95,6 +97,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_qr_mode',
   'invoice_show_logo',
   'invoice_show_article_number',
+  'invoice_show_project',
   'invoice_show_company_name',
   'invoice_company_name_position',
   'invoice_late_fee_text',
@@ -102,6 +105,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_late_fee_text_en',
   'invoice_credit_terms_text_en',
   'invoice_payment_links_enabled',
+  'invoice_send_order',
   'invoice_email_texts',
   'invoice_email_cc_addresses',
   'invoice_email_bcc_addresses',
@@ -113,6 +117,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'invoice_font_family',
   'invoice_header_text',
   'invoice_footer_text',
+  'invoice_layout',
   'send_invoice_reminders',
   'reminder_days_level_1',
   'reminder_days_level_2',
@@ -123,6 +128,7 @@ export const GENERAL_SETTINGS_FIELDS = [
   'reminder_interest_rate_override',
   'default_voucher_series',
   'default_voucher_series_per_source_type',
+  'receipt_voucher_series',
   'voucher_series_labels',
   'sector_slug',
   'dimensions_enabled',
@@ -142,6 +148,7 @@ export const GENERAL_SETTINGS_FIELDS = [
 export const TAX_PROFILE_FIELDS = [
   'f_skatt',
   'vat_registered',
+  'vat_small_business_exemption',
   'vat_number',
   'moms_period',
   'vat_taxable_base_over_40m',
@@ -159,6 +166,7 @@ export const TAX_PROFILE_FIELDS = [
   'fyllnadsinbetalning_enabled',
   'fiscal_year_start_month',
   'preliminary_tax_monthly',
+  'preliminary_tax_first_due_date',
   'pays_salaries',
   'employer_registered',
   'employer_seasonal',
@@ -171,8 +179,12 @@ export const TAX_PROFILE_FIELDS = [
 /** settings.update-bookkeeping-lock: the company-wide lock. */
 export const BOOKKEEPING_LOCK_FIELDS = ['bookkeeping_locked_through', 'auto_lock_period_days'] as const
 
-/** Read-only in the resource: the legal identity and onboarding state. */
-const IDENTITY_FIELDS = ['entity_type', 'org_number', 'onboarding_complete'] as const
+/**
+ * Read-only in the resource: the legal identity and onboarding state, and the
+ * sole trader's GLN, which support sets once it has checked the GLN is the
+ * firm's (sending as a Peppol participant is an identity claim).
+ */
+const IDENTITY_FIELDS = ['entity_type', 'org_number', 'onboarding_complete', 'peppol_gln'] as const
 
 const RESOURCE_FIELDS = [
   ...IDENTITY_FIELDS,
@@ -229,10 +241,15 @@ const SettingsResource = z.object({
   org_number: nullableString.describe('The company org number. For an enskild firma it is the owner\'s personnummer and the last four digits are masked.'),
   onboarding_complete: nullableBoolean,
   contact_person: nullableString.describe('Default "Vår referens" on new invoices (column default_our_reference).'),
+  peppol_gln: nullableString.describe('The company\'s own GLN (13 digits). A company whose org number is the owner\'s personnummer (enskild firma) sends its Peppol e-invoices with it as its Peppol id (scheme 0088); null when none. Read-only: Accounted support sets it once it has checked that the GLN is the firm\'s.'),
   invoice_qr_mode: z
     .enum(INVOICE_QR_MODES)
     .nullable()
     .describe('The one payment QR code invoice PDFs print (auto, bank_app, swish, payment_link, none). invoice_show_payment_qr is superseded by it.'),
+  invoice_layout: z
+    .enum(INVOICE_LAYOUTS)
+    .nullable()
+    .describe('The invoice PDF layout: standard, letter or centered. Null on a database without the column yet, which renders as standard.'),
   ...Object.fromEntries(
     [
       'company_name', 'address_line1', 'address_line2', 'postal_code', 'city', 'registered_office', 'country', 'phone', 'email',
@@ -242,20 +259,20 @@ const SettingsResource = z.object({
       'invoice_company_name_position', 'invoice_late_fee_text', 'invoice_credit_terms_text',
       'invoice_late_fee_text_en', 'invoice_credit_terms_text_en',
       'invoice_email_reply_to', 'invoice_email_from_address', 'invoice_email_from_name', 'invoice_primary_color', 'invoice_accent_color', 'invoice_font_family',
-      'invoice_header_text', 'invoice_footer_text', 'default_voucher_series', 'sector_slug',
+      'invoice_header_text', 'invoice_footer_text', 'default_voucher_series', 'receipt_voucher_series', 'sector_slug',
       'self_billing_prefix', 'self_billing_acceptance_text',
       'salary_vacation_year_basis', 'vat_number', 'moms_period', 'vat_filing_method',
       'periodisk_sammanstallning_period', 'periodisk_sammanstallning_filing_method', 'accounting_method',
-      'bookkeeping_locked_through',
+      'bookkeeping_locked_through', 'preliminary_tax_first_due_date',
     ].map((key) => [key, nullableString]),
   ),
   ...Object.fromEntries(
     [
       'ore_rounding', 'invoice_show_ocr', 'invoice_ocr_length_digit', 'invoice_show_bankgiro', 'invoice_show_plusgiro', 'invoice_show_swish',
-      'invoice_show_payment_qr', 'invoice_show_logo', 'invoice_show_article_number', 'invoice_show_company_name', 'invoice_payment_links_enabled', 'send_invoice_reminders',
+      'invoice_show_payment_qr', 'invoice_show_logo', 'invoice_show_article_number', 'invoice_show_project', 'invoice_show_company_name', 'invoice_payment_links_enabled', 'send_invoice_reminders',
       'reminder_fee_enabled', 'dimensions_enabled', 'mileage_enabled', 'sales_orders_enabled',
       'quotes_enabled', 'proforma_enabled', 'recurring_invoices_enabled', 'self_billing_enabled', 'f_skatt',
-      'vat_registered', 'vat_taxable_base_over_40m', 'vat_has_eu_trade', 'periodisk_sammanstallning_enabled',
+      'vat_registered', 'vat_small_business_exemption', 'vat_taxable_base_over_40m', 'vat_has_eu_trade', 'periodisk_sammanstallning_enabled',
       'kontrolluppgifter_enabled', 'rot_rut_enabled', 'oss_enabled', 'ioss_enabled', 'intrastat_enabled',
       'punktskatt_enabled', 'fyllnadsinbetalning_enabled', 'pays_salaries', 'employer_registered',
       'employer_seasonal', 'defer_invoice_booking',
@@ -263,7 +280,7 @@ const SettingsResource = z.object({
   ),
   ...Object.fromEntries(
     [
-      'next_invoice_number', 'next_arrival_number', 'invoice_default_days', 'reminder_days_level_1',
+      'next_invoice_number', 'next_quote_number', 'next_arrival_number', 'invoice_default_days', 'reminder_days_level_1',
       'reminder_days_level_2', 'reminder_days_level_3', 'reminder_fee_amount', 'reminder_interest_rate_override',
       'fiscal_year_start_month', 'preliminary_tax_monthly', 'aktiekapital', 'antal_aktier', 'auto_lock_period_days',
       'next_self_billing_number',
@@ -271,7 +288,7 @@ const SettingsResource = z.object({
   ),
   ...Object.fromEntries(
     [
-      'invoice_payment_accounts', 'invoice_email_texts', 'invoice_email_cc_addresses', 'invoice_email_bcc_addresses',
+      'invoice_payment_accounts', 'invoice_send_order', 'invoice_email_texts', 'invoice_email_cc_addresses', 'invoice_email_bcc_addresses',
       'reminder_text_overrides', 'default_voucher_series_per_source_type', 'voucher_series_labels',
     ].map((key) => [key, json]),
   ),
@@ -450,6 +467,7 @@ export const settingsUpdate = defineOperation({
       'invoice_email_from_address is the From on invoice mail. Null uses the instance default with the company name as the display name. The domain must be verified with the email provider; an unverified domain is rejected (SETTINGS_INVOICE_FROM_DOMAIN_UNVERIFIED) and nothing is sent as another company.',
       'reminder_days_level_1 < _2 < _3 must hold after the change (stored values fill in the ones not sent).',
       'The booking engine reads default_voucher_series_per_source_type, not default_voucher_series: send the map to move bookings to another series.',
+      'receipt_voucher_series is the series of vouchers whose underlag is a receipt, whatever way they are booked; it is not a key of default_voucher_series_per_source_type. null or "" clears it.',
       'salary_vacation_year_basis cannot change while open vacation balances exist.',
       'Turning dimensions_enabled on also registers the dimension codes already on journal lines as archived registry values, as the settings page does; the warning DIMENSION_CODES_IMPORTED says how many.',
     ],
@@ -483,7 +501,7 @@ export const settingsUpdate = defineOperation({
     keywords: ['inställningar', 'företagsinställningar', 'bankgiro', 'påminnelser', 'fakturainställningar'],
     stage: {
       pendingType: 'update_company_settings',
-      title: () => 'Uppdatera företagsinställningar',
+      title: () => stagedTitle('update_company_settings')`Uppdatera företagsinställningar`,
       upgradeParams: upgradeLegacyCompanySettingsParams,
     },
   },
@@ -497,6 +515,9 @@ export const settingsUpdate = defineOperation({
 const TaxProfileInput = z
   .object({
     ...pickShape(S, TAX_PROFILE_FIELDS),
+    preliminary_tax_first_due_date: S.preliminary_tax_first_due_date.describe(
+      "The first förfallodag in Skatteverket's decision on debiterad preliminärskatt, YYYY-MM-DD: no F-skatt payment deadline is created for a month before it. Null clears it.",
+    ),
     accounting_method_correction_reason: S.accounting_method_correction_reason.describe(
       'Needed to change accounting_method in a fiscal year with posted verifikat: why the setting was wrong (a correction, recorded in the behandlingshistorik).',
     ),
@@ -524,8 +545,9 @@ export const settingsUpdateTaxProfile = defineOperation({
     pitfalls: [
       'Only an owner or admin of the company may change settings: other members get 403 FORBIDDEN.',
       'Saving regenerates the system tax deadlines for this year and next; completed deadlines keep their status.',
+      'preliminary_tax_first_due_date removes the open F-skatt deadlines due from today until its month; one already past due stays: remove it under Deadlines in the app or with gnubok_delete_deadline.',
       'vat_registered=true needs vat_number (SE + 12 digits) and moms_period, stored or sent.',
-      'vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled.',
+      'vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled; vat_registered=true turns off vat_small_business_exemption.',
       'vat_taxable_base_over_40m requires moms_period=monthly; periodisk sammanställning requires VAT registration and EU trade.',
       'An enskild firma must keep fiscal_year_start_month=1 (BFL 3 kap.).',
       'aktiekapital and antal_aktier are set or cleared together.',
@@ -570,7 +592,7 @@ export const settingsUpdateTaxProfile = defineOperation({
     description:
       'Stage a change to the tax profile: VAT registration and moms period, F-skatt, employer registration, fiscal year start, accounting method, share capital. Approval regenerates the tax deadlines. Owner/admin only.',
     keywords: ['momsperiod', 'momsregistrering', 'f-skatt', 'kontantmetoden', 'faktureringsmetoden', 'räkenskapsår', 'arbetsgivarregistrering', 'aktiekapital'],
-    stage: { pendingType: 'update_company_tax_profile', title: () => 'Ändra skatte- och momsuppgifter' },
+    stage: { pendingType: 'update_company_tax_profile', title: () => stagedTitle('update_company_tax_profile')`Ändra skatte- och momsuppgifter` },
   },
   run: async (ctx, input, { dryRun }) => {
     const outcome = await runSettingsWrite(ctx, input, dryRun)
@@ -649,10 +671,10 @@ export const settingsUpdateBookkeepingLock = defineOperation({
       pendingType: 'update_bookkeeping_lock',
       title: (input) =>
         input.bookkeeping_locked_through === null
-          ? 'Ta bort bokföringslåset'
+          ? stagedTitle('remove_bookkeeping_lock')`Ta bort bokföringslåset`
           : typeof input.bookkeeping_locked_through === 'string'
-            ? `Lås bokföringen till och med ${input.bookkeeping_locked_through}`
-            : 'Ändra automatisk låsning',
+            ? stagedTitle('update_bookkeeping_lock')`Lås bokföringen till och med ${input.bookkeeping_locked_through}`
+            : stagedTitle('update_bookkeeping_lock_auto')`Ändra automatisk låsning`,
     },
   },
   run: async (ctx, { acknowledge_filed_vat_periods: acknowledged, ...input }, { dryRun }) => {

@@ -7,7 +7,7 @@ import {
   BOOKS_GATE_MAX_AGE_SECONDS,
   shouldArmBooksGate,
 } from '@/lib/onboarding/books-gate'
-import { setActiveCompany, CompanyContextError } from '@/lib/company/context'
+import { setActiveCompany } from '@/lib/company/context'
 import { httpOnlyCookieOptions } from '@/lib/supabase/cookie-options'
 import { revalidatePath } from 'next/cache'
 import { createCompanyCore } from '@/lib/company/create-company'
@@ -16,42 +16,18 @@ import { isEntityType, isEntityTypeCreatable } from '@/lib/company/entity-type'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CompanyLookupResult } from '@/lib/company-lookup/types'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { byraForNewCompany } from '@/lib/company/byra-client-question'
 
-/**
- * Switch the active company. Returns an error *code* (translated by the
- * caller, same pattern as `org_number_invalid` below): 'not_member' when the
- * user lacks membership, 'persist_failed' when the user_preferences write
- * failed or could not be verified (#701).
- */
-export async function switchCompany(companyId: string): Promise<{ error?: string }> {
-  const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
-
-  if (!user) {
-    return { error: 'Unauthorized' }
-  }
-
-  try {
-    await setActiveCompany(supabase, user.id, companyId)
-    // No revalidatePath: the client performs a hard navigation
-    // (window.location.assign) after this action returns, which wipes
-    // every React/router/fetch cache wholesale. revalidatePath would be a
-    // no-op and would just race with the hard reload.
-    return {}
-  } catch (err) {
-    console.error('[switchCompany] failed', err)
-    if (err instanceof CompanyContextError && err.code === 'not_member') {
-      return { error: 'not_member' }
-    }
-    if (err instanceof CompanyContextError && err.code === 'company_locked') {
-      // Multi-user seat gate: the company is frozen for this (non-owner)
-      // membership until someone pays. Translated by the caller.
-      return { error: 'company_locked' }
-    }
-    // persist_failed and anything unexpected: a retryable failure, not a
-    // permissions problem: don't tell the user they lack access.
-    return { error: 'persist_failed' }
-  }
+export interface CreateCompanyFromOnboardingResult {
+  companyId?: string
+  registeredOffice?: string | null
+  /**
+   * The byrå the journey's done screen asks about ("is the company a client
+   * of <byrå>?"): set when the company was created outside every byrå by the
+   * owner or admin of one (byraForNewCompany); absent otherwise.
+   */
+  byraQuestion?: { byraName: string }
+  error?: string
 }
 
 /**
@@ -80,7 +56,7 @@ export async function createCompanyFromOnboarding(params: {
   // No books-gate flag: whether the first-session gate arms is decided
   // server-side from the user's memberships (shouldArmBooksGate), because
   // "Lägg till företag" reaches the same journey page a new account does.
-}): Promise<{ companyId?: string; registeredOffice?: string | null; error?: string }> {
+}): Promise<CreateCompanyFromOnboardingResult> {
   try {
     return await createCompanyFromOnboardingImpl(params)
   } catch (err) {
@@ -98,7 +74,7 @@ async function createCompanyFromOnboardingImpl(params: {
   settings: Record<string, unknown>
   fiscalPeriod: { startDate: string; endDate: string; name: string }
   ticLookup?: CompanyLookupResult | null
-}): Promise<{ companyId?: string; registeredOffice?: string | null; error?: string }> {
+}): Promise<CreateCompanyFromOnboardingResult> {
   const supabase = await createClient()
   const { data: { user } } = await supabase.auth.getUser()
 
@@ -163,10 +139,12 @@ async function createCompanyFromOnboardingImpl(params: {
   // the RPC set) auto-clears via its ON DELETE SET NULL FK, so no dangling
   // active company survives.
   let rollbackClient: SupabaseClient | undefined
+  // The brand-signup path below puts the company on the brand's byrå team.
+  let homedOnBrandTeam = false
 
   if ((teamRow as { kind?: string } | null)?.kind !== 'byra' && user.email) {
-    // Dynamic imports: this file is imported by client components (through
-    // switch-client.ts) for its other actions, and these two modules reach
+    // Dynamic imports: this file is imported by a client component
+    // (OnboardingJourney) for its action, and these two modules reach
     // node:crypto; a static import would drag Node builtins into the client
     // graph (client-node-builtin guard). Server actions always execute
     // server-side, so the dynamic import is free here.
@@ -184,6 +162,7 @@ async function createCompanyFromOnboardingImpl(params: {
     ) {
       const serviceClient = createServiceClient()
       rollbackClient = serviceClient
+      homedOnBrandTeam = true
       createCompanyRow = () =>
         serviceClient.rpc('create_company_for_brand_signup', {
           p_user_id: user.id,
@@ -255,9 +234,25 @@ async function createCompanyFromOnboardingImpl(params: {
   }
 
   revalidatePath('/')
+
+  // 8. "Is the company a client of <byrå>?": asked on the done screen when the
+  // company landed outside every byrå (not the cockpit's Nytt klientbolag, not
+  // a brand host's byrå team) and its creator runs one. A yes takes it in
+  // through the client list's own take-in route. Best-effort: a failed read
+  // leaves the question out, never the company.
+  let byraQuestion: CreateCompanyFromOnboardingResult['byraQuestion']
+  if ((teamRow as { kind?: string } | null)?.kind !== 'byra' && !homedOnBrandTeam) {
+    try {
+      const byra = await byraForNewCompany(supabase, user.id)
+      if (byra) byraQuestion = { byraName: byra.teamName }
+    } catch (err) {
+      console.error('[createCompanyFromOnboarding] byrå read for the client question failed', err)
+    }
+  }
+
   // The säte the register gave (SCB Säteskommun): the journey's summary card
   // shows it as "Säte", never the postal town.
-  return { companyId: newCompanyId, registeredOffice: created.registeredOffice }
+  return { companyId: newCompanyId, registeredOffice: created.registeredOffice, byraQuestion }
 }
 
 /**

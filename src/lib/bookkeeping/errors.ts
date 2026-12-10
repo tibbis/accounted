@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server'
 import { DimensionValidationError, MandatoryDimensionMissingError } from './dimension-errors'
+import { isCashAccountBusy } from './cash-account-busy'
 import { conflictCode, getErrorEntry } from '@/lib/errors/structured-errors'
 import { databaseRefusal, type DatabaseRefusalCode } from '@/lib/errors/database-refusal'
 
@@ -34,6 +35,13 @@ export const CANNOT_CANCEL_NON_DRAFT = 'CANNOT_CANCEL_NON_DRAFT' as const
 export const ENTRY_ALREADY_REVERSED = 'ENTRY_ALREADY_REVERSED' as const
 export const MIGRATED_DEDUCTION_HELD_BY_REQUEST = 'MIGRATED_DEDUCTION_HELD_BY_REQUEST' as const
 export const REVERSAL_HOOK_MISSING = 'REVERSAL_HOOK_MISSING' as const
+export const SI_REGISTRATION_STORNO_HAS_PAYMENTS = 'SI_REGISTRATION_STORNO_HAS_PAYMENTS' as const
+export const INVOICE_STORNO_ISSUED = 'INVOICE_STORNO_ISSUED' as const
+export const SALARY_RUN_STORNO_BOOKED = 'SALARY_RUN_STORNO_BOOKED' as const
+export const INVOICE_STORNO_WITHDRAWN = 'INVOICE_STORNO_WITHDRAWN' as const
+export const SI_REGISTRATION_STORNO_CREDITED = 'SI_REGISTRATION_STORNO_CREDITED' as const
+export const EXPENSE_CLAIM_STORNO_REGISTERED = 'EXPENSE_CLAIM_STORNO_REGISTERED' as const
+export const EXPENSE_CLAIM_STORNO_PAID = 'EXPENSE_CLAIM_STORNO_PAID' as const
 export const CURRENCY_REVALUATION_ALREADY_EXISTS = 'CURRENCY_REVALUATION_ALREADY_EXISTS' as const
 export const ASSET_DEPRECIATION_REFUSED = 'ASSET_DEPRECIATION_REFUSED' as const
 export const INVALID_MAPPING_RESULT = 'INVALID_MAPPING_RESULT' as const
@@ -56,11 +64,18 @@ export const INVOICE_DEFERRED_INCOME_PERIOD_PAST = 'INVOICE_DEFERRED_INCOME_PERI
 export const CUTOFF_CARRY_REVERSAL_DATE = 'CUTOFF_CARRY_REVERSAL_DATE' as const
 export const KONTANTMETOD_CARRY_HAS_SETTLEMENTS = 'KONTANTMETOD_CARRY_HAS_SETTLEMENTS' as const
 export const CUTOFF_CARRY_CORRECTION_REFUSED = 'CUTOFF_CARRY_CORRECTION_REFUSED' as const
+export const OPENING_BALANCE_CORRECTION_OWN_FLOW = 'OPENING_BALANCE_CORRECTION_OWN_FLOW' as const
+export const SALARY_RUN_CORRECTION_OWN_FLOW = 'SALARY_RUN_CORRECTION_OWN_FLOW' as const
+export const DEPRECIATION_CORRECTION_OWN_FLOW = 'DEPRECIATION_CORRECTION_OWN_FLOW' as const
 export const IMPORT_VAT_WITHOUT_BASE = 'IMPORT_VAT_WITHOUT_BASE' as const
 export const CORRECTION_BANK_ACCOUNT_CHANGED = 'CORRECTION_BANK_ACCOUNT_CHANGED' as const
 export const UNATTENDED_COMMIT_LIMIT_EXCEEDED = 'UNATTENDED_COMMIT_LIMIT_EXCEEDED' as const
 export const BOOKING_REVIEW_REQUIRED = 'BOOKING_REVIEW_REQUIRED' as const
 export const ACCRUAL_DRAFT_POSTED_BY_SCHEDULE = 'ACCRUAL_DRAFT_POSTED_BY_SCHEDULE' as const
+export const FX_MONTHLY_REVALUATION_POSTED_IN_PAIR = 'FX_MONTHLY_REVALUATION_POSTED_IN_PAIR' as const
+export const FX_MONTHLY_REVALUATION_CORRECTION_REFUSED = 'FX_MONTHLY_REVALUATION_CORRECTION_REFUSED' as const
+export const FX_MONTHLY_REVALUATION_STORNO_REFUSED = 'FX_MONTHLY_REVALUATION_STORNO_REFUSED' as const
+export const FX_MONTHLY_REVALUATION_HALF_STANDS = 'FX_MONTHLY_REVALUATION_HALF_STANDS' as const
 export const BOOKING_REVIEW_LIMIT = 'BOOKING_REVIEW_LIMIT' as const
 
 // ============================================================================
@@ -319,11 +334,129 @@ export class ReversalHookMissingError extends Error {
   }
 }
 
+/**
+ * Raised before anything is written when the registration verifikat of a
+ * supplier invoice (source_type supplier_invoice_registered) would be
+ * reversed while the invoice has payments: they clear 2440 against the
+ * registration, so they are undone first
+ * (lib/supplier-invoices/registration-reversal.ts).
+ */
+export class SupplierInvoiceRegistrationHasPaymentsError extends Error {
+  readonly code = SI_REGISTRATION_STORNO_HAS_PAYMENTS
+  constructor(public readonly supplierInvoiceId: string) {
+    super('The supplier invoice this voucher registers has payments. Undo the payments first, then reverse the voucher.')
+    this.name = 'SupplierInvoiceRegistrationHasPaymentsError'
+  }
+}
+
+/**
+ * Raised before anything is written when the verifikat of a customer invoice
+ * (source_type invoice_created) would be reversed after the invoice was sent
+ * or paid: such an invoice is withdrawn with Kreditera, never by a storno of
+ * its verifikat (lib/invoices/invoice-verifikat-reversal.ts).
+ */
+export class IssuedInvoiceStornoError extends Error {
+  readonly code = INVOICE_STORNO_ISSUED
+  constructor(public readonly invoiceId: string) {
+    super('The voucher books a customer invoice that has been sent or paid. Credit the invoice instead.')
+    this.name = 'IssuedInvoiceStornoError'
+  }
+}
+
+/**
+ * Raised before anything is written when a verifikat of a booked salary run
+ * (source_type salary_payment) would be reversed on its own: Korrigera
+ * lönekörning reverses all of the run's verifikat together
+ * (lib/salary/run-verifikat-reversal.ts, lib/salary/correct-run.ts).
+ */
+export class BookedSalaryRunStornoError extends Error {
+  readonly code = SALARY_RUN_STORNO_BOOKED
+  constructor(public readonly salaryRunId: string) {
+    super('The voucher belongs to a booked payroll run. Correct the payroll run instead.')
+    this.name = 'BookedSalaryRunStornoError'
+  }
+}
+
+/**
+ * Raised before anything is written when the verifikat of a customer invoice
+ * (source_type invoice_created) would be reversed after the invoice was
+ * credited or written off as a kundförlust: the credit note or the kundförlust
+ * verifikat already took the sale out of the ledger, so a storno would take it
+ * out a second time (lib/invoices/invoice-verifikat-reversal.ts).
+ */
+export class WithdrawnInvoiceStornoError extends Error {
+  readonly code = INVOICE_STORNO_WITHDRAWN
+  constructor(
+    public readonly invoiceId: string,
+    public readonly invoiceStatus: string,
+  ) {
+    super('The voucher books a customer invoice that is already credited or written off. Its voucher is not reversed again.')
+    this.name = 'WithdrawnInvoiceStornoError'
+  }
+}
+
+/**
+ * Raised before anything is written when the registration verifikat of a
+ * supplier invoice (source_type supplier_invoice_registered) would be
+ * reversed while the invoice is credited: its credit note already took the
+ * purchase out of the ledger, so the crediting is undone first
+ * (lib/supplier-invoices/registration-reversal.ts).
+ */
+export class SupplierInvoiceRegistrationCreditedError extends Error {
+  readonly code = SI_REGISTRATION_STORNO_CREDITED
+  constructor(public readonly supplierInvoiceId: string) {
+    super('The supplier invoice this voucher registers is credited. Undo the credit first, then reverse the voucher.')
+    this.name = 'SupplierInvoiceRegistrationCreditedError'
+  }
+}
+
+/**
+ * Raised before anything is written when the verifikat of an expense claim
+ * (source_type expense_claim) would be reversed while the claim stands and is
+ * not yet repaid: Ta bort on the claim reverses the verifikat and removes the
+ * claim together (lib/expenses/claim-verifikat-reversal.ts).
+ */
+export class RegisteredExpenseClaimStornoError extends Error {
+  readonly code = EXPENSE_CLAIM_STORNO_REGISTERED
+  constructor(public readonly expenseClaimId: string) {
+    super('The voucher books an expense claim. Delete the claim instead, which reverses the voucher with it.')
+    this.name = 'RegisteredExpenseClaimStornoError'
+  }
+}
+
+/**
+ * Raised before anything is written when the verifikat of an expense claim
+ * (source_type expense_claim) would be reversed after the claim was paid out
+ * or put on a payslip past draft: Ta bort refuses such a claim, and the
+ * verifikat is corrected instead (lib/expenses/claim-verifikat-reversal.ts).
+ */
+export class PaidExpenseClaimStornoError extends Error {
+  readonly code = EXPENSE_CLAIM_STORNO_PAID
+  constructor(public readonly expenseClaimId: string) {
+    super('The voucher books an expense claim that is paid out or repaid with salary. Correct the voucher instead.')
+    this.name = 'PaidExpenseClaimStornoError'
+  }
+}
+
 export class CurrencyRevaluationAlreadyExistsError extends Error {
   readonly code = CURRENCY_REVALUATION_ALREADY_EXISTS
   constructor() {
     super('Currency revaluation already exists for this period')
     this.name = 'CurrencyRevaluationAlreadyExistsError'
+  }
+}
+
+/**
+ * The month end's currency revaluation is booked already
+ * (commit_monthly_currency_revaluation): read under the company lock in the
+ * transaction that would have posted the pair, so a second request for the
+ * same month end posts nothing (409).
+ */
+export class MonthlyCurrencyRevaluationExistsError extends Error {
+  readonly code = 'FX_MONTHLY_REVALUATION_EXISTS'
+  constructor() {
+    super('FX_MONTHLY_REVALUATION_EXISTS')
+    this.name = 'MonthlyCurrencyRevaluationExistsError'
   }
 }
 
@@ -570,6 +703,35 @@ export class ContractRevenueRefusedError extends Error {
   constructor(public readonly reason: ContractRevenueRefusal) {
     super(CONTRACT_REVENUE_REFUSALS[reason])
     this.name = 'ContractRevenueRefusedError'
+  }
+}
+
+/** What commit_finance_lease_year raises as PT409, the message being the code. */
+const FINANCE_LEASE_REFUSALS = [
+  'FINANCE_LEASE_NOT_K3',
+  'FINANCE_LEASE_NOT_ENABLED',
+  'FINANCE_LEASE_YEAR_ALREADY_POSTED',
+  'FINANCE_LEASE_STALE',
+] as const
+
+export type FinanceLeaseRefusal = (typeof FINANCE_LEASE_REFUSALS)[number]
+
+/** The refusal commit_finance_lease_year raised (PT409 with this message), or null. */
+export function financeLeaseRefusalFromRpc(message: string): FinanceLeaseRefusal | null {
+  return (FINANCE_LEASE_REFUSALS as readonly string[]).includes(message) ? (message as FinanceLeaseRefusal) : null
+}
+
+/**
+ * commit_finance_lease_year refused a year of finansiella leasingavtal (409):
+ * the year is not reported under K3, the company keeps the 20.29 relief, the
+ * year is booked already (a retry, a double click), or the register changed
+ * since the year was computed. Nothing was posted.
+ */
+export class FinanceLeaseRefusedError extends Error {
+  readonly code = 'FINANCE_LEASE_REFUSED'
+  constructor(public readonly reason: FinanceLeaseRefusal) {
+    super(reason)
+    this.name = 'FinanceLeaseRefusedError'
   }
 }
 
@@ -850,6 +1012,48 @@ export class CutoffCarryCorrectionRefusedError extends Error {
 }
 
 /**
+ * A rättelse (storno plus a corrected verifikat) of the verifikat the year's
+ * opening balance pointer names, while Korrigera ingående balanser can
+ * correct it: the pointer does not follow a rättelse, so the year would read
+ * the struck verifikat (lib/core/bookkeeping/own-correction-flow.ts).
+ */
+export class OpeningBalanceCorrectionOwnFlowError extends Error {
+  readonly code = OPENING_BALANCE_CORRECTION_OWN_FLOW
+  constructor(public readonly fiscalPeriodId: string) {
+    super("The voucher is the year's opening balance: correct it with Correct opening balances")
+    this.name = 'OpeningBalanceCorrectionOwnFlowError'
+  }
+}
+
+/**
+ * A rättelse of a verifikat a booked salary run names, while Korrigera
+ * lönekörning can correct the run: the run's pointers do not follow a
+ * rättelse, so the run would stand as booked against the struck verifikat
+ * (lib/core/bookkeeping/own-correction-flow.ts).
+ */
+export class SalaryRunCorrectionOwnFlowError extends Error {
+  readonly code = SALARY_RUN_CORRECTION_OWN_FLOW
+  constructor(public readonly salaryRunId: string) {
+    super('The voucher belongs to a booked payroll run: correct it with Correct payroll run')
+    this.name = 'SalaryRunCorrectionOwnFlowError'
+  }
+}
+
+/**
+ * A rättelse of a planenlig avskrivning the asset register names, while its
+ * year is open: the register row does not follow a rättelse, so the register
+ * would count the struck verifikat. A storno releases the row and the
+ * register books the year again (lib/core/bookkeeping/own-correction-flow.ts).
+ */
+export class DepreciationCorrectionOwnFlowError extends Error {
+  readonly code = DEPRECIATION_CORRECTION_OWN_FLOW
+  constructor(public readonly assetId: string) {
+    super('The voucher is a depreciation from the fixed asset register: reverse it and book the depreciation again')
+    this.name = 'DepreciationCorrectionOwnFlowError'
+  }
+}
+
+/**
  * A rättelse that would leave importmoms (rutor 60-62) in the verifikat with
  * no beskattningsunderlag in ruta 50 (#94), the shape the booking doors refuse
  * too (#83, lib/bookkeeping/import-vat-base.ts). The message is the Swedish
@@ -991,6 +1195,122 @@ export class AccrualDraftPostedByScheduleError extends Error {
 }
 
 /**
+ * A draft of a month end's currency revaluation or of its återföring
+ * (lib/bookkeeping/currency-revaluation-monthly.ts) handed to the generic
+ * commit. The two are posted only together, in one transaction, by
+ * commit_monthly_currency_revaluation. A draft a killed run left behind,
+ * posted alone, would be a valuation nothing turns back or an återföring of
+ * nothing. Nothing is posted and no number is drawn; the draft is deleted and
+ * the month end run again.
+ */
+export class MonthlyRevaluationPostedInPairError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_POSTED_IN_PAIR
+  constructor(public readonly journalEntryId: string) {
+    // No å, ä or ö: a message that reads as Swedish would reach a Swedish UI
+    // verbatim instead of the registry's sentence (isSwedishUserMessage).
+    super('A month end currency revaluation and the entry that turns it back are posted only together, by the monthly revaluation')
+    this.name = 'MonthlyRevaluationPostedInPairError'
+  }
+}
+
+/**
+ * A rättelse of half of a month end's currency revaluation pair
+ * (lib/bookkeeping/month-end-revaluation-shape.ts): a storno and a corrected
+ * verifikat (correctEntry, recordateEntry), or a rättelse inside the verifikat
+ * (correct_entry_lines_inline, and correct_entry_metadata when the date
+ * moves). The two halves turn each other back across the month end, so the
+ * pair is undone only whole: the half is stornoed on its own date and the
+ * month end revalued again, which stornoes the other half and books a new
+ * pair. A corrected verifikat is half of no pair: nothing turns it back, and
+ * the balansdag would be valued beside it (K3 punkt 30.3; K2 punkterna 13.5
+ * and 17.8). Nothing is written.
+ */
+export class MonthlyRevaluationCorrectionRefusedError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_CORRECTION_REFUSED
+  constructor(public readonly journalEntryId: string) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super('A month end currency revaluation or the entry that turns it back is not corrected on its own: reverse it on its own date and run the month end revaluation again')
+    this.name = 'MonthlyRevaluationCorrectionRefusedError'
+  }
+}
+
+/**
+ * A storno of half of a month end's currency revaluation pair that the
+ * monthly revaluation could not follow by booking the month again, so the
+ * pair would stay broken: dated another day than the half's own
+ * (`own_date_only`), or of the återföring while its revaluation stands on a
+ * month end that takes no write (`month_end_locked`). Behind a lock the pair
+ * stands whole and nets to zero across the month end. Only the revaluation on
+ * the balansdag, as the year-end close runs it, stornoes a half left alone on
+ * another day, the balansdag (reverseEntry's monthEndPairRepair). Nothing is
+ * written.
+ */
+export class MonthlyRevaluationStornoRefusedError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_STORNO_REFUSED
+  constructor(
+    public readonly journalEntryId: string,
+    public readonly reason: 'own_date_only' | 'month_end_locked',
+    public readonly entryDate: string,
+    /** The storno date asked for (own_date_only), or the month end that takes no write (month_end_locked). */
+    public readonly date: string,
+  ) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super(
+      reason === 'own_date_only'
+        ? `A month end currency revaluation or the entry that turns it back, dated ${entryDate}, is reversed only on that date, not ${date}`
+        : `The entry dated ${entryDate} turns back a month end currency revaluation on ${date}, which takes no write: the pair stands whole`,
+    )
+    this.name = 'MonthlyRevaluationStornoRefusedError'
+  }
+}
+
+/** The details a MonthlyRevaluationStornoRefusedError answers with, in every envelope. */
+export function monthlyRevaluationStornoRefusedDetails(err: MonthlyRevaluationStornoRefusedError) {
+  return {
+    journal_entry_id: err.journalEntryId,
+    reason: err.reason,
+    entry_date: err.entryDate,
+    ...(err.reason === 'own_date_only' ? { storno_date: err.date } : { month_end: err.date }),
+  }
+}
+
+/**
+ * The year's currency revaluation run on a day that is not its balansdag
+ * (v1 as_of_date, MCP closing_date) while half of a month end's pair stands
+ * alone on or before that day: the other half was stornoed by hand. A half
+ * is stornoed off its own date only on the balansdag of its fiscal year
+ * (executeCurrencyRevaluation, the engine's monthEndPairRepair), so the run
+ * would value the items beside a month end's valuation or its opposite.
+ * Refused before any write. The way out is a storno of the half on its own
+ * date; the revaluation on the balansdag stornoes it itself.
+ */
+export class MonthlyRevaluationHalfStandsError extends Error {
+  readonly code = FX_MONTHLY_REVALUATION_HALF_STANDS
+  constructor(
+    public readonly journalEntryId: string,
+    public readonly entryDate: string,
+    public readonly monthEnd: string,
+    public readonly closingDate: string,
+  ) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super(
+      `The entry dated ${entryDate}, half of the month end currency revaluation pair of ${monthEnd}, stands alone: reverse it on its own date before revaluing on ${closingDate}`,
+    )
+    this.name = 'MonthlyRevaluationHalfStandsError'
+  }
+}
+
+/** The details a MonthlyRevaluationHalfStandsError answers with, in every envelope. */
+export function monthlyRevaluationHalfStandsDetails(err: MonthlyRevaluationHalfStandsError) {
+  return {
+    journal_entry_id: err.journalEntryId,
+    entry_date: err.entryDate,
+    month_end: err.monthEnd,
+    closing_date: err.closingDate,
+  }
+}
+
+/**
  * A booking a booking review rule matches (booking_review_rules, accounted#130
  * step 2) that was about to be posted without a person's review: by a key,
  * an agent, a grant, cron, a bulk path or a one click. commit_journal_entry
@@ -1061,21 +1381,38 @@ export type BookkeepingOperation =
   | 'fetch_contract_revenue_entry'
   | 'commit_k3_transition'
   | 'fetch_k3_transition_entry'
+  | 'commit_finance_lease_year'
+  | 'fetch_finance_lease_year_entry'
   | 'load_collected_payment_rows'
   | 'load_collections_rebook'
   | 'create_reversal_entry'
   | 'create_reversal_lines'
   | 'post_reversal_entry'
+  // The compare-and-set that marks a storno's original reversed.
+  | 'mark_original_reversed'
   // Where a storno lands (lib/core/bookkeeping/storno-target.ts).
   | 'load_stornos_of_original'
   | 'load_open_periods'
+  // The register that names a verifikat, and whether its own correction flow
+  // can act (lib/core/bookkeeping/own-correction-flow.ts).
+  | 'load_correction_register'
   | 'replace_opening_balance'
   | 'create_corrected_entry'
   | 'create_corrected_lines'
   | 'post_corrected_entry'
   | 'fetch_currency_receivables'
   | 'fetch_currency_payables'
+  // The foreign-currency cash accounts the balansdag revaluation values
+  // (lib/bookkeeping/cash-account-revaluation.ts).
+  | 'fetch_currency_cash_accounts'
   | 'check_existing_revaluation'
+  // A month end's revaluation and its återföring, posted together
+  // (commit_monthly_currency_revaluation).
+  | 'commit_monthly_currency_revaluation'
+  | 'fetch_monthly_currency_revaluation_entry'
+  // Whether a verifikat is half of such a pair, and the revaluation its
+  // återföring turns back (lib/bookkeeping/month-end-revaluation-shape.ts).
+  | 'load_month_end_revaluation_pair'
   | 'resolve_settlement_account'
   // The account a payment file pays from (lib/payments/paying-account.ts).
   | 'resolve_paying_account'
@@ -1114,6 +1451,43 @@ export class BookkeepingDatabaseError extends Error {
             ? refusal.code
             : BOOKKEEPING_DATABASE_ERROR
   }
+}
+
+/**
+ * What a storno answers when the compare-and-set that marks its original
+ * reversed did not land (reverseEntry, correctEntry). A compare-and-set the
+ * database refused changed nothing, so nothing reversed the original: the
+ * busy bank-account lock still held when the shared waits ran out
+ * (cash-account-busy.ts), or any other error Postgres raised, a statement
+ * timeout for one. When every verifikat the attempt posted is cancelled
+ * again, a retry can go through, so the answer is that refusal, retryable
+ * (409 CASH_ACCOUNT_OPERATION_BUSY for the lock, 500
+ * BOOKKEEPING_DATABASE_ERROR for a timeout), never "already reversed",
+ * which the person reads as undone and several callers count as done. A
+ * compare-and-set that matched no row met an original already reversed. A
+ * storno or replacement left posted stands, and a retry would be refused by
+ * it or post a second one; a failure with no SQLSTATE (the request never
+ * answered, or a gateway's page) may have landed: those answers, like every
+ * other failure here, are the ones they always were.
+ */
+export function stornoCompareAndSetRefusal(
+  casError: { message: string; code?: string } | null,
+  postedVerifikatCancelled: boolean,
+): BookkeepingDatabaseError | EntryAlreadyReversedError {
+  if (postedVerifikatCancelled && casError && refusedByDatabase(casError)) {
+    return new BookkeepingDatabaseError('mark_original_reversed', casError.message, casError.code)
+  }
+  return new EntryAlreadyReversedError()
+}
+
+/**
+ * The database refused the statement: PostgREST answered with the SQLSTATE
+ * Postgres raised (five characters, at least one digit: 57014, PT409), and
+ * rolled its transaction back. postgrest-js gives a request that never got
+ * an answer an empty code, and a gateway's page carries none.
+ */
+function refusedByDatabase(error: { message: string; code?: string }): boolean {
+  return isCashAccountBusy(error) || /^(?=.*\d)[0-9A-Z]{5}$/.test(error.code ?? '')
 }
 
 /**
@@ -1211,6 +1585,13 @@ export function isBookkeepingError(err: unknown): boolean {
     err instanceof EntryAlreadyReversedError ||
     err instanceof MigratedDeductionHeldByRequestError ||
     err instanceof ReversalHookMissingError ||
+    err instanceof SupplierInvoiceRegistrationHasPaymentsError ||
+    err instanceof IssuedInvoiceStornoError ||
+    err instanceof BookedSalaryRunStornoError ||
+    err instanceof WithdrawnInvoiceStornoError ||
+    err instanceof SupplierInvoiceRegistrationCreditedError ||
+    err instanceof RegisteredExpenseClaimStornoError ||
+    err instanceof PaidExpenseClaimStornoError ||
     err instanceof CurrencyRevaluationAlreadyExistsError ||
     err instanceof InvalidMappingResultError ||
     err instanceof TransactionMissingSekValueError ||
@@ -1218,6 +1599,10 @@ export function isBookkeepingError(err: unknown): boolean {
     err instanceof UnattendedCommitLimitExceededError ||
     err instanceof BookingReviewRequiredError ||
     err instanceof AccrualDraftPostedByScheduleError ||
+    err instanceof MonthlyRevaluationPostedInPairError ||
+    err instanceof MonthlyRevaluationCorrectionRefusedError ||
+    err instanceof MonthlyRevaluationStornoRefusedError ||
+    err instanceof MonthlyRevaluationHalfStandsError ||
     err instanceof BookingReviewLimitError ||
     err instanceof BookkeepingDatabaseError ||
     err instanceof MeaninglessCorrectionError ||
@@ -1233,6 +1618,9 @@ export function isBookkeepingError(err: unknown): boolean {
     err instanceof CutoffCarryReversalDateError ||
     err instanceof KontantmetodCarryHasSettlementsError ||
     err instanceof CutoffCarryCorrectionRefusedError ||
+    err instanceof OpeningBalanceCorrectionOwnFlowError ||
+    err instanceof SalaryRunCorrectionOwnFlowError ||
+    err instanceof DepreciationCorrectionOwnFlowError ||
     err instanceof ImportVatWithoutBaseError ||
     err instanceof CorrectionBankAccountChangedError ||
     err instanceof DimensionValidationError ||
@@ -1273,8 +1661,10 @@ export function accountsNotInChartResponse(err: AccountsNotInChartError) {
  * fall through to their existing generic handling.
  *
  * Response shape: { error: { code, message, details? } }
- * HTTP status: 404 for *_NOT_FOUND, 409 for concurrent/duplicate conflicts,
- * 500 for BOOKKEEPING_DATABASE_ERROR, 400 for a lock refusal and otherwise.
+ * HTTP status: the one the registry gives the code (404 for *_NOT_FOUND, 409
+ * for concurrent/duplicate conflicts, 500 for BOOKKEEPING_DATABASE_ERROR, 400
+ * for a lock refusal). lib/bookkeeping/__tests__/refusal-answers.test.ts asks
+ * that of every class isBookkeepingError accepts.
  */
 export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
   if (err instanceof AccountsNotInChartError) {
@@ -1450,6 +1840,48 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
     )
   }
 
+  if (err instanceof SupplierInvoiceRegistrationHasPaymentsError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { supplierInvoiceId: err.supplierInvoiceId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof IssuedInvoiceStornoError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { invoiceId: err.invoiceId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof BookedSalaryRunStornoError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { salaryRunId: err.salaryRunId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof WithdrawnInvoiceStornoError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { invoiceId: err.invoiceId, invoiceStatus: err.invoiceStatus } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof SupplierInvoiceRegistrationCreditedError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { supplierInvoiceId: err.supplierInvoiceId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof RegisteredExpenseClaimStornoError || err instanceof PaidExpenseClaimStornoError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { expenseClaimId: err.expenseClaimId } } },
+      { status: 409 }
+    )
+  }
+
   if (err instanceof CurrencyRevaluationAlreadyExistsError) {
     return NextResponse.json(
       { error: { code: err.code, message: err.message } },
@@ -1505,6 +1937,62 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
         },
       },
       { status: 400 }
+    )
+  }
+
+  // A booking refused for who posts it or how: the details the other doors
+  // answer (extractBookkeepingDetails), which the registry's next step names.
+  if (err instanceof UnattendedCommitLimitExceededError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { attempted: err.attempted, limit: err.limit } } },
+      { status: 403 }
+    )
+  }
+
+  if (err instanceof BookingReviewRequiredError || err instanceof AccrualDraftPostedByScheduleError) {
+    return NextResponse.json(
+      {
+        error: {
+          code: err.code,
+          message: err.message,
+          ...(err.journalEntryId ? { details: { journal_entry_id: err.journalEntryId } } : {}),
+        },
+      },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof MonthlyRevaluationPostedInPairError || err instanceof MonthlyRevaluationCorrectionRefusedError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { journal_entry_id: err.journalEntryId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof MonthlyRevaluationStornoRefusedError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: monthlyRevaluationStornoRefusedDetails(err) } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof MonthlyRevaluationHalfStandsError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: monthlyRevaluationHalfStandsDetails(err) } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof BookingReviewLimitError) {
+    return NextResponse.json(
+      {
+        error: {
+          code: err.code,
+          message: err.message,
+          details: { amount_sek: err.amountSek, limit_sek: err.limitSek },
+        },
+      },
+      { status: 403 }
     )
   }
 
@@ -1602,6 +2090,27 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
   if (err instanceof CutoffCarryCorrectionRefusedError) {
     return NextResponse.json(
       { error: { code: err.code, message: err.message } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof OpeningBalanceCorrectionOwnFlowError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { fiscalPeriodId: err.fiscalPeriodId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof SalaryRunCorrectionOwnFlowError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { salaryRunId: err.salaryRunId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof DepreciationCorrectionOwnFlowError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { assetId: err.assetId } } },
       { status: 409 }
     )
   }
@@ -1704,6 +2213,18 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
       { error: { code: err.code, message: err.message, details: { blocked: err.blocked } } },
       { status: 400 }
     )
+  }
+
+  // A typed bookkeeping error answers as itself. One that carries nothing
+  // beside its code (CannotReverseCollectedPaymentError), or that joins
+  // isBookkeepingError before it has an arm above, answers its code with the
+  // status the registry gives it. Without this it was "not recognized", and
+  // most callers then answered a generic failure of their own: a 500 on two
+  // routes, a 400 on four.
+  if (isBookkeepingError(err)) {
+    const { code, message } = err as Error & { code: string }
+    const entry = getErrorEntry(code)
+    if (entry) return NextResponse.json({ error: { code, message } }, { status: entry.httpStatus })
   }
 
   return null

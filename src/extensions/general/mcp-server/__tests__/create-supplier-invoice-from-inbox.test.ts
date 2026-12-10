@@ -23,6 +23,12 @@ vi.mock('@/lib/currency/riksbanken', () => ({
   convertToSEK: vi.fn(),
 }))
 
+// The payment reference on another invoice of the supplier (crm#2253):
+// lib/supplier-invoices/reference-reuse-notice.ts, tested there; nothing to
+// say unless a test says otherwise.
+const reuse = vi.hoisted(() => ({ referenceReuseNotice: vi.fn(async (..._args: unknown[]) => null as unknown) }))
+vi.mock('@/lib/supplier-invoices/reference-reuse-notice', () => reuse)
+
 const mockResolveRate = vi.fn()
 vi.mock('@/lib/currency/supplier-invoice-rate', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/currency/supplier-invoice-rate')>()
@@ -84,6 +90,12 @@ function makeMock(opts: {
   companySettings?: Record<string, unknown>
   /** When set, the company_settings read answers exactly this (a failed or empty read). */
   settingsRead?: { data: unknown; error: unknown }
+  /** When set, company_attest_policies answers this read (the attest policy); no row otherwise. */
+  attestPolicyRead?: { data: unknown; error: unknown }
+  /** The kontoplan's momskoder chart_of_accounts serves (fetchChartVatTreatments); none otherwise. */
+  chart?: Array<{ account_number: string; default_vat_treatment: string | null; default_vat_rate: number | null }>
+  /** When set, the räkenskapsår and the company's form and framework the accrual limit reads. */
+  accrualYear?: { period_start: string; period_end: string; framework: 'k2' | 'k3'; entity_type: string }
 }) {
   const inboxResult = { data: opts.inbox ?? null, error: opts.inbox ? null : { message: 'not found' } }
   const supplierByOrgResult = { data: opts.supplierByOrg ?? null, error: null }
@@ -199,6 +211,22 @@ function makeMock(opts: {
             dimensions_enabled: opts.dimensions?.enabled ?? false,
             ...opts.companySettings,
           },
+          error: null,
+        })
+      }
+      if (table === 'company_attest_policies') {
+        return staticChain(opts.attestPolicyRead ?? { data: null, error: null })
+      }
+      if (table === 'chart_of_accounts') {
+        return staticChain({ data: opts.chart ?? [], error: null })
+      }
+      if (table === 'fiscal_periods' && opts.accrualYear) {
+        const { period_start, period_end } = opts.accrualYear
+        return staticChain({ data: [{ id: 'fp-accrual', period_start, period_end }], error: null })
+      }
+      if (table === 'companies' && opts.accrualYear) {
+        return staticChain({
+          data: { accounting_framework: opts.accrualYear.framework, entity_type: opts.accrualYear.entity_type },
           error: null,
         })
       }
@@ -532,6 +560,90 @@ describe('gnubok_create_supplier_invoice_from_inbox: execute', () => {
     expect(items[1].account_number).toBe('6420')  // override wins over extracted suggestion
   })
 
+  it("moves the supplier's one account to what the lines name within the same kind, and an override still wins", async () => {
+    const vehicleTaxReading = {
+      ...baseExtracted,
+      totals: { subtotal: 1200, vat: 0, total: 1200 },
+      lineItems: [
+        { description: 'Fordonsskatt ABC123', quantity: 1, unit_price: 1000, line_total: 1000, vat_rate: 0, vat_amount: 0 },
+        { description: 'Fordonsskatt ABC123 tillägg', quantity: 1, unit_price: 200, line_total: 200, vat_rate: 0, vat_amount: 0 },
+      ],
+    }
+    const supabase = makeMock({
+      inbox: {
+        id: 'inbox-words',
+        status: 'received',
+        extracted_data: vehicleTaxReading,
+        matched_supplier_id: 'supplier-1',
+        created_supplier_invoice_id: null,
+        document_id: 'doc-words',
+      },
+      supplierRecord: { id: 'supplier-1', default_expense_account: '5616' },
+    })
+    const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+    const result = (await tool.execute(
+      { inbox_item_id: 'inbox-words', dry_run: true, vat_treatment_override: 'exempt', line_overrides: [{ line_number: 2, account_number: '5616' }] },
+      'company-1', 'user-1', supabase,
+    )) as { preview: { items_preview: Array<{ line_number: number; account_number: string }> } }
+
+    const items = result.preview.items_preview
+    expect(items[0].account_number).toBe('5612')
+    expect(items[1].account_number).toBe('5616')
+  })
+
+  it('moves line by line: a line naming the card\'s own kind stays on it, and a person\'s choice is never overruled', async () => {
+    const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+    const mixed = {
+      ...baseExtracted,
+      totals: { subtotal: 1300, vat: 0, total: 1300 },
+      lineItems: [
+        // The AI reading's own shape: the category reads lineTotal.
+        { description: 'Fordonsskatt ABC123', quantity: 1, unitPrice: 1000, lineTotal: 1000, vatRate: 0 },
+        { description: 'Trängselskatt oktober', quantity: 1, unitPrice: 300, lineTotal: 300, vatRate: 0 },
+      ],
+    }
+    const stage = async (extracted: Record<string, unknown>) =>
+      (await tool.execute(
+        { inbox_item_id: 'inbox-mixed', dry_run: true, vat_treatment_override: 'exempt' },
+        'company-1', 'user-1',
+        makeMock({
+          inbox: { id: 'inbox-mixed', status: 'received', extracted_data: extracted, matched_supplier_id: 'supplier-1', created_supplier_invoice_id: null, document_id: 'doc-mixed' },
+          supplierRecord: { id: 'supplier-1', default_expense_account: '5616' },
+        }),
+      )) as { preview: { items_preview: Array<{ account_number: string }> } }
+
+    const byWords = await stage(mixed)
+    expect(byWords.preview.items_preview.map((i) => i.account_number)).toEqual(['5612', '5616'])
+
+    const personSaid = await stage({ ...mixed, purchaseCategory: { code: 'expense.vehicle.congestion_tax', source: 'person', set_at: '2026-11-28T10:00:00Z' } })
+    expect(personSaid.preview.items_preview.map((i) => i.account_number)).toEqual(['5616', '5616'])
+  })
+
+  it("keeps the supplier's account when the lines name what it books", async () => {
+    const supabase = makeMock({
+      inbox: {
+        id: 'inbox-words-2',
+        status: 'received',
+        extracted_data: {
+          ...baseExtracted,
+          totals: { subtotal: 90, vat: 0, total: 90 },
+          lineItems: [{ description: 'Trängselskatt oktober', quantity: 1, unit_price: 90, line_total: 90, vat_rate: 0, vat_amount: 0 }],
+        },
+        matched_supplier_id: 'supplier-1',
+        created_supplier_invoice_id: null,
+        document_id: 'doc-words-2',
+      },
+      supplierRecord: { id: 'supplier-1', default_expense_account: '5616' },
+    })
+    const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+    const result = (await tool.execute(
+      { inbox_item_id: 'inbox-words-2', dry_run: true, vat_treatment_override: 'exempt' },
+      'company-1', 'user-1', supabase,
+    )) as { preview: { items_preview: Array<{ account_number: string }> } }
+
+    expect(result.preview.items_preview[0].account_number).toBe('5616')
+  })
+
   it('stages resolved default_dimensions top-level and per-line bags via line_overrides', async () => {
     const extractedTwoLines = {
       ...baseExtracted,
@@ -811,6 +923,156 @@ describe('gnubok_create_supplier_invoice_from_inbox: execute', () => {
     // without this plumbing the flag was unreachable from MCP.
     expect(params.items[0].account_number).toBe('7412')
     expect(params.items[0].apply_slp).toBe(true)
+  })
+
+  it('names in the preview the särskild löneskatt pair the registration books on approval', async () => {
+    const inserts: Array<Record<string, unknown>> = []
+    const supabase = makeMock({
+      inbox: {
+        id: 'inbox-slp-3',
+        status: 'received',
+        extracted_data: {
+          ...baseExtracted,
+          totals: { subtotal: 21143.22, vat: 0, total: 21143.22 },
+          lineItems: [
+            { description: 'Avtalspension', quantity: 1, unit_price: 16989.12, line_total: 16989.12, vat_rate: 0, vat_amount: 0 },
+            { description: 'Extra pensionsavsättning', quantity: 1, unit_price: 3946.4, line_total: 3946.4, vat_rate: 0, vat_amount: 0 },
+            { description: 'Premiebefrielseförsäkring', quantity: 1, unit_price: 207.7, line_total: 207.7, vat_rate: 0, vat_amount: 0 },
+          ],
+        },
+        matched_supplier_id: 'supplier-1',
+        created_supplier_invoice_id: null,
+        document_id: 'doc-slp-3',
+      },
+      inserts,
+    })
+    const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+    const result = (await tool.execute(
+      {
+        inbox_item_id: 'inbox-slp-3',
+        vat_treatment_override: 'exempt',
+        line_overrides: [1, 2, 3].map((line_number) => ({ line_number, account_number: '7410', apply_slp: true })),
+      },
+      'company-1', 'user-1', supabase,
+    )) as { staged: boolean; preview: Record<string, unknown> }
+
+    expect(result.staged).toBe(true)
+    // The approval books 7533 D / 2514 K on top of the invoice rows; a
+    // preview that showed only the rows read as SLP missing.
+    const booked = await registrationLines(inserts[0].params as StagedParams)
+    const booked7533 = booked.find((l) => l.account_number === '7533')?.debit_amount
+    const booked2514 = booked.find((l) => l.account_number === '2514')?.credit_amount
+    expect(booked7533).toBe(5129.35)
+    expect(booked2514).toBe(5129.35)
+    expect(result.preview.slp).toMatchObject({
+      base: 21143.22,
+      rate: 0.2426,
+      amount: booked7533,
+      debit_account: '7533',
+      credit_account: '2514',
+    })
+  })
+
+  it('names no särskild löneskatt in the preview of an invoice without a flagged line', async () => {
+    const supabase = makeMock({
+      inbox: {
+        id: 'inbox-slp-4',
+        status: 'received',
+        extracted_data: baseExtracted,
+        matched_supplier_id: 'supplier-1',
+        created_supplier_invoice_id: null,
+        document_id: 'doc-slp-4',
+      },
+    })
+    const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+    const result = (await tool.execute(
+      { inbox_item_id: 'inbox-slp-4' },
+      'company-1', 'user-1', supabase,
+    )) as { staged: boolean; preview: Record<string, unknown> }
+
+    expect(result.staged).toBe(true)
+    expect(result.preview).not.toHaveProperty('slp')
+  })
+
+  // One pension line on 7410 flagged apply_slp, staged as a dry run.
+  async function slpPreview(opts: {
+    line: Record<string, unknown>
+    currency?: string
+    companySettings?: Record<string, unknown>
+  }) {
+    const currency = opts.currency ?? 'SEK'
+    const supabase = makeMock({
+      inbox: {
+        id: 'inbox-slp-5',
+        status: 'received',
+        extracted_data: {
+          ...baseExtracted,
+          invoice: { ...baseExtracted.invoice, currency },
+          totals: { subtotal: opts.line.line_total, vat: 0, total: opts.line.line_total },
+          lineItems: [{ description: 'Avtalspension', quantity: 1, vat_rate: 0, vat_amount: 0, ...opts.line }],
+        },
+        matched_supplier_id: 'supplier-1',
+        created_supplier_invoice_id: null,
+        document_id: 'doc-slp-5',
+      },
+      ...(opts.companySettings ? { companySettings: opts.companySettings } : {}),
+    })
+    const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+    return ((await tool.execute(
+      {
+        inbox_item_id: 'inbox-slp-5',
+        dry_run: true,
+        vat_treatment_override: 'exempt',
+        line_overrides: [{ line_number: 1, account_number: '7410', apply_slp: true }],
+      },
+      'company-1', 'user-1', supabase,
+    )) as { preview: Record<string, unknown> }).preview
+  }
+
+  it('takes the särskild löneskatt base over the lines rounded to öre, as the approval stores them', async () => {
+    // The approval stores the line as 100.02 (convertLineTotal) and books
+    // 100.02 x 24.26 % = 24.264852, so 24.26. The unrounded 100.024 gives 24.27.
+    const preview = await slpPreview({ line: { unit_price: 100.024, line_total: 100.024 } })
+    expect(preview.slp).toMatchObject({ base: 100.02, amount: 24.26 })
+  })
+
+  it('states the särskild löneskatt of a foreign-currency invoice in kronor, at the invoice rate', async () => {
+    mockResolveRate.mockResolvedValueOnce({
+      ok: true,
+      rate: { currency: 'USD', rate: 11.5, exchangeRate: 11.5, exchangeRateDate: '2026-03-15', source: 'fetched' },
+    })
+    // 1000 USD at 11.5 is a 11 500 kr base: 11 500 x 24.26 % = 2 789.90 kr.
+    const preview = await slpPreview({ line: { unit_price: 1000, line_total: 1000 }, currency: 'USD' })
+    expect(preview.slp).toMatchObject({
+      base: 11500,
+      amount: 2789.9,
+      amount_currency: 'SEK',
+      booked_on_accounts: ['7533', '2514'],
+    })
+  })
+
+  it('names no särskild löneskatt on approval under kontantmetoden: the pair is booked with the payment', async () => {
+    const preview = await slpPreview({
+      line: { unit_price: 1000, line_total: 1000 },
+      companySettings: { accounting_method: 'cash' },
+    })
+    expect(preview.will_post_journal_entry).toBe(false)
+    expect(preview).not.toHaveProperty('slp')
+  })
+
+  it('names the särskild löneskatt pair without an amount when no exchange rate was found, since the approval fetches it again', async () => {
+    mockResolveRate.mockResolvedValueOnce({ ok: false, currency: 'USD', invoiceDate: '2026-03-15' })
+    const preview = await slpPreview({ line: { unit_price: 1000, line_total: 1000 }, currency: 'USD' })
+    expect(preview.exchange_rate_source).toBe('lookup_failed')
+    expect(preview.exchange_rate_hint).toMatch(/Approval fetches the rate again and refuses if there is still none/)
+    expect(preview.slp).toMatchObject({
+      base: null,
+      rate: 0.2426,
+      amount: null,
+      debit_account: '7533',
+      credit_account: '2514',
+    })
+    expect((preview.slp as { note: string }).note).toMatch(/at the USD\/SEK rate the approval fetches/)
   })
 
   it('invoice_date_override rescues an inbox item with no extracted invoiceDate', async () => {
@@ -2348,8 +2610,9 @@ describe('gnubok_create_supplier_invoice_from_inbox: the preview says whether a 
     vi.clearAllMocks()
   })
 
-  async function stageDry(companySettings?: Record<string, unknown>) {
+  async function stageDry(companySettings?: Record<string, unknown>, attestPolicyRead?: { data: unknown; error: unknown }) {
     const supabase = makeMock({
+      ...(attestPolicyRead ? { attestPolicyRead } : {}),
       inbox: {
         id: 'inbox-will',
         status: 'received',
@@ -2392,11 +2655,25 @@ describe('gnubok_create_supplier_invoice_from_inbox: the preview says whether a 
   })
 
   it('sends a kontantmetoden agent to payment, never to an attest step the company does not have (crm#1156)', async () => {
-    const cash = await stageDry({ accounting_method: 'cash' })
+    const policyOn = { data: { enabled: true }, error: null }
+    const cash = await stageDry({ accounting_method: 'cash' }, policyOn)
     expect(cash.next?.description).toMatch(/kontantmetoden has no attest step/)
     expect(cash.next?.description).not.toMatch(/gnubok_approve_supplier_invoice/)
-    const accrual = await stageDry({ accounting_method: 'accrual', defer_invoice_booking: false })
+    const accrual = await stageDry({ accounting_method: 'accrual', defer_invoice_booking: false }, policyOn)
     expect(accrual.next?.description).toMatch(/attest via gnubok_approve_supplier_invoice/)
+  })
+
+  it('sends the agent of a company without an attest policy on to payment: no attest step there', async () => {
+    for (const attestPolicyRead of [undefined, { data: { enabled: false }, error: null }]) {
+      const accrual = await stageDry({ accounting_method: 'accrual', defer_invoice_booking: false }, attestPolicyRead)
+      expect(accrual.next?.description).toMatch(/no attest policy on/)
+      expect(accrual.next?.description).not.toMatch(/gnubok_approve_supplier_invoice/)
+    }
+  })
+
+  it('keeps the attest hint when the policy cannot be read', async () => {
+    const failed = await stageDry({ accounting_method: 'accrual', defer_invoice_booking: false }, { data: null, error: { message: 'boom' } })
+    expect(failed.next?.description).toMatch(/attest via gnubok_approve_supplier_invoice/)
   })
 
   // #96: the preview read the method fail-open. A failed read staged from a
@@ -2537,13 +2814,310 @@ describe('gnubok_create_supplier_invoice_from_inbox: begränsat momsavdrag per l
       .rejects.toThrow(/from 0 to 1/)
   })
 
-  it('refuses a share under reverse charge, where the seller charges no deductible moms', async () => {
+  it('under reverse charge stages the share of the self-assessed moms on the line, which keeps its net', async () => {
+    const { result, params } = await stage(
+      [{ ...accounts[0], vat_deduction_share: 0.4 }, accounts[1], accounts[2]],
+      { vat_treatment_override: 'reverse_charge' },
+    )
+    expect(result.staged).toBe(true)
+    const items = params.items as Array<{ line_total: number; vat_amount: number; reverse_charge_deduction_share?: number; vat_deduction_share?: number }>
+    // The fiktiv moms is computed on the net, so the line stays the supplier's net.
+    expect(items[0]).toMatchObject({ line_total: 14055, vat_amount: 0, reverse_charge_deduction_share: 0.4 })
+    expect(items[0].vat_deduction_share).toBeUndefined()
+    expect(items[1].reverse_charge_deduction_share).toBeUndefined()
+    expect(result.preview.reverse_charge_deduction).toMatchObject({ lines: [{ line_number: 1, share: 0.4 }] })
+    expect(result.preview.limited_vat_deduction).toBeUndefined()
+
+    // What the approval commits: the share goes in as the API takes it.
+    const conversion = stagedConversion(params as unknown as Record<string, unknown>)
+    expect(conversion.ok).toBe(true)
+    if (conversion.ok) {
+      expect(conversion.body.reverse_charge).toBe(true)
+      expect(conversion.body.items[0]).toMatchObject({ quantity: 1, unit_price: 14055, vat_rate: 0, reverse_charge_deduction_share: 0.4 })
+      expect(conversion.body.items[1]).not.toHaveProperty('reverse_charge_deduction_share')
+    }
+  })
+
+  it('under reverse charge a share of 1 is all of it: nothing is staged', async () => {
+    const { params } = await stage(
+      [{ ...accounts[0], vat_deduction_share: 1 }, accounts[1], accounts[2]],
+      { vat_treatment_override: 'reverse_charge' },
+    )
+    expect((params.items[0] as Record<string, unknown>).reverse_charge_deduction_share).toBeUndefined()
+  })
+
+  it('under reverse charge refuses a share on a line whose account reports ruta 20-24 itself', async () => {
     const err = await stage(
-      [{ ...accounts[0], vat_deduction_share: 0.5 }, accounts[1], accounts[2]],
+      [{ line_number: 1, account_number: '4535', vat_deduction_share: 0.5 }, accounts[1], accounts[2]],
       { vat_treatment_override: 'reverse_charge' },
     ).catch((e: unknown) => e)
-    expect((err as Error).message).toMatch(/omvänd skattskyldighet/)
-    // The person the agent relays to reads why, not the generic sentence.
+    expect((err as Error).message).toMatch(/line 1: its account 4535 reports the purchase in ruta 20-24 itself/)
+    expect(getStructuredError(err).message_sv).toBe(SI_CREATE_INVALID_INPUT_REASONS.reverse_charge_deduction_share_row.message_sv)
+  })
+
+  it('under reverse charge refuses a share on a line the invoice does not have', async () => {
+    await expect(stage(
+      [...accounts, { line_number: 4, vat_deduction_share: 0.5 }],
+      { vat_treatment_override: 'reverse_charge' },
+    )).rejects.toThrow(/line 4: the invoice has no such line or its amount is 0/)
+  })
+
+  it('refuses a share on an export invoice, where no seller moms is deductible', async () => {
+    const err = await stage(
+      [{ ...accounts[0], vat_deduction_share: 0.5 }, accounts[1], accounts[2]],
+      { vat_treatment_override: 'export' },
+    ).catch((e: unknown) => e)
+    expect((err as Error).message).toMatch(/vat_treatment 'export' carries no deductible seller moms/)
     expect(getStructuredError(err).message_sv).toBe(SI_CREATE_INVALID_INPUT_REASONS.limited_deduction_without_seller_vat.message_sv)
   })
 })
+
+describe('gnubok_create_supplier_invoice_from_inbox: an OCR another invoice of the supplier carries (crm#2253)', () => {
+  const REUSED = {
+    invoice: {
+      id: 'si-earlier',
+      supplier_invoice_number: 'INV-099',
+      arrival_number: 40,
+      invoice_date: '2026-02-15',
+      total: 1250,
+      currency: 'SEK',
+      ore_rounding: null,
+      status: 'paid',
+      voucher: { journal_entry_id: 'je-1', label: 'A71' },
+      payment: { state: 'paid', paid_at: '2026-03-01' },
+    },
+    count: 1,
+    twin: false,
+  }
+  const NOTICE = {
+    reused: REUSED,
+    message_sv: 'Referensen används redan på faktura INV-099 (2026-02-15, 1 250 kr), verifikat A71. Den är betald 2026-03-01.',
+    message_en: 'The reference is already on invoice INV-099 (2026-02-15, 1 250 kr), verifikat A71. It was paid on 2026-03-01.',
+  }
+  const withReference = { ...baseExtracted, invoice: { ...baseExtracted.invoice, paymentReference: ' 7350 0123 4567 ' } }
+  const stageDry = async (extracted: Record<string, unknown>) => {
+    const supabase = makeMock({
+      inbox: {
+        id: 'inbox-ocr',
+        status: 'received',
+        extracted_data: extracted,
+        matched_supplier_id: 'supplier-1',
+        created_supplier_invoice_id: null,
+        document_id: 'doc-ocr',
+      },
+    })
+    const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+    const result = (await tool.execute({ inbox_item_id: 'inbox-ocr', dry_run: true }, 'company-1', 'user-1', supabase)) as {
+      staged: boolean
+      dry_run?: boolean
+      message: string
+      preview: Record<string, unknown>
+    }
+    return { supabase, result }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    reuse.referenceReuseNotice.mockResolvedValue(null)
+  })
+
+  it('names the other invoice in the preview, with the editor\'s sentence for the approver and English for the agent', async () => {
+    reuse.referenceReuseNotice.mockResolvedValue(NOTICE)
+
+    const { supabase, result } = await stageDry(withReference)
+
+    expect(reuse.referenceReuseNotice).toHaveBeenCalledWith(
+      supabase,
+      'company-1',
+      { supplierId: 'supplier-1', number: 'INV-100', reference: '7350 0123 4567', invoiceDate: '2026-03-15', total: 1250, currency: 'SEK' },
+      expect.anything(),
+    )
+    expect(result.dry_run).toBe(true)
+    expect(result.preview.payment_reference_reused).toEqual({ ...REUSED, note: NOTICE.message_en })
+    // What the Rutin row and the review show in their warning line, and what a company rule holds it on.
+    expect(result.preview.compliance_warning).toContain(NOTICE.message_sv)
+    expect(result.message).toContain(`WARNING: ${NOTICE.message_sv}`)
+  })
+
+  it('stages nothing about a reference for an invoice without one', async () => {
+    const { result } = await stageDry(baseExtracted)
+
+    expect(reuse.referenceReuseNotice).toHaveBeenCalledWith(expect.anything(), 'company-1', expect.objectContaining({ reference: null }), expect.anything())
+    expect(result.preview).not.toHaveProperty('payment_reference_reused')
+  })
+
+  it('says nothing when the reference is how the supplier invoices (the lookup answers none)', async () => {
+    const { result } = await stageDry(withReference)
+
+    expect(reuse.referenceReuseNotice).toHaveBeenCalledTimes(1)
+    expect(result.preview).not.toHaveProperty('payment_reference_reused')
+    expect(String(result.preview.compliance_warning ?? '')).not.toContain('Referensen')
+  })
+})
+
+describe('gnubok_create_supplier_invoice_from_inbox: periodisering from the stated period', () => {
+  const tool = () => tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+  const year = { period_start: '2026-01-01', period_end: '2026-12-31', framework: 'k2' as const, entity_type: 'aktiebolag' }
+  const licence = (servicePeriod: { servicePeriodStart?: string; servicePeriodEnd?: string } = {}, lineTotal = 10000) => ({
+    ...baseExtracted,
+    invoice: { ...baseExtracted.invoice, invoiceDate: '2026-03-02', dueDate: '2026-04-01', ...servicePeriod },
+    totals: { subtotal: lineTotal, vat: lineTotal * 0.25, total: lineTotal * 1.25 },
+    lineItems: [
+      { description: 'Licens', quantity: 1, unit_price: lineTotal, line_total: lineTotal, vat_rate: 25, vat_amount: lineTotal * 0.25, accountSuggestion: '5420' },
+    ],
+  })
+  const stated = { servicePeriodStart: '2026-03-01', servicePeriodEnd: '2026-06-30' }
+  const stage = async (extracted: Record<string, unknown>, args: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
+    const inserts: Array<Record<string, unknown>> = []
+    const supabase = makeMock({
+      inbox: { id: 'inbox-acc', status: 'received', extracted_data: extracted, matched_supplier_id: 'supplier-1', created_supplier_invoice_id: null, document_id: 'doc-acc' },
+      accrualYear: year,
+      inserts,
+      ...extra,
+    })
+    const result = (await tool().execute({ inbox_item_id: 'inbox-acc', ...args }, 'company-1', 'user-1', supabase)) as {
+      staged: boolean
+      preview: Record<string, unknown>
+    }
+    const params = inserts[0]?.params as { items: Array<Record<string, unknown>> } | undefined
+    return { result, params }
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('stages the line of an invoice at or above the limit spread over the stated months, and the preview shows each month', async () => {
+    const { result, params } = await stage(licence(stated))
+
+    expect(result.staged).toBe(true)
+    expect(params!.items[0]).toMatchObject({
+      account_number: '5420',
+      accrual_period_start: '2026-03-01',
+      accrual_period_end: '2026-06-30',
+      accrual_balance_account: '1790',
+    })
+    expect(result.preview.accruals).toMatchObject({
+      lines: [
+        {
+          line_number: 1,
+          balance_account: '1790',
+          source: 'underlag',
+          months: [
+            { month: '2026-03', amount_sek: 2500 },
+            { month: '2026-04', amount_sek: 2500 },
+            { month: '2026-05', amount_sek: 2500 },
+            { month: '2026-06', amount_sek: 2500 },
+          ],
+        },
+      ],
+    })
+    // The approval converts what was staged: the periodisering goes with it.
+    const conversion = stagedConversion({ ...params, inbox_item_id: 'inbox-acc', supplier_id: 'supplier-1' } as never)
+    if (!conversion.ok) throw new Error('expected a conversion')
+    expect(conversion.body.items[0]).toMatchObject({ accrual_period_start: '2026-03-01', accrual_balance_account: '1790' })
+  })
+
+  it('stages nothing to spread below the limit, and no empty fields on the line', async () => {
+    const { result, params } = await stage(licence(stated, 6000))
+
+    expect(params!.items[0]).not.toHaveProperty('accrual_period_start')
+    expect(result.preview).not.toHaveProperty('accruals')
+  })
+
+  it('measures the limit on the invoice: lines each below it are both spread when together they reach it', async () => {
+    const twoLines = (each: number) => ({
+      ...licence(stated),
+      totals: { subtotal: each * 2, vat: each * 0.5, total: each * 2.5 },
+      lineItems: [
+        { description: 'Licens', quantity: 1, unit_price: each, line_total: each, vat_rate: 25, vat_amount: each * 0.25, accountSuggestion: '5420' },
+        { description: 'Support', quantity: 1, unit_price: each, line_total: each, vat_rate: 25, vat_amount: each * 0.25, accountSuggestion: '6310' },
+      ],
+    })
+    // 3 500 + 3 500 kr against the 7 000 kr limit of a K2 year under BFNAR 2025:2.
+    const { result, params } = await stage(twoLines(3500))
+    expect(params!.items.map((line) => [line.accrual_period_start, line.accrual_balance_account])).toEqual([
+      ['2026-03-01', '1790'],
+      ['2026-03-01', '1730'],
+    ])
+    expect((result.preview.accruals as { lines: Array<{ line_number: number; source: string }> }).lines.map((line) => [line.line_number, line.source])).toEqual([
+      [1, 'underlag'],
+      [2, 'underlag'],
+    ])
+
+    // 3 400 + 3 400 kr is below the limit as a whole: nothing to spread, no empty fields.
+    const below = await stage(twoLines(3400))
+    expect(below.params!.items.some((line) => 'accrual_period_start' in line)).toBe(false)
+    expect(below.result.preview).not.toHaveProperty('accruals')
+
+    // A line the caller books in full is still part of the invoice the limit is measured on.
+    const oneNull = await stage(twoLines(3500), { line_overrides: [{ line_number: 1, accrual_period_start: null, accrual_period_end: null }] })
+    expect(oneNull.params!.items.map((line) => line.accrual_period_start ?? null)).toEqual([null, '2026-03-01'])
+  })
+
+  it('books a line in full when the caller says null', async () => {
+    const { result, params } = await stage(licence(stated), {
+      line_overrides: [{ line_number: 1, accrual_period_start: null, accrual_period_end: null }],
+    })
+
+    expect(params!.items[0]).not.toHaveProperty('accrual_period_start')
+    expect(result.preview).not.toHaveProperty('accruals')
+  })
+
+  it('takes the caller\'s own period where the underlag states none, without the limit', async () => {
+    const { result, params } = await stage(licence({}, 3000), {
+      line_overrides: [{ line_number: 1, accrual_period_start: '2026-04-01', accrual_period_end: '2026-09-30' }],
+    })
+
+    expect(params!.items[0]).toMatchObject({ accrual_period_start: '2026-04-01', accrual_period_end: '2026-09-30', accrual_balance_account: '1790' })
+    expect((result.preview.accruals as { lines: Array<{ source: string }> }).lines[0].source).toBe('caller')
+  })
+
+  it('refuses a period of its own that is half given, or that no door takes', async () => {
+    await expect(
+      stage(licence(), { line_overrides: [{ line_number: 1, accrual_period_start: '2026-04-01' }] }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    // Only the invoice month: it would be booked to 17xx and back in the same month.
+    await expect(
+      stage(licence(), { line_overrides: [{ line_number: 1, accrual_period_start: '2026-03-01', accrual_period_end: '2026-03-31' }] }),
+    ).rejects.toThrow(/fakturamånaden/)
+    // Kontantmetoden books the purchase when it is paid.
+    await expect(
+      stage(licence(), { line_overrides: [{ line_number: 1, accrual_period_start: '2026-04-01', accrual_period_end: '2026-09-30' }] }, { companySettings: { accounting_method: 'cash' } }),
+    ).rejects.toThrow(/kontantmetoden/)
+  })
+
+  it('refuses a period with a day the month does not have, and one given to a line the invoice does not have', async () => {
+    await expect(
+      stage(licence(), { line_overrides: [{ line_number: 1, accrual_period_start: '2026-04-31', accrual_period_end: '2026-06-30' }] }),
+    ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
+    await expect(
+      stage(licence(), { line_overrides: [{ line_number: 2, accrual_period_start: '2026-04-01', accrual_period_end: '2026-09-30' }] }),
+    ).rejects.toThrow(/does not have/)
+    // A real one still stands: 30 April is a day April has.
+    const { result } = await stage(licence(), { dry_run: true, line_overrides: [{ line_number: 1, accrual_period_start: '2026-04-30', accrual_period_end: '2026-06-30' }] })
+    expect((result.preview as { accruals: { lines: Array<{ period_start: string }> } }).accruals.lines[0].period_start).toBe('2026-04-30')
+  })
+
+  it('suggests nothing under kontantmetoden', async () => {
+    const { result } = await stage(licence(stated), { dry_run: true }, { companySettings: { accounting_method: 'cash' } })
+
+    expect(result.preview).not.toHaveProperty('accruals')
+  })
+
+  it('refuses at approval a staged periodisering that is not two dates and a 17xx or 29xx account', () => {
+    const conversion = stagedConversion({
+      inbox_item_id: 'inbox-acc',
+      supplier_id: 'supplier-1',
+      supplier_invoice_number: 'F-1',
+      invoice_date: '2026-03-02',
+      due_date: '2026-04-01',
+      subtotal: 10000,
+      vat_amount: 2500,
+      total: 12500,
+      items: [{ description: 'Licens', line_total: 10000, account_number: '5420', vat_rate: 0.25, vat_amount: 2500, accrual_period_start: '2026-03-01' }],
+    })
+    expect(conversion).toMatchObject({ ok: false, code: 'SI_CREATE_INVALID_INPUT' })
+  })
+})
+

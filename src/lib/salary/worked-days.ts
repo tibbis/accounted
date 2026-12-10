@@ -20,17 +20,20 @@
  * month, so hours must be registered on the dates they were worked.
  *
  * Every write first checks the register lock (lib/salary/register-locks.ts):
- * dates a run in review, approved, paid or booked has already read through
- * its deviation window are refused with SALARY_REGISTER_DATES_LOCKED_BY_RUN,
- * dry runs included. Draft runs and corrected originals never lock. A write
- * inside a draft run's window clears its calculation
- * (invalidate-calculation.ts).
+ * days a run in review, approved, paid or booked has already read are refused
+ * with SALARY_REGISTER_DATES_LOCKED_BY_RUN, dry runs included. Draft runs and
+ * corrected originals never lock. Hours on a date a paid or declared run read
+ * are late days: they are written only with carriedToRunId, the next run that
+ * is neither paid nor declared, which pays them (lib/salary/late-days.ts). A
+ * write a draft run reads clears its calculation (invalidate-calculation.ts).
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 import { invalidateRunCalculation } from './invalidate-calculation'
-import { assertRegisterDatesUnlocked, assertRegisterRangeUnlocked } from './register-locks'
+import { CarriedToRunIdSchema } from './late-days'
+import { checkRegisterRangeDelete, planRegisterUpsert } from './register-locks'
+import { namingReportClaim, type ReportClaim } from './report-claim'
 import { defaultDayHours } from './work-schedule'
 
 export type WorkedDaysResult<T> =
@@ -45,6 +48,8 @@ export interface WorkedDayRow {
   end_time: string | null
   notes: string | null
   salary_run_employee_id: string | null
+  /** The later run that pays these hours (a late day), or null: the run whose window holds the date. */
+  carried_to_run_id: string | null
   created_at: string
   updated_at: string
 }
@@ -58,6 +63,25 @@ export interface WorkedDayInput {
   salary_run_employee_id?: string | null
 }
 
+/**
+ * A stored row as the API doors answer it (v1 and MCP): a qualified id, hours
+ * as a number (numeric columns can arrive as strings from PostgREST), no run
+ * link of the dashboard's.
+ */
+export function toWorkedDayResource(row: WorkedDayRow) {
+  return {
+    salary_worked_day_id: row.id,
+    work_date: row.work_date,
+    hours: Number(row.hours),
+    start_time: row.start_time,
+    end_time: row.end_time,
+    notes: row.notes,
+    carried_to_run_id: row.carried_to_run_id ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  }
+}
+
 /** The would-be row a dry-run echoes: the input shape, no ids or timestamps. */
 export interface WorkedDayPreview {
   work_date: string
@@ -65,6 +89,7 @@ export interface WorkedDayPreview {
   start_time: string | null
   end_time: string | null
   notes: string | null
+  carried_to_run_id: string | null
 }
 
 /**
@@ -135,6 +160,7 @@ export const ApiWorkedDaySchema = z
 /** The API upsert body: 1..92 explicit days. */
 export const ApiWorkedDaysUpsertSchema = z.object({
   days: z.array(ApiWorkedDaySchema).min(1).max(WORKED_DAYS_RANGE_MAX_DAYS),
+  carried_to_run_id: CarriedToRunIdSchema.optional(),
 })
 
 /**
@@ -177,6 +203,9 @@ function dbDetails(error: { code?: string; message?: string }): Record<string, u
  *   shared with absence; the v1 route maps this to the structured
  *   ABSENCE_HOURS_CONFLICT code, the only hours-cap code in the registry.
  * - any other 23514 (hours range CHECK): invalid input (VALIDATION_ERROR).
+ * - 'EMPLOYEE_WORKED_HOURS_REPORT_CLAIM_LOST': a write that named a report's
+ *   approval claim (reportClaim) after the claim stopped being the report's
+ *   (WORKED_DAYS_CLAIM_LOST).
  * - everything else: INTERNAL_ERROR.
  *
  * `details` always carries the raw Postgres message and SQLSTATE so a caller
@@ -193,13 +222,16 @@ export function mapWorkedDaysWriteError(error: { code?: string; message?: string
   if (error.message?.includes('Total tid')) {
     return { code: 'WORKED_HOURS_CONFLICT', details }
   }
+  if (error.message?.includes('EMPLOYEE_WORKED_HOURS_REPORT_CLAIM_LOST')) {
+    return { code: 'WORKED_DAYS_CLAIM_LOST', details }
+  }
   if (error.code === '23514') {
     return { code: 'VALIDATION_ERROR', details }
   }
   return { code: 'INTERNAL_ERROR', details }
 }
 
-function toRow(input: WorkedDayInput, companyId: string, employeeId: string) {
+function toRow(input: WorkedDayInput, companyId: string, employeeId: string, carriedToRunId: string | null) {
   return {
     company_id: companyId,
     employee_id: employeeId,
@@ -213,7 +245,40 @@ function toRow(input: WorkedDayInput, companyId: string, employeeId: string) {
     // paid as office hours and OB-tillägg would never trigger.
     start_time: input.start_time ?? null,
     end_time: input.end_time ?? null,
+    carried_to_run_id: carriedToRunId,
   }
+}
+
+/**
+ * The request header an approval of a reported day names its claim in
+ * (./report-claim.ts). The trigger salary_worked_days_report_claim_held lets
+ * the write through only while that claim is still the report's.
+ */
+export const WORKED_HOURS_CLAIM_HEADER = 'x-accounted-worked-hours-claim'
+
+/** The fields an upsert with keepOmitted leaves out when the day leaves them undefined. */
+const KEPT_WHEN_OMITTED = ['notes', 'salary_run_employee_id', 'start_time', 'end_time'] as const
+
+/**
+ * The row an upsert sends. With keepOmitted a field the day leaves undefined
+ * is not named at all: the upsert updates only the columns it names, so a
+ * stored day keeps that field in the same statement, and a new day gets the
+ * column default (null). Without a later run to carry to, the carry is not
+ * named either: the plan only keeps a stored day's carry then (or none for a
+ * new day), so a carry a colleague registers during the write is kept.
+ */
+function upsertRow(
+  input: WorkedDayInput,
+  row: ReturnType<typeof toRow>,
+  keep: { omitted: boolean; carry: boolean },
+): Record<string, unknown> {
+  if (!keep.omitted) return row
+  const named: Record<string, unknown> = { ...row }
+  for (const field of KEPT_WHEN_OMITTED) {
+    if (input[field] === undefined) delete named[field]
+  }
+  if (keep.carry) delete named.carried_to_run_id
+  return named
 }
 
 export async function listWorkedDays(
@@ -230,7 +295,7 @@ export async function listWorkedDays(
 
   const { data, error } = await supabase
     .from('salary_worked_days')
-    .select('id, work_date, hours, start_time, end_time, notes, salary_run_employee_id, created_at, updated_at')
+    .select('id, work_date, hours, start_time, end_time, notes, salary_run_employee_id, carried_to_run_id, created_at, updated_at')
     .eq('company_id', args.companyId)
     .eq('employee_id', args.employeeId)
     .gte('work_date', args.from)
@@ -247,7 +312,8 @@ export async function listWorkedDays(
  * Replace one day: the dashboard's single-day form. Delete + insert on the
  * natural key rather than the native upsert: the form describes every field
  * of the day, so an omitted field means "not set" and the row is rewritten
- * from scratch (new id, new created_at). Returns the full stored row.
+ * from scratch (new id, new created_at). Returns the full stored row. A day
+ * carried to a later run keeps its carry.
  *
  * Not atomic: if the insert is rejected (24h cap) the old row is already
  * gone. API callers use upsertWorkedDays, which is. A day without hours is
@@ -259,18 +325,31 @@ export async function replaceWorkedDay(
     companyId: string
     employeeId: string
     day: Omit<WorkedDayInput, 'hours'> & { hours?: number }
+    /** The later run (a draft) that takes the day if a paid or declared run already read its date. */
+    carriedToRunId?: string | null
   },
 ): Promise<WorkedDaysResult<WorkedDayRow & Record<string, unknown>>> {
   const emp = await assertWorkedDaysEmployee(supabase, args.companyId, args.employeeId)
   if (!emp.ok) return emp
 
-  const locked = await assertRegisterDatesUnlocked(supabase, args.companyId, [args.day.work_date])
-  if (locked) return locked
-
-  const invalidated = await invalidateRunCalculation(supabase, args.companyId, {
+  const planned = await planRegisterUpsert(supabase, args.companyId, {
+    kind: 'worked',
     employeeId: args.employeeId,
-    workedDays: { from: args.day.work_date, to: args.day.work_date },
+    dates: [args.day.work_date],
+    carriedToRunId: args.carriedToRunId,
   })
+  if (!planned.ok) return planned
+  const { plan } = planned
+
+  const invalidated =
+    (await invalidateRunCalculation(supabase, args.companyId, {
+      employeeId: args.employeeId,
+      workedDays: { from: args.day.work_date, to: args.day.work_date },
+    })) ??
+    (await invalidateRunCalculation(supabase, args.companyId, {
+      employeeId: args.employeeId,
+      salaryRunIds: plan.carriedReaderRunIds,
+    }))
   if (invalidated) return invalidated
 
   const { error: deleteError } = await supabase
@@ -295,6 +374,7 @@ export async function replaceWorkedDay(
       salary_run_employee_id: args.day.salary_run_employee_id ?? null,
       start_time: args.day.start_time ?? null,
       end_time: args.day.end_time ?? null,
+      carried_to_run_id: plan.carriedTo.get(args.day.work_date) ?? null,
     })
     .select()
     .single()
@@ -310,7 +390,8 @@ export async function replaceWorkedDay(
  * retry converges on the same end state, and a rejected write (e.g. the 24h
  * cap on one day) rolls back every day in the call without dropping the
  * previously stored rows. Every field of each day is written: an omitted
- * optional field clears the stored value, it does not carry it forward.
+ * optional field clears the stored value, it does not carry it forward
+ * (unless keepOmitted). A day carried to a later run keeps its carry.
  */
 export async function upsertWorkedDays(
   supabase: SupabaseClient,
@@ -318,8 +399,33 @@ export async function upsertWorkedDays(
     companyId: string
     employeeId: string
     days: WorkedDayInput[]
+    /** The later run (a draft) that takes the days a paid or declared run already read. */
+    carriedToRunId?: string | null
     /** Validate only; return the would-be rows without writing. */
     dryRun?: boolean
+    /**
+     * Keep a stored day's shift, note and run link where the day leaves them
+     * undefined (null still clears), and its carry when no later run is
+     * named: the upsert names only the fields given, so the merge with what
+     * the row holds happens inside the one statement, with no earlier read a
+     * colleague's edit could overtake. One day per call, since every row of
+     * one upsert names the same columns.
+     */
+    keepOmitted?: boolean
+    /**
+     * Asked right before each write is sent: false stops the call before it
+     * sends any, with WORKED_DAYS_WRITE_TOO_LATE. A write already sent is not
+     * called back. An approval of a reported day passes its claim's deadline
+     * (lib/salary/worked-hours-reports.ts).
+     */
+    stillOnTime?: () => boolean
+    /**
+     * The approval claim on an employee's worked-hours report this write
+     * registers the day of. The upsert names it in WORKED_HOURS_CLAIM_HEADER,
+     * and the database refuses the write (WORKED_DAYS_CLAIM_LOST) once the
+     * claim is no longer the report's, however late the write arrives.
+     */
+    reportClaim?: ReportClaim
   },
 ): Promise<WorkedDaysResult<{ count: number; days: WorkedDayRow[] | WorkedDayPreview[] }>> {
   const emp = await assertWorkedDaysEmployee(supabase, args.companyId, args.employeeId)
@@ -353,17 +459,28 @@ export async function upsertWorkedDays(
       },
     }
   }
+  if (args.keepOmitted && args.days.length > 1) {
+    return {
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      details: { field: 'days', message: 'keepOmitted writes one day per call.' },
+    }
+  }
 
   // Checked before the dry-run branch on purpose: a preview must report the
   // lock, that is what the preview is for. An empty list never queries.
-  const locked = await assertRegisterDatesUnlocked(
-    supabase,
-    args.companyId,
-    args.days.map((day) => day.work_date),
-  )
-  if (locked) return locked
+  const planned = await planRegisterUpsert(supabase, args.companyId, {
+    kind: 'worked',
+    employeeId: args.employeeId,
+    dates: args.days.map((day) => day.work_date),
+    carriedToRunId: args.carriedToRunId,
+  })
+  if (!planned.ok) return planned
+  const { plan } = planned
 
-  const rows = args.days.map((day) => toRow(day, args.companyId, args.employeeId))
+  const rows = args.days.map((day) =>
+    toRow(day, args.companyId, args.employeeId, plan.carriedTo.get(day.work_date) ?? null),
+  )
 
   if (args.dryRun) {
     return {
@@ -376,6 +493,7 @@ export async function upsertWorkedDays(
           start_time: r.start_time,
           end_time: r.end_time,
           notes: r.notes,
+          carried_to_run_id: r.carried_to_run_id,
         })),
       },
     }
@@ -385,17 +503,32 @@ export async function upsertWorkedDays(
     return { ok: true, data: { count: 0, days: [] } }
   }
 
+  const tooLate = { ok: false as const, code: 'WORKED_DAYS_WRITE_TOO_LATE' }
+  if (args.stillOnTime && !args.stillOnTime()) return tooLate
+
   const dates = args.days.map((day) => day.work_date).sort()
-  const invalidated = await invalidateRunCalculation(supabase, args.companyId, {
-    employeeId: args.employeeId,
-    workedDays: { from: dates[0], to: dates[dates.length - 1] },
-  })
+  const invalidated =
+    (await invalidateRunCalculation(supabase, args.companyId, {
+      employeeId: args.employeeId,
+      workedDays: { from: dates[0], to: dates[dates.length - 1] },
+    })) ??
+    (await invalidateRunCalculation(supabase, args.companyId, {
+      employeeId: args.employeeId,
+      salaryRunIds: plan.carriedReaderRunIds,
+    }))
   if (invalidated) return invalidated
 
-  const { data, error } = await supabase
+  if (args.stillOnTime && !args.stillOnTime()) return tooLate
+  const write = supabase
     .from('salary_worked_days')
-    .upsert(rows, { onConflict: 'employee_id,work_date' })
-    .select('id, work_date, hours, start_time, end_time, notes, salary_run_employee_id, created_at, updated_at')
+    .upsert(
+      rows.map((row, i) =>
+        upsertRow(args.days[i], row, { omitted: args.keepOmitted === true, carry: !args.carriedToRunId }),
+      ),
+      { onConflict: 'employee_id,work_date' },
+    )
+    .select('id, work_date, hours, start_time, end_time, notes, salary_run_employee_id, carried_to_run_id, created_at, updated_at')
+  const { data, error } = await namingReportClaim(write, WORKED_HOURS_CLAIM_HEADER, args.reportClaim)
 
   if (error) {
     return { ok: false, ...mapWorkedDaysWriteError(error) }
@@ -419,10 +552,16 @@ export async function deleteWorkedDaysRange(
   const emp = await assertWorkedDaysEmployee(supabase, args.companyId, args.employeeId)
   if (!emp.ok) return emp
 
-  // Computed from the range, not from the rows it would delete: one query,
-  // and the dry run reports the lock too.
-  const locked = await assertRegisterRangeUnlocked(supabase, args.companyId, args.from, args.to)
-  if (locked) return locked
+  // Judged by the rows the range reaches, the dry run included: a row a
+  // calculated, approved, paid or booked run reads (through its window or a
+  // carry) is not deleted.
+  const checked = await checkRegisterRangeDelete(supabase, args.companyId, {
+    kind: 'worked',
+    employeeId: args.employeeId,
+    from: args.from,
+    to: args.to,
+  })
+  if (!checked.ok) return checked
 
   if (args.dryRun) {
     // Count what WOULD be deleted so the preview is informative.
@@ -439,10 +578,15 @@ export async function deleteWorkedDaysRange(
     return { ok: true, data: { deleted_count: count ?? 0 } }
   }
 
-  const invalidated = await invalidateRunCalculation(supabase, args.companyId, {
-    employeeId: args.employeeId,
-    workedDays: { from: args.from, to: args.to },
-  })
+  const invalidated =
+    (await invalidateRunCalculation(supabase, args.companyId, {
+      employeeId: args.employeeId,
+      workedDays: { from: args.from, to: args.to },
+    })) ??
+    (await invalidateRunCalculation(supabase, args.companyId, {
+      employeeId: args.employeeId,
+      salaryRunIds: checked.carriedReaderRunIds,
+    }))
   if (invalidated) return invalidated
 
   const { count, error } = await supabase

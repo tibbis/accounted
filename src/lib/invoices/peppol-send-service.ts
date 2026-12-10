@@ -48,6 +48,7 @@ import {
   restoreUnbookedDraft,
   type MarkSentAndBookResult,
 } from '@/lib/invoices/issue-and-book-invoice'
+import { noFiscalYearMessages } from '@/lib/invoices/no-fiscal-year-messages'
 import { isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { hasRequiredInvoicePaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
 import { snapshotInvoicePayee } from '@/lib/invoices/invoice-payee'
@@ -94,6 +95,7 @@ import {
 import { isSandboxCompany } from '@/lib/sandbox/guard'
 import { listInvoiceAttachments, loadInvoiceEmailAttachments } from '@/lib/invoices/invoice-attachments'
 import { peppolAttachmentIssues, type PeppolAttachmentFile } from '@/lib/invoices/peppol-bis-billing'
+import { buyerPeppolRecipient, type BuyerPeppolRecipient } from '@/lib/invoices/peppol-recipient-label'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { usageGateRefusal } from '@/lib/usage/gate'
 import type { CompanySettings, Invoice } from '@/types'
@@ -132,8 +134,10 @@ export function peppolPreconditionMessages(code: string | null | undefined): { m
 
 /**
  * The English sentence that goes with a send failure's Swedish override, for
- * the dashboard's bilingual envelope (the operation outcome carries Swedish
- * only; the v1 and MCP doors answer the registry's English).
+ * the dashboard's bilingual envelope (the operation outcome mostly carries
+ * Swedish only; the v1 and MCP doors answer the registry's English). A
+ * failure that carries both (the issue step's refusal of an invoice date
+ * without an open fiscal year) answers its own English.
  */
 export function peppolSendFailureMessageEn(
   outcome: Extract<OperationOutcome<unknown>, { ok: false }>,
@@ -147,7 +151,58 @@ export function peppolSendFailureMessageEn(
     const issues = outcome.details?.issues as Array<{ message_en?: string }> | undefined
     return issues?.[0]?.message_en
   }
+  const notReachable = peppolRecipientNotReachableMessages(outcome.code, outcome.details)
+  if (notReachable) return notReachable.messageEn
+  if (outcome.messageSv && outcome.messageEn) return outcome.messageEn
   return peppolAfterIssueMessages(outcome.code, outcome.details)?.messageEn
+}
+
+/**
+ * The Swedish sentence the dashboard answers for a send failure: the
+ * recipient Peppol does not know, named from the refusal's details, else
+ * the send's own override, else none (the registry's sentence).
+ */
+export function peppolSendFailureMessageSv(
+  outcome: Extract<OperationOutcome<unknown>, { ok: false }>,
+): string | undefined {
+  return peppolRecipientNotReachableMessages(outcome.code, outcome.details)?.messageSv ?? outcome.messageSv
+}
+
+/** Whose number the send looked up: the card's own Peppol id, or 0007 and the organisationsnummer (buyerPeppolRecipient). */
+export type PeppolRecipientSource = 'peppol_id' | 'org_number'
+
+export function peppolRecipientSource(recipient: BuyerPeppolRecipient): PeppolRecipientSource {
+  return recipient.ownId ? 'peppol_id' : 'org_number'
+}
+
+/**
+ * What the dashboard answers when Peppol does not know the recipient, or
+ * knows it but it takes no invoice, in both languages, from the refusal's
+ * details: the participant that was looked up (scheme and identifier, the
+ * one buyerPeppolParticipant addressed) and what to check, the Peppol id on
+ * the customer card when the card holds one (recipient_source 'peppol_id'),
+ * else the organisation number. Null for any other code, or details without
+ * them: the registry's sentence stands. Composed at the door rather than
+ * carried on the outcome as messageSv, which the v1 envelope would write
+ * over details.reason, the machine reason API clients read.
+ */
+export function peppolRecipientNotReachableMessages(
+  code: string,
+  details: Record<string, unknown> | undefined,
+): { messageSv: string; messageEn: string } | null {
+  if (code !== 'PEPPOL_RECIPIENT_NOT_REACHABLE') return null
+  const { scheme, identifier, recipient_source: source } = details ?? {}
+  if (typeof scheme !== 'string' || typeof identifier !== 'string' || (source !== 'peppol_id' && source !== 'org_number')) return null
+  const recipient = `${scheme}:${identifier}`
+  return source === 'peppol_id'
+    ? {
+        messageSv: `Kundens Peppol-id ${recipient} är inte registrerat för att ta emot e-fakturor via Peppol. Kontrollera Peppol-id:t på kundkortet eller skicka fakturan på annat sätt.`,
+        messageEn: `The customer's Peppol id ${recipient} is not registered to receive e-invoices via Peppol. Check the Peppol id on the customer card or deliver the invoice another way.`,
+      }
+    : {
+        messageSv: `Kundens organisationsnummer (${recipient}) är inte registrerat för att ta emot e-fakturor via Peppol. Kontrollera organisationsnumret eller skicka fakturan på annat sätt.`,
+        messageEn: `The customer's organisation number (${recipient}) is not registered to receive e-invoices via Peppol. Check the organisation number or deliver the invoice another way.`,
+      }
 }
 
 const REJECTED_AFTER_ISSUE = 'PEPPOL_SUBMISSION_REJECTED_AFTER_ISSUE'
@@ -312,7 +367,15 @@ async function invoiceHandedToPeppol(service: SupabaseClient, companyId: string,
 export async function sendInvoiceViaPeppol(
   ctx: OperationContext,
   invoiceId: string,
-  options: PeppolDoorOptions & { dryRun?: boolean } = {},
+  options: PeppolDoorOptions & {
+    dryRun?: boolean
+    /**
+     * The caller planned to issue a draft (the invoice list's send): an
+     * invoice issued meanwhile, elsewhere, is refused as already sent instead
+     * of delivered a second time.
+     */
+    draftOnly?: boolean
+  } = {},
 ): Promise<OperationOutcome<PeppolSendResult>> {
   const { supabase, companyId, log } = ctx
   const dryRun = options.dryRun === true
@@ -372,6 +435,9 @@ export async function sendInvoiceViaPeppol(
   }
 
   const wasDraft = invoice.status === 'draft'
+  if (options.draftOnly && !wasDraft) {
+    return refuse('INVOICE_ALREADY_SENT', { details: { currentStatus: invoice.status } })
+  }
   // A draft is issued (numbered, marked sent, booked) before the network gets
   // it (submitStagedDocument). Refuse up front what issuance would refuse,
   // before any number is taken.
@@ -516,8 +582,13 @@ async function submitStagedDocument(args: {
         ? await stagePeppolDelivery({ supabase, companyId, invoiceId, document })
         : await stagePeppolDeliveryAsActor({ supabase: service, companyId, invoiceId, actorId: userId, document })
     } catch (err) {
+      // No fiscal year covers the invoice date: the date and the way on, as
+      // the issue step says it on every other send door.
       if (isFiscalPeriodMissingError(err)) {
-        return refuse('PEPPOL_FISCAL_PERIOD_MISSING', { details: { invoice_date: invoice.invoice_date } })
+        return refuse('PEPPOL_FISCAL_PERIOD_MISSING', {
+          details: { invoice_date: invoice.invoice_date },
+          ...noFiscalYearMessages(invoice.invoice_date, invoice.status === 'draft'),
+        })
       }
       throw err
     }
@@ -553,6 +624,45 @@ async function submitStagedDocument(args: {
       recipient: document.recipient,
     })
 
+    // A refusal at the recipient lookup leaves the delivery staged and live
+    // (a resend looks the recipient up again), but the row says why: the
+    // refusal code and its reason in status_detail, where support and the
+    // invoice page's Peppol status read it. The event keeps the status
+    // 'staged' and is dated after the row's status_at, which is what lets a
+    // same-status event write the detail. A failed write only logs: the
+    // answer to the caller is the same either way.
+    const recordLookupRefusal = async (
+      refusalCode: string,
+      reason: string | null,
+      payload: Record<string, unknown>,
+    ): Promise<void> => {
+      try {
+        const stagedAt = Date.parse(delivery.status_at)
+        const occurredAt = new Date(Number.isFinite(stagedAt) ? Math.max(Date.now(), stagedAt + 1) : Date.now()).toISOString()
+        await persistVerifiedPeppolEvent({
+          supabase: service,
+          companyId,
+          event: sendEvent({
+            provider,
+            tenantId,
+            idempotencyKey: delivery.idempotency_key,
+            providerSubmissionId: null,
+            code: 'recipient_lookup_refused',
+            status: 'staged',
+            terminal: false,
+            statusDetail: (reason ? `${refusalCode}: ${reason}` : refusalCode).slice(0, 500),
+            occurredAt,
+            payload: { refusal_code: refusalCode, ...payload },
+          }),
+        })
+      } catch (err) {
+        log.error('Peppol lookup refusal could not be recorded on the delivery', err as Error, {
+          invoiceId,
+          refusalCode,
+        })
+      }
+    }
+
     // A lookup that cannot be performed is not a lookup that answered "not
     // registered" and never a verdict on the document: the delivery stays
     // staged, nothing terminal is recorded, and the answer is always 502
@@ -567,9 +677,19 @@ async function submitStagedDocument(args: {
         retryable: err.retryable,
         transportCode: err.code,
       })
+      // The stable code is what is persisted; the adapter's prose stays in
+      // the event's raw payload.
+      await recordLookupRefusal('PEPPOL_LOOKUP_FAILED', err.code, {
+        code: err.code,
+        retryable: err.retryable,
+        error: (err.detail ?? err.message).slice(0, 500),
+      })
       return { ok: false, code: 'PEPPOL_LOOKUP_FAILED', details: { reason: err.detail, code: err.code } }
     }
     if (!lookup.reachable) {
+      await recordLookupRefusal('PEPPOL_RECIPIENT_NOT_REACHABLE', lookup.reasonCode, {
+        reason: lookup.reasonCode,
+      })
       return {
         ok: false,
         code: 'PEPPOL_RECIPIENT_NOT_REACHABLE',
@@ -577,12 +697,17 @@ async function submitStagedDocument(args: {
           scheme: document.recipient.scheme,
           identifier: document.recipient.identifier,
           reason: lookup.reasonCode,
+          recipient_source: peppolRecipientSource(buyerPeppolRecipient(invoice.customer)),
         },
       }
     }
     const supportsInvoice = lookup.capabilities.length === 0
       || lookup.capabilities.some((c) => c.documentTypeId === PEPPOL_BIS_BILLING_INVOICE_DOCUMENT_TYPE_ID)
     if (!supportsInvoice) {
+      await recordLookupRefusal('PEPPOL_RECIPIENT_NOT_REACHABLE', 'document_type_not_supported', {
+        reason: 'document_type_not_supported',
+        capabilities: lookup.capabilities.length,
+      })
       return {
         ok: false,
         code: 'PEPPOL_RECIPIENT_NOT_REACHABLE',
@@ -590,6 +715,7 @@ async function submitStagedDocument(args: {
           scheme: document.recipient.scheme,
           identifier: document.recipient.identifier,
           reason: 'document_type_not_supported',
+          recipient_source: peppolRecipientSource(buyerPeppolRecipient(invoice.customer)),
         },
       }
     }
@@ -605,10 +731,13 @@ async function submitStagedDocument(args: {
         if (isBookkeepingError(issue.bookingError)) {
           return { ok: false, code: (issue.bookingError as { code: string }).code, error: issue.bookingError }
         }
+        // An invoice date without an open fiscal year names the date and
+        // what to do (invoiceDatePeriodRefusal).
         return {
           ok: false,
           code: issue.errorCode,
-          ...(issue.reason ? { details: { reason: issue.reason } } : {}),
+          ...(issue.details ? { details: issue.details } : issue.reason ? { details: { reason: issue.reason } } : {}),
+          ...(issue.messageSv ? { messageSv: issue.messageSv, messageEn: issue.messageEn } : {}),
         }
       }
       issued = issue

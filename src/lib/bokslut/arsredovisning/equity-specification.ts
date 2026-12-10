@@ -32,7 +32,7 @@
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fetchEntriesWithAccountLines, fetchEntryLines } from '@/lib/bookkeeping/entry-lines'
-import { isZeroOre, roundOre, sumOre } from '@/lib/money'
+import { equalOre, isZeroOre, roundOre, sumOre } from '@/lib/money'
 import {
   K2_BR_LAYOUT,
   K2_BR_MAPPINGS,
@@ -40,20 +40,38 @@ import {
   type K2LegalForm,
   type K2MappingResult,
 } from '@/lib/bokslut/ixbrl/k2-mapper'
-import { roundWhole } from '@/lib/bokslut/ixbrl/whole-kronor'
+import { hasOre, roundingDifferenceTaker, roundWhole } from '@/lib/bokslut/ixbrl/whole-kronor'
+import { DEFERRED_TAX_ASSET_ACCOUNT, DEFERRED_TAX_LIABILITY_ACCOUNT } from '@/lib/bokslut/tax-provision/deferred-tax'
 import type { TrialBalanceRow } from '@/types'
 import type { EgetKapitalForandring } from '@/lib/bokslut/ixbrl/types'
+import { formatCurrency } from '@/lib/utils'
+import {
+  PREVIOUS_YEAR_EQUITY_UNSTATED_CODE,
+  PREVIOUS_YEAR_EQUITY_UNTIED_CODE,
+  statedEquityRowsSum,
+  statedEquityRowsTie,
+  type PreviousYearEquityMovements,
+  type StatedEquityPost,
+  type StatedEquityTarget,
+} from './balance-file-equity'
 
 // ─── Kinds ─────────────────────────────────────────────────────────────────
 
 export {
-  EQUITY_MOVEMENT_KINDS,
-  USER_CLASSIFIABLE_KINDS,
-  equityMovementLabel,
   type EquityMovementKind,
-  type EquityMovementKindInfo,
 } from './equity-kinds'
-import { EQUITY_MOVEMENT_KINDS, equityMovementLabel, type EquityMovementKind } from './equity-kinds'
+import {
+  EQUITY_MOVEMENT_KINDS,
+  K3_ONLY_KINDS,
+  K3_OPENING_ADJUSTMENT_ROWS,
+  adjustedOpeningBalance,
+  equityBalanceLabel,
+  equityMovementLabel,
+  equityOpeningAdjustmentKinds,
+  k3MatrixRefuses,
+  type EquityMovementKind,
+  type EquityRowLabels,
+} from './equity-kinds'
 
 // ─── Posts ─────────────────────────────────────────────────────────────────
 
@@ -158,6 +176,12 @@ export interface EquityEntry {
   source_type: string | null
   reverses_id: string | null
   lines: Array<{ account_number: string; debit: number; credit: number }>
+  /**
+   * The kind the books record for the verifikat (the K3 transition,
+   * K3_TRANSITION_KIND): it is read as that kind, and no user choice
+   * replaces it.
+   */
+  recorded_kind?: EquityMovementKind
 }
 
 export interface EquityYearInput {
@@ -176,6 +200,20 @@ export interface EquityYearInput {
    * difference is shown as the year's result and an omföring, marked derived.
    */
   balanceSheetClosing?: Readonly<Record<string, number>>
+  /**
+   * The year came in as an SIE balance file (balance-file-year.ts): no
+   * verifikat in these books, the results as the file states them. Read on
+   * a K3 year only (rowLabels 'k3').
+   */
+  balanceFile?: BalanceFileYearInput
+}
+
+/** A year read from an SIE balance file: the results its #RES states (balance-file-year.ts). */
+export interface BalanceFileYearInput {
+  /** The year's result (#RES 0), credit-positive. */
+  result: number
+  /** The year before's result (#RES -1), credit-positive; null when the file has none. */
+  previousResult: number | null
 }
 
 /** The user's classification of a verifikat the ledger cannot classify, by journal entry id. */
@@ -221,6 +259,47 @@ export interface EquitySpecificationYear {
   /** Verifikat the user classified (the overrides), so the choice can be seen
    *  and changed. Absent when there are none. */
   user_classified?: Array<UnclassifiedEquityEntry & { kind: EquityMovementKind }>
+  /**
+   * K3 only: the year's transfers the user may state as täckning av förlust
+   * (isLossCoverTransfer), whether they did or not. Absent when there are none.
+   */
+  loss_cover_transfers?: LossCoverTransfer[]
+  /**
+   * K3, a year read from an SIE balance file: the posts whose change the
+   * file does not show in full, or that have stated rows
+   * (previous_year_equity_movements). Absent on any other year.
+   */
+  balance_file?: { posts: BalanceFileEquityPost[] }
+}
+
+/** A post of a year read from an SIE balance file, as the user states its movements. */
+export interface BalanceFileEquityPost extends StatedEquityTarget {
+  concept: string
+  label: string
+  /**
+   * What the file does not show of the post's change for the year, in
+   * whole kronor, rounded once from its exact figure (`unexplained_exact`,
+   * to the öre, which the stated rows tie to: balance-file-equity.ts
+   * statedEquityRowsTie): the Övriga förändringar the post prints unless
+   * its rows tie, none for less than a krona.
+   */
+  unexplained: number
+  /** The rows the user stated for the post: their sum, and whether they tie. Absent when none. */
+  stated?: { sum: number; ties: boolean }
+}
+
+/** A transfer from LOSS_COVER_SOURCES to balanserat resultat. */
+export interface LossCoverTransfer {
+  journal_entry_id: string
+  voucher: string | null
+  entry_date: string
+  description: string | null
+  /** What reached balanserat resultat. */
+  amount: number
+  /** The posts it came from. */
+  concepts: string[]
+  /** What the ledger reads it as when the user states nothing. */
+  default_kinds: EquityMovementKind[]
 }
 
 export interface EquitySpecification {
@@ -232,12 +311,18 @@ export interface EquitySpecification {
   /** Kinds with a movement in either year, in presentation order. */
   kinds: EquityMovementKind[]
   /**
-   * 'k2' on a report that prints the K2 taxonomy's row labels
-   * (equityMovementLabel). Absent on a K3 report, and on a K2 report built
-   * before those labels existed: a locked version keeps the row labels it
-   * was signed with.
+   * The regelverk whose taxonomy names the rows (equityMovementLabel,
+   * equityBalanceLabel): 'k2' or 'k3'. On a K3 report it also means the
+   * movements K3's eget kapital matrix gives a row of their own were read
+   * as such (K3_ONLY_KINDS). Absent on a report built before those labels
+   * existed: a locked version keeps the row labels it was signed with.
    */
-  row_labels?: 'k2'
+  row_labels?: EquityRowLabels
+  /**
+   * K3: the user's comment on the changes, printed under the table
+   * (EQUITY_REQUIREMENT_ID). Absent when there is none.
+   */
+  comment?: string
   warnings: string[]
   /** Where the books and the balance sheet disagree (empty when they tie). */
   integrity_issues: string[]
@@ -277,6 +362,8 @@ const MEMBER_CAPITAL_CONCEPTS = new Set(['Medlemsinsatser', 'Forlagsinsatser'])
 interface EntryAnalysis {
   /** Net credit per concept on the equity lines. */
   byConcept: ConceptAmountsMap
+  /** Credits and debits per concept on the equity lines, before netting. */
+  gross: Map<string, { credit: number; debit: number }>
   /** Net credit per equity account. */
   byAccount: Map<string, number>
   /** The non-equity lines. */
@@ -287,6 +374,7 @@ interface EntryAnalysis {
 
 function analyse(entry: EquityEntry, posts: readonly EquityPostDefinition[]): EntryAnalysis | null {
   const byConcept: ConceptAmountsMap = new Map()
+  const gross = new Map<string, { credit: number; debit: number }>()
   const byAccount = new Map<string, number>()
   const counter: Array<{ account_number: string; net: number }> = []
   for (const line of entry.lines) {
@@ -295,14 +383,30 @@ function analyse(entry: EquityEntry, posts: readonly EquityPostDefinition[]): En
     if (post) {
       byConcept.set(post.concept, roundOre((byConcept.get(post.concept) ?? 0) + net))
       byAccount.set(line.account_number, roundOre((byAccount.get(line.account_number) ?? 0) + net))
+      const sides = gross.get(post.concept) ?? { credit: 0, debit: 0 }
+      gross.set(post.concept, {
+        credit: roundOre(sides.credit + (Number(line.credit) || 0)),
+        debit: roundOre(sides.debit + (Number(line.debit) || 0)),
+      })
     } else {
       counter.push({ account_number: line.account_number, net })
     }
   }
   if (byConcept.size === 0) return null
   const equityNet = sumOre([...byConcept.values()])
-  return { byConcept, byAccount, counter, equityNet }
+  return { byConcept, gross, byAccount, counter, equityNet }
 }
+
+/** The kinds of a transfer between equity posts: what leaves one post reaches another. */
+const INTERNAL_KINDS: ReadonlySet<EquityMovementKind> = new Set<EquityMovementKind>([
+  'resultatdisposition',
+  'omforing',
+  'fondemission',
+  'forandring_reservfond',
+  'tackning_forlust',
+  'aktivering_utvecklingsutgifter',
+  'upplosning_fond_utvecklingsutgifter',
+])
 
 /** The kind of a purely internal transfer between equity posts. */
 function internalKind(byConcept: ConceptAmountsMap): EquityMovementKind {
@@ -372,16 +476,211 @@ function externalKind(analysis: EntryAnalysis): EquityMovementKind {
   return 'ovrigt'
 }
 
+type EntryPart = { concept: string; kind: EquityMovementKind; amount: number }
+
+/** BAS 1370 and 2240, where deferred tax is booked (tax-provision/deferred-tax.ts). */
+const DEFERRED_TAX_ACCOUNTS: readonly AccountRange[] = [
+  { start: DEFERRED_TAX_ASSET_ACCOUNT, end: DEFERRED_TAX_ASSET_ACCOUNT },
+  { start: DEFERRED_TAX_LIABILITY_ACCOUNT, end: DEFERRED_TAX_LIABILITY_ACCOUNT },
+]
+
+/**
+ * K3 only: the deferred tax on an uppskrivning or a fair value change
+ * booked against its fund is the Skatteeffekt row of K3's eget kapital
+ * matrix, not part of the movement it is the tax on (K3 6.3 kommentar:
+ * "skatteeffekten av en transaktion eller händelse som redovisas mot eget
+ * kapital redovisas i eget kapital"; K3 29.22). Read only off a verifikat
+ * that moves that one fund, against 1370 or 2240: the tax part, then the
+ * rest as its own kind. Null for any other verifikat.
+ */
+function k3TaxEffectParts(analysis: EntryAnalysis): EntryPart[] | null {
+  const moved = [...analysis.byConcept.entries()].filter(([, amount]) => !isZeroOre(amount))
+  if (moved.length !== 1) return null
+  const [concept] = moved[0]
+  if (concept !== 'Uppskrivningsfond' && concept !== 'FondVerkligtVarde') return null
+  const taxLines = analysis.counter.filter((line) => inRanges(line.account_number, DEFERRED_TAX_ACCOUNTS) && !isZeroOre(line.net))
+  if (taxLines.length === 0) return null
+  // A tax liability credited (or an asset debited) lowers equity by as much.
+  const effect = roundOre(-sumOre(taxLines.map((line) => line.net)))
+  const parts: EntryPart[] = [{ concept, kind: 'skatteeffekt', amount: effect }]
+  const rest = roundOre(analysis.equityNet - effect)
+  if (!isZeroOre(rest)) {
+    const withoutTax: EntryAnalysis = {
+      ...analysis,
+      byConcept: new Map([[concept, rest]]),
+      counter: analysis.counter.filter((line) => !taxLines.includes(line)),
+      equityNet: rest,
+    }
+    parts.push({ concept, kind: externalKind(withoutTax), amount: rest })
+  }
+  return parts
+}
+
+/**
+ * The omföringar K3's eget kapital matrix gives a row of their own (K3 6.3 e,
+ * whose kommentar names the development fund), each with the free posts the
+ * row has a figure for:
+ *   - to fond för utvecklingsutgifter from fritt eget kapital: aktivering
+ *     (ÅRL 4 kap. 2 § andra stycket);
+ *   - from the fund back to balanserat resultat: upplösning (ÅRL 4 kap. 8 §);
+ *   - between reservfond and fritt eget kapital, either way: förändring av
+ *     reservfond (fri överkursfond only as the source of an increase).
+ */
+const K3_TRANSFER_ROWS: ReadonlyArray<{
+  fund: string
+  direction: 1 | -1
+  kind: EquityMovementKind
+  counterparts: readonly string[]
+}> = [
+  { fund: 'FondUtvecklingsutgifter', direction: 1, kind: 'aktivering_utvecklingsutgifter', counterparts: [RETAINED_CONCEPT, 'Overkursfond'] },
+  { fund: 'FondUtvecklingsutgifter', direction: -1, kind: 'upplosning_fond_utvecklingsutgifter', counterparts: [RETAINED_CONCEPT] },
+  { fund: 'Reservfond', direction: 1, kind: 'forandring_reservfond', counterparts: [RETAINED_CONCEPT, RESULT_CONCEPT, 'Overkursfond'] },
+  { fund: 'Reservfond', direction: -1, kind: 'forandring_reservfond', counterparts: [RETAINED_CONCEPT, RESULT_CONCEPT] },
+]
+
+/**
+ * K3 only: the posts K3's eget kapital matrix shows taken to cover a loss.
+ * Its row Täckning av förlust has a cell "Minskning av aktiekapitalet vid
+ * täckning av förlust" and the same for bunden överkursfond,
+ * uppskrivningsfond, reservfond, fond för utvecklingsutgifter and fri
+ * överkursfond, against "Ökning av balanserat resultat vid täckning av
+ * förlust", with the total "Förändring inom eget kapital vid täckning av
+ * förlust". Whether a transfer from one of them to balanserat resultat
+ * covers a loss is a decision the books do not show: ÅRL 4 kap. 7 § första
+ * stycket 2 lets an aktiebolag take the uppskrivningsfond or the fond för
+ * utvecklingsutgifter i anspråk for "täckning av förlust enligt fastställd
+ * balansräkning när förlusten inte kan täckas av fritt eget kapital", and
+ * 4 kap. 8 § lists that apart from moving the part of the fund that
+ * answers to a depreciation or a disposal to fritt eget kapital. The ledger
+ * reads such a transfer as what it books (förändring av reservfond,
+ * upplösning, omföring); the user may state it as täckning av förlust.
+ */
+const LOSS_COVER_SOURCES: ReadonlySet<string> = new Set([
+  'Aktiekapital',
+  'OverkursfondBunden',
+  'Uppskrivningsfond',
+  'Reservfond',
+  'FondUtvecklingsutgifter',
+  'Overkursfond',
+])
+
+/**
+ * A verifikat that debits LOSS_COVER_SOURCES and credits balanserat resultat
+ * by as much, line by line, and moves no other equity post. A verifikat that
+ * also credits a source (the year-end transfer of the development fund,
+ * which shows aktivering beside upplösning) is not one, and neither is a
+ * storno (the caller leaves those out): it corrects another verifikat.
+ */
+function isLossCoverTransfer(analysis: EntryAnalysis): boolean {
+  if (!isZeroOre(analysis.equityNet)) return false
+  let source = false
+  let retained = false
+  for (const [concept, sides] of analysis.gross) {
+    if (isZeroOre(sides.credit) && isZeroOre(sides.debit)) continue
+    if (concept === RETAINED_CONCEPT && isZeroOre(sides.debit)) retained = true
+    else if (LOSS_COVER_SOURCES.has(concept) && isZeroOre(sides.credit)) source = true
+    else return false
+  }
+  return source && retained
+}
+
+/**
+ * K3 only: why the matrix cannot show a verifikat as the kind the user chose
+ * for it, or null when it can. Täckning av förlust takes only a transfer
+ * from LOSS_COVER_SOURCES to balanserat resultat (isLossCoverTransfer), never
+ * a storno; a cell that takes increases only refuses a decrease
+ * (k3MatrixRefuses).
+ */
+function k3ChoiceRefusal(
+  kind: EquityMovementKind,
+  parts: readonly EntryPart[],
+  entry: { lossCover: boolean; storno: boolean },
+  posts: readonly EquityPostDefinition[],
+): string | null {
+  const row = equityMovementLabel(kind, 'k3')
+  const postLabel = (concept: string) =>
+    (posts.find((post) => post.concept === concept)?.label ?? EQUITY_POST_LABELS[concept] ?? concept).toLowerCase()
+  if (kind === 'tackning_forlust' && entry.storno) {
+    return `kan inte redovisas som ${row.toLowerCase()}: det är en storno, en rättelse av ett annat verifikat.`
+  }
+  if (kind === 'tackning_forlust' && !entry.lossCover) {
+    const sources = [...LOSS_COVER_SOURCES].map(postLabel)
+    return `kan inte redovisas som ${row.toLowerCase()}: raden ${row} i K3-taxonomins förändringar i eget kapital visar bara en minskning av ${sources.slice(0, -1).join(', ')} eller ${sources[sources.length - 1]} som förs till balanserat resultat.`
+  }
+  const refused = parts.find((part) => part.kind === kind && k3MatrixRefuses(kind, part.concept, part.amount))
+  if (refused) {
+    const post = postLabel(refused.concept)
+    return `kan inte redovisas som ${row.toLowerCase()}: det minskar ${post}, och raden ${row} i K3-taxonomins förändringar i eget kapital tar bara en ökning av ${post}.`
+  }
+  return null
+}
+
+/**
+ * K3 only: carve the matrix's own transfers out of an internal transfer
+ * (`internal` loses what they take). Each fund movement is matched with
+ * its counterparts moving the other way, largest first; what finds none
+ * stays for internalKind. A verifikat that both credits and debits the
+ * development fund against balanserat resultat (the year-end transfer,
+ * development-fund.ts) shows both: the credits as aktivering, the debits
+ * as upplösning.
+ */
+function k3TransferParts(internal: ConceptAmountsMap, analysis: EntryAnalysis): EntryPart[] {
+  const out: EntryPart[] = []
+  const fund = analysis.gross.get('FondUtvecklingsutgifter')
+  const retained = analysis.gross.get(RETAINED_CONCEPT)
+  const onlyFundAndRetained = [...internal.keys()].every((concept) => concept === 'FondUtvecklingsutgifter' || concept === RETAINED_CONCEPT)
+  if (
+    fund && retained && onlyFundAndRetained && isZeroOre(analysis.equityNet)
+    && fund.credit > 0 && fund.debit > 0
+    && equalOre(retained.debit, fund.credit) && equalOre(retained.credit, fund.debit)
+  ) {
+    out.push(
+      { concept: 'FondUtvecklingsutgifter', kind: 'aktivering_utvecklingsutgifter', amount: fund.credit },
+      { concept: RETAINED_CONCEPT, kind: 'aktivering_utvecklingsutgifter', amount: roundOre(-fund.credit) },
+      { concept: 'FondUtvecklingsutgifter', kind: 'upplosning_fond_utvecklingsutgifter', amount: roundOre(-fund.debit) },
+      { concept: RETAINED_CONCEPT, kind: 'upplosning_fond_utvecklingsutgifter', amount: fund.debit },
+    )
+    internal.clear()
+    return out
+  }
+  for (const row of K3_TRANSFER_ROWS) {
+    const moved = internal.get(row.fund) ?? 0
+    if (isZeroOre(moved) || Math.sign(moved) !== row.direction) continue
+    let left = Math.abs(moved)
+    let matched = 0
+    const counterparts = row.counterparts
+      .map((concept): [string, number] => [concept, internal.get(concept) ?? 0])
+      .filter(([, amount]) => !isZeroOre(amount) && Math.sign(amount) === -row.direction)
+      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
+    for (const [concept, amount] of counterparts) {
+      if (left <= 0) break
+      const take = roundOre(Math.min(Math.abs(amount), left))
+      out.push({ concept, kind: row.kind, amount: roundOre(-row.direction * take) })
+      internal.set(concept, roundOre(amount + row.direction * take))
+      left = roundOre(left - take)
+      matched = roundOre(matched + take)
+    }
+    if (matched > 0) {
+      out.push({ concept: row.fund, kind: row.kind, amount: roundOre(row.direction * matched) })
+      internal.set(row.fund, roundOre(moved - row.direction * matched))
+    }
+  }
+  return out
+}
+
 /**
  * Split a verifikat into movements per concept and kind. The part that moves
  * equity against other accounts (equityNet) is attributed to the posts that
  * moved in that direction, largest first; the rest is an internal transfer.
+ * `k3`: the matrix's own rows are read as well (k3TaxEffectParts,
+ * k3TransferParts); a kind forced on the verifikat wins over them.
  */
-function classifyEntry(
-  analysis: EntryAnalysis,
-  forced: EquityMovementKind | null,
-): Array<{ concept: string; kind: EquityMovementKind; amount: number }> {
-  const out: Array<{ concept: string; kind: EquityMovementKind; amount: number }> = []
+function classifyEntry(analysis: EntryAnalysis, forced: EquityMovementKind | null, k3 = false): EntryPart[] {
+  if (k3 && !forced) {
+    const taxEffect = k3TaxEffectParts(analysis)
+    if (taxEffect) return taxEffect
+  }
+  const out: EntryPart[] = []
   const remaining = new Map(analysis.byConcept)
   if (!isZeroOre(analysis.equityNet)) {
     const kind = forced ?? externalKind(analysis)
@@ -399,11 +698,27 @@ function classifyEntry(
     }
   }
   const internal = new Map([...remaining.entries()].filter(([, amount]) => !isZeroOre(amount)))
+  const internalForced = forced && isZeroOre(analysis.equityNet) ? forced : null
+  if (k3 && internal.size > 0 && !internalForced) {
+    out.push(...k3TransferParts(internal, analysis))
+    for (const [concept, amount] of internal) if (isZeroOre(amount)) internal.delete(concept)
+  }
   if (internal.size > 0) {
-    const kind = forced && isZeroOre(analysis.equityNet) ? forced : internalKind(internal)
+    const kind = internalForced ?? internalKind(internal)
     for (const [concept, amount] of internal) out.push({ concept, kind, amount })
   }
   return out
+}
+
+/**
+ * Whether a storno undoes exactly what the verifikat it reverses moved,
+ * post by post: its movements are then the original's, negated.
+ */
+function mirrors(analysis: EntryAnalysis, original: readonly EntryPart[]): boolean {
+  const moved = new Map<string, number>()
+  for (const part of original) moved.set(part.concept, roundOre((moved.get(part.concept) ?? 0) + part.amount))
+  const concepts = new Set([...moved.keys(), ...analysis.byConcept.keys()])
+  return original.length > 0 && [...concepts].every((concept) => equalOre(analysis.byConcept.get(concept) ?? 0, -(moved.get(concept) ?? 0)))
 }
 
 // ─── Builder ───────────────────────────────────────────────────────────────
@@ -422,13 +737,18 @@ function addMovement(target: Partial<Record<EquityMovementKind, number>>, kind: 
  * One year of the specification, pure. Opening and closing per post from the
  * trial balance; movements from the verifikat; whatever the verifikat do not
  * explain (it should be nothing) lands in 'ovrigt' with a warning.
+ * `rowLabels` 'k3' reads the rows K3's eget kapital matrix has of its own
+ * (K3_ONLY_KINDS); any other year never shows one, and ignores a user's
+ * choice of one.
  */
 export function computeEquitySpecificationYear(
   posts: readonly EquityPostDefinition[],
   input: EquityYearInput,
   overrides: EquityMovementOverrides = {},
   warnings: string[] = [],
+  rowLabels?: EquityRowLabels,
 ): EquitySpecificationYear {
+  const k3 = rowLabels === 'k3'
   const opening = new Map<string, number>()
   const booked = new Map<string, number>()
   for (const row of input.tbRows) {
@@ -440,19 +760,58 @@ export function computeEquitySpecificationYear(
 
   const movements = new Map<string, Partial<Record<EquityMovementKind, number>>>(posts.map((p) => [p.concept, {}]))
   const kindByEntry = new Map<string, EquityMovementKind>()
+  const partsByEntry = new Map<string, EntryPart[]>()
   const unclassified: UnclassifiedEquityEntry[] = []
   const userClassified: Array<UnclassifiedEquityEntry & { kind: EquityMovementKind }> = []
+  const lossCoverTransfers: LossCoverTransfer[] = []
   // Originals before their storno, so a reversal takes the kind of what it reverses.
   const ordered = [...input.entries].sort((a, b) =>
     a.reverses_id && !b.reverses_id ? 1 : !a.reverses_id && b.reverses_id ? -1 : a.entry_date.localeCompare(b.entry_date),
   )
+  const recordedEntries = new Set(input.entries.flatMap((entry) => (entry.recorded_kind ? [entry.id] : [])))
   for (const entry of ordered) {
     const analysis = analyse(entry, posts)
     if (!analysis) continue
-    const forced = overrides[entry.id] ?? (entry.reverses_id ? kindByEntry.get(entry.reverses_id) ?? null : null)
-    const parts = classifyEntry(analysis, forced)
+    const chosen = overrides[entry.id]
+    // K3: a storno that undoes its verifikat exactly takes its movements,
+    // negated, kind by kind (a year-end transfer can be two of the matrix's rows).
+    const reversed = entry.reverses_id ? partsByEntry.get(entry.reverses_id) : undefined
+    // A kind the books record is the verifikat's, whatever the user chose, and
+    // so is the exact storno's of such a verifikat: a choice saved on the storno
+    // would leave the pair apart, one movement on each of two rows.
+    const recorded = entry.recorded_kind
+    const undoesRecorded = Boolean(
+      entry.reverses_id && recordedEntries.has(entry.reverses_id) && reversed && mirrors(analysis, reversed),
+    )
+    let userKind = !recorded && !undoesRecorded && chosen && (k3 || !K3_ONLY_KINDS.has(chosen)) ? chosen : undefined
+    const partsAs = (kind: EquityMovementKind | undefined): EntryPart[] =>
+      k3 && !kind && reversed && mirrors(analysis, reversed)
+        ? reversed.map((part) => ({ ...part, amount: roundOre(-part.amount) }))
+        : classifyEntry(analysis, kind ?? (entry.reverses_id ? kindByEntry.get(entry.reverses_id) ?? null : null), k3)
+    let parts = partsAs(recorded ?? userKind)
+    const storno = Boolean(entry.reverses_id)
+    const lossCover = k3 && !storno && isLossCoverTransfer(analysis)
+    // K3: a choice the matrix cannot show is refused where it is applied,
+    // and the verifikat reads as booked.
+    const refusal = k3 && userKind ? k3ChoiceRefusal(userKind, parts, { lossCover, storno }, posts) : null
+    if (refusal) {
+      warnings.push(`Verifikat ${entry.voucher ?? entry.id} (${entry.entry_date}) ${refusal} Verifikatet visas som bokfört.`)
+      userKind = undefined
+      parts = partsAs(undefined)
+    }
+    if (lossCover) {
+      lossCoverTransfers.push({
+        journal_entry_id: entry.id,
+        voucher: entry.voucher,
+        entry_date: entry.entry_date,
+        description: entry.description,
+        amount: analysis.byConcept.get(RETAINED_CONCEPT) ?? 0,
+        concepts: [...analysis.byConcept.keys()].filter((concept) => concept !== RETAINED_CONCEPT),
+        default_kinds: [...new Set((userKind ? partsAs(undefined) : parts).map((part) => part.kind))],
+      })
+    }
+    partsByEntry.set(entry.id, parts)
     for (const part of parts) addMovement(movements.get(part.concept)!, part.kind, part.amount)
-    const userKind = overrides[entry.id]
     if (userKind) {
       userClassified.push({
         journal_entry_id: entry.id,
@@ -464,7 +823,7 @@ export function computeEquitySpecificationYear(
         kind: userKind,
       })
     }
-    const externalPart = parts.find((part) => part.kind !== 'resultatdisposition' && part.kind !== 'omforing' && part.kind !== 'fondemission')
+    const externalPart = parts.find((part) => !INTERNAL_KINDS.has(part.kind))
     kindByEntry.set(entry.id, externalPart?.kind ?? parts[0]?.kind ?? 'omforing')
     if (parts.some((part) => part.kind === 'ovrigt')) {
       unclassified.push({
@@ -502,6 +861,45 @@ export function computeEquitySpecificationYear(
     if (derived && movements.has(RESULT_CONCEPT)) addMovement(movements.get(RESULT_CONCEPT)!, 'arets_resultat', totalDiff)
   }
 
+  // K3, a year read from an SIE balance file (balance-file-year.ts): the
+  // books hold no verifikat of the year, so every post's change would be
+  // left over. Two movements the file determines are read from it (K3
+  // (BFNAR 2012:1) 6.3 a and e); the rest was a decision the file does not
+  // show, which the user states (balance-file-equity.ts), Övriga
+  // förändringar until then.
+  const balanceFile = k3 ? input.balanceFile : undefined
+  const resultMovements = movements.get(RESULT_CONCEPT)
+  if (balanceFile && resultMovements) {
+    // The year's result (6.3 a, the matrix's row Årets resultat): the
+    // file's #RES, unless the balance sheet derived it above (a year the
+    // source system left open, its result still on the result accounts).
+    if (resultMovements.arets_resultat === undefined) addMovement(resultMovements, 'arets_resultat', balanceFile.result)
+    // Last year's result balanced in ny räkning (6.3 e, the matrix's row
+    // Balanseras i ny räkning: Årets resultat to Balanserat resultat, total
+    // "Förändring inom eget kapital vid balansering i ny räkning"): when the
+    // post opened on exactly last year's result as the file's #RES -1
+    // states it, and the file shows all of it gone from the post by the
+    // year's end. The whole result moves, as the K3 examples on
+    // taxonomier.se print the row (Exempel 1a alone, Exempel 1c beside a
+    // dividend shown from Balanserat resultat); what was then paid out or
+    // set aside the file does not show.
+    const resultOpening = opening.get(RESULT_CONCEPT) ?? 0
+    const resultLeft = roundOre(
+      (booked.get(RESULT_CONCEPT) ?? 0) - resultOpening - sumOre(Object.values(resultMovements) as number[]),
+    )
+    const retainedMovements = movements.get(RETAINED_CONCEPT)
+    if (
+      retainedMovements
+      && balanceFile.previousResult !== null
+      && !isZeroOre(resultOpening)
+      && equalOre(resultOpening, balanceFile.previousResult)
+      && equalOre(resultLeft, -resultOpening)
+    ) {
+      addMovement(resultMovements, 'resultatdisposition', -resultOpening)
+      addMovement(retainedMovements, 'resultatdisposition', resultOpening)
+    }
+  }
+
   const postYears: EquityPostYear[] = []
   for (const post of posts) {
     const postOpening = opening.get(post.concept) ?? 0
@@ -511,9 +909,13 @@ export function computeEquitySpecificationYear(
     const residual = roundOre(closing - postOpening - explained)
     if (!isZeroOre(residual)) {
       addMovement(postMovements, 'ovrigt', residual)
-      warnings.push(
-        `${post.label} (${input.name}): ${formatKr(residual)} av årets förändring kunde inte knytas till något verifikat och visas som Övriga förändringar. Kontrollera bokföringen av eget kapital.`,
-      )
+      // A balance-file year has no verifikat to look for: what is left is
+      // asked for in whole kronor once presented (presentEquitySpecificationYear).
+      if (!balanceFile) {
+        warnings.push(
+          `${post.label} (${input.name}): ${formatKr(residual)} av årets förändring kunde inte knytas till något verifikat och visas som Övriga förändringar. Kontrollera bokföringen av eget kapital.`,
+        )
+      }
     }
     if (isZeroOre(postOpening) && isZeroOre(closing) && Object.keys(postMovements).length === 0) continue
     postYears.push({
@@ -551,6 +953,7 @@ export function computeEquitySpecificationYear(
     derived,
     unclassified,
     ...(userClassified.length > 0 ? { user_classified: userClassified } : {}),
+    ...(lossCoverTransfers.length > 0 ? { loss_cover_transfers: lossCoverTransfers } : {}),
   }
 }
 
@@ -581,6 +984,19 @@ export interface BuildEquitySpecificationInput {
   overrides?: EquityMovementOverrides
   placement?: EquitySpecification['placement']
   rowLabels?: EquitySpecification['row_labels']
+  comment?: string | null
+  /**
+   * K3: the comparison year's movements the user stated
+   * (balance-file-equity.ts), read when that year came in as an SIE balance
+   * file (previous.balanceFile) and ignored otherwise.
+   */
+  previousYearMovements?: PreviousYearEquityMovements
+}
+
+/** How a year read from an SIE balance file is presented (K3 only). */
+interface PresentedBalanceFile {
+  /** The movements the user stated, per post. */
+  stated: PreviousYearEquityMovements
 }
 
 /**
@@ -595,8 +1011,24 @@ const kr = roundWhole
  * The exact (öre) year as the årsredovisning prints it, in whole kronor: each
  * post closes on the balance sheet's own figure and opens on last year's
  * (the comparison column), the movements rounded so the column ties. A
- * rounding difference goes to the largest movement; a real gap (the books
- * do not open on last year's close) is an 'ovrigt' row and a warning.
+ * rounding difference goes to the largest movement when it had öre to
+ * round. When that one was booked in whole kronor (a dividend or
+ * disposition the stämma decided), it prints its booked amount and the
+ * krona goes to the largest other movement with öre that is not a transfer
+ * between posts and still prints within a krona of its booked amount, else
+ * to an 'ovrigt' row. A real gap (the books do not open
+ * on last year's close) is an 'ovrigt' row and a warning.
+ *
+ * A year read from an SIE balance file (`balanceFile`) lists what the file
+ * does not show of each post's change, to the öre and rounded once, and
+ * takes the user's stated rows in its place where they tie to it: less than
+ * a krona away, the öre left being rounding (balance-file-equity.ts
+ * statedEquityRowsTie). Its rounding difference goes to the largest
+ * movement with öre that is not a transfer between posts, else to the
+ * opening, as no balance sheet of this document shows the year's opening:
+ * never to Övriga förändringar, which holds what the file does not show,
+ * and never to one side of a transfer, whose total K3's "Förändring inom
+ * eget kapital" concepts take at 0 only (equity-table.ts describes).
  */
 function presentEquitySpecificationYear(
   exact: EquitySpecificationYear,
@@ -604,6 +1036,7 @@ function presentEquitySpecificationYear(
   closingOf: (concept: string) => number | null,
   openingOf: ((concept: string) => number | null) | null,
   warnings: string[],
+  balanceFile?: PresentedBalanceFile,
 ): EquitySpecificationYear {
   const rows = posts.map((post) => {
     const exactPost = exact.posts.find((p) => p.concept === post.concept)
@@ -615,7 +1048,7 @@ function presentEquitySpecificationYear(
       const rounded = kr(amount)
       if (rounded !== 0) movements[kind] = rounded
     }
-    return { post, closing, opening, booksOpening, movements }
+    return { post, closing, opening, booksOpening, movements, exactMovements: exactPost?.movements ?? {} }
   })
 
   // The year's ingående balans may already carry last year's result moved
@@ -640,25 +1073,94 @@ function presentEquitySpecificationYear(
   }
 
   const presented: EquityPostYear[] = []
+  const filePosts: BalanceFileEquityPost[] = []
   for (const row of rows) {
-    const { post, closing, movements } = row
+    const { post, closing, movements, exactMovements } = row
     let { opening } = row
+    if (balanceFile) {
+      // K3 6.3: what the file does not show of the post's change, to the öre.
+      // Stated rows that tie to it (less than a krona away) take its place
+      // before the column is tied below, so they print as stated and the öre
+      // left are rounding; with less than a krona to state, no rows tie.
+      // Otherwise it stays Övriga förändringar, rounded once, which the
+      // document prints untagged (balanceFileEquityIssues says so).
+      const exactUnexplained = ore(exactMovements.ovrigt ?? 0)
+      const target: StatedEquityTarget = { unexplained_exact: exactUnexplained }
+      const stated = balanceFile.stated[post.concept as StatedEquityPost]
+      const ties = statedEquityRowsTie(target, stated)
+      if (exactUnexplained !== 0 || stated) {
+        filePosts.push({
+          concept: post.concept,
+          label: post.label,
+          unexplained: kr(exactUnexplained),
+          ...target,
+          ...(stated ? { stated: { sum: statedEquityRowsSum(stated), ties } } : {}),
+        })
+      }
+      if (ties) {
+        delete movements.ovrigt
+        for (const [kind, amount] of Object.entries(stated ?? {}) as Array<[EquityMovementKind, number]>) {
+          const next = kr((movements[kind] ?? 0) + amount)
+          if (next === 0) delete movements[kind]
+          else movements[kind] = next
+        }
+      }
+    }
     const residual = kr(closing - opening - (Object.values(movements) as number[]).reduce((a, b) => a + b, 0))
     if (residual !== 0) {
-      const kinds = Object.keys(movements) as EquityMovementKind[]
-      if (kinds.length > 0 && Math.abs(residual) <= kinds.length + 1) {
-        // Rounding to whole kronor: the largest movement takes it.
-        const largest = kinds.reduce((a, b) => (Math.abs(movements[b]!) > Math.abs(movements[a]!) ? b : a))
-        movements[largest] = kr(movements[largest]! + residual)
-        if (movements[largest] === 0) delete movements[largest]
-      } else if (!openingOf && Math.abs(residual) <= 1) {
-        // Rounding with nothing moving and no comparison column to tie the
-        // opening to: the opening takes it.
+      // Only a movement with öre in its booked amount was rounded, and the
+      // largest movement takes the krona when it is one of them. One booked in
+      // whole kronor (a dividend the stämma decided) keeps its amount, as the
+      // balance sheet never changes an exact whole-krona post (k2-mapper.ts,
+      // smoothBrResidual): the krona then goes to the largest other movement
+      // with öre that is not a transfer, whose two posts would otherwise
+      // differ and that still prints within a krona of its booked amount
+      // after taking it (so one krona at most, in the direction it was
+      // rounded away from), else to its own 'ovrigt' row
+      // (roundingDifferenceTaker).
+      const largestOf = (kinds: EquityMovementKind[]) =>
+        kinds.reduce((a, b) => (Math.abs(movements[b] ?? 0) > Math.abs(movements[a] ?? 0) ? b : a))
+      const shown = Object.keys(movements) as EquityMovementKind[]
+      // Within this the residual is rounding, not a gap: a krona per movement
+      // shown and one for the balance sheet's own, or one when nothing moves.
+      const allowance = shown.length > 0 ? shown.length + 1 : 1
+      let taker: EquityMovementKind | undefined
+      if (Math.abs(residual) <= allowance) {
+        const largest = shown.length > 0 ? largestOf(shown) : undefined
+        // A year read from an SIE balance file goes straight to the
+        // candidates: its largest movement may be one side of a transfer.
+        if (!balanceFile && largest !== undefined && hasOre(exactMovements[largest] ?? 0)) {
+          taker = largest
+        } else {
+          const candidates = (Object.keys(exactMovements) as EquityMovementKind[]).filter(
+            (kind) =>
+              !INTERNAL_KINDS.has(kind) &&
+              // Övriga förändringar of a year read from an SIE balance file is
+              // what the file does not show, as the person is asked to state it.
+              !(balanceFile && kind === 'ovrigt'),
+          )
+          taker = roundingDifferenceTaker(
+            candidates.map((kind) => ({ key: kind, exact: exactMovements[kind] ?? 0, shown: movements[kind] ?? 0 })),
+            residual,
+          )
+        }
+      }
+      if (taker !== undefined) {
+        // Rounding to whole kronor.
+        movements[taker] = kr((movements[taker] ?? 0) + residual)
+        if (movements[taker] === 0) delete movements[taker]
+      } else if (
+        !openingOf
+        && (balanceFile ? Math.abs(residual) <= allowance : shown.length === 0 && Math.abs(residual) <= 1)
+      ) {
+        // Rounding with no comparison column to tie the opening to: the
+        // opening takes it when nothing moves, and in a year read from an SIE
+        // balance file when no movement can (stated rows print as stated).
         opening = kr(opening + residual)
       } else {
         movements.ovrigt = kr((movements.ovrigt ?? 0) + residual)
         if (movements.ovrigt === 0) delete movements.ovrigt
-        if (Math.abs(residual) > 1) {
+        if (Math.abs(residual) > allowance) {
           warnings.push(
             `${post.label} (${exact.name}): ingående balans ${formatKr(opening)} och årets bokförda förändringar summerar inte till balansräkningens ${formatKr(closing)}. Skillnaden ${formatKr(residual)} visas som Övriga förändringar: kontrollera att året öppnar på föregående års utgående balans.`,
           )
@@ -688,6 +1190,10 @@ function presentEquitySpecificationYear(
     ...(exact.user_classified
       ? { user_classified: exact.user_classified.map((entry) => ({ ...entry, amount: kr(entry.amount) })) }
       : {}),
+    ...(exact.loss_cover_transfers
+      ? { loss_cover_transfers: exact.loss_cover_transfers.map((entry) => ({ ...entry, amount: kr(entry.amount) })) }
+      : {}),
+    ...(balanceFile ? { balance_file: { posts: filePosts } } : {}),
   }
 }
 
@@ -741,6 +1247,7 @@ export function buildEquitySpecification(input: BuildEquitySpecificationInput): 
     input.currentYearDerived ? { ...input.current, balanceSheetClosing: presentedClosing('current') } : input.current,
     overrides,
     warnings,
+    input.rowLabels,
   )
   const exactPrevious = input.previous
     ? computeEquitySpecificationYear(
@@ -748,6 +1255,7 @@ export function buildEquitySpecification(input: BuildEquitySpecificationInput): 
         { ...input.previous, balanceSheetClosing: presentedClosing('previous') },
         overrides,
         warnings,
+        input.rowLabels,
       )
     : null
   const integrityIssues = [
@@ -758,6 +1266,12 @@ export function buildEquitySpecification(input: BuildEquitySpecificationInput): 
     const value = balanceSheet.br[concept]?.[field]
     return value === null || value === undefined ? null : kr(value)
   }
+  // K3: a comparison year read from an SIE balance file takes the movements
+  // the user stated for it (balance-file-equity.ts).
+  const previousBalanceFile: PresentedBalanceFile | undefined =
+    input.rowLabels === 'k3' && input.previous?.balanceFile
+      ? { stated: input.previousYearMovements ?? {} }
+      : undefined
   const previous = exactPrevious
     ? presentEquitySpecificationYear(
         exactPrevious,
@@ -765,6 +1279,7 @@ export function buildEquitySpecification(input: BuildEquitySpecificationInput): 
         hasPreviousColumn ? brValue('previous') : () => null,
         null,
         warnings,
+        previousBalanceFile,
       )
     : null
   const current = presentEquitySpecificationYear(
@@ -785,6 +1300,7 @@ export function buildEquitySpecification(input: BuildEquitySpecificationInput): 
     previous,
     kinds: EQUITY_MOVEMENT_KINDS.map((info) => info.kind).filter((kind) => present.has(kind)),
     ...(input.rowLabels ? { row_labels: input.rowLabels } : {}),
+    ...(input.comment?.trim() ? { comment: input.comment.trim() } : {}),
     warnings,
     integrity_issues: integrityIssues,
   }
@@ -829,15 +1345,59 @@ export function equitySpecificationIssues(
   return issues
 }
 
+/** What is left to state of a comparison year read from an SIE balance file (balanceFileEquityIssues). */
+export interface BalanceFileEquityIssue {
+  code: typeof PREVIOUS_YEAR_EQUITY_UNSTATED_CODE | typeof PREVIOUS_YEAR_EQUITY_UNTIED_CODE
+  message: string
+  remediation: string
+}
+
+/**
+ * K3, a comparison year read from an SIE balance file that the document
+ * prints (a statement of its own, k3-document.ts renderEquity): each post
+ * whose stated rows do not tie to what the file does not show of its
+ * change, and each post that states nothing and prints that change as
+ * Övriga förändringar. Coded, so the nine steps show them where the rows are
+ * stated (flow/issues.ts); completeness.ts raises them as warnings.
+ */
+export function balanceFileEquityIssues(spec: EquitySpecification | null | undefined): BalanceFileEquityIssue[] {
+  const year = spec?.previous
+  if (spec?.placement !== 'separate_statement' || !year?.balance_file) return []
+  const where = 'under K3-upplysningarna: Jämförelseårets förändringar i eget kapital'
+  return year.balance_file.posts.flatMap((post): BalanceFileEquityIssue[] => {
+    if (post.stated && !post.stated.ties) {
+      return [
+        {
+          code: PREVIOUS_YEAR_EQUITY_UNTIED_CODE,
+          message: `${post.label} (${year.name}): de angivna förändringarna summerar till ${formatCurrency(post.stated.sum)}, men det som SIE-filen inte visar av postens förändring är ${formatCurrency(post.unexplained_exact)}. De används inte förrän de summerar till det på mindre än en krona när.`,
+          remediation: `Ändra raderna ${where}.`,
+        },
+      ]
+    }
+    if (!post.stated && !statedEquityRowsTie(post, undefined)) {
+      return [
+        {
+          code: PREVIOUS_YEAR_EQUITY_UNSTATED_CODE,
+          message: `${post.label} (${year.name}): ${formatKr(post.unexplained)} av årets förändring framgår inte av SIE-filen, som bara har årets saldon, och visas som Övriga förändringar.`,
+          remediation: `Ange vad förändringen bestod av, till exempel utdelning, aktieägartillskott eller nyemission, ${where}.`,
+        },
+      ]
+    }
+    return []
+  })
+}
+
 // ─── Presentation ──────────────────────────────────────────────────────────
 
 export interface EquityTableRow {
-  key: 'opening' | 'closing' | EquityMovementKind
+  key: 'opening' | 'opening_adjustments' | 'adjusted_opening' | 'closing' | EquityMovementKind
   label: string
-  /** One cell per column, then the total. */
+  /** One cell per column, then the total. None on a heading. */
   cells: number[]
   total: number
   is_total: boolean
+  /** A heading without figures: K3's Justering av ingående balans. */
+  is_heading?: true
 }
 
 export interface EquityTable {
@@ -850,28 +1410,50 @@ export interface EquityTable {
  * The year as a table: one column per post that holds anything, rows from
  * the opening balance through each kind to the closing balance. Shared by
  * the K2 and K3 PDFs and the in-app preview so they cannot differ; the row
- * labels are the regelverk's (equityMovementLabel).
+ * labels are the regelverk's (equityMovementLabel, equityBalanceLabel), the
+ * general ones when the specification names none (row_labels). A K3 year
+ * with an opening adjustment prints it under Justering av ingående balans,
+ * then Justerad ingående balans, before the year's changes
+ * (K3_OPENING_ADJUSTMENT_KINDS).
  */
-export function equitySpecificationTable(year: EquitySpecificationYear, framework: 'k2' | 'k3' = 'k3'): EquityTable {
+export function equitySpecificationTable(year: EquitySpecificationYear, rowLabels?: EquityRowLabels): EquityTable {
   const columns = year.posts.map((post) => ({ concept: post.concept, label: post.label }))
   const rows: EquityTableRow[] = [
     {
       key: 'opening',
-      label: 'Belopp vid årets ingång',
+      label: equityBalanceLabel('opening', rowLabels),
       cells: year.posts.map((post) => post.opening),
       total: year.totals.opening,
       is_total: true,
     },
   ]
+  const movementRow = (kind: EquityMovementKind): EquityTableRow[] => {
+    const total = year.totals.movements[kind]
+    const cells = year.posts.map((post) => post.movements[kind] ?? 0)
+    if (total === undefined && cells.every((cell) => isZeroOre(cell))) return []
+    return [{ key: kind, label: equityMovementLabel(kind, rowLabels), cells, total: total ?? 0, is_total: false }]
+  }
+  const adjustmentKinds = equityOpeningAdjustmentKinds(rowLabels)
+  const adjustments = adjustmentKinds.flatMap(movementRow)
+  if (adjustments.length > 0) {
+    rows.push(
+      { key: 'opening_adjustments', label: K3_OPENING_ADJUSTMENT_ROWS.heading, cells: [], total: 0, is_total: false, is_heading: true },
+      ...adjustments,
+      {
+        key: 'adjusted_opening',
+        label: K3_OPENING_ADJUSTMENT_ROWS.adjusted,
+        cells: year.posts.map((post) => adjustedOpeningBalance(post.opening, post.movements)),
+        total: adjustedOpeningBalance(year.totals.opening, year.totals.movements),
+        is_total: true,
+      },
+    )
+  }
   for (const info of EQUITY_MOVEMENT_KINDS) {
-    const total = year.totals.movements[info.kind]
-    const cells = year.posts.map((post) => post.movements[info.kind] ?? 0)
-    if (total === undefined && cells.every((cell) => isZeroOre(cell))) continue
-    rows.push({ key: info.kind, label: equityMovementLabel(info.kind, framework), cells, total: total ?? 0, is_total: false })
+    if (!adjustmentKinds.includes(info.kind)) rows.push(...movementRow(info.kind))
   }
   rows.push({
     key: 'closing',
-    label: 'Belopp vid årets utgång',
+    label: equityBalanceLabel('closing', rowLabels),
     cells: year.posts.map((post) => post.closing),
     total: year.totals.closing,
     is_total: true,
@@ -1046,6 +1628,8 @@ export interface ReportEquityYear {
   period: { id: string; name: string; period_start: string; period_end: string }
   /** The year's FULL trial balance (generateTrialBalance rows, opening balances included). */
   tbRows: EquityYearInput['tbRows']
+  /** The year came in as an SIE balance file (balance-file-year.ts). */
+  balanceFile?: BalanceFileYearInput
 }
 
 /**
@@ -1064,8 +1648,12 @@ export async function loadEquitySpecification(
     balanceSheet: EquityBalanceSheet
     currentYearDerived?: boolean
     overrides?: EquityMovementOverrides
+    /** The kind the books record for a verifikat, if any (EquityEntry.recorded_kind). */
+    recordedKind?: (entry: EquityEntry) => EquityMovementKind | undefined
     placement?: EquitySpecification['placement']
     rowLabels?: EquitySpecification['row_labels']
+    comment?: string | null
+    previousYearMovements?: PreviousYearEquityMovements
   },
 ): Promise<EquitySpecification> {
   const accounts = equityAccountNumbers(input.posts)
@@ -1098,7 +1686,11 @@ export async function loadEquitySpecification(
     period_start: year.period.period_start,
     period_end: year.period.period_end,
     tbRows: year.tbRows,
-    entries,
+    entries: entries.map((entry) => {
+      const recorded = input.recordedKind?.(entry)
+      return recorded ? { ...entry, recorded_kind: recorded } : entry
+    }),
+    ...(year.balanceFile ? { balanceFile: year.balanceFile } : {}),
   })
   return buildEquitySpecification({
     posts: input.posts,
@@ -1109,5 +1701,7 @@ export async function loadEquitySpecification(
     overrides: input.overrides,
     placement: input.placement,
     rowLabels: input.rowLabels,
+    comment: input.comment,
+    previousYearMovements: input.previousYearMovements,
   })
 }

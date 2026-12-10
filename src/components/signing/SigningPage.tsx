@@ -1,9 +1,9 @@
 'use client'
 
-import { useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { useCallback, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import Link from 'next/link'
 import { useFormatter, useLocale, useTranslations } from 'next-intl'
-import { ArrowDownIcon, ArrowDownTrayIcon, CheckCircleIcon } from '@/components/icons'
+import { ArrowDownIcon, ArrowDownTrayIcon, CheckCircleIcon, CheckIcon } from '@/components/icons'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -15,6 +15,14 @@ import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { BankIdQrCode } from '@/components/auth/BankIdQrCode'
 import { BankIdMark } from '@/components/bankid/BankIdMark'
 import { bankIdAutostartHref, detectBankIdDevice } from '@/components/bankid/autostart'
+import {
+  BANKID_MAX_POLL_MISSES,
+  failedHintKey,
+  pendingHintKey,
+  useBankIdPoll,
+  type BankIdMethod as Method,
+  type BankIdSession as Session,
+} from '@/components/bankid/signing-flow'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import type { SignerPageData } from '@/lib/signing/ceremony'
 import { SIGNING_DECLINE_REASON_MAX } from '@/lib/signing/types'
@@ -22,23 +30,11 @@ import { cn } from '@/lib/utils'
 import { SigningDocument } from './SigningDocument'
 import { createSignerClient, SigningClientError, signingErrorBody, signingErrorCode } from './signing-client'
 
-/** How often the page asks where the BankID signing stands: the animated QR changes every second. */
-const POLL_MS = 1000
-/** Missed polls in a row (network, a 5xx, a rate limit) before the page gives up on the signing. */
-const MAX_POLL_MISSES = 8
 /** What the BankID app shows as the document's checksum: the first 16 hex characters. */
 const SHORT_FINGERPRINT = 16
 
 /** Session storage and the user agent have no change events: read once, nothing to subscribe to. */
 const noSubscription = () => () => {}
-
-type Method = 'qr' | 'same_device'
-
-interface Session {
-  autoStartToken: string
-  qrStartToken: string
-  qrStartSecret: string
-}
 
 interface Failure {
   /** BankID's hint code from a failed poll (userCancel, expiredTransaction, ...). */
@@ -102,39 +98,6 @@ function codeKey(code: string | null, at: 'start' | 'poll'): string | null {
       return 'error_provider'
     default:
       return null
-  }
-}
-
-/** Our copy per BankID hint code of a failed signing. */
-function failedHintKey(hint: string | null): string | null {
-  switch (hint) {
-    case 'userCancel':
-      return 'hint_failed_user_cancel'
-    case 'expiredTransaction':
-      return 'hint_failed_expired'
-    case 'startFailed':
-      return 'hint_failed_start'
-    case 'certificateErr':
-      return 'hint_failed_certificate'
-    case 'cancelled':
-      return 'hint_failed_cancelled'
-    default:
-      return null
-  }
-}
-
-/** Our copy per BankID hint code while the signing runs. */
-function pendingHintKey(hint: string | null, method: Method): string {
-  switch (hint) {
-    case 'userSign':
-      return 'hint_user_sign'
-    case 'started':
-      return 'hint_started'
-    case 'userCallConfirm':
-    case 'userMrtd':
-      return 'hint_follow_app'
-    default:
-      return method === 'qr' ? 'hint_scan_qr' : 'hint_open_app'
   }
 }
 
@@ -294,77 +257,63 @@ export function SigningPage({ basePath, initial, variant, nextStep = null }: Sig
     ;(scroller ?? window).scrollBy({ top: Math.round(height * SCROLL_STEP), behavior })
   }
 
-  // Poll while BankID is open. One request at a time (the next is scheduled
-  // when the previous answered), aborted on unmount or when the stage moves
-  // on. A pending answer may carry fresh QR tokens: the QR adopts them.
-  const polling = stage.kind === 'signing'
-  useEffect(() => {
-    if (!polling) return
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | null = null
-    let stopped = false
-    let misses = 0
-    const tick = async () => {
-      try {
-        const answer = await client.poll(controller.signal)
-        if (stopped) return
-        misses = 0
-        if (answer.state === 'pending') {
-          setStage((prev) =>
-            prev.kind !== 'signing'
-              ? prev
-              : {
-                  ...prev,
-                  hint: answer.hint_code ?? prev.hint,
-                  session:
-                    answer.qr_start_token && answer.qr_start_secret
-                      ? { ...prev.session, qrStartToken: answer.qr_start_token, qrStartSecret: answer.qr_start_secret }
-                      : prev.session,
-                },
-          )
-        } else if (answer.state === 'signed') {
-          // Say it at once; the reread brings the BankID name and the others' status.
-          setData((prev) => ({
-            ...prev,
-            signer: { ...prev.signer, status: 'signed', signed_at: answer.signed_at ?? prev.signer.signed_at },
-            request: { ...prev.request, state: answer.completed ? 'completed' : prev.request.state },
-          }))
-          setStage({ kind: 'ready' })
-          void refresh()
-          return
-        } else if (answer.state === 'failed') {
-          setStage({ kind: 'failed', failure: { hint: answer.hint_code, code: answer.code, body: null, at: 'poll' } })
-          return
-        } else {
-          // No session any more (stopped elsewhere, or recording it failed): the reread shows why, if it was kept.
-          setStage({ kind: 'ready' })
-          void refresh()
-          return
-        }
-      } catch (error) {
-        if (stopped) return
-        const code = signingErrorCode(error)
-        const status = error instanceof SigningClientError ? error.status : 0
-        if (status === 404 || (code && (DEFINITIVE_POLL_CODES.has(code) || REREAD_CODES.has(code)))) {
-          setStage(refused(error, 'poll'))
-          return
-        }
-        // A missed poll (network, a 5xx, the rate limit) is retried, a few times.
-        misses += 1
-        if (misses >= MAX_POLL_MISSES) {
-          setStage({ kind: 'failed', failure: { hint: null, code: code ?? 'SIGNING_PROVIDER_ERROR', body: null, at: 'poll' } })
-          return
-        }
+  // Poll while BankID is open (useBankIdPoll: one request at a time, aborted
+  // on unmount or when the stage moves on). A pending answer may carry fresh
+  // QR tokens: the QR adopts them.
+  useBankIdPoll(
+    stage.kind === 'signing',
+    (signal) => client.poll(signal),
+    (answer) => {
+      if (answer.state === 'pending') {
+        setStage((prev) =>
+          prev.kind !== 'signing'
+            ? prev
+            : {
+                ...prev,
+                hint: answer.hint_code ?? prev.hint,
+                session:
+                  answer.qr_start_token && answer.qr_start_secret
+                    ? { ...prev.session, qrStartToken: answer.qr_start_token, qrStartSecret: answer.qr_start_secret }
+                    : prev.session,
+              },
+        )
+        return true
       }
-      timer = setTimeout(tick, POLL_MS)
-    }
-    timer = setTimeout(tick, POLL_MS)
-    return () => {
-      stopped = true
-      controller.abort()
-      if (timer) clearTimeout(timer)
-    }
-  }, [polling, client, refresh, refused])
+      if (answer.state === 'signed') {
+        // Say it at once; the reread brings the BankID name and the others' status.
+        setData((prev) => ({
+          ...prev,
+          signer: { ...prev.signer, status: 'signed', signed_at: answer.signed_at ?? prev.signer.signed_at },
+          request: { ...prev.request, state: answer.completed ? 'completed' : prev.request.state },
+        }))
+        setStage({ kind: 'ready' })
+        void refresh()
+        return false
+      }
+      if (answer.state === 'failed') {
+        setStage({ kind: 'failed', failure: { hint: answer.hint_code, code: answer.code, body: null, at: 'poll' } })
+        return false
+      }
+      // No session any more (stopped elsewhere, or recording it failed): the reread shows why, if it was kept.
+      setStage({ kind: 'ready' })
+      void refresh()
+      return false
+    },
+    (error, misses) => {
+      const code = signingErrorCode(error)
+      const status = error instanceof SigningClientError ? error.status : 0
+      if (status === 404 || (code && (DEFINITIVE_POLL_CODES.has(code) || REREAD_CODES.has(code)))) {
+        setStage(refused(error, 'poll'))
+        return false
+      }
+      // A missed poll (network, a 5xx, the rate limit) is retried, a few times.
+      if (misses >= BANKID_MAX_POLL_MISSES) {
+        setStage({ kind: 'failed', failure: { hint: null, code: code ?? 'SIGNING_PROVIDER_ERROR', body: null, at: 'poll' } })
+        return false
+      }
+      return true
+    },
+  )
 
   function failureText(failure: Failure): string {
     const key = codeKey(failure.code, failure.at) ?? failedHintKey(failure.hint)
@@ -417,6 +366,7 @@ export function SigningPage({ basePath, initial, variant, nextStep = null }: Sig
       <p className="text-sm text-foreground/80 sm:text-[15px]" data-ph-mask="">
         {requester === request.company_name ? t('lead_company', { company: request.company_name }) : t('lead', { requester })}
         {pageCount ? ` ${t('lead_pages', { count: pageCount })}` : null}
+        {` ${t('lead_until', { date: day(request.expires_at) })}`}
       </p>
       {request.message && (
         <p className="whitespace-pre-line text-sm italic text-muted-foreground" data-ph-mask="">
@@ -486,6 +436,7 @@ export function SigningPage({ basePath, initial, variant, nextStep = null }: Sig
         <button type="button" className={cn(QUIET_LINK_CLASS, 'text-[13px]')} onClick={() => setStage({ kind: 'declining' })}>
           {t('decline_link')}
         </button>
+        {isPublic && signer.mailed && <p className="text-xs leading-5 text-muted-foreground">{t('questions_reply')}</p>}
         <p className="text-xs leading-5 text-muted-foreground">{isPublic ? `${t('footer_personal')} ${t('nothing_signed_until')}` : t('nothing_signed_until')}</p>
       </div>
     </>
@@ -554,6 +505,25 @@ export function SigningPage({ basePath, initial, variant, nextStep = null }: Sig
               <DialogDescription className="text-[13px]" data-ph-mask="">
                 {signer.role_label ? t('sign_intro_role', { name: signer.name, role: signer.role_label }) : t('sign_intro', { name: signer.name })}
               </DialogDescription>
+              {/* What the BankID app is about to show, to check against before approving there. */}
+              <ul className="m-0 w-full list-none space-y-1.5 p-0 text-left text-[13px]" data-ph-mask="">
+                {reachedEnd && pageCount ? (
+                  <li className="flex items-start gap-2">
+                    <CheckIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    {t('sign_check_read', { count: pageCount })}
+                  </li>
+                ) : null}
+                <li className="flex items-start gap-2">
+                  <CheckIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  {t('sign_check_title', { title: request.title })}
+                </li>
+                <li className="flex items-start gap-2">
+                  <CheckIcon className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>
+                    {t('sign_check_fingerprint')} <span className="font-mono text-xs">{request.sha256.slice(0, SHORT_FINGERPRINT)}</span>
+                  </span>
+                </li>
+              </ul>
               {method === 'qr' && !scanned && <BankIdQrCode qrStartToken={stage.session.qrStartToken} qrStartSecret={stage.session.qrStartSecret} />}
               <p className="text-[13px]" role="status" aria-live="polite">
                 {t(pendingHintKey(stage.hint, method))}
@@ -608,6 +578,10 @@ export function SigningPage({ basePath, initial, variant, nextStep = null }: Sig
   // End states: signed, declined, closed, the link gone
   // ---------------------------------------------------------------------------
 
+  /** Everyone still to sign, by name, for "Väntar på ...". */
+  const waiting = data.signers.filter((s) => s.status === 'pending' && s.position !== signer.position).map((s) => s.name)
+  const nameList = (names: string[]) => (names.length <= 1 ? (names[0] ?? '') : `${names.slice(0, -1).join(', ')} ${t('and')} ${names[names.length - 1]}`)
+
   function endState(): { title: string; lines: string[]; closing: string | null; check: boolean } {
     if (stage.kind === 'link_gone') return { title: t('link_gone_title'), lines: [t('link_gone_body', { requester })], closing: null, check: false }
     if (signer.status === 'signed') {
@@ -619,7 +593,7 @@ export function SigningPage({ basePath, initial, variant, nextStep = null }: Sig
       return {
         title: t('signed_title'),
         lines: [`${withStop(request.title)} ${when}`],
-        closing: request.state === 'completed' ? t('signed_all', { requester }) : t('signed_waiting_others', { requester }),
+        closing: request.state === 'completed' ? t('signed_all', { requester }) : waiting.length > 0 ? t('signed_waiting_named', { names: nameList(waiting) }) : t('signed_waiting_others', { requester }),
         check: true,
       }
     }

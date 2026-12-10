@@ -27,9 +27,10 @@
  * are not on main yet, and core must not import a module that does not exist.
  */
 
-import { equityMovementLabel, type EquityMovementKind } from '@/lib/bokslut/arsredovisning/equity-kinds'
+import { equityMovementLabel, type EquityMovementKind, type EquityRowLabels } from '@/lib/bokslut/arsredovisning/equity-kinds'
 import { roundOre } from '@/lib/money'
 import { KASSAFLODESANALYS_LAYOUT } from '@/lib/reports/kassaflodesanalys-layout'
+import { cashFlowKronor, type CashFlowKronor } from './k3-cash-flow-kronor'
 import type {
   ConceptAmount,
   ConceptAmounts,
@@ -115,6 +116,8 @@ interface EquitySpecificationLike {
   previous?: EquitySpecificationYearLike | null
   kinds: string[]
   placement?: 'management_report' | 'separate_statement'
+  row_labels?: EquityRowLabels
+  comment?: string
 }
 
 function isEquitySpecification(value: unknown): value is EquitySpecificationLike {
@@ -133,7 +136,8 @@ function whole(amount: number): number {
  * year's regelverk (equity-kinds.ts), so the PDF and the iXBRL document
  * cannot name a row differently.
  */
-const kindLabel = (kind: string, framework: 'k2' | 'k3'): string => equityMovementLabel(kind as EquityMovementKind, framework)
+const kindLabel = (kind: string, rowLabels: EquityRowLabels | undefined): string =>
+  equityMovementLabel(kind as EquityMovementKind, rowLabels)
 
 function specificationPosts(year: EquitySpecificationYearLike, br: ConceptAmounts, field: 'current' | 'previous'): K3EquityPost[] {
   return year.posts.map((post) => ({
@@ -152,17 +156,24 @@ function specificationPosts(year: EquitySpecificationYearLike, br: ConceptAmount
   }))
 }
 
+/**
+ * The input from a specification, with the row labels it was built for
+ * (its row_labels) unless the document names its own: the K2 document
+ * always prints the K2 taxonomy's.
+ */
 export function k3EquityFromSpecification(
   spec: EquitySpecificationLike,
   br: ConceptAmounts,
-  framework: 'k2' | 'k3' = 'k3',
+  rowLabels: EquityRowLabels | undefined = spec.row_labels,
 ): K3EquityInput {
   return {
     source: 'ledger',
-    kinds: spec.kinds.map((kind) => ({ kind, label: kindLabel(kind, framework) })),
+    kinds: spec.kinds.map((kind) => ({ kind, label: kindLabel(kind, rowLabels) })),
     posts: specificationPosts(spec.current, br, 'current'),
     placement: spec.placement === 'separate_statement' ? 'separate_statement' : 'management_report',
     previous: spec.previous ? specificationPosts(spec.previous, br, 'previous') : null,
+    ...(rowLabels === 'k3' ? { rowLabels } : {}),
+    ...(typeof spec.comment === 'string' && spec.comment.trim() ? { comment: spec.comment } : {}),
   }
 }
 
@@ -174,7 +185,7 @@ export function k3EquityFromSpecification(
  * a reading of balances, not of the year's verifikat, so preflight refuses
  * to file it.
  */
-export function k3EquityFromClosingBalances(br: ConceptAmounts, framework: 'k2' | 'k3' = 'k3'): K3EquityInput {
+export function k3EquityFromClosingBalances(br: ConceptAmounts, rowLabels?: EquityRowLabels): K3EquityInput {
   const ib = (concept: string) => br[concept]?.previous ?? 0
   const ub = (concept: string) => br[concept]?.current ?? 0
   const carried = ib('AretsResultatEgetKapital')
@@ -202,7 +213,7 @@ export function k3EquityFromClosingBalances(br: ConceptAmounts, framework: 'k2' 
   const kinds = ['resultatdisposition', 'utdelning', 'nyemission', 'ovrigt', 'arets_resultat']
   return {
     source: 'closing_balances',
-    kinds: kinds.map((kind) => ({ kind, label: kindLabel(kind, framework) })),
+    kinds: kinds.map((kind) => ({ kind, label: kindLabel(kind, rowLabels) })),
     posts,
     placement: 'management_report',
     previous: null,
@@ -211,13 +222,14 @@ export function k3EquityFromClosingBalances(br: ConceptAmounts, framework: 'k2' 
 
 /**
  * The equity input for a report: its specification when it has one, else
- * the fallback. The K2 document reads the same input, with the K2 row labels.
+ * the fallback. The K2 document reads the same input, with the K2 row labels;
+ * the K3 document with the ones the specification was built for.
  */
-export function k3EquityInput(report: unknown, br: ConceptAmounts, framework: 'k2' | 'k3' = 'k3'): K3EquityInput {
+export function k3EquityInput(report: unknown, br: ConceptAmounts, rowLabels?: EquityRowLabels): K3EquityInput {
   const spec = (report as { equity_specification?: unknown } | null)?.equity_specification
   return isEquitySpecification(spec)
-    ? k3EquityFromSpecification(spec, br, framework)
-    : k3EquityFromClosingBalances(br, framework)
+    ? k3EquityFromSpecification(spec, br, rowLabels ?? spec.row_labels)
+    : k3EquityFromClosingBalances(br, rowLabels)
 }
 
 // ---- 3. kassaflödesanalys ---------------------------------------------------
@@ -262,18 +274,46 @@ function isChapter7Statement(value: unknown): value is Chapter7StatementLike {
   return Boolean(statement?.current?.amounts && typeof statement.current.amounts === 'object')
 }
 
-export function k3CashFlowFromStatement(statement: Chapter7StatementLike): K3CashFlowInput {
+/** Whole-kronor amounts the report carries for this statement (the comparative year present on both or neither). */
+function isCashFlowKronor(value: unknown, statement: Chapter7StatementLike): value is CashFlowKronor {
+  const kronor = value as CashFlowKronor | null | undefined
+  return Boolean(
+    kronor?.current &&
+      typeof kronor.current === 'object' &&
+      (statement.previous === null) === (kronor.previous === null || kronor.previous === undefined),
+  )
+}
+
+/**
+ * The chapter 7 statement as the document prints it: the whole-kronor
+ * amounts the report was built with (k3-cash-flow-kronor.ts), or, for a
+ * statement that carries none, the same rounding without the
+ * resultaträkning's figure to follow.
+ */
+export function k3CashFlowFromStatement(
+  statement: Chapter7StatementLike,
+  kronor: CashFlowKronor = cashFlowKronor(statement),
+): K3CashFlowInput {
   return {
     source: 'chapter7',
     rows: CHAPTER7_ROWS.map((row) => ({
       ...row,
-      current: whole(statement.current.amounts[row.key] ?? 0),
-      previous: statement.previous ? whole(statement.previous.amounts[row.key] ?? 0) : null,
+      current: kronor.current[row.key] ?? 0,
+      previous: kronor.previous ? kronor.previous[row.key] ?? 0 : null,
     })),
     reconciled:
       statement.current.reconciliation.is_reconciled &&
       (statement.previous === null || statement.previous.reconciliation.is_reconciled),
   }
+}
+
+/**
+ * Whether the document prints a row: a row the layout always shows, or one
+ * with an amount in either year. The iXBRL document, the PDF and the flow
+ * read it, so the three show the same rows.
+ */
+export function cashFlowRowPrinted(row: Pick<K3CashFlowRow, 'alwaysShow' | 'current' | 'previous'>): boolean {
+  return row.alwaysShow || row.current !== 0 || (row.previous !== null && row.previous !== 0)
 }
 
 /** The summary report's shape (lib/reports/kassaflodesanalys.ts on main). */
@@ -374,12 +414,19 @@ export function k3CashFlowFromSummary(summary: CashFlowSummaryLike): K3CashFlowI
   }
 }
 
-/** The report's kassaflödesanalys for the document, or null when it is left out. */
+/**
+ * The report's kassaflödesanalys for the document, or null when it is left
+ * out. A report built before the chapter 7 statement reached the
+ * årsredovisning (a stored version) carries the summary instead.
+ */
 export function k3CashFlowInput(report: unknown): K3CashFlowInput | null {
   const kfa = (report as { kassaflodesanalys?: unknown } | null)?.kassaflodesanalys
   if (!kfa) return null
   const statement = (kfa as { statement?: unknown }).statement
-  if (isChapter7Statement(statement)) return k3CashFlowFromStatement(statement)
+  if (isChapter7Statement(statement)) {
+    const kronor = (kfa as { kronor?: unknown }).kronor
+    return k3CashFlowFromStatement(statement, isCashFlowKronor(kronor, statement) ? kronor : undefined)
+  }
   return k3CashFlowFromSummary(kfa as CashFlowSummaryLike)
 }
 

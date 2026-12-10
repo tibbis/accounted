@@ -6,9 +6,10 @@
  *   POST /api/v1/companies/:companyId/peppol/access-request  (peppol.request-access)
  *
  * The rules are the service's (lib/invoices/peppol-settings-service.ts):
- * owner/admin for registering, the operators' grant and receiving slot, the
- * personnummer refusal, the access point contacted on commit only, and the
- * operator mail sent on commit only.
+ * owner/admin for registering, access before receiving, the personnummer
+ * refusal, the access point contacted on commit only, and the plan rule
+ * (lib/invoices/peppol-plan-rule.ts) applied on commit only: a paying company
+ * has Peppol at once, one on the seeded trial is told it needs a paid plan.
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import { registerPeppolTransport, type PeppolTransport } from '@/lib/invoices/peppol-transport'
@@ -32,20 +33,27 @@ vi.mock('@/lib/entitlements/multi-user', async () => {
   return { ...actual, getMultiUserState: vi.fn().mockResolvedValue({ state: 'active' }), isMembershipDormant: () => false }
 })
 vi.mock('@/lib/init', () => ({ ensureInitialized: vi.fn() }))
-vi.mock('@/lib/supabase/server', () => ({
-  createClient: vi.fn(() => { throw new Error('no session client on the v1 door') }),
-  createServiceClient: vi.fn(() => { throw new Error('the v1 door already runs on service role') }),
-}))
+// The v1 door never reaches for a cookie-bound client. Registering and the
+// access request take their own service-role client on every door (they also
+// run as the person when approved under Att göra): here the same mock.
+vi.mock('@/lib/supabase/server', async () => {
+  const keys = await import('@/lib/auth/api-keys')
+  return {
+    createClient: vi.fn(() => { throw new Error('no session client on the v1 door') }),
+    createServiceClient: vi.fn(() => keys.createServiceClientNoCookies()),
+  }
+})
 const sendEmailMock = vi.fn()
 vi.mock('@/lib/email/service', () => ({
   getEmailService: () => ({ sendEmail: (...a: unknown[]) => sendEmailMock(...a), isConfigured: () => true }),
 }))
-vi.mock('@/lib/support', () => ({ getSupportRecipientEmail: () => 'support@example.test' }))
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { GET as registrationGet, POST as registrationPost } from '../registration/route'
 import { POST as accessRequestPost } from '../access-request/route'
 import { isIdempotencyClaim } from '@/tests/helpers'
+import { peppolRegister, peppolRequestAccess } from '@/lib/operations/peppol'
+import { createLogger } from '@/lib/logger'
 
 const mockValidate = validateApiKey as ReturnType<typeof vi.fn>
 const mockServiceClient = createServiceClientNoCookies as ReturnType<typeof vi.fn>
@@ -220,15 +228,27 @@ describe('GET /api/v1/companies/:companyId/peppol/registration', () => {
     expect(body.data.registration.last_error).toBeUndefined()
   })
 
-  it('tells a personnummer-based sole trader up front that it cannot be registered', async () => {
+  it('tells a personnummer-based sole trader up front that it needs its own GLN and cannot be registered', async () => {
     mockServiceClient.mockReturnValue(makeClient({
       company_members: role('member'),
       peppol_registrations: { data: [], error: null },
-      company_settings: { data: { org_number: '800101-1234', company_name: 'Firma', vat_number: null, city: null, country: 'SE' }, error: null },
+      company_settings: { data: { org_number: '800101-1231', company_name: 'Firma', vat_number: null, city: null, country: 'SE' }, error: null },
     }))
     const body = await (await get()).json()
-    expect(body.data.participant).toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
+    expect(body.data.participant).toEqual({ ok: false, code: 'PEPPOL_SENDER_GLN_REQUIRED' })
+    expect(body.data.receiving_participant).toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
     expect(body.data.registration).toBeNull()
+  })
+
+  it('lets a sole trader with its own GLN send, never receive', async () => {
+    mockServiceClient.mockReturnValue(makeClient({
+      company_members: role('member'),
+      peppol_registrations: { data: [], error: null },
+      company_settings: { data: { org_number: '800101-1231', company_name: 'Firma', vat_number: null, city: null, country: 'SE', entity_type: 'enskild_firma', peppol_gln: '7300010000001' }, error: null },
+    }))
+    const body = await (await get()).json()
+    expect(body.data.participant).toEqual({ ok: true, code: null })
+    expect(body.data.receiving_participant).toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
   })
 })
 
@@ -283,11 +303,32 @@ describe('POST /api/v1/companies/:companyId/peppol/registration', () => {
     expect((await res.json()).error.code).toBe('PEPPOL_ACCESS_REQUIRED')
   })
 
-  it('403 PEPPOL_RECEIVING_NOT_ENABLED with a sending grant but no receiving slot', async () => {
-    mockServiceClient.mockReturnValue(ownerClient({ peppol_access: { data: { ...GRANT, receive_enabled: false }, error: null } }))
+  it('a send-only company chooses receiving itself: the choice is recorded and the id published', async () => {
+    const client = ownerClient({
+      peppol_access: [
+        { data: { ...GRANT, receive_enabled: false }, error: null },  // send-only access
+        { data: [{ company_id: COMPANY_ID }], error: null },          // the choice recorded
+      ],
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post()
+    expect(res.status).toBe(201)
+    expect(client.calls).toContainEqual({ table: 'peppol_access', method: 'update', args: [{ receive_enabled: true }] })
+    expect(transport.registerRecipient).toHaveBeenCalledTimes(1)
+  })
+
+  it('publishes nothing when access was paused between the read and the choice', async () => {
+    const client = ownerClient({
+      peppol_access: [
+        { data: { ...GRANT, receive_enabled: false }, error: null },
+        { data: [], error: null },                                    // the guarded update matched nothing
+      ],
+    })
+    mockServiceClient.mockReturnValue(client)
     const res = await post()
     expect(res.status).toBe(403)
-    expect((await res.json()).error.code).toBe('PEPPOL_RECEIVING_NOT_ENABLED')
+    expect((await res.json()).error.code).toBe('PEPPOL_ACCESS_REQUIRED')
+    expect(transport.registerRecipient).not.toHaveBeenCalled()
   })
 
   it('422 PEPPOL_REGISTRATION_PERSONAL_NUMBER for a personnummer, on the dry run already', async () => {
@@ -345,6 +386,32 @@ describe('POST /api/v1/companies/:companyId/peppol/registration', () => {
     mockServiceClient.mockReturnValue(ownerClient({ company_members: role('admin') }))
     expect((await post()).status).toBe(201)
   })
+
+  it('approved under Att göra (the operation run as the person) records the choice and registers through service role', async () => {
+    // The person's JWT reads peppol_access but may not write it, nor
+    // peppol_registrations: the old "permission denied for table peppol_access".
+    const refused = { data: null, error: { message: 'permission denied for table peppol_access', code: '42501' } }
+    const session = ownerClient({
+      peppol_access: [{ data: { ...GRANT, receive_enabled: false }, error: null }, refused],
+      peppol_registrations: refused,
+    })
+    const service = ownerClient({
+      peppol_access: [
+        { data: { ...GRANT, receive_enabled: false }, error: null },
+        { data: [{ company_id: COMPANY_ID }], error: null },
+      ],
+    })
+    mockServiceClient.mockReturnValue(service)
+    const outcome = await peppolRegister.run(
+      { supabase: session as never, companyId: COMPANY_ID, userId: 'user-1', log: createLogger('test'), pendingOperationId: 'op-1' },
+      {},
+      { dryRun: false },
+    )
+    expect(outcome).toMatchObject({ ok: true, data: { registration: { registration_id: REG_ID, status: 'registered' } } })
+    expect(session.calls.filter((c) => (c.table === 'peppol_access' || c.table === 'peppol_registrations') && WRITES.has(c.method))).toEqual([])
+    expect(service.calls).toContainEqual({ table: 'peppol_access', method: 'update', args: [{ receive_enabled: true }] })
+    expect(transport.registerRecipient).toHaveBeenCalledTimes(1)
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -353,7 +420,15 @@ describe('POST /api/v1/companies/:companyId/peppol/access-request', () => {
   const post = (body: unknown = {}, query = '') =>
     accessRequestPost(request(`${BASE}/access-request${query}`, { method: 'POST', body: JSON.stringify(body) }), params)
 
-  const requestedRow = { company_id: COMPANY_ID, status: 'requested', max_sends: null, receive_enabled: false, requested_at: '2026-09-26T10:00:00.000Z' }
+  const requestedRow = { company_id: COMPANY_ID, status: 'requested', max_sends: null, receive_enabled: true, requested_at: '2026-09-26T10:00:00.000Z' }
+  // Part of the plan: the add-on cases use ADDON_RULE_ROW.
+  const RULE_ROW = { company_id: COMPANY_ID, status: 'requested', max_sends: null, receive_enabled: true, request_note: null, enabled_at: null, included_in_plan: true }
+  const ADDON_RULE_ROW = { ...RULE_ROW, included_in_plan: false }
+  const ENABLED_ROW = { ...requestedRow, status: 'enabled', max_sends: 10, enabled_at: '2026-09-26T10:00:01.000Z', enabled_by: 'automatic: paid plan' }
+  const PARTICIPANT = { company_id: COMPANY_ID, ...SETTINGS.data, entity_type: 'aktiebolag' }
+  const STRIPE_GRANT = { company_id: COMPANY_ID, team_id: null, expires_at: null, source: 'stripe' }
+  // The seeded 30-day trial: unexpired, but it does not open Peppol.
+  const TRIAL_GRANT = { company_id: COMPANY_ID, team_id: null, expires_at: '2999-01-01T00:00:00.000Z', source: 'trial' }
 
   it('401 when the API key is rejected', async () => {
     mockValidate.mockResolvedValue({ error: 'Invalid API key', status: 401 })
@@ -388,27 +463,42 @@ describe('POST /api/v1/companies/:companyId/peppol/access-request', () => {
     }
   })
 
-  it('422 PEPPOL_REGISTRATION_PERSONAL_NUMBER for a sole trader, on the dry run too, recording nothing', async () => {
+  it('422 PEPPOL_SENDER_GLN_REQUIRED for a sole trader without its own GLN, on the dry run too, recording nothing', async () => {
     for (const query of ['', '?dry_run=true']) {
       const client = makeClient({
-        company_members: role('member'),
-        company_settings: { data: { org_number: '800101-1234', company_name: 'Firma', country: 'SE', entity_type: 'enskild_firma', is_sandbox: false }, error: null },
+        company_members: role('owner'),
+        company_settings: { data: { org_number: '800101-1231', company_name: 'Firma', country: 'SE', entity_type: 'enskild_firma', is_sandbox: false }, error: null },
         peppol_access: { data: null, error: null },
       })
       mockServiceClient.mockReturnValue(client)
       const res = await post({ wants_receiving: true }, query)
       expect(res.status).toBe(422)
-      expect((await res.json()).error.code).toBe('PEPPOL_REGISTRATION_PERSONAL_NUMBER')
+      expect((await res.json()).error.code).toBe('PEPPOL_SENDER_GLN_REQUIRED')
       expect(wrote(client)).toBe(false)
       expect(sendEmailMock).not.toHaveBeenCalled()
     }
   })
 
-  it('a dry run records nothing and mails nobody', async () => {
+  it('422 PEPPOL_REGISTRATION_PERSONAL_NUMBER when a sole trader with a GLN asks to receive, recording nothing', async () => {
     const client = makeClient({
-      company_members: role('member'),
+      company_members: role('owner'),
+      company_settings: { data: { org_number: '800101-1231', company_name: 'Firma', country: 'SE', entity_type: 'enskild_firma', peppol_gln: '7300010000001', is_sandbox: false }, error: null },
+      peppol_access: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ wants_receiving: true })
+    expect(res.status).toBe(422)
+    expect((await res.json()).error.code).toBe('PEPPOL_REGISTRATION_PERSONAL_NUMBER')
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('a dry run records nothing, mails nobody and says whether Peppol would switch on', async () => {
+    const client = makeClient({
+      company_members: role('owner'),
       company_settings: SETTINGS,
       peppol_access: { data: null, error: null },
+      companies: { data: [{ id: COMPANY_ID, team_id: null }], error: null },
+      capability_grants: { data: [TRIAL_GRANT], error: null },
     })
     mockServiceClient.mockReturnValue(client)
     const res = await post({ wants_receiving: true }, '?dry_run=true')
@@ -416,42 +506,180 @@ describe('POST /api/v1/companies/:companyId/peppol/access-request', () => {
     expect((await res.json()).data.preview).toMatchObject({
       current_status: 'none',
       would_create_request: true,
-      note: '[vill ta emot e-fakturor]',
+      wants_receiving: true,
+      switches_on_now: false,
+      plan_required: true,
     })
     expect(sendEmailMock).not.toHaveBeenCalled()
     expect(wrote(client)).toBe(false)
   })
 
-  it('records the request, mails the operators once and answers 201', async () => {
+  it('switches Peppol on at once for a paying company, receiving as it chose, and mails nobody', async () => {
     const client = makeClient({
-      company_members: role('member'),
-      company_settings: SETTINGS,
+      company_members: role('owner'),
+      company_settings: [SETTINGS, SETTINGS, { data: [PARTICIPANT], error: null }],
       peppol_access: [
         { data: null, error: null },                  // no row yet
         { data: requestedRow, error: null },          // upsert
-        { data: requestedRow, error: null },          // summary
+        { data: [RULE_ROW], error: null },            // the plan rule reads the open row
+        { data: [{ company_id: COMPANY_ID }], error: null }, // switched on
+        { data: ENABLED_ROW, error: null },           // summary
       ],
+      companies: { data: [{ id: COMPANY_ID, team_id: null }], error: null },
+      capability_grants: { data: [STRIPE_GRANT], error: null },
     })
     mockServiceClient.mockReturnValue(client)
     const res = await post({ wants_receiving: true, note: 'Vi fakturerar kommuner.' })
     expect(res.status).toBe(201)
     const body = await res.json()
-    expect(body.data).toMatchObject({ created: true, access: { status: 'requested', send_enabled: false } })
+    expect(body.data).toMatchObject({
+      created: true,
+      plan_required: false,
+      access: { status: 'enabled', send_enabled: true, receive_enabled: true, max_sends: 10 },
+    })
     expect(client.calls).toContainEqual(expect.objectContaining({ table: 'peppol_access', method: 'upsert' }))
+    const enable = client.calls.find((c) => c.table === 'peppol_access' && c.method === 'update')
+    expect(enable?.args[0]).toMatchObject({ status: 'enabled', enabled_by: 'automatic: paid plan', max_sends: 10, receive_enabled: true })
+    expect(sendEmailMock).not.toHaveBeenCalled()
+  })
+
+  it('approved under Att göra (the operation run as the person) records the request and switches Peppol on through service role', async () => {
+    // The person's JWT reads peppol_access but may not write it: approved
+    // from the dashboard's Att göra the request answered "Failed to request
+    // Peppol access: permission denied for table peppol_access".
+    const refused = { data: null, error: { message: 'permission denied for table peppol_access', code: '42501' } }
+    const session = makeClient({
+      company_members: role('owner'),
+      company_settings: SETTINGS,
+      peppol_access: refused,
+    })
+    const service = makeClient({
+      company_settings: { data: [PARTICIPANT], error: null },
+      peppol_access: [
+        { data: null, error: null },
+        { data: { ...requestedRow, receive_enabled: false }, error: null },
+        { data: [{ ...RULE_ROW, receive_enabled: false }], error: null },
+        { data: [{ company_id: COMPANY_ID }], error: null },
+        { data: { ...ENABLED_ROW, receive_enabled: false }, error: null },
+      ],
+      companies: { data: [{ id: COMPANY_ID, team_id: null }], error: null },
+      capability_grants: { data: [STRIPE_GRANT], error: null },
+    })
+    mockServiceClient.mockReturnValue(service)
+    const outcome = await peppolRequestAccess.run(
+      { supabase: session as never, companyId: COMPANY_ID, userId: 'user-1', log: createLogger('test'), pendingOperationId: 'op-1' },
+      { wants_receiving: false },
+      { dryRun: false },
+    )
+    expect(outcome).toMatchObject({ ok: true, data: { created: true, plan_required: false, access: { status: 'enabled', send_enabled: true } } })
+    expect(session.calls.filter((c) => c.table === 'peppol_access' && WRITES.has(c.method))).toEqual([])
+    expect(service.calls).toContainEqual(expect.objectContaining({ table: 'peppol_access', method: 'upsert' }))
+    expect(sendEmailMock).not.toHaveBeenCalled()
+  })
+
+  it('orders the add-on for a paying company whose Peppol is not part of its plan, and asks support to open it', async () => {
+    const newRow = { ...requestedRow, included_in_plan: false }
+    const client = makeClient({
+      company_members: role('owner'),
+      company_settings: [SETTINGS, SETTINGS, { data: [PARTICIPANT], error: null }],
+      peppol_access: [
+        { data: null, error: null },                  // no row yet
+        { data: newRow, error: null },                // upsert
+        { data: [ADDON_RULE_ROW], error: null },      // the plan rule reads the open row
+        { data: newRow, error: null },                // summary
+      ],
+      companies: { data: [{ id: COMPANY_ID, team_id: null }], error: null },
+      capability_grants: { data: [STRIPE_GRANT], error: null },
+      usage_consents: { data: [], error: null },
+      usage_requests: [
+        { data: [], error: null },                    // no open request today
+        { data: { id: 'request-1', created_at: '2026-12-07T10:00:00.000Z' }, error: null },
+      ],
+      profiles: { data: { email: 'owner@example.test' }, error: null },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ wants_receiving: true })
+    expect(res.status).toBe(201)
+    expect((await res.json()).data).toMatchObject({
+      created: true,
+      plan_required: false,
+      addon_required: true,
+      access: { status: 'requested', send_enabled: false },
+    })
+    expect(client.calls.some((c) => c.table === 'peppol_access' && c.method === 'update')).toBe(false)
+    expect(client.calls).toContainEqual(expect.objectContaining({
+      table: 'usage_requests',
+      method: 'insert',
+      args: [expect.objectContaining({ company_id: COMPANY_ID, kind: 'peppol_addon' })],
+    }))
     expect(sendEmailMock).toHaveBeenCalledTimes(1)
-    expect(sendEmailMock.mock.calls[0][0]).toMatchObject({ to: 'support@example.test' })
-    expect(sendEmailMock.mock.calls[0][0].text).toContain('--receive')
+    const mail = sendEmailMock.mock.calls[0][0] as { subject: string; text: string }
+    expect(mail.subject).toContain('E-faktura via Peppol, tillägg')
+    expect(mail.text).toContain("'peppol_addon', 4900, 0")
+  })
+
+  it('keeps the request of a company on the seeded trial and mails the person who asked', async () => {
+    const client = makeClient({
+      company_members: role('owner'),
+      company_settings: SETTINGS,
+      peppol_access: [
+        { data: null, error: null },                  // no row yet
+        { data: requestedRow, error: null },          // upsert
+        { data: [RULE_ROW], error: null },            // the plan rule reads the open row
+        { data: requestedRow, error: null },          // summary
+      ],
+      companies: { data: [{ id: COMPANY_ID, team_id: null }], error: null },
+      capability_grants: { data: [TRIAL_GRANT], error: null },
+      profiles: { data: { email: 'member@example.test' }, error: null },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ wants_receiving: true })
+    expect(res.status).toBe(201)
+    expect((await res.json()).data).toMatchObject({ created: true, plan_required: true, access: { status: 'requested', send_enabled: false } })
+    expect(client.calls.some((c) => c.table === 'peppol_access' && c.method === 'update')).toBe(false)
+    expect(sendEmailMock).toHaveBeenCalledTimes(1)
+    expect(sendEmailMock.mock.calls[0][0]).toMatchObject({ to: 'member@example.test', subject: 'Peppol kräver ett betalt abonnemang' })
   })
 
   it('answers 200 without a second mail when a request is already open', async () => {
     mockServiceClient.mockReturnValue(makeClient({
       company_members: role('member'),
       company_settings: SETTINGS,
-      peppol_access: { data: requestedRow, error: null },
+      peppol_access: [
+        { data: requestedRow, error: null },          // the open request
+        { data: [RULE_ROW], error: null },            // the plan rule reads it
+        { data: requestedRow, error: null },          // summary
+      ],
+      companies: { data: [{ id: COMPANY_ID, team_id: null }], error: null },
+      capability_grants: { data: [], error: null },
     }))
     const res = await post()
     expect(res.status).toBe(200)
-    expect((await res.json()).data.created).toBe(false)
+    expect((await res.json()).data).toMatchObject({ created: false, plan_required: true })
     expect(sendEmailMock).not.toHaveBeenCalled()
+  })
+
+  it('403 FORBIDDEN when a member asks for receiving: it publishes the company, like registering', async () => {
+    for (const query of ['', '?dry_run=true']) {
+      const client = makeClient({ company_members: role('member'), company_settings: SETTINGS, peppol_access: { data: null, error: null } })
+      mockServiceClient.mockReturnValue(client)
+      const res = await post({ wants_receiving: true }, query)
+      expect(res.status).toBe(403)
+      expect((await res.json()).error.code).toBe('FORBIDDEN')
+      expect(wrote(client)).toBe(false)
+    }
+  })
+
+  it('403 PEPPOL_ACCESS_DISABLED for a company the operators switched off, recording nothing', async () => {
+    const client = makeClient({
+      company_members: role('member'),
+      company_settings: SETTINGS,
+      peppol_access: { data: { ...requestedRow, status: 'disabled', disabled_at: '2026-11-14T10:00:00.000Z' }, error: null },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post()
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe('PEPPOL_ACCESS_DISABLED')
+    expect(wrote(client)).toBe(false)
   })
 })

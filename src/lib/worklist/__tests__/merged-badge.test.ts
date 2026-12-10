@@ -1,14 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('@/lib/entitlements/has-capability', () => ({
-  getCompanyIdsWithCapability: vi.fn(),
-}))
-
 vi.mock('../aggregate', () => ({
   getWorklistCounts: vi.fn(),
 }))
 
-import { getCompanyIdsWithCapability } from '@/lib/entitlements/has-capability'
 import { getWorklistCounts } from '../aggregate'
 import { getMergedWorklistBadgeTotal } from '../merged-badge'
 import type { WorklistCounts } from '../types'
@@ -30,16 +25,14 @@ describe('getMergedWorklistBadgeTotal', () => {
     vi.clearAllMocks()
   })
 
-  it('sums visible totals across memberships and gates inbox on AI', async () => {
-    vi.mocked(getCompanyIdsWithCapability).mockResolvedValue(new Set(['a']))
+  it('sums each membership total, inbox included', async () => {
     vi.mocked(getWorklistCounts)
       .mockResolvedValueOnce(counts({ total: 5, inbox_document: 2 }))
       .mockResolvedValueOnce(counts({ total: 4, inbox_document: 3 }))
 
     const result = await getMergedWorklistBadgeTotal({} as never, ['a', 'b'])
 
-    // Company a has AI: 5 visible. Company b no AI: 4 - 3 inbox = 1.
-    expect(result.total).toBe(6)
+    expect(result.total).toBe(9)
     expect(result.byCompany).toHaveLength(2)
   })
 

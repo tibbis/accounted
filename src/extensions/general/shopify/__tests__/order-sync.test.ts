@@ -2,10 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 const listOrdersPage = vi.fn()
+const listOrderTransactions = vi.fn()
 const createShopifySession = vi.fn()
 
 vi.mock('../lib/api-client', () => ({
   listOrdersPage: (...args: unknown[]) => listOrdersPage(...args),
+  listOrderTransactions: (...args: unknown[]) => listOrderTransactions(...args),
   createShopifySession: (...args: unknown[]) => createShopifySession(...args),
   isRevokedCredentialsError: (error: unknown) =>
     error instanceof Error && error.message === 'REVOKED',
@@ -15,8 +17,17 @@ vi.mock('@/lib/webshop-orders/ingest', () => ({
   upsertWebshopOrders: vi.fn(),
 }))
 
+const syncShopifyPayouts = vi.fn()
+vi.mock('../lib/payout-sync', () => ({
+  syncShopifyPayouts: (...args: unknown[]) => syncShopifyPayouts(...args),
+}))
+
 import { upsertWebshopOrders } from '@/lib/webshop-orders/ingest'
+import { buildOrderBookingLines } from '@/lib/webshop-orders/booking-lines'
 import type { WebshopOrderUpsert } from '@/lib/webshop-orders/types'
+import { deriveUnattendedOrderLines } from '@/lib/webshop-orders/unattended-lines'
+import { createFakeDb } from '@/lib/pos-sales/__tests__/fake-db'
+import type { WebshopOrder, WebshopStoreSettings } from '@/types'
 import { encryptCredential } from '../lib/credentials'
 import {
   SHOPIFY_IMPORT_SOURCE,
@@ -127,6 +138,7 @@ function makeOrder(overrides: Partial<ShopifyOrder> = {}): ShopifyOrder {
     processedAt: '2026-08-01T09:04:30Z',
     updatedAt: '2026-08-01T09:05:00Z',
     displayFinancialStatus: 'PAID',
+    cancelledAt: null,
     paymentGatewayNames: ['Klarna'],
     taxesIncluded: true,
     totalPriceSet: money('1250.00'),
@@ -195,7 +207,9 @@ beforeEach(() => {
     accessToken: 'token-1',
   })
   listOrdersPage.mockResolvedValue(page([]))
+  listOrderTransactions.mockResolvedValue(new Map())
   vi.mocked(upsertWebshopOrders).mockResolvedValue({ ...emptyUpsertResult })
+  syncShopifyPayouts.mockResolvedValue({ stored: 0, skipped: 0, scopeMissing: false })
 })
 
 describe('frozen external_id formats', () => {
@@ -269,12 +283,57 @@ describe('buildVatBreakdown', () => {
     expect(buildVatBreakdown(order)).toEqual([{ rate: 0, net: 900, tax: 0 }])
   })
 
-  it('leaves öre-level drift to the booking residual instead of a fake 0%-sale', () => {
+  it('gives one rate the whole net: the total less its tax, not tax / rate', () => {
+    // Shopify rounds tax per line (and per presentment currency), so the
+    // charged tax / 25% is 402.40 while the sale without VAT is 402.61.
+    const order = makeOrder({
+      totalPriceSet: money('503.21'),
+      taxLines: [taxLine(25, '100.60')],
+    })
+    expect(buildVatBreakdown(order)).toEqual([{ rate: 25, net: 402.61, tax: 100.6 }])
+  })
+
+  it('folds öre-level drift into the one rate instead of a fake 0%-sale', () => {
     const order = makeOrder({
       totalPriceSet: money('1250.30'),
       taxLines: [taxLine(25, '250.00')],
     })
-    expect(buildVatBreakdown(order)).toEqual([{ rate: 25, net: 1000, tax: 250 }])
+    expect(buildVatBreakdown(order)).toEqual([{ rate: 25, net: 1000.3, tax: 250 }])
+  })
+
+  it('leaves drift across several rates to the booking residual', () => {
+    // Which rate the 0.20 belongs to is not known, so no rate gets it.
+    const order = makeOrder({
+      totalPriceSet: money('1362.20'),
+      taxLines: [taxLine(12, '12.00'), taxLine(25, '250.00')],
+    })
+    expect(buildVatBreakdown(order)).toEqual([
+      { rate: 25, net: 1000, tax: 250 },
+      { rate: 12, net: 100, tax: 12 },
+    ])
+  })
+
+  it('books a one-rate order with no öresavrundning line', () => {
+    const breakdown = buildVatBreakdown(
+      makeOrder({ totalPriceSet: money('503.21'), taxLines: [taxLine(25, '100.60')] }),
+    )
+    const lines = buildOrderBookingLines({
+      order: {
+        row_type: 'order',
+        order_number: '#1001',
+        payment_method: 'shopify_payments',
+        payment_method_title: 'shopify_payments',
+        currency: 'SEK',
+        total: 503.21,
+        total_tax: 100.6,
+        total_sek: 503.21,
+        exchange_rate: 1,
+        vat_breakdown: breakdown,
+      },
+    })
+    expect(lines.find((l) => l.account_number === '3740')).toBeUndefined()
+    expect(lines.find((l) => l.account_number === '3001')?.credit_amount).toBe(402.61)
+    expect(lines.find((l) => l.account_number === '2611')?.credit_amount).toBe(100.6)
   })
 
   it('refuses a breakdown when a charged tax has no reported rate', () => {
@@ -302,6 +361,13 @@ describe('buildRefundVatBreakdown', () => {
     // 250 / 1250 = 20% of {net 1000, tax 250}.
     expect(breakdown).toEqual([{ rate: 25, net: 200, tax: 50 }])
     expect(totalTax).toBe(50)
+  })
+
+  it('refunds a one-rate order at its true net, leaving nothing for öresavrundning', () => {
+    const order = makeOrder({ totalPriceSet: money('503.21'), taxLines: [taxLine(25, '100.60')] })
+    const { breakdown } = buildRefundVatBreakdown(order, makeRefund({ totalRefundedSet: money('333.33') }))
+    // tax / rate would give net 266.55 and leave 0.14 of the refund uncovered.
+    expect(breakdown).toEqual([{ rate: 25, net: 266.69, tax: 66.64 }])
   })
 
   it('still prorates the parent TOTAL tax when per-rate bucketing is refused', () => {
@@ -448,11 +514,23 @@ describe('mapOrderToWebshopRow', () => {
     expect(row.refunded_total).toBe(500)
   })
 
-  it('joins multiple gateways into the title and keys on the first', () => {
-    const order = makeOrder({ paymentGatewayNames: ['Shopify Payments', 'gift_card'] })
+  it('takes the cancelled status from cancelledAt, whatever the financial status', () => {
+    const cancelled = makeOrder({ cancelledAt: '2026-08-02T08:00:00Z', displayFinancialStatus: 'REFUNDED' })
+    expect(mapOrderToWebshopRow(connection, 's', cancelled)[0].status).toBe('cancelled')
+    const paidCancelled = makeOrder({ cancelledAt: '2026-08-02T08:00:00Z' })
+    expect(mapOrderToWebshopRow(connection, 's', paidCancelled)[0].status).toBe('cancelled')
+    expect(mapOrderToWebshopRow(connection, 's', makeOrder())[0].status).toBe('paid')
+  })
+
+  it('holds an order listing several gateways when its transactions were not read', () => {
+    // Which of them took the money is not known, so no account is guessed.
+    const order = makeOrder({ paymentGatewayNames: ['shopify_payments', 'gift_card'] })
     const [row] = mapOrderToWebshopRow(connection, 's', order)
-    expect(row.payment_method).toBe('Shopify Payments')
-    expect(row.payment_method_title).toBe('Shopify Payments, gift_card')
+    expect(row.is_paid).toBe(false)
+    expect(row.payment_method).toBeNull()
+    expect(row.payment_method_title).toBe('Oklart betalsätt: bokför manuellt')
+    // The held status the Zettle feed and the Kustom import write.
+    expect(row.status).toBe('needs_review')
   })
 
   it('leaves the payment method null when no gateways are reported', () => {
@@ -722,7 +800,230 @@ describe('mapRefundToWebshopRow', () => {
   })
 })
 
+describe('the payment method is the gateway that took the money', () => {
+  const connection = makeConnection()
+  const tx = (kind: string, status: string, gateway: string) => ({ kind, status, gateway })
+  const settings = {
+    platform: 'shopify',
+    store_scope: 's',
+    payment_method_account_map: {
+      stripe_card: { mode: 'book', account: '1682' },
+      paypal: { mode: 'book', account: '1681' },
+      gift_card: { mode: 'book', account: '2421' },
+    },
+    country_account_rules: [],
+  } as unknown as WebshopStoreSettings
+  /** The payment lines the order booking dialog prefills for the row. */
+  const paymentLines = (row: WebshopOrderUpsert) =>
+    buildOrderBookingLines({ order: { ...row, total_sek: row.total, exchange_rate: 1 }, settings }).filter(
+      (line) => ['1681', '1682', '2421'].includes(line.account_number),
+    )
+
+  // A card attempt failed, then the customer paid with PayPal. Shopify lists
+  // every gateway used on the order, failed attempts included.
+  const paidByPaypalAfterFailedCard = makeOrder({
+    paymentGatewayNames: ['stripe_card', 'paypal'],
+    transactions: [tx('SALE', 'FAILURE', 'stripe_card'), tx('SALE', 'SUCCESS', 'paypal')],
+  })
+  // A gift card covered most of it and the card the rest.
+  const giftCardPlusCard = makeOrder({
+    paymentGatewayNames: ['gift_card', 'stripe_card'],
+    transactions: [tx('SALE', 'SUCCESS', 'gift_card'), tx('SALE', 'SUCCESS', 'stripe_card')],
+  })
+
+  it('debits the account of the gateway that took the money, not of a failed attempt listed first', () => {
+    const [row] = mapOrderToWebshopRow(connection, 's', paidByPaypalAfterFailedCard)
+    expect(row.payment_method).toBe('paypal')
+    expect(row.payment_method_title).toBe('paypal')
+    expect(row.is_paid).toBe(true)
+    expect(paymentLines(row)).toMatchObject([{ account_number: '1681', debit_amount: 1250 }])
+  })
+
+  it('reads an authorization captured later as the money taken', () => {
+    const order = makeOrder({
+      paymentGatewayNames: ['stripe_card', 'paypal'],
+      transactions: [
+        tx('AUTHORIZATION', 'SUCCESS', 'stripe_card'),
+        tx('VOID', 'SUCCESS', 'stripe_card'),
+        tx('AUTHORIZATION', 'SUCCESS', 'paypal'),
+        tx('CAPTURE', 'SUCCESS', 'paypal'),
+      ],
+    })
+    expect(mapOrderToWebshopRow(connection, 's', order)[0].payment_method).toBe('paypal')
+  })
+
+  it('holds a gift card plus card order for manual booking instead of debiting the whole sale on one account', () => {
+    const [row] = mapOrderToWebshopRow(connection, 's', giftCardPlusCard)
+    // Unpaid is what keeps Bokför, the bulk sweep and the day booking off it
+    // (WEBSHOP_ORDER_NOT_PAID; the day booking reads paid rows of one method).
+    expect(row.is_paid).toBe(false)
+    expect(row.payment_method).toBeNull()
+    expect(row.payment_method_title).toBe('Delad betalning: bokför manuellt')
+    expect(row.total).toBe(1250)
+    expect(row.status).toBe('needs_review')
+  })
+
+  it('holds an order whose transactions show no money taken', () => {
+    const order = makeOrder({
+      paymentGatewayNames: ['stripe_card', 'paypal'],
+      transactions: [tx('SALE', 'FAILURE', 'stripe_card'), tx('SALE', 'PENDING', 'paypal')],
+    })
+    const [row] = mapOrderToWebshopRow(connection, 's', order)
+    expect(row.is_paid).toBe(false)
+    expect(row.payment_method_title).toBe('Oklart betalsätt: bokför manuellt')
+  })
+
+  it('holds an order whose money came through a gateway the order does not list', () => {
+    // payment_method keys the store's account map, so it only ever holds a
+    // name the order lists; any other string is held, never a new key.
+    const order = makeOrder({
+      paymentGatewayNames: ['stripe_card', 'paypal'],
+      transactions: [tx('SALE', 'SUCCESS', 'PayPal Express Checkout')],
+    })
+    expect(mapOrderToWebshopRow(connection, 's', order)[0].is_paid).toBe(false)
+  })
+
+  it('keeps an order listing one gateway on that gateway without reading its transactions', () => {
+    const [row] = mapOrderToWebshopRow(connection, 's', makeOrder({ paymentGatewayNames: ['paypal'] }))
+    expect(row.payment_method).toBe('paypal')
+    expect(row.is_paid).toBe(true)
+  })
+
+  it('books a refund back on the gateway that took the money', () => {
+    const [refund] = mapRefundToWebshopRow(connection, 's', paidByPaypalAfterFailedCard, makeRefund())
+    expect(refund.payment_method).toBe('paypal')
+    expect(paymentLines(refund)).toMatchObject([{ account_number: '1681', credit_amount: 250 }])
+  })
+
+  it('books a refund of a held order on the one gateway it went back through', () => {
+    // The sale needs a person; the return to the card alone does not.
+    const order = makeOrder({
+      ...giftCardPlusCard,
+      transactions: [...(giftCardPlusCard.transactions ?? []), tx('REFUND', 'SUCCESS', 'stripe_card')],
+    })
+    const [refund] = mapRefundToWebshopRow(connection, 's', order, makeRefund())
+    expect(refund.payment_method).toBe('stripe_card')
+    expect(paymentLines(refund)).toMatchObject([{ account_number: '1682', credit_amount: 250 }])
+  })
+
+  it('books a refund on the gateway it went back through, not the one that took the money', () => {
+    // Paid by card, paid back as store credit: the card account is not where it went.
+    const order = makeOrder({
+      paymentGatewayNames: ['stripe_card', 'shopify_store_credit'],
+      transactions: [tx('SALE', 'SUCCESS', 'stripe_card'), tx('REFUND', 'SUCCESS', 'shopify_store_credit')],
+    })
+    expect(mapOrderToWebshopRow(connection, 's', order)[0].payment_method).toBe('stripe_card')
+    expect(mapRefundToWebshopRow(connection, 's', order, makeRefund())[0].payment_method).toBe('shopify_store_credit')
+  })
+
+  it('holds a refund paid back through two gateways, keeping its VAT split', () => {
+    const order = makeOrder({
+      ...giftCardPlusCard,
+      transactions: [
+        ...(giftCardPlusCard.transactions ?? []),
+        tx('REFUND', 'SUCCESS', 'gift_card'),
+        tx('REFUND', 'SUCCESS', 'stripe_card'),
+      ],
+    })
+    // A refund row books whatever is_paid says. Without a payment method the
+    // day booking (one method's rows) cannot pick it; the OSS underlag still
+    // reads its split.
+    expect(mapRefundToWebshopRow(connection, 's', order, makeRefund())[0]).toMatchObject({
+      row_type: 'refund',
+      total: -250,
+      total_tax: -50,
+      vat_breakdown: [{ rate: 25, net: 200, tax: 50 }],
+      payment_method: null,
+      payment_method_title: 'Delad betalning: bokför manuellt',
+    })
+  })
+
+  it('leaves a held order to a person: the unattended bookings refuse it', async () => {
+    // deriveUnattendedOrderLines is what the bulk sweep and the day booking
+    // book with; the single Bokför runs the same guard.
+    const [row] = mapOrderToWebshopRow(connection, 's', giftCardPlusCard)
+    const order = {
+      ...row,
+      id: 'order-1',
+      company_id: 'company-1',
+      parent_order_id: null,
+      total_sek: row.total,
+      exchange_rate: 1,
+      journal_entry_id: null,
+      invoice_id: null,
+      manually_booked_at: null,
+      manually_voided: false,
+      hidden_at: null,
+      legacy_transaction_id: null,
+    } as unknown as WebshopOrder
+    const db = createFakeDb({ webshop_orders: [order as unknown as Record<string, unknown>] })
+    const outcome = await deriveUnattendedOrderLines({
+      supabase: db.client as never,
+      companyId: 'company-1',
+      order,
+      settings,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() } as never,
+    })
+    expect(outcome).toMatchObject({ ok: false, code: 'WEBSHOP_ORDER_NOT_PAID' })
+  })
+})
+
 describe('syncShopifyOrders', () => {
+  it('reads the transactions only of paid orders listing more than one gateway', async () => {
+    const { client } = makeSupabaseMock()
+    const several = makeOrder({ paymentGatewayNames: ['stripe_card', 'paypal'] })
+    const one = makeOrder({ legacyResourceId: '1043', name: '#1043', paymentGatewayNames: ['paypal'] })
+    const unpaid = makeOrder({
+      legacyResourceId: '1044',
+      name: '#1044',
+      displayFinancialStatus: 'PENDING',
+      paymentGatewayNames: ['stripe_card', 'paypal'],
+    })
+    listOrdersPage.mockResolvedValueOnce(page([several, one, unpaid]))
+    listOrderTransactions.mockResolvedValueOnce(
+      new Map([
+        [
+          '1042',
+          [
+            { kind: 'SALE', status: 'FAILURE', gateway: 'stripe_card' },
+            { kind: 'SALE', status: 'SUCCESS', gateway: 'paypal' },
+          ],
+        ],
+      ]),
+    )
+
+    await syncShopifyOrders(client, makeConnection())
+
+    expect(listOrderTransactions).toHaveBeenCalledTimes(1)
+    expect(listOrderTransactions.mock.calls[0][1]).toEqual(['1042'])
+    expect(upsertedRows().map((r) => [r.platform_order_id, r.payment_method, r.is_paid])).toEqual([
+      ['1042', 'paypal', true],
+      ['1043', 'paypal', true],
+    ])
+  })
+
+  it('holds an order whose transactions were not read, and says so in the log', async () => {
+    const { client } = makeSupabaseMock()
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() }
+    listOrdersPage.mockResolvedValueOnce(page([makeOrder({ paymentGatewayNames: ['stripe_card', 'paypal'] })]))
+    listOrderTransactions.mockResolvedValueOnce(new Map())
+
+    await syncShopifyOrders(client, makeConnection(), log as never)
+
+    expect(upsertedRows()[0]).toMatchObject({ is_paid: false, payment_method: null })
+    expect(log.warn).toHaveBeenCalledWith(
+      'order transactions not read; orders held for booking by hand',
+      expect.objectContaining({ orderIds: ['1042'] }),
+    )
+  })
+
+  it('asks for no transactions when every order lists one gateway', async () => {
+    const { client } = makeSupabaseMock()
+    listOrdersPage.mockResolvedValueOnce(page([makeOrder()]))
+    await syncShopifyOrders(client, makeConnection())
+    expect(listOrderTransactions).not.toHaveBeenCalled()
+  })
+
   it('upserts order and refund rows and advances the cursor', async () => {
     const { client, updates } = makeSupabaseMock()
     const order = makeOrder({
@@ -969,6 +1270,37 @@ describe('syncShopifyOrders', () => {
     )
   })
 
+  it('reads the store\'s payouts after its orders, for the same company and shop', async () => {
+    const { client } = makeSupabaseMock()
+    syncShopifyPayouts.mockResolvedValueOnce({ stored: 2, skipped: 1, scopeMissing: false })
+    const summary = await syncShopifyOrders(client, makeConnection())
+    expect(summary.payouts).toEqual({ stored: 2, skipped: 1, scopeMissing: false })
+    expect(syncShopifyPayouts).toHaveBeenCalledWith(
+      client,
+      { shopDomain: 'minbutik.myshopify.com', accessToken: 'token-1' },
+      expect.objectContaining({ companyId: 'company-1', userId: 'user-1', shopScope: 'minbutik.myshopify.com' }),
+      expect.anything(),
+    )
+  })
+
+  it('hands the payouts the run\'s deadline', async () => {
+    const { client } = makeSupabaseMock()
+    const deadlineMs = Date.now() + 60_000
+    await syncShopifyOrders(client, makeConnection(), undefined, deadlineMs)
+    expect(syncShopifyPayouts).toHaveBeenCalledWith(client, expect.anything(), expect.objectContaining({ deadlineMs }), expect.anything())
+  })
+
+  it('keeps the order feed when payouts cannot be read, and never revokes for them', async () => {
+    const { client, updates } = makeSupabaseMock()
+    listOrdersPage.mockResolvedValueOnce(page([makeOrder()]))
+    syncShopifyPayouts.mockRejectedValueOnce(new Error('REVOKED'))
+    const summary = await syncShopifyOrders(client, makeConnection())
+    expect(summary.revoked).toBeFalsy()
+    expect(summary.fetched).toBe(1)
+    expect(summary.payouts).toBeUndefined()
+    expect(updates.find((u) => u.table === 'shopify_connections' && u.values.status === 'revoked')).toBeUndefined()
+  })
+
   it('stops before fetching when the deadline is already reached', async () => {
     const { client } = makeSupabaseMock()
     const summary = await syncShopifyOrders(
@@ -979,6 +1311,7 @@ describe('syncShopifyOrders', () => {
     )
     expect(summary.deadlineReached).toBe(true)
     expect(listOrdersPage).not.toHaveBeenCalled()
+    expect(syncShopifyPayouts).not.toHaveBeenCalled()
   })
 
   it('stops between pages on deadline with the processed pages cursored', async () => {

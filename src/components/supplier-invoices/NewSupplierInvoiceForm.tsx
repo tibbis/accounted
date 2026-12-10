@@ -1,6 +1,6 @@
 'use client'
 
-import { Fragment, useState, useEffect, useRef, useCallback, type ReactNode } from 'react'
+import { Fragment, useState, useEffect, useRef, useCallback, useMemo, type ReactNode } from 'react'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { useForm, Controller, useFieldArray } from 'react-hook-form'
@@ -19,7 +19,7 @@ import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { HOVER_REVEAL_CLASS, QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { SupplierInvoiceReviewContent } from '@/components/suppliers/SupplierInvoiceReviewContent'
 import { chartVatTreatmentsOf } from '@/lib/bookkeeping/vat-entries'
-import { isCardLedgerAccount } from '@/lib/cash-accounts/card-ledger'
+import { historyExpenseAccount } from '@/lib/supplier-invoices/history-expense-account'
 import { supplierInvoiceBookingMoment, supplierInvoiceRegistrationDate } from '@/lib/bookkeeping/booking-mode'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
 import { accountNameForRow } from '@/lib/bookkeeping/account-descriptions'
@@ -33,9 +33,11 @@ import { cn, formatAmount, formatCurrency, formatDate } from '@/lib/utils'
 import {
   invoiceTotalsCrosscheck,
   invoiceVatIsBooked,
+  isInputVatAccountRow,
   rowNetFromInvoiceTotals,
   rowsAgainstInvoiceTotals,
   totalFirstFill,
+  vatGuidanceApplies,
 } from '@/lib/supplier-invoices/total-first'
 import { useUnsavedChanges } from '@/lib/hooks/use-unsaved-changes'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
@@ -47,7 +49,10 @@ import type { UploadedFile } from '@/components/bookkeeping/DocumentUploadZone'
 import {
   DEFAULT_PREPAID_EXPENSE_ACCOUNT,
   suggestBalanceAccount,
+  type AccrualPanelValue,
 } from '@/lib/bookkeeping/accruals/account-suggestions'
+import { accrualCopyTargets, supplierLineAccrualRefusals } from '@/lib/bookkeeping/accruals/line-eligibility'
+import { invoiceAmountOfRows } from '@/lib/bookkeeping/accruals/stated-period'
 import {
   findReverseChargeAccountWarningRows,
   findUnflaggedForeignZeroVatRows,
@@ -72,13 +77,15 @@ import {
   invoicedRowVat,
   isPersonbilLeaseOrHireAccount,
   limitedDeductionApplies,
+  reverseChargeDeductionRow,
 } from '@/lib/supplier-invoices/limited-deduction'
+import { reverseChargeDeductionRowConflict } from '@/lib/bookkeeping/supplier-invoice-registration-lines'
 import { rememberedReverseChargeKind } from '@/lib/supplier-invoices/remembered-kind'
 import { VatRateCell, RcRateSelect, AmountCell } from '@/components/supplier-invoices/supplier-invoice-cells'
 import { useSupplierInvoiceData } from '@/components/supplier-invoices/use-supplier-invoice-data'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
 import { isInvoiceTypeEnabled } from '@/lib/invoices/invoice-type-toggles'
-import { useInboxPrefill, type InboxItemData } from '@/components/supplier-invoices/use-inbox-prefill'
+import { accountAfterInvoiceWords, ownRowAccrual, useInboxPrefill, type InboxItemData } from '@/components/supplier-invoices/use-inbox-prefill'
 import { accrualFrameworkOf, accrualThresholdSek } from '@/components/bookkeeping/accrual-k2-hint'
 import { useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
@@ -97,6 +104,7 @@ import {
   ReusedReferenceSentence,
   duplicateNumberSentence,
 } from '@/components/supplier-invoices/DuplicateWarnings'
+import { InputVatRowHint, RowsCarryNoVatLine } from '@/components/supplier-invoices/VatGuidanceLines'
 import { PayerChoiceSelect } from '@/components/expenses/PayerChoiceSelect'
 import { ExpenseClaimantFields } from '@/components/expenses/ExpenseClaimantFields'
 import { isPersonPayer } from '@/lib/expenses/payer'
@@ -218,8 +226,8 @@ export interface NewSupplierInvoiceFormProps {
   onCancel?: () => void
   /**
    * With an inbox item: the cost account of what was bought (the Inkorg's
-   * booking plan), put on every line the reading gives instead of leaving
-   * the account empty.
+   * booking plan), put on every line the reading gives that names no
+   * account of its own, instead of leaving the account empty.
    */
   prefillAccount?: string | null
   /**
@@ -283,6 +291,9 @@ export default function NewSupplierInvoiceForm({
     periods,
     periodsLoaded,
   } = useSupplierInvoiceData()
+  // The company's momskoder: which accounts report a reverse-charge box
+  // themselves, for the review's verifikat and the deduction share's rows.
+  const chartVatTreatments = useMemo(() => chartVatTreatmentsOf(accounts), [accounts])
   const { settings: companySettingsRow } = useCompanySettings()
 
   /** The fiscal year a date is booked in, when the periods are known. */
@@ -293,6 +304,14 @@ export default function NewSupplierInvoiceForm({
     fiscalYearOf(date)?.period_start ?? null
   // The accrual limit follows the framework too (K3: none).
   const accrualFramework = accrualFrameworkOf(useCompanyOptional()?.company)
+  /** The accrual limit of the fiscal year an invoice date is booked in; null under K3. */
+  const accrualLimitFor = (invoiceDate: string | null | undefined) =>
+    accrualThresholdSek({
+      entityType,
+      framework: accrualFramework,
+      fiscalYearStart: fiscalYearStartOf(invoiceDate),
+      fiscalYearEnd: fiscalYearOf(invoiceDate)?.period_end ?? null,
+    })
   const underlagRoute = underlagUploadRoute({ hasAiCapability: useCapability(CAPABILITY.ai) })
 
   const [defaultDims, setDefaultDims] = useState<Record<string, string>>({})
@@ -538,6 +557,7 @@ export default function NewSupplierInvoiceForm({
 
   const {
     extractedData,
+    accountByWords,
     originalExtracted,
     hasMatchedSupplier,
     setHasMatchedSupplier,
@@ -564,13 +584,7 @@ export default function NewSupplierInvoiceForm({
     reverseCharge: watchedReverseCharge,
     items: watchedItems,
     accounts,
-    accrualThresholdFor: (invoiceDate) =>
-      accrualThresholdSek({
-        entityType,
-        framework: accrualFramework,
-        fiscalYearStart: fiscalYearStartOf(invoiceDate),
-        fiscalYearEnd: fiscalYearOf(invoiceDate)?.period_end ?? null,
-      }),
+    accrualThresholdFor: accrualLimitFor,
   })
 
   // Returns true when the field currently matches whatever the AI wrote
@@ -657,9 +671,22 @@ export default function NewSupplierInvoiceForm({
     suppliers.find((s) => s.id === watchedSupplierId)?.supplier_type,
   )
 
+  // The guidance on the invoice's moms (the red line when the rows carry
+  // none, the caption under a moms row typed by hand) is about Swedish moms
+  // deducted from the rows: never for a foreign supplier, whose 0 % rows have
+  // the hint above.
+  const vatGuidance = vatGuidanceApplies({
+    vatRegistered,
+    reverseCharge: watchedReverseCharge,
+    selfBilled: watchedSelfBilled,
+    supplierType: suppliers.find((s) => s.id === watchedSupplierId)?.supplier_type,
+  })
+
   // Auto-fill defaults when supplier is selected: but never overwrite a value
   // the AI already filled in for us.
   const [templateAccountNote, setTemplateAccountNote] = useState<{ account: string; counterparty: string } | null>(null)
+  // The account the invoice's words gave in place of the one the supplier or the history gave.
+  const [wordsAccountNote, setWordsAccountNote] = useState<{ account: string; given: string } | null>(null)
   // Rows planted by a supplier default or the counterparty-history prefill, so
   // a supplier SWITCH can un-plant them: without this, supplier A's account
   // survives into supplier B's invoice and silently blocks B's own
@@ -690,8 +717,13 @@ export default function NewSupplierInvoiceForm({
 
   useEffect(() => {
     if (accounts.length === 0 || !pendingAccountFillRef.current) return
-    const { account, counterparty } = pendingAccountFillRef.current
+    const { account: given, counterparty } = pendingAccountFillRef.current
     pendingAccountFillRef.current = null
+    // The words on the invoice can say it is another kind of the same thing
+    // than the supplier's one account: trängselskatt against fordonsskatt
+    // (the item read's account_by_words, the Inkorg's reading of the lines).
+    // Only while the underlag that read them is on the form.
+    const account = accountAfterInvoiceWords(given, accountByWords, inboxItemId ?? uploadedInboxItemId)
     const items = getValues('items')
     const appliedRows: { index: number; appended: boolean }[] = []
     if (items.length === 0) {
@@ -721,7 +753,8 @@ export default function NewSupplierInvoiceForm({
           snapshot: snapshotPlantedRow(getValues(`items.${index}`)),
         })),
       }
-      if (counterparty) setTemplateAccountNote({ account, counterparty })
+      if (account !== given) setWordsAccountNote({ account, given })
+      else if (counterparty) setTemplateAccountNote({ account, counterparty })
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [accounts, accountFillTick])
@@ -731,6 +764,7 @@ export default function NewSupplierInvoiceForm({
     const supplier = suppliers.find((s) => s.id === watchedSupplierId)
     if (!supplier) return
     setTemplateAccountNote(null)
+    setWordsAccountNote(null)
     pendingAccountFillRef.current = null
     if (plantedRef.current) {
       const { account, rows } = plantedRef.current
@@ -816,11 +850,10 @@ export default function NewSupplierInvoiceForm({
           const json = await res.json()
           if (cancelled) return
           const match = json?.data
-          const debit: string | undefined = match?.template?.debit_account
-          const credit: string | undefined = match?.template?.credit_account
-          if (!match || (match.confidence ?? 0) < 0.5) return
-          // Settled on a bank or on a company card's liability account.
-          if (!debit || !/^[4-8]/.test(debit) || !credit || !(credit.startsWith('19') || isCardLedgerAccount(credit))) return
+          // Settled on a bank or on a company card's liability account: the
+          // one rule the inbox's ready proposal takes its account by too.
+          const debit = historyExpenseAccount(match)
+          if (!debit) return
           requestAccountFill(debit, match.template.counterparty_name)
         } catch {
           // Prefill is best-effort; the rows stay blank.
@@ -880,18 +913,6 @@ export default function NewSupplierInvoiceForm({
     }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [watchedInvoiceDate])
-
-  // Pre-submit duplicate advisory: the number (the create route's structured
-  // 409 stays the enforcement point) and the payment reference, which no
-  // door refuses.
-  const { found: duplicates, check: checkDuplicates } = useSupplierInvoiceDuplicates({
-    supplier_id: watchedSupplierId,
-    supplier_invoice_number: watchedInvoiceNumber,
-    payment_reference: watchedPaymentReference,
-    payer: watchedPayer,
-  })
-  // On one other invoice of the supplier only: acknowledged in the review dialog.
-  const reuseToAcknowledge = duplicates?.reference?.needs_acknowledgement ? duplicates.reference : null
 
   // Auto-fetch Riksbanken exchange rate when currency switches to non-SEK and
   // the user hasn't typed a custom rate yet. Re-fetches when the invoice
@@ -969,6 +990,29 @@ export default function NewSupplierInvoiceForm({
     }
   }
 
+  // The periodisering the editor's own first row takes from the reading on
+  // the form when that reading proposed no rows (an invoice read without
+  // lines): the row is then the whole invoice, on the net the total-first
+  // fill gives it (ownRowAccrual). Only while the underlag that was read is
+  // on the form.
+  function readingAccrualForOwnRow(net: number, accountNumber: string) {
+    const attachedItemId = inboxItemId ?? uploadedInboxItemId
+    if (!attachedItemId || accountByWords?.itemId !== attachedItemId) return null
+    const invoiceDate = getValues('invoice_date')
+    return ownRowAccrual(
+      extractedData,
+      { vatRegistered, reverseCharge: watchedReverseCharge },
+      { amount: net, account: accountNumber },
+      {
+        invoiceDate,
+        currency: getValues('currency'),
+        // An empty rate field parses to NaN, which reads as kronor not known yet.
+        exchangeRate: parseFloat(getValues('exchange_rate')),
+        thresholdSek: accrualLimitFor(invoiceDate),
+      },
+    )
+  }
+
   // Append a new kontering row for a committed account: the same side effects
   // as a manual pick on an existing row (description from the account name,
   // konto default moms), used by the ghost entry row and the supplier-default
@@ -989,11 +1033,15 @@ export default function NewSupplierInvoiceForm({
     if (net != null) totalFillRef.current = net
     // A first row typed by hand is no reading's row.
     if (index === 0) readingRowsRef.current = false
+    // Born with the invoice's net, it takes the period a reading without
+    // lines states, as the rows a reading proposes take theirs.
+    const accrual = net != null ? readingAccrualForOwnRow(net, accountNumber) : null
     append({
       description,
       amount: net ?? 0,
       account_number: accountNumber,
       vat_rate: vatRate,
+      ...(accrual ?? {}),
       // Under reverse charge the row self-assesses at its default sats; a
       // row added without it gets one when reverse charge is switched on.
       ...(watchedReverseCharge ? { reverse_charge_rate: reverseChargeRateDefault(vatRate) } : {}),
@@ -1119,6 +1167,21 @@ export default function NewSupplierInvoiceForm({
     }
   }
 
+  // "Använd på alla rader": the other rows with a positive amount take this
+  // row's period and account. A row with särskild löneskatt is skipped: the
+  // two cannot share a row, and only that row's own toggle trades one for
+  // the other.
+  const acceptsAccrual = (item: SupplierInvoiceLineItem | undefined) =>
+    item != null && !item.apply_slp && supplierLineAccrualRefusals(item).length === 0
+
+  function applyAccrualToAllRows(sourceIndex: number, value: AccrualPanelValue) {
+    for (const index of accrualCopyTargets(getValues('items') ?? [], sourceIndex, acceptsAccrual)) {
+      setValue(`items.${index}.accrual_period_start`, value.start, { shouldDirty: true })
+      setValue(`items.${index}.accrual_period_end`, value.end, { shouldDirty: true })
+      setValue(`items.${index}.accrual_balance_account`, value.balanceAccount, { shouldDirty: true })
+    }
+  }
+
   // --- Särskild löneskatt på pensionskostnader (SLP, 24,26 %) ---
   // A 741x pension-premium row gets an advisory hint (add the 7533/2514
   // pair) or, once opted in, a quiet confirmation line. The pair nets to
@@ -1177,16 +1240,38 @@ export default function NewSupplierInvoiceForm({
   // --- Begränsat momsavdrag (personbil, representation; crm#1617) ---
   // The row keeps the invoice's net and moms sats; the panel says how much of
   // that moms is deducted. The rest is booked on the row's cost account
-  // (bookLimitedDeduction), so the payable stays the invoice total.
+  // (bookLimitedDeduction), so the payable stays the invoice total. Under
+  // reverse charge the same panel limits the self-assessed moms (blandad
+  // verksamhet): the output moms stays whole, the share goes to 2645/2647 and
+  // the rest to the row's cost account (reverse_charge_deduction_share), on a
+  // row the registration can book it on (reverseChargeDeductionRowConflict).
   function limitedDeductionAvailable(index: number): boolean {
     const item = watchedItems?.[index]
-    if (!item || !vatRegistered) return false
+    if (!item) return false
+    if (watchedReverseCharge) {
+      return (
+        invoicedRowVat(reverseChargeDeductionRow(item)) !== 0 &&
+        reverseChargeDeductionRowConflict(
+          { account_number: item.account_number, line_total: item.amount, vat_rate: 0 },
+          chartVatTreatments,
+          watchedCurrency || 'SEK',
+        ) === null
+      )
+    }
+    if (!vatRegistered) return false
     if (!limitedDeductionApplies({ reverse_charge: watchedReverseCharge, is_self_billed: watchedSelfBilled })) return false
     return invoicedRowVat(item) > 0
   }
 
   function isLimitedDeductionOpen(index: number): boolean {
     return limitedDeductionAvailable(index) && watchedItems?.[index]?.vat_deduction_share != null
+  }
+
+  // A row on the ingående moms account at 0 % is moms typed by hand: it books
+  // as typed, and a caption under it says it is not the invoice's moms.
+  function inputVatRowHintVisible(index: number): boolean {
+    const item = watchedItems?.[index]
+    return vatGuidance && !!item && isInputVatAccountRow(item)
   }
 
   function toggleLimitedDeduction(index: number) {
@@ -1200,7 +1285,13 @@ export default function NewSupplierInvoiceForm({
   function renderLimitedDeductionPanel(index: number) {
     const item = watchedItems?.[index]
     if (!item) return null
-    const invoiced = invoicedRowVat(item)
+    // Under reverse charge the panel's moms is the self-assessed moms, and
+    // the rest is booked as cost beside a payable that does not change.
+    const row = watchedReverseCharge ? reverseChargeDeductionRow(item) : item
+    const invoiced = invoicedRowVat(row)
+    const cost = watchedReverseCharge
+      ? roundOre(invoiced - deductibleRowVat(row, item.vat_deduction_share ?? 1))
+      : (nonDeductibleVat[index] ?? 0)
     return (
       <div className="rounded-lg p-3 space-y-2 bg-control shadow-raised">
         <div className="flex flex-wrap items-center gap-2 text-sm">
@@ -1214,7 +1305,7 @@ export default function NewSupplierInvoiceForm({
             control={control}
             render={({ field }) => (
               <AmountCell
-                value={deductibleRowVat(item, field.value ?? 1)}
+                value={deductibleRowVat(row, field.value ?? 1)}
                 onChange={(kronor) => field.onChange(invoiced > 0 ? kronor / invoiced : 0)}
                 id={`deductible-vat-${index}`}
                 className="h-8 w-28 text-right tabular-nums"
@@ -1224,7 +1315,7 @@ export default function NewSupplierInvoiceForm({
           <span className="text-muted-foreground tabular-nums">
             {t('deductible_vat_of', {
               vat: formatAmount(invoiced),
-              cost: formatAmount(nonDeductibleVat[index] ?? 0),
+              cost: formatAmount(cost),
             })}
           </span>
           <Button
@@ -1236,7 +1327,9 @@ export default function NewSupplierInvoiceForm({
             {t('deductible_vat_remove')}
           </Button>
         </div>
-        <p className="text-xs text-muted-foreground">{t('deductible_vat_hint')}</p>
+        <p className="text-xs text-muted-foreground">
+          {t(watchedReverseCharge ? 'deductible_vat_hint_reverse_charge' : 'deductible_vat_hint')}
+        </p>
       </div>
     )
   }
@@ -1320,6 +1413,10 @@ export default function NewSupplierInvoiceForm({
         // enskild firma, K2 for aktiebolag.
         entityType={entityType}
         amount={item.amount || 0}
+        // The limit is measured on the invoice, the rows together as they
+        // book (K2 2.4): the moms a begränsat avdrag leaves as cost is in
+        // them. So the hint reads their sum, never the one row.
+        limitAmount={invoiceAmountOfRows(bookedItems.map((row) => row.amount || 0))}
         // Line amounts are in the invoice's currency; the K2 5 000 kr limit is
         // in SEK. The rate is the Riksbanken/manual one already on the form.
         // An empty field parses to NaN, which the control reads as "unknown"
@@ -1339,6 +1436,11 @@ export default function NewSupplierInvoiceForm({
           setValue(`items.${index}.accrual_balance_account`, next.balanceAccount, { shouldDirty: true })
         }}
         onRemove={() => toggleAccrual(index)}
+        onApplyToAll={
+          accrualCopyTargets(watchedItems ?? [], index, acceptsAccrual).length > 0
+            ? (value) => applyAccrualToAllRows(index, value)
+            : undefined
+        }
       />
     )
   }
@@ -1376,6 +1478,22 @@ export default function NewSupplierInvoiceForm({
   const subtotal = roundOre(bookedSubtotal - totalNonDeductibleVat)
   const totalVat = roundOre(deductibleVat + totalNonDeductibleVat)
 
+  // Pre-submit duplicate advisory: the number (the create route's structured
+  // 409 stays the enforcement point) and the payment reference, which no
+  // door refuses. The date and the payable shown tell the same document
+  // registered again among the supplier's invoices with the reference.
+  const { found: duplicates, check: checkDuplicates } = useSupplierInvoiceDuplicates({
+    supplier_id: watchedSupplierId,
+    supplier_invoice_number: watchedInvoiceNumber,
+    payment_reference: watchedPaymentReference,
+    payer: watchedPayer,
+    invoice_date: watchedInvoiceDate,
+    currency: watchedCurrency || 'SEK',
+    total: figures.toPay,
+  })
+  // On one other invoice of the supplier, or the same document again: acknowledged in the review dialog.
+  const reuseToAcknowledge = duplicates?.reference?.needs_acknowledgement ? duplicates.reference : null
+
   // Total-first fill: a single row whose amount is still empty, or still the
   // one this fill put there, takes its net from Fakturabelopp and Moms (and
   // follows a later change of either, or of the row's moms sats). With
@@ -1397,6 +1515,29 @@ export default function NewSupplierInvoiceForm({
     setValue('items.0.amount', net, { shouldDirty: true })
   }, [singleRowAmount, singleRowNet, watchedReverseCharge, setValue])
 
+  // A reading that lands on a form whose one row the person made already (an
+  // account picked while the document was read): a reading without lines
+  // proposes no rows, so the row stays, and it is the whole invoice while it
+  // is empty or holds the net the totals give. It takes the period the
+  // reading states (readingAccrualForOwnRow), once, as the reading lands,
+  // unless it has a periodisering or särskild löneskatt already. Typing
+  // Fakturabelopp later never puts a period on a row.
+  useEffect(() => {
+    if (prefillApplyCount === 0 || readingRowsRef.current) return
+    const rows = getValues('items') ?? []
+    const row = rows.length === 1 ? rows[0] : null
+    if (!row || row.accrual_balance_account != null || row.apply_slp) return
+    const net = totalFirstNetAt(row.vat_rate || 0)
+    if (net == null || ((row.amount || 0) !== 0 && row.amount !== net)) return
+    const accrual = readingAccrualForOwnRow(net, row.account_number || '')
+    if (!accrual) return
+    setValue('items.0.accrual_period_start', accrual.accrual_period_start, { shouldDirty: true })
+    setValue('items.0.accrual_period_end', accrual.accrual_period_end, { shouldDirty: true })
+    setValue('items.0.accrual_balance_account', accrual.accrual_balance_account, { shouldDirty: true })
+  // The form and the reading are read as they stand when the reading lands.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [prefillApplyCount])
+
   // Cross-check: client-only compare against the displayed payable and the
   // rows' moms; a mismatch renders field-adjacent, never blocks, never travels.
   const {
@@ -1404,6 +1545,7 @@ export default function NewSupplierInvoiceForm({
     totalMatches: crosscheckMatches,
     vatDiff: vatCrosscheckDiff,
     vatMatches: vatCrosscheckMatches,
+    rowsCarryNoVat,
   } = invoiceTotalsCrosscheck({
     invoiceTotal: enteredFakturaTotal,
     invoiceVat: enteredFakturaVat,
@@ -1411,6 +1553,9 @@ export default function NewSupplierInvoiceForm({
     totalVat,
     deductibleVat,
   })
+  // Rows that carry no moms against an invoice that states some: the red
+  // line says where the moms belongs instead of "check the moms sats".
+  const vatOnNoRow = vatGuidance && rowsCarryNoVat
 
   // A Moms lower than the rows deduct is usually the deductible moms typed in
   // (crm#1954): offer to book the rest as cost on the rows, a personbil row
@@ -1561,7 +1706,7 @@ export default function NewSupplierInvoiceForm({
   function settleReading(
     itemId: string,
     documentId: string,
-    data: { extracted_data?: InvoiceExtractionResult | null; matched_supplier_id?: string | null; extraction_skipped?: boolean } | null,
+    data: Pick<InboxItemData, 'account_by_words'> & { extracted_data?: InvoiceExtractionResult | null; matched_supplier_id?: string | null; extraction_skipped?: boolean } | null,
   ) {
     if (hasExtractionContent(data?.extracted_data)) {
       applyExtractionIfPristine({
@@ -1569,6 +1714,7 @@ export default function NewSupplierInvoiceForm({
         extracted_data: data?.extracted_data ?? null,
         matched_supplier_id: data?.matched_supplier_id ?? null,
         document_id: documentId,
+        account_by_words: data?.account_by_words ?? null,
       })
       return
     }
@@ -1777,6 +1923,7 @@ export default function NewSupplierInvoiceForm({
       canUseAccrual,
       euSupplier,
       statedVat,
+      chartVatTreatments,
     })
   }
 
@@ -1839,7 +1986,9 @@ export default function NewSupplierInvoiceForm({
     onMissingField: focusMissingField,
     settleTransactionId: inboxItemId ? (settleWith?.transactionId ?? null) : null,
     euSupplier,
-    acknowledgesInReview: async (data) => (await checkDuplicates(data))?.reference?.needs_acknowledgement === true,
+    // The payable is not a form field: the one shown goes along, as with the debounced lookup.
+    acknowledgesInReview: async (data) =>
+      (await checkDuplicates({ ...data, total: figures.toPay }))?.reference?.needs_acknowledgement === true,
   })
 
   // Gone, or never there: nothing is left for the unmount cleanup to remove.
@@ -2407,9 +2556,14 @@ export default function NewSupplierInvoiceForm({
                   </p>
                 )}
                 {vatCrosscheckDiff != null && !vatCrosscheckMatches && (
-                  <p className="text-destructive">
-                    {t('crosscheck_vat_diff', { diff: signedAmount(vatCrosscheckDiff) })}
-                  </p>
+                  vatOnNoRow ? (
+                    // The rows carry no moms, so the difference is the invoice's whole moms.
+                    <RowsCarryNoVatLine vat={vatCrosscheckDiff} currency={watchedCurrency} />
+                  ) : (
+                    <p className="text-destructive">
+                      {t('crosscheck_vat_diff', { diff: signedAmount(vatCrosscheckDiff) })}
+                    </p>
+                  )
                 )}
                 {/* Less moms than the rows deduct is often the deductible
                     moms typed into the invoice's Moms field (crm#1617,
@@ -2484,6 +2638,14 @@ export default function NewSupplierInvoiceForm({
                 </p>
               )}
 
+            {wordsAccountNote &&
+              (watchedItems ?? []).some((r) => r.account_number === wordsAccountNote.account) && (
+                <p className="mb-3 flex items-center gap-2 text-xs text-muted-foreground">
+                  <span aria-hidden className="inline-block h-1.5 w-1.5 rounded-full bg-success" />
+                  {t('account_from_invoice_words', { account: wordsAccountNote.account, given: wordsAccountNote.given })}
+                </p>
+              )}
+
             {/* Non-blocking account-range hint for reverse charge (#863 item 2) */}
             {rcAccountWarningRows.length > 0 && (
               <div
@@ -2549,7 +2711,8 @@ export default function NewSupplierInvoiceForm({
                           (canUseAccrual && isAccrualOpen(index)) ||
                             (dimensionsEnabled && isDimOpen(index)) ||
                             slpRowVisible(index) ||
-                            isLimitedDeductionOpen(index)
+                            isLimitedDeductionOpen(index) ||
+                            inputVatRowHintVisible(index)
                             ? 'border-0'
                             : 'border-b-hairline',
                           settledFields.has('items') && 'prefill-settle',
@@ -2717,6 +2880,13 @@ export default function NewSupplierInvoiceForm({
                           </span>
                         </td>
                       </tr>
+                      {inputVatRowHintVisible(index) && (
+                        <tr className={cn((canUseAccrual && isAccrualOpen(index)) || (dimensionsEnabled && isDimOpen(index)) || slpRowVisible(index) || isLimitedDeductionOpen(index) ? 'border-0' : 'border-b-hairline')}>
+                          <td colSpan={vatColsVisible ? 6 : 4} className="pb-2">
+                            <InputVatRowHint />
+                          </td>
+                        </tr>
+                      )}
                       {canUseAccrual && isAccrualOpen(index) && (
                         <tr className={cn((dimensionsEnabled && isDimOpen(index)) || slpRowVisible(index) || isLimitedDeductionOpen(index) ? 'border-0' : 'border-b-hairline')}>
                           <td colSpan={vatColsVisible ? 6 : 4} className="pb-3">
@@ -3071,10 +3241,16 @@ export default function NewSupplierInvoiceForm({
               reverseCharge={pendingData.reverse_charge}
               reverseChargeKind={pendingData.reverse_charge && euSupplier ? pendingData.reverse_charge_kind || undefined : undefined}
               paymentReference={pendingData.payment_reference || undefined}
-              items={bookLimitedDeduction(pendingData.items, limitedDeductionApplies(pendingData)).items}
+              items={
+                // Under reverse charge the rows stay the supplier's nets and
+                // carry their deduction share to the review's verifikat.
+                pendingData.reverse_charge
+                  ? pendingData.items
+                  : bookLimitedDeduction(pendingData.items, limitedDeductionApplies(pendingData)).items
+              }
               oreRounding={oreRounding}
               bookingMoment={effectiveBookingMoment}
-              chartVatTreatments={chartVatTreatmentsOf(accounts)}
+              chartVatTreatments={chartVatTreatments}
               defaultDimensions={defaultDims}
               statedVat={statedVatFromInvoiceField(
                 bookLimitedDeduction(pendingData.items, limitedDeductionApplies(pendingData)).items,
@@ -3205,7 +3381,7 @@ export default function NewSupplierInvoiceForm({
             </DialogTitle>
             {/* data-ph-mask: the conflict message carries the invoice number */}
             <DialogDescription data-ph-mask="">
-              {duplicates?.number?.voucher
+              {duplicates?.number
                 ? duplicateNumberSentence(t, (watchedInvoiceNumber || '').trim(), duplicates.number)
                 : conflict?.message}
             </DialogDescription>

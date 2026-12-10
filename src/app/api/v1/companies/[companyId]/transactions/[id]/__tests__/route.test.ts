@@ -113,6 +113,11 @@ vi.mock('@/lib/bookkeeping/account-validation', async () => {
 })
 // category mapping is real: provides the debit/credit account guarantees.
 
+// The filed-momsperiod question each booking asks first
+// (lib/transactions/filed-vat-categorize.ts, tested there): stubbed, so its
+// reads never consume the queued rows below; nothing to say.
+vi.mock('@/lib/transactions/filed-vat-categorize', () => ({ filedPeriodCategorizeWarning: vi.fn(async () => null) }))
+
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { POST as categorizePOST } from '../categorize/route'
 import { POST as uncategorizePOST } from '../uncategorize/route'
@@ -498,7 +503,11 @@ describe('POST :id/uncategorize', () => {
     mockServiceClient.mockReturnValue(
       createTableMockSupabase({
         company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
-        transactions: { data: { id: TX_ID, journal_entry_id: JE_ID }, error: null },
+        // The row as the door reads it, then as the storno's release left it.
+        transactions: [
+          { data: { id: TX_ID, journal_entry_id: JE_ID }, error: null },
+          { data: { journal_entry_id: null }, error: null },
+        ],
         journal_entries: { data: { id: JE_ID, status: 'posted' }, error: null },
       }).supabase,
     )

@@ -38,6 +38,14 @@ export function fullRawTransaction(overrides: Partial<RawTransaction> = {}): Req
     provider_transaction_id: 'ENTRY-FULL-1',
     raw_document_id: '00000000-0000-4000-8000-000000000001',
     counterparty_org_number: '5560160680',
+    // A buyer's countries: the Stripe feed's, which writes through the plain
+    // insert (its own test in ingest.test.ts). No bank states them, so
+    // insert_bank_transaction leaves them out, and a bank row has none.
+    billing_country: null,
+    card_country: null,
+    // Only the Stripe feed marks a Managed Payments sale, through the plain
+    // insert (its own test in ingest.test.ts).
+    stripe_managed_payments: false,
     instructed_amount: -2.22,
     instructed_currency: 'EUR',
     exchange_rate: 11.26,
@@ -48,6 +56,10 @@ export function fullRawTransaction(overrides: Partial<RawTransaction> = {}): Req
     // Payments row carries one. Both full-row tests leave it out of the
     // column comparison.
     parts: null,
+    // Not a transactions column either: only the dedup bridge reads it
+    // (bridgesFormerPlaceholder), and ingest never stores it. Both full-row
+    // tests leave it out.
+    was_placeholder_titled: false,
   }
   return { ...full, ...overrides }
 }

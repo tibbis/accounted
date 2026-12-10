@@ -51,6 +51,13 @@ function makeOrder(overrides: Partial<WebshopOrder> = {}): WebshopOrder {
     customer_email: 'anna@example.se',
     customer_orgnr: null,
     customer_country: 'SE',
+    customer_country_taxed: false,
+    customer_address_country: null,
+    customer_address_line1: null,
+    customer_address_line2: null,
+    customer_postal_code: null,
+    customer_city: null,
+    customer_vat_number: null,
     ships_nothing: false,
     payment_method: 'swish',
     payment_method_title: 'Swish',
@@ -62,6 +69,9 @@ function makeOrder(overrides: Partial<WebshopOrder> = {}): WebshopOrder {
     manually_booked_at: null,
     manually_booked_by: null,
     manually_booked_journal_entry_id: null,
+    manually_voided: false,
+    hidden_at: null,
+    hidden_by: null,
     remote_changed_after_freeze: false,
     created_at: '2026-08-01T00:00:00Z',
     updated_at: '2026-08-01T00:00:00Z',
@@ -187,11 +197,17 @@ describe('buildOrderUnderlagModel', () => {
     expect(model.vatRows[1]).toEqual({ rateLabel: '0%', net: -100, tax: -25, gross: -125 })
   })
 
-  it('falls back to the inferred single bucket when the breakdown is empty', () => {
+  it("takes the order lines' split when the breakdown is empty, as the booking prefill does", () => {
+    const model = buildOrderUnderlagModel(makeOrder({ vat_breakdown: [] }))
+    expect(model.vatRows).toEqual([{ rateLabel: '25%', net: 400, tax: 100, gross: 500 }])
+  })
+
+  it('shows no VAT row with a guessed rate when neither breakdown nor lines give one', () => {
     const model = buildOrderUnderlagModel(
-      makeOrder({ vat_breakdown: [], total: 125, total_tax: 25 }),
+      makeOrder({ vat_breakdown: [], line_items: [], total: 125, total_tax: 25 }),
     )
-    expect(model.vatRows).toEqual([{ rateLabel: '25%', net: 100, tax: 25, gross: 125 }])
+    expect(model.vatRows).toEqual([])
+    expect(model.totalTax).toBe(25)
   })
 
   it('labels an unresolved line rate with a dash', () => {

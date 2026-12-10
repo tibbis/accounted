@@ -25,6 +25,8 @@ import {
 import { deleteTransaction, refreshTransactionExchangeRate, updateTransaction } from '@/lib/transactions/manage'
 import { linkTransactionToJournalEntry } from '@/lib/transactions/link-journal-entry'
 import { matchTransactionBatch, type MatchBatchInput } from '@/lib/transactions/match-batch'
+import { batchRotRutPayoutDoor } from '@/lib/invoices/batch-rot-rut-payouts'
+import { checkBankHeldPayments, withBankHeldPaymentWarnings } from '@/lib/payments/orders/signed-payment'
 import { bulkBookTransactions } from '@/lib/transactions/bulk-book'
 import { coveredDayReason, type CoveredFeedRows } from '@/lib/bookkeeping/feed-row-coverage'
 import { hasScope, type ApiKeyScope } from '@/lib/auth/api-keys'
@@ -36,6 +38,7 @@ import {
   type AlreadyExplainedDetails,
 } from '@/lib/invoices/already-explained-guard'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -43,22 +46,6 @@ const TRANSACTION_ID = z
   .string()
   .uuid()
   .describe('The bank transaction id (transaction_id from GET /transactions).')
-
-/**
- * `z.object({ transaction_id, ...schema.shape })` that still runs the
- * schema's cross-field refinements: Zod refuses .extend() on a refined
- * object, and the path id must be a named input field.
- */
-function withTransactionId<S extends z.ZodObject<z.ZodRawShape>>(schema: S) {
-  return z.object({ transaction_id: TRANSACTION_ID, ...schema.shape }).superRefine((value, ctx) => {
-    const { transaction_id: _id, ...rest } = value as Record<string, unknown>
-    const parsed = schema.safeParse(rest)
-    if (parsed.success) return
-    for (const issue of parsed.error.issues) {
-      if (issue.code === 'custom') ctx.addIssue({ code: 'custom', message: issue.message, path: issue.path })
-    }
-  })
-}
 
 // ---------------------------------------------------------------------------
 // transactions.delete
@@ -343,9 +330,9 @@ export const transactionsLinkJournalEntry = defineOperation({
       pendingType: 'link_transaction_journal_entry',
       title: (input, preview) => {
         const tx = (preview?.transaction_description as string | null) || String(input.transaction_id).slice(0, 8)
-        const link = `Länka ${tx} → verifikat ${String(preview?.voucher_label ?? '')}`
-        if (!input.invoice_id) return link
-        return `${link} + faktura ${(preview?.invoice_number as string | null) ?? String(input.invoice_id).slice(0, 8)}`
+        const voucher = String(preview?.voucher_label ?? '')
+        if (!input.invoice_id) return stagedTitle('link_transaction_journal_entry')`Länka ${tx} → verifikat ${voucher}`
+        return stagedTitle('link_transaction_journal_entry_invoice')`Länka ${tx} → verifikat ${voucher} + faktura ${(preview?.invoice_number as string | null) ?? String(input.invoice_id).slice(0, 8)}`
       },
       // Staged before the operation existed with invoice_id: null when none.
       upgradeParams: (params) => {
@@ -471,12 +458,14 @@ export const transactionsMatchBatch = defineOperation({
       'The allocation amounts must sum to |amount| of the transaction: BATCH_AMOUNT_EXCEEDS_TX / BATCH_AMOUNT_BELOW_TX otherwise.',
       'fees books a payment service\'s fee on the row: a payout net of Stripe\'s or a card acquirer\'s fee (customer invoices: allocations - fees = |amount|) or a bank\'s charge added to a payment (supplier invoices: allocations + fees = |amount|). Each invoice is allocated what it owed. At most 5 rows, each a debit on an active BAS class 6 account (6570 Bankkostnader, 6040 Kontokortsavgifter) with no VAT, since a payment service is exempt (ML 10 kap. 33 §): BATCH_FEE_ACCOUNT_INVALID otherwise. The fees must be smaller than the invoices (BATCH_FEE_TOO_LARGE). A platform\'s commission is a taxable service, not a fee row: book it from the platform\'s invoice.',
       'supplier_debts books the part of a supplier payment that pays invoices registered before the company kept its books here (a SIE import carries the 2440 balance, not the invoices): a debit on an active 244x account (2440 Leverantörsskulder), no VAT, since the moms was booked with the invoice. Supplier invoices only (BATCH_DEBT_SUPPLIER_ONLY); allocations + fees + supplier_debts = |amount|. Not a fee: it may be larger than the invoices. At most 5 fee and debt rows together (BATCH_DEBT_INVALID); another account returns BATCH_DEBT_ACCOUNT_INVALID.',
+      'rot_rut_payouts books Skatteverket\'s ROT/RUT payout that arrived in the same deposit as the customers\' payments (a Bankgirot row): one row per begäran (request_id, amount), each exactly what Skatteverket decided (decided_total, else requested_total; BATCH_ROT_RUT_AMOUNT otherwise). The verifikat books the payout\'s own lines, as the payout match books them: 1513 Skattereduktion rot/rut, 3740 for the öre a fully paid begäran clears, and under kontantmetoden the deferred share\'s försäljning and utgående moms; the begäran is marked paid (or partially_paid on a lower beslut). Customer invoices only (BATCH_ROT_RUT_CUSTOMER_ONLY), at most 10, at most 200 lines per begäran (BATCH_ROT_RUT_TOO_MANY_LINES); allocations - fees + customer_receivables + rot_rut_payouts = |amount|. Refused: a begäran already settled, cancelled or rejected (BATCH_ROT_RUT_REQUEST_NOT_OPEN), one of its invoices in the same batch (BATCH_ROT_RUT_INVOICE_IN_BATCH), and a 1513 line beside the kontantmetoden sale of an invoice with a deduction whose own lines leave its share unbooked (BATCH_ROT_RUT_1513_WITH_DEDUCTION_SALE). For those two the row is booked in three steps: the payout as its own verifikat (gnubok_create_voucher, the bank account against 1513) linked to the begäran (gnubok_link_rot_rut_payout_voucher), each invoice marked paid (gnubok_mark_invoice_as_paid), then the row linked to those verifikat (gnubok_reconcile_match).',
       'customer_receivables is the customer side: the part of an incoming payment (a Bankgirot deposit that also pays invoices issued in the bookkeeping kept before, which a SIE import carries only as the 1510 balance) booked as a credit on an active 151x account (1510 Kundfordringar), no VAT. Customer invoices only (BATCH_RECEIVABLE_CUSTOMER_ONLY); allocations - fees + customer_receivables = |amount|. It may be larger than the invoices. At most 5 fee and receivable rows together (BATCH_RECEIVABLE_INVALID); another account returns BATCH_RECEIVABLE_ACCOUNT_INVALID. total_debts in the answer is these rows together.',
       'A row that posted vouchers already explain (each invoice marked paid by hand) returns 409 BATCH_TX_POSSIBLE_DUPLICATE with the vouchers: link the row to them instead. force=true needs expected_journal_entry_ids naming exactly that set.',
       'Kontantmetoden: unbooked SEK customer invoices paid in full book their revenue and moms here (all or none, BATCH_CASH_LINES_MIXED). One unbooked supplier invoice allocated the whole row (no fees) is booked as match-supplier-invoice books it: cost and moms at payment, its lines in the dry run. Others return 400 BATCH_CASH_METHOD_UNBOOKED_INVOICE.',
       'Faktureringsmetoden with defer_invoice_booking (Registrera men bokför inte): each supplier invoice registered without its verifikat is booked first by the supplier-invoices :book step (dated on its invoice date), then the samlingsverifikation clears its 2440; registration_journal_entry_ids names them and the dry run shows them as registration_entries. A refusal of the book step (PERIOD_LOCKED on an invoice date, SI_BOOK_NO_FISCAL_PERIOD, SI_ACCRUED_COST_PERIOD_LOCKED, SI_BOOK_INVALID_STATUS for a partially paid invoice) refuses the batch with that code and details.registration_first, before anything is booked.',
       'Faktureringsmetoden with defer_invoice_booking (Registrera men bokför inte): each customer invoice sent without its verifikat gets its sale booked first by the invoices :book step (dated on its invoice date), then the samlingsverifikation clears its 1510; sale_journal_entry_ids names them and the dry run shows them as sale_entries. A refusal of the book step (PERIOD_LOCKED on an invoice date, INVOICE_BOOK_NO_FISCAL_PERIOD, INVOICE_BOOK_INVALID_STATUS for a partially paid invoice) refuses the batch with that code and details.sale_first, before anything is booked.',
       'Proformas and quotes return 400 MATCH_INVOICE_NOT_INVOICE_TYPE.',
+      'A supplier invoice with a payment the bank holds (Betala via banken) is not refused: the row may be that payment. The dry run\'s preview.bank_payments names each such order (payment_order_id, status, signed, requested_execution_date, amount) and preview.warnings says it, as the answer\'s meta.warnings does, each warning naming the order (payment_order_id) and the invoice (supplier_invoice_id): SI_SIGNED_BANK_PAYMENT when a payment that is signed or being signed still goes out on its date, so unless this row is that payment the supplier is paid twice (cancel the order first with POST /payment-orders/{id}/cancel, or match another row); SI_UNSIGNED_BANK_PAYMENT when it waits unsigned: it never executes, and the status sync asks the bank to cancel it once the invoice no longer needs paying; SI_BANK_PAYMENT_CHECK_FAILED when the orders could not be read. Both are part of the preview a Preview-Token pins: an order that moves (signed, cancelled, executed) between the dry run and a commit or staging that sends its Preview-Token answers 409 PREVIEW_STALE with the preview as it now stands.',
     ],
     example: {
       request: {
@@ -498,7 +487,9 @@ export const transactionsMatchBatch = defineOperation({
       },
     },
   },
-  input: withTransactionId(MatchBatchSchema),
+  // safeExtend keeps the body's refinements and runs each check once (a
+  // re-parse of the body inside a superRefine reported every field twice).
+  input: MatchBatchSchema.safeExtend({ transaction_id: TRANSACTION_ID }),
   output: z.object({
     journal_entry_id: z.string().uuid(),
     voucher_series: z.string(),
@@ -510,6 +501,12 @@ export const transactionsMatchBatch = defineOperation({
     total_fees: z.number().optional(),
     /** The rows from before together (supplier_debts or customer_receivables); absent without them. */
     total_debts: z.number().optional(),
+    /** What Skatteverket paid on the begäran the row carried, together; absent without rot_rut_payouts. */
+    total_rot_rut_payouts: z.number().optional(),
+    /** Each begäran the verifikat settled; absent without rot_rut_payouts. */
+    rot_rut_payouts: z
+      .array(z.object({ request_id: z.string().uuid(), status: z.enum(['paid', 'partially_paid']), amount: z.number() }))
+      .optional(),
     /** Supplier invoice id to the registration verifikat booked first (defer_invoice_booking). */
     registration_journal_entry_ids: z.record(z.string(), z.string().uuid()).optional(),
     /** Customer invoice id to the sale verifikat booked first (defer_invoice_booking). */
@@ -545,6 +542,16 @@ export const transactionsMatchBatch = defineOperation({
     'BATCH_RECEIVABLE_INVALID',
     'BATCH_RECEIVABLE_ACCOUNT_INVALID',
     'BATCH_RECEIVABLE_CUSTOMER_ONLY',
+    'BATCH_ROT_RUT_CUSTOMER_ONLY',
+    'BATCH_ROT_RUT_INVALID',
+    'BATCH_ROT_RUT_REQUEST_NOT_FOUND',
+    'BATCH_ROT_RUT_REQUEST_NOT_OPEN',
+    'BATCH_ROT_RUT_AMOUNT',
+    'BATCH_ROT_RUT_INVOICE_IN_BATCH',
+    'BATCH_ROT_RUT_ACCOUNT_INVALID',
+    'BATCH_ROT_RUT_TOO_MANY_LINES',
+    'BATCH_ROT_RUT_1513_WITH_DEDUCTION_SALE',
+    'ROT_RUT_SETTLE_DEDUCTION_SPLIT_UNKNOWN',
     'BATCH_PERIOD_LOCKED',
     'BATCH_RPC_FAILED',
     'BATCH_NO_FISCAL_PERIOD',
@@ -567,15 +574,20 @@ export const transactionsMatchBatch = defineOperation({
     visibility: 'default',
     keywords: ['klumpbetalning', 'fördela betalning', 'matcha betalningar'],
     description:
-      'Stage 1 SEK bank tx vs N customer OR N supplier invoices, one verifikat. fees: customer -, supplier +. supplier_debts/customer_receivables: old 244x/151x balance (+). preview.expected_lines = what posts.',
+      'Stage 1 SEK bank tx vs N customer OR N supplier invoices, one verifikat. fees: customer -, supplier +. supplier_debts/customer_receivables: old 244x/151x balance (+). rot_rut_payouts: SKV payout in the row (+). preview.expected_lines = what posts.',
     stage: {
       pendingType: 'match_batch_allocate',
       title: (input, preview) => {
-        const allocations = (input.allocations as unknown[]) ?? []
-        // Swedish plurals: kundfaktura → kundfakturor, leverantörsfaktura → leverantörsfakturor.
-        const noun = preview?.allocations_kind === 'supplier_invoice' ? 'leverantörsfaktura' : 'kundfaktura'
-        const summary = `${allocations.length} ${allocations.length === 1 ? noun : `${noun.slice(0, -1)}or`}`
-        return `Fördela: ${(preview?.transaction_description as string | null) || String(input.transaction_id)} → ${summary}`
+        const count = ((input.allocations as unknown[]) ?? []).length
+        const summary =
+          preview?.allocations_kind === 'supplier_invoice'
+            ? count === 1
+              ? stagedTitle('supplier_invoice_count_one')`${count} leverantörsfaktura`
+              : stagedTitle('supplier_invoice_count')`${count} leverantörsfakturor`
+            : count === 1
+              ? stagedTitle('customer_invoice_count_one')`${count} kundfaktura`
+              : stagedTitle('customer_invoice_count')`${count} kundfakturor`
+        return stagedTitle('match_batch_allocate')`Fördela: ${(preview?.transaction_description as string | null) || String(input.transaction_id)} → ${summary}`
       },
       // GDPR Art.25: the row's text identifies it for the approver; the
       // invoice ids stay in params (the audit trail), and the lines carry
@@ -590,30 +602,48 @@ export const transactionsMatchBatch = defineOperation({
         total_allocated: p.total_allocated,
         ...(p.total_fees ? { total_fees: p.total_fees } : {}),
         ...(p.total_debts ? { total_debts: p.total_debts } : {}),
+        ...(p.total_rot_rut_payouts
+          ? { total_rot_rut_payouts: p.total_rot_rut_payouts, rot_rut_payouts: p.rot_rut_payouts }
+          : {}),
         expected_entry_date: p.expected_entry_date,
         expected_description: p.expected_description,
         expected_lines: p.expected_lines,
         expected_lines_balanced: p.expected_lines_balanced,
         expected_fx: p.expected_fx,
+        // The registration verifikat approval books first per supplier
+        // invoice (defer_invoice_booking), before the samlingsverifikation.
+        ...(p.registration_entries ? { books_registration_first: true, registration_entries: p.registration_entries } : {}),
         // The sale verifikat approval books first per customer invoice
         // (defer_invoice_booking), before the samlingsverifikation.
         ...(p.sale_entries ? { books_sale_first: true, sale_entries: p.sale_entries } : {}),
       }),
-      extras: (_input, p) => ({
-        next: {
-          description:
-            'After approval the combined verifikat is created exactly as preview.expected_lines and each invoice is advanced. Verify with gnubok_get_ar_ledger (customer) or gnubok_get_supplier_ledger.',
-          tool: p.allocations_kind === 'supplier_invoice' ? 'gnubok_get_supplier_ledger' : 'gnubok_get_ar_ledger',
-        },
-        periodDate: p.transaction_date as string | undefined,
+      extras: (_input, p) => {
         // Never silent: an honoured override names the vouchers it books
-        // over, and a check that could not run says so.
-        ...(p.already_explained_by
-          ? { complianceNote: `Bokförs trots att ${String(p.already_explained_by)} redan förklarar raden (force=true).` }
-          : p.duplicate_check_failed
-            ? { complianceNote: DUPLICATE_CHECK_FAILED_NOTE }
-            : {}),
-      }),
+        // over, and a check that could not run says so. So does a payment
+        // the bank holds for one of the supplier invoices (preview.warnings),
+        // before the approver approves.
+        const notes = [
+          p.already_explained_by
+            ? `Bokförs trots att ${String(p.already_explained_by)} redan förklarar raden (force=true).`
+            : p.duplicate_check_failed
+              ? DUPLICATE_CHECK_FAILED_NOTE
+              : null,
+          ...(Array.isArray(p.warnings) ? p.warnings : []).map((warning: unknown) =>
+            typeof (warning as { message_sv?: unknown } | null)?.message_sv === 'string'
+              ? (warning as { message_sv: string }).message_sv
+              : null,
+          ),
+        ].filter((note): note is string => !!note)
+        return {
+          next: {
+            description:
+              'After approval the combined verifikat is created exactly as preview.expected_lines and each invoice is advanced. Verify with gnubok_get_ar_ledger (customer) or gnubok_get_supplier_ledger.',
+            tool: p.allocations_kind === 'supplier_invoice' ? 'gnubok_get_supplier_ledger' : 'gnubok_get_ar_ledger',
+          },
+          periodDate: p.transaction_date as string | undefined,
+          ...(notes.length > 0 ? { complianceNote: notes.join(' ') } : {}),
+        }
+      },
       refusal: (failure, _input, keyScopes) => {
         if (failure.code === 'BATCH_TX_POSSIBLE_DUPLICATE' && failure.details) {
           return alreadyExplainedRefusal(failure.details as unknown as AlreadyExplainedRefusalDetails, keyScopes)
@@ -623,6 +653,15 @@ export const transactionsMatchBatch = defineOperation({
             failure.code,
             `${getErrorEntry(failure.code)?.message_sv ?? failure.code}` +
               ' Kundfaktura: gnubok_match_transaction_to_invoice. Leverantörsfaktura: be användaren matcha betalningen mot fakturan i Accounted; inget MCP-verktyg bokför den än.',
+          )
+        }
+        if (failure.code === 'BATCH_ROT_RUT_1513_WITH_DEDUCTION_SALE' || failure.code === 'BATCH_ROT_RUT_TOO_MANY_LINES') {
+          // The three steps, by tool: the dashboard's page names mean nothing to an agent.
+          return codedRefusal(
+            failure.code,
+            `${getErrorEntry(failure.code)?.message_sv ?? failure.code}` +
+              ' Med verktygen: gnubok_create_voucher (bankkontot mot 1513) och gnubok_link_rot_rut_payout_voucher för utbetalningen,' +
+              ' gnubok_mark_invoice_as_paid per faktura, sedan gnubok_reconcile_match för att koppla transaktionen till verifikaten.',
           )
         }
         if (failure.code === 'BATCH_CASH_METHOD_UNBOOKED_INVOICE') {
@@ -646,11 +685,32 @@ export const transactionsMatchBatch = defineOperation({
       },
     },
   },
-  run: (ctx, { transaction_id, ...body }, { dryRun }) =>
-    matchTransactionBatch(ctx, transaction_id, body as MatchBatchInput, {
+  run: async (ctx, { transaction_id, ...body }, { dryRun }) => {
+    const input = body as MatchBatchInput
+    // A payment the bank holds for one of the supplier invoices (Betala via
+    // banken) stops nothing: the row may be that payment. It may as well be
+    // another debit, and a signed payment still goes out on its date, so the
+    // dry run (and with it the staged proposal) and the answer say so. Read
+    // before anything is written. Here, where the operations wire the blocks
+    // together: the transactions block sits below payments.
+    const supplierInvoiceIds = input.allocations.flatMap((a) =>
+      a.kind === 'supplier_invoice' && a.supplier_invoice_id ? [a.supplier_invoice_id] : [],
+    )
+    const bankPayments =
+      supplierInvoiceIds.length > 0
+        ? await checkBankHeldPayments(ctx.supabase, ctx.companyId, supplierInvoiceIds, 'bank_row')
+        : null
+    if (bankPayments?.failed) {
+      ctx.log.warn('match-batch: bank payment orders could not be read', bankPayments.error, { transactionId: transaction_id })
+    }
+    // A ROT/RUT payout row is planned by the invoicing block, wired in here.
+    const outcome = await matchTransactionBatch(ctx, transaction_id, input, {
       dryRun,
       via: 'api_force',
-    }),
+      rotRutPayouts: batchRotRutPayoutDoor,
+    })
+    return bankPayments ? withBankHeldPaymentWarnings(outcome, bankPayments) : outcome
+  },
 })
 
 type AlreadyExplainedRefusalDetails = AlreadyExplainedDetails & {
@@ -725,18 +785,19 @@ export const transactionsBulkBook = defineOperation({
   risk: 'high',
   reversible: false,
   docs: {
-    summary: 'Book several SEK bank transactions as one samlingsverifikat, or link them to one posted verifikat.',
+    summary: 'Book several SEK bank transactions as one samlingsverifikat, or link them (in SEK or one other currency) to one posted verifikat.',
     description:
-      'Puts up to 200 transactions on ONE verifikat (samlingsverifikation, BFL 5 kap 6 §), in exactly one of three ways: existing_journal_entry_id links them to an already-posted voucher whose bank net equals their sum (nothing new is posted; the rows may be of several dates, e.g. a month of Stripe fee rows settled by the verifikat of Stripe\'s monthly fee invoice); template_id + mode + entry_description expands a booking template per row (one_line_per_tx) or on the sum (sum_per_account); manual_lines + entry_description posts caller-built balanced lines. A new verifikat needs rows of one date. SEK only. The dry run answers the lines and the signed sum (tx_sum). Idempotent. Dry-runnable.',
+      'Puts up to 200 transactions on ONE verifikat (samlingsverifikation, BFL 5 kap 6 §), in exactly one of three ways: existing_journal_entry_id links them to an already-posted voucher whose bank net equals their sum (nothing new is posted; the rows may be of several dates, e.g. a month of Stripe fee rows settled by the verifikat of Stripe\'s monthly fee invoice); template_id + mode + entry_description expands a booking template per row (one_line_per_tx) or on the sum (sum_per_account); manual_lines + entry_description posts caller-built balanced lines. A new verifikat needs rows of one date and SEK. A link may carry rows of one other currency (a Stripe balance in USD): they are measured against the verifikat\'s lines on their account in that currency (amount_in_currency), so every such line must state it. The dry run answers the lines and the signed sum (tx_sum, in the rows\' currency). Idempotent. Dry-runnable.',
     useWhen:
       'Many small same-day rows of one kind (Swish sales, card fees, a daily settlement) should be one verifikat, or one posted verifikat settles rows of several days (a samlingsfaktura of at most a month, such as Stripe\'s monthly fee invoice).',
     doNotUseFor:
-      'A new verifikat over rows of several dates (a monthly samlingsverifikat is not legal: one per date), foreign-currency rows (book them one by one), or one row against invoices (POST /transactions/{id}/match-batch).',
+      'A new verifikat over rows of several dates (a monthly samlingsverifikat is not legal: one per date), a new verifikat over foreign-currency rows (book them one by one), or one row against invoices (POST /transactions/{id}/match-batch).',
     pitfalls: [
-      'All rows must share one direction and currency SEK, and one date unless they are linked to an existing verifikat: BULK_BOOK_DATE_MISMATCH / BULK_BOOK_DIRECTION_MISMATCH / BULK_BOOK_MIXED_CURRENCY / BULK_BOOK_FOREIGN_CURRENCY otherwise.',
+      'All rows must share one direction and one currency, and one date unless they are linked to an existing verifikat: BULK_BOOK_DATE_MISMATCH / BULK_BOOK_DIRECTION_MISMATCH / BULK_BOOK_MIXED_CURRENCY otherwise. A new verifikat takes SEK rows only (BULK_BOOK_FOREIGN_CURRENCY).',
+      'Rows in another currency link only to a verifikat whose lines on their account state the amount in that currency, and the amounts must equal the rows\' sum in it: BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT / BULK_BOOK_AMOUNT_MISMATCH otherwise.',
       'A row that looks already booked returns 409 TRANSACTION_BOOK_POSSIBLE_DUPLICATE naming it; resend with force=true only after reviewing the candidate (each dismissal is logged in behandlingshistorik).',
       'manual_lines accounts must be active in the company\'s chart (BULK_BOOK_INVALID_ACCOUNT) and balance; amounts are kronor, account numbers strings.',
-      'The lines on 1900-1999 must net to the rows\' sum (BULK_BOOK_AMOUNT_MISMATCH), so a transfer between two own cash accounts is refused: categorize the row with account_override set to the other cash account, then link the other row with POST /transactions/{id}/link-journal-entry.',
+      'For SEK rows the lines on 1900-1999 must net to the rows\' sum (BULK_BOOK_AMOUNT_MISMATCH), so a transfer between two own cash accounts is refused: categorize the row with account_override set to the other cash account, then link the other row with POST /transactions/{id}/link-journal-entry. Rows in another currency are measured on their own settlement account only, in that currency.',
       'default_dimensions tag the business lines only: the bank side and the moms lines stay untagged. A line\'s own dimensions are kept as given.',
       'A posted samlingsverifikat is permanent: undo with storno (POST /journal-entries/{id}/reverse).',
     ],
@@ -768,16 +829,19 @@ export const transactionsBulkBook = defineOperation({
     voucher_series: z.string().nullable(),
     voucher_number: z.number().nullable(),
     linked_tx_count: z.number(),
-    tx_sum: z.number().describe('Signed SEK sum of the booked rows.'),
+    tx_sum: z.number().describe("Signed sum of the booked rows, in their currency (SEK unless a link of rows in another currency)."),
     docs_linked: z.number(),
   }),
   errorCodes: [
     'BULK_BOOK_TXS_NOT_FOUND',
     'BULK_BOOK_MIXED_CURRENCY',
     'BULK_BOOK_FOREIGN_CURRENCY',
+    'BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT',
+    'BULK_BOOK_TX_AMOUNT_DECIMALS',
     'TRANSACTION_BOOK_POSSIBLE_DUPLICATE',
     'BULK_BOOK_INVALID_ACCOUNT',
     'BULK_BOOK_TEMPLATE_NOT_FOUND',
+    'BULK_BOOK_TEMPLATE_PER_LINE',
     'IMPORT_VAT_WITHOUT_BASE',
     'BULK_BOOK_TX_ALREADY_BOOKED',
     'BANK_ROW_IGNORED',
@@ -801,7 +865,7 @@ export const transactionsBulkBook = defineOperation({
     visibility: 'default',
     keywords: ['bokför', 'kontera', 'massbokföring', 'banktransaktioner'],
     description:
-      'Stage N SEK bank txs of one direction: 1 samlingsverifikat of one date (BFL 5 kap 6§) via template or manual_lines, or a link (any dates) to a posted verifikat. Dimensions: code or name.',
+      'Stage N bank txs of one direction: 1 SEK samlingsverifikat of one date (BFL 5 kap 6§) via template or manual_lines, or a link (any dates, one currency) to a posted verifikat. Dimensions: code or name.',
     stage: {
       pendingType: 'bulk_book_transactions',
       // The queue title is what a reviewer approves from (often on a phone):
@@ -815,11 +879,13 @@ export const transactionsBulkBook = defineOperation({
           `${formatAmount(Math.abs(sum))} ` +
           `${String(p?.currency ?? 'SEK')}`
         const lead = String(p?.lead_description ?? '')
-        const rest = count > 1 ? ` (+${count - 1} till)` : ''
-        const dates = p?.tx_date_to ? `${String(p?.tx_date ?? '')} t.o.m. ${String(p.tx_date_to)}` : String(p?.tx_date ?? '')
+        const rest = count > 1 ? stagedTitle('more_rows')` (+${count - 1} till)` : ''
+        const dates = p?.tx_date_to
+          ? stagedTitle('date_range_through')`${String(p?.tx_date ?? '')} t.o.m. ${String(p.tx_date_to)}`
+          : String(p?.tx_date ?? '')
         return input.existing_journal_entry_id
-          ? `Länka ${count} transaktioner ${amount} ${dates} till verifikat: ${lead}${rest}`
-          : `Samlingsverifikation ${amount} ${String(p?.tx_date ?? '')}: ${lead}${rest}`
+          ? stagedTitle('bulk_link_transactions')`Länka ${count} transaktioner ${amount} ${dates} till verifikat: ${lead}${rest}`
+          : stagedTitle('bulk_book_transactions')`Samlingsverifikation ${amount} ${String(p?.tx_date ?? '')}: ${lead}${rest}`
       },
       // Staged before the operation existed: new_entry {description, lines}
       // for a new verifikat and allow_duplicate for the reviewed override.
@@ -985,6 +1051,8 @@ export const transactionsBulkBook = defineOperation({
               bank_accounts?: string[]
               transfer_accounts?: string[]
               link_existing?: boolean
+              /** A link of rows in another currency: both amounts are in it. */
+              currency?: string
             }
             if (!d.bank_accounts) return undefined
             if (d.transfer_accounts) {
@@ -998,9 +1066,10 @@ export const transactionsBulkBook = defineOperation({
                     : `Book the row with gnubok_categorize_transaction (account_override "${d.transfer_accounts[0]}"), then link the row on ${other} to that verifikat with gnubok_link_transaction_to_journal_entry.`),
               )
             }
+            const unit = d.currency ? ` ${d.currency}` : ''
             return codedRefusal(
               failure.code,
-              `The lines must move the rows' own bank account ${d.account ?? d.bank_accounts.join(', ')} by ${d.account_tx_sum ?? d.tx_sum} (debit in, credit out); they move it by ${d.account_net ?? d.lines_bank_net}.`,
+              `The lines must move the rows' own bank account ${d.account ?? d.bank_accounts.join(', ')} by ${d.account_tx_sum ?? d.tx_sum}${unit} (debit in, credit out); they move it by ${d.account_net ?? d.lines_bank_net}${unit}.`,
             )
           }
           case 'BULK_BOOK_INVALID_ACCOUNT': {

@@ -24,6 +24,7 @@ import {
   createNextPeriod,
   fiscalYearInTheWay,
   findNextPeriod,
+  resolvePreviousFiscalPeriod,
 } from './period-service'
 import { resolvePeriodLockForDate } from './period-status'
 import { unfinishedSieImportMessage } from './sie-import-hold'
@@ -33,6 +34,10 @@ import {
   executeCurrencyRevaluation,
   syncCurrencyRevaluationReversals,
 } from '@/lib/bookkeeping/currency-revaluation'
+import {
+  assessForeignCashAccounts,
+  cashAccountExclusionWarning,
+} from '@/lib/bookkeeping/cash-account-revaluation'
 import { validateBalanceContinuity } from '@/lib/reports/continuity-check'
 import {
   assessKontantmetodCutoff,
@@ -42,7 +47,7 @@ import {
   type KontantmetodCutoffAssessment,
 } from './kontantmetod-cutoff'
 import {
-  ENTITY_TYPES,
+  ARETS_RESULTAT_ACCOUNTS,
   fiscalYearLockedToCalendar,
   resolveCompanyEntityType,
   resultClosingAccounts,
@@ -455,13 +460,7 @@ export async function validateYearEndReadiness(
   // pre-check on the trial balance keeps the form lookup off the common path:
   // only a leftover on one of the forms' result accounts, or one that shows
   // once this year's hand-closed result is taken off, is worth resolving.
-  const resultAccountCandidates = [
-    ...new Set(
-      ENTITY_TYPES.map((t) => resultClosingAccounts(t))
-        .filter((a) => a.priorYearCarry)
-        .map((a) => a.closing),
-    ),
-  ]
+  const resultAccountCandidates = [...ARETS_RESULTAT_ACCOUNTS]
   if (
     !period.closing_entry_id &&
     resultAccountCandidates.some(
@@ -597,12 +596,66 @@ export async function validateYearEndReadiness(
     )
   }
 
+  // Check: valutakonton the balansdag valuation leaves out (ÅRL 4 kap. 13 §).
+  // The close values every avstämt one in step 2; one that is not avstämt, or
+  // whose balance in its currency cannot be read, stays at its kronor, so it
+  // is named here while the remedy is still open. Warnings, like the invoice
+  // states above.
+  try {
+    const { excluded } = await assessForeignCashAccounts(supabase, companyId, period.period_end)
+    for (const account of excluded) warnings.push(cashAccountExclusionWarning(account, period.period_end))
+  } catch (err) {
+    log.error('year-end: could not assess the foreign-currency cash accounts at balansdagen', err as Error, {
+      operation: 'year_end.fx_cash_account_readiness',
+      companyId,
+      entityType: 'fiscal_period',
+      entityId: fiscalPeriodId,
+    })
+    warnings.push(
+      'Kontrollen av valutakonton (ÅRL 4 kap. 13 §) kunde inte genomföras: stäm av dem manuellt innan bokslut'
+    )
+  }
+
   // Check: continuity_verified flag from prior year-end
   if (period.continuity_verified === false) {
     blockers.push({
       code: 'CONTINUITY_MISMATCH',
       message: 'IB/UB-kontinuiteten stämmer inte för perioden: åtgärda avvikelserna innan bokslut',
     })
+  }
+
+  // Check: the year before no longer takes verifikat. This year's opening
+  // balances are that year's closing balances, and nothing carries a verifikat
+  // posted there after this close into them. A warning, never a blocker.
+  // "Takes verifikat" is the write verdict for that year's last day
+  // (period-status.ts): a closed year, a locked year and a company lock date
+  // on or after that day all refuse it. The previous year is the adjacent one
+  // only (resolvePreviousFiscalPeriod); a first year, or one after a gap, has
+  // none. The year is named by its dates, not its name (see the note on the
+  // next-period check below). A check that could not be made says so.
+  const previousYearCheckFailed =
+    'Kontrollen av om föregående räkenskapsår är stängt eller låst kunde inte genomföras: kontrollera det manuellt innan bokslut'
+  try {
+    const previous = await resolvePreviousFiscalPeriod<{ id: string; period_start: string; period_end: string }>(
+      supabase,
+      companyId,
+      period,
+      'id, period_start, period_end',
+    )
+    if (previous) {
+      const { status } = await resolvePeriodLockForDate(supabase, companyId, previous.period_end)
+      if (status.lookup_failed) {
+        warnings.push(previousYearCheckFailed)
+      } else if (status.status === 'open') {
+        warnings.push(
+          `Föregående räkenskapsår (${previous.period_start} till ${previous.period_end}) är varken stängt eller låst: verifikat som bokförs där ändrar det här årets ingående balanser efter bokslutet. ` +
+            'Stäng eller lås det året först, eller klarmarkera det om bokslutet gjordes i ett tidigare program.'
+        )
+      }
+    }
+  } catch (err) {
+    log.error('year-end readiness: previous fiscal year check failed', err as Error, { companyId, fiscalPeriodId })
+    warnings.push(previousYearCheckFailed)
   }
 
   // Check: next period state. A pre-existing next period (from SIE import,
@@ -914,7 +967,7 @@ export async function previewYearEndClosing(
  * Execute year-end closing for a fiscal period.
  *
  * 1. Validate readiness
- * 2. Run currency revaluation (FX gains/losses to 3960/7960)
+ * 2. Run currency revaluation (FX gains/losses to 3960/7960, valutakonton to 8331/8336)
  * 2a. Turn it back (återföring) on the next year's first day
  * 3. Generate closing preview and check öre balance
  * 4. Create closing entry (zeros class 3-8 accounts)
@@ -968,8 +1021,9 @@ export async function executeYearEndClosing(
   }
 
   // 2. Execute currency revaluation BEFORE closing entry
-  //    Revaluation posts to 3960/7960 (class 3/7 result accounts) which
-  //    the closing entry then zeros out.
+  //    Revaluation posts to 3960/7960 and, for the valutakonton, 8331/8336
+  //    (class 3, 7 and 8 result accounts), which the closing entry then
+  //    zeros out.
   const revaluationResult = await executeCurrencyRevaluation(
     supabase,
     companyId,

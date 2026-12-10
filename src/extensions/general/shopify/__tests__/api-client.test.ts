@@ -4,6 +4,8 @@ import {
   exchangeAccessToken,
   shopifyGraphQL,
   listOrdersPage,
+  listPayoutsPage,
+  listOrderTransactions,
   isRevokedCredentialsError,
   testConnectionAndFetchShopInfo,
   fetchGrantedScopes,
@@ -11,6 +13,8 @@ import {
   ShopifyConnectError,
   SHOPIFY_API_VERSION,
   SHOPIFY_PAGE_SIZE,
+  SHOPIFY_TENDER_ORDERS_PER_REQUEST,
+  SHOPIFY_TRANSACTIONS_PER_ORDER,
   INVALID_SHOP_DOMAIN_CODE,
   UNSAFE_SHOP_URL_CODE,
   type ShopifyCredentials,
@@ -294,6 +298,19 @@ describe('listOrdersPage', () => {
     expect(sentQuery(0)).not.toMatch(/address1|address2|zip|city|province|email|phone|customer|firstName|lastName/)
   })
 
+  it('asks whether the store cancelled the order, with and without the addresses', async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        jsonResponse({ data: ordersData([{ legacyResourceId: '1042', cancelledAt: '2026-08-02T08:00:00Z' }]) }),
+      )
+      .mockResolvedValueOnce(jsonResponse({ data: ordersData([{ legacyResourceId: '1043', cancelledAt: null }]) }))
+    const page = await listOrdersPage(SESSION, OPTIONS)
+    expect(page.orders[0].cancelledAt).toBe('2026-08-02T08:00:00Z')
+    await listOrdersPage(SESSION, { ...OPTIONS, includeAddresses: false })
+    expect(sentQuery(0)).toMatch(/\bcancelledAt\b/)
+    expect(sentQuery(1)).toMatch(/\bcancelledAt\b/)
+  })
+
   it('tolerates the documented protected-data refusal: null field plus a field-scoped error', async () => {
     // Shopify's documented shape for a field the app may not read: HTTP 200,
     // the field null in data, an errors entry whose path points at it.
@@ -398,6 +415,91 @@ describe('listOrdersPage', () => {
     const page = await listOrdersPage(SESSION, { ...OPTIONS, includeAddresses: false })
     expect(sentQuery(0)).not.toMatch(/shippingAddress|billingAddress|requiresShipping/)
     expect(page.addressesWithheld).toBe(false)
+  })
+})
+
+describe('listOrderTransactions', () => {
+  function sent(call: number): { query: string; variables: { ids: string[] } } {
+    return JSON.parse((fetchMock.mock.calls[call][1] as RequestInit).body as string)
+  }
+  const sale = (gateway: string, status = 'SUCCESS') => ({ kind: 'SALE', status, gateway })
+
+  it('reads kind, status and gateway of each order, by global id, keyed by the numeric id', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        data: {
+          nodes: [
+            { legacyResourceId: '1042', transactions: [sale('stripe_card', 'FAILURE'), sale('paypal')] },
+            null,
+          ],
+        },
+      }),
+    )
+    const read = await listOrderTransactions(SESSION, ['1042', '1043'])
+    expect(read).toEqual(new Map([['1042', [sale('stripe_card', 'FAILURE'), sale('paypal')]]]))
+    expect(sent(0).variables.ids).toEqual(['gid://shopify/Order/1042', 'gid://shopify/Order/1043'])
+    // One more than is read: a list that long says it may go on.
+    expect(sent(0).query).toContain(`transactions(first: ${SHOPIFY_TRANSACTIONS_PER_ORDER + 1}) { kind status gateway }`)
+    // Nothing that costs more points or carries payment details.
+    expect(sent(0).query).not.toMatch(/amountSet|paymentDetails|receipt/)
+  })
+
+  it('asks for a few orders per request, so one request never nears the cost ceiling', async () => {
+    const ids = Array.from({ length: SHOPIFY_TENDER_ORDERS_PER_REQUEST + 1 }, (_, i) => String(2000 + i))
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ data: { nodes: [] } }))
+      .mockResolvedValueOnce(jsonResponse({ data: { nodes: [] } }))
+    await listOrderTransactions(SESSION, ids)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(sent(0).variables.ids).toHaveLength(SHOPIFY_TENDER_ORDERS_PER_REQUEST)
+    expect(sent(1).variables.ids).toEqual([`gid://shopify/Order/${2000 + SHOPIFY_TENDER_ORDERS_PER_REQUEST}`])
+  })
+
+  it('leaves out an order whose list may have been cut short, and keeps one exactly full', async () => {
+    const many = (n: number) => Array.from({ length: n }, () => sale('paypal', 'FAILURE'))
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        data: {
+          nodes: [
+            { legacyResourceId: '1042', transactions: many(SHOPIFY_TRANSACTIONS_PER_ORDER + 1) },
+            { legacyResourceId: '1043', transactions: many(SHOPIFY_TRANSACTIONS_PER_ORDER) },
+          ],
+        },
+      }),
+    )
+    const read = await listOrderTransactions(SESSION, ['1042', '1043'])
+    expect(read.has('1042')).toBe(false)
+    expect(read.get('1043')).toHaveLength(SHOPIFY_TRANSACTIONS_PER_ORDER)
+  })
+
+  it('leaves out only the order whose transactions came back with an error', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({
+        data: {
+          nodes: [
+            { legacyResourceId: '1042', transactions: null },
+            { legacyResourceId: '1043', transactions: [sale('paypal')] },
+          ],
+        },
+        errors: [{ message: 'Internal error', path: ['nodes', 0, 'transactions'] }],
+      }),
+    )
+    const read = await listOrderTransactions(SESSION, ['1042', '1043'])
+    expect(read).toEqual(new Map([['1043', [sale('paypal')]]]))
+  })
+
+  it('leaves the orders out instead of reading a refusal as revoked credentials', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ errors: [{ message: 'Access denied', extensions: { code: 'ACCESS_DENIED' } }] }),
+    )
+    expect(await listOrderTransactions(SESSION, ['1042'])).toEqual(new Map())
+  })
+
+  it('surfaces any other failure, so the page is listed again on the next run', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ errors: [{ message: 'Internal error' }] }))
+    const error = await listOrderTransactions(SESSION, ['1042']).catch((e) => e)
+    expect(error).toBeInstanceOf(ShopifyApiError)
+    expect(isRevokedCredentialsError(error)).toBe(false)
   })
 })
 
@@ -533,5 +635,37 @@ describe('fetchGrantedScopes', () => {
 
     fetchMock.mockResolvedValueOnce(jsonResponse({}, 401))
     await expect(fetchGrantedScopes(SESSION)).resolves.toBeNull()
+  })
+})
+
+describe('listPayoutsPage', () => {
+  it('reads the payouts issued since a day, newest first, one page at a time', async () => {
+    const node = { legacyResourceId: '1', issuedAt: '2026-11-04T10:00:00Z', status: 'PAID', transactionType: 'DEPOSIT', net: { amount: '10.00', currencyCode: 'SEK' }, summary: {} }
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ data: { shopifyPaymentsAccount: { payouts: { pageInfo: { hasNextPage: true, endCursor: 'c1' }, nodes: [node] } } } }),
+    )
+    const page = await listPayoutsPage(SESSION, { issuedOnOrAfter: '2026-10-24', after: null })
+    expect(page).toEqual({ kind: 'page', payouts: [node], hasNextPage: true, endCursor: 'c1' })
+    const body = JSON.parse(String(fetchMock.mock.calls[0][1].body)) as { query: string; variables: Record<string, unknown> }
+    expect(body.query).toContain('sortKey: ISSUED_AT, reverse: true')
+    expect(body.variables).toMatchObject({ after: null, query: 'issued_at:>=2026-10-24' })
+  })
+
+  it('answers no_account for a store without Shopify Payments', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ data: { shopifyPaymentsAccount: null } }))
+    expect(await listPayoutsPage(SESSION, { issuedOnOrAfter: '2026-10-24', after: null })).toEqual({ kind: 'no_account' })
+  })
+
+  it('answers scope_missing, not revoked, when the app lacks the payout scopes', async () => {
+    fetchMock.mockResolvedValueOnce(
+      jsonResponse({ errors: [{ message: 'Access denied for shopifyPaymentsAccount field.', extensions: { code: 'ACCESS_DENIED' } }] }),
+    )
+    expect(await listPayoutsPage(SESSION, { issuedOnOrAfter: '2026-10-24', after: null })).toEqual({ kind: 'scope_missing' })
+  })
+
+  it('passes any other failure on', async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 401))
+    const error = await listPayoutsPage(SESSION, { issuedOnOrAfter: '2026-10-24', after: null }).catch((e) => e)
+    expect(isRevokedCredentialsError(error)).toBe(true)
   })
 })

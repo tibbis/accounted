@@ -13,7 +13,7 @@ import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { Input } from '@/components/ui/input'
 import { PageHeader } from '@/components/ui/page-header'
-import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { ToastAction } from '@/components/ui/toast'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
 import { useToast } from '@/components/ui/use-toast'
@@ -260,7 +260,7 @@ function CounterpartsPage() {
     setBusy(true)
     try {
       await post('/api/parties/aliases', { aliasKeys: row.aliasKeys, action: 'not_same' })
-      toast({ title: t('cp_not_same_done') })
+      toast({ title: t('cp_not_same_done', { name: row.name }) })
       reload()
     } catch (err) {
       fail(err)
@@ -285,6 +285,8 @@ function CounterpartsPage() {
           ) : undefined
         }
       />
+      {/* The register is read, not kept: say so where it opens, not only in the help. */}
+      <p className="max-w-2xl text-[13px] text-muted-foreground">{t('cp_nothing_to_do')}</p>
 
       {/* Toolbar: the period filter first, search at the right end (V7 list toolbars). */}
       <div className="flex flex-wrap items-center gap-2">
@@ -315,15 +317,14 @@ function CounterpartsPage() {
       {failed && !list ? (
         <LoadError title={t('cp_load_failed')} onRetry={reload} />
       ) : loading && !list ? (
-        <LateReveal>
-          {[1, 2, 3, 4, 5, 6].map((i) => (
-            <div key={i} className="flex h-11 items-center gap-8 border-b-hairline">
-              <Skeleton className="h-3.5 w-48" />
-              <Skeleton className="ml-auto h-3.5 w-24" />
-              <Skeleton className="h-3.5 w-20" />
-            </div>
-          ))}
-        </LateReveal>
+        <TableSkeleton
+          rows={6}
+          columns={[
+            { bar: 'w-48', cell: 'w-full' },
+            { bar: 'w-24', right: true },
+            { bar: 'w-20', right: true },
+          ]}
+        />
       ) : rows.length === 0 && debounced ? (
         <div className="flex flex-wrap items-center gap-x-3 py-3 text-[13px] text-muted-foreground">
           <span>{t('cp_empty_search')}</span>

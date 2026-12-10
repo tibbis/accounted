@@ -49,6 +49,13 @@ interface CompanyContextValue {
   /** PAID capability keys the active company currently holds (entitled + enabled). */
   capabilities: CapabilityKey[]
   /**
+   * The month's free emails of a company without email_send (every plan
+   * emails, lib/usage/free-email.ts): what the month includes and what is
+   * left, as the layout counted them. Null or absent for a company that
+   * sends without a limit, in the sandbox, or when the count failed.
+   */
+  freeEmails?: { included: number; left: number } | null
+  /**
    * Whether this deployment can run the in-app assistant, i.e. the tool-loop
    * runtime behind /api/agent/invoke: getAiStatus().assistantAvailable, false
    * without AI credentials or on an OpenAI-compatible endpoint (#2204).
@@ -115,6 +122,12 @@ interface CompanyContextValue {
    * (lib/env/booking-screen-switch.ts). Absent reads as no: the dialogs stay.
    */
   bookingScreen?: boolean
+  /**
+   * Whether this user sees the send order on Utskick without a saved order,
+   * as the layout read INVOICE_SEND_ORDER_USER_IDS
+   * (lib/invoices/send-order-rollout.ts). Absent reads as no.
+   */
+  sendOrderSetup?: boolean
 }
 
 const CompanyContext = createContext<CompanyContextValue | null>(null)
@@ -125,6 +138,11 @@ const CompanyContext = createContext<CompanyContextValue | null>(null)
  */
 export function useBookingScreenEnabled(): boolean {
   return useContext(CompanyContext)?.bookingScreen === true
+}
+
+/** Whether the send order on Utskick is switched on for this user. Off outside a CompanyProvider. */
+export function useSendOrderSetupEnabled(): boolean {
+  return useContext(CompanyContext)?.sendOrderSetup === true
 }
 
 export function CompanyProvider({
@@ -157,6 +175,26 @@ export function useCapability(key: CapabilityKey): boolean {
   const ctx = useContext(CompanyContext)
   if (!ctx) return true
   return ctx.capabilities.includes(key)
+}
+
+/**
+ * The active company's free emails this month (CompanyContextValue.freeEmails):
+ * null when it sends without a limit or outside a CompanyProvider.
+ */
+export function useFreeEmails(): { included: number; left: number } | null {
+  const ctx = useContext(CompanyContext)
+  return ctx?.freeEmails ?? null
+}
+
+/**
+ * Whether the active company can email now: every plan can, one without
+ * email_send while the month's free emails last. Controls UI affordances
+ * only; every send path asks again (lib/usage/free-email.ts). Fail-open
+ * outside a CompanyProvider, like useCapability.
+ */
+export function useEmailSending(): boolean {
+  const free = useFreeEmails()
+  return free === null || free.left > 0
 }
 
 /**

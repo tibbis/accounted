@@ -1,6 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
-import { sumOre, truncateToWholeKronor, wholeKronaPercentage } from '@/lib/money'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { sumOre, truncateToWholeKronor } from '@/lib/money'
+import { schablonintaktForTaxYear } from '@/lib/reports/ink2/schablonintakt'
 import {
   SIGN_RECLASSIFICATION_RULES,
   selectReclassifiedAccounts,
@@ -12,14 +14,19 @@ import {
   resultClosingAccounts,
 } from '@/lib/company/entity-type'
 import {
-  listExistingPeriodiseringsfonder,
+  existingFonderFromTrialBalance,
   resolveSchablonintaktRate,
   SchablonintaktRateNotConfiguredError,
   type ExistingFond,
 } from '@/lib/bokslut/reserves/periodiseringsfond-service'
 import type { TrialBalanceRow } from '@/types'
 import { ink3Beskattningsperiod, resolveInk3FieldTable, type Ink3FieldTable } from './field-table'
-import { ink3AccountTarget } from './account-mapping'
+import {
+  INK3R_COMPANY_COUPLED_INCOME_CODES,
+  INK3R_SERVICE_FEES,
+  ink3AccountTarget,
+  ink3BasAccountTarget,
+} from './account-mapping'
 import {
   ink3Layout,
   INK3_DERIVED_CODES,
@@ -146,10 +153,19 @@ export interface Ink3EngineInput {
   closingAccount: string
   /** Periodiseringsfonder with their opening balances, for 7.5a. */
   fonder: ExistingFond[]
-  /** The calendar year the räkenskapsår ends in: keys the schablonintäkt rate. */
-  closingYear: number
+  /**
+   * The räkenskapsår, YYYY-MM-DD. The year it ends in keys the schablonintäkt
+   * rate; its length in months adjusts the schablonintäkt (IL 30 kap. 6 a §).
+   */
+  periodStart: string
+  periodEnd: string
   isClosed: boolean
   hasLinkedClosingEntry: boolean
+  /**
+   * Each account's SRU code in the company's chart. An income account whose
+   * code names one of the rows 6.1-6.5 goes to that row (account-mapping.ts).
+   */
+  accountSruCodes?: ReadonlyMap<string, string | null>
 }
 
 export interface Ink3EngineResult {
@@ -190,7 +206,7 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
     const balance = isBalanceAccount
       ? (balanceSheetBalances.get(accountNumber) ?? 0)
       : (incomeBalances.get(accountNumber) ?? 0)
-    const target = ink3AccountTarget(accountNumber)
+    const target = ink3AccountTarget(accountNumber, input.accountSruCodes?.get(accountNumber))
     if (target?.kind === 'result') continue
     if (!isNonZero(balance)) continue
     const contribution = { accountNumber, accountName: nameOf(accountNumber), balance }
@@ -256,15 +272,22 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
 
   const netGroups = new Map<string, { plusCode: string; minusCode: string; members: ResultAccount[] }>()
   for (const account of resultAccounts) {
-    const treatment = inputs.accountTreatments[account.accountNumber] ?? null
+    const stored = inputs.accountTreatments[account.accountNumber] ?? null
     if (account.target.kind === 'field') {
       const code = account.target.code
+      // 6.2: "Föreningen, stiftelsen eller trossamfundet ska alltid betala
+      // skatt på serviceavgifter" (Skatteverket, Så fyller du i
+      // Inkomstdeklaration 3): the whole amount is taxable, nothing to choose.
+      const alwaysTaxable = code === INK3R_SERVICE_FEES
+      const treatment = alwaysTaxable ? 'taxable' : stored
       // A cost is positive in its minus box, an income in its plus box.
       const amount = signOf.get(code) === '-' ? account.balance : -account.balance
       const twin = layout.taxableTwin.get(code) ?? null
       const line = { accountNumber: account.accountNumber, accountName: account.accountName, amount, treatment: twin ? treatment : null }
       addTo(bookSums, bookLines, code, line)
-      if (twin) {
+      if (twin && alwaysTaxable) {
+        addTo(taxSums, taxLines, twin, line)
+      } else if (twin) {
         classifiable.push({ accountNumber: account.accountNumber, accountName: account.accountName, ruta: rutaOf(code), amount: truncateToWholeKronor(amount), treatment })
         if (treatment === 'taxable') addTo(taxSums, taxLines, twin, line)
         else if (treatment !== 'exempt') markWaiting(twin, treatment)
@@ -328,17 +351,39 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
   const taxableTwins = new Set([...layout.taxableTwin.values()].filter((c): c is string => c !== null))
   const bookCodes = new Set([...layout.assetCodes, ...layout.equityLiabilityCodes, ...layout.incomeStatement.map((r) => r.code)])
 
-  // 7.5a: schablonintäkt on the fonder at the start of the year.
+  // 7.5a: schablonintäkt on the fonder at the start of the year, "justeras i
+  // motsvarande mån" for a year longer or shorter than twelve months (IL 30
+  // kap. 6 a § andra stycket). The rule is INK2S 4.6a's
+  // (schablonintaktForTaxYear in lib/reports/ink2/schablonintakt.ts), with
+  // its fail-closed cases: the ruta waits for the user's figure instead.
   let schablon: number | null
+  const closingYear = parseInt(input.periodEnd.slice(0, 4), 10)
+  const base = sumOre(input.fonder.map((f) => Math.max(0, f.opening_balance)))
   try {
-    const rate = resolveSchablonintaktRate(input.closingYear, input.fonder)
-    const base = sumOre(input.fonder.map((f) => Math.max(0, f.opening_balance)))
-    schablon = rate === 0 ? 0 : wholeKronaPercentage(base, rate * 100)
+    const rate = resolveSchablonintaktRate(closingYear, input.fonder)
+    const year = rate === 0 ? null : schablonintaktForTaxYear(base, input.periodStart, input.periodEnd, () => rate)
+    if (year === null) {
+      schablon = 0
+    } else if (!year.settled) {
+      schablon = null
+      warnings.push(
+        year.reason === 'not_whole_months'
+          ? 'Schablonintäkten på periodiseringsfonder räknas bara ut när räkenskapsåret börjar den första dagen i en månad, slutar den sista dagen i en månad och är högst 18 månader. Ange beloppet i ruta 7.5a själv.'
+          : 'Schablonintäkten räknas inte ut för räkenskapsår som började före 2019. Ange beloppet i ruta 7.5a själv.',
+      )
+    } else {
+      schablon = year.amount
+      if (year.months !== 12 && schablon > 0) {
+        warnings.push(
+          `Schablonintäkten i ruta 7.5a är justerad för ett räkenskapsår på ${year.months} månader (${year.months}/12 av helårsbeloppet). Kontrollera beloppet.`,
+        )
+      }
+    }
   } catch (err) {
     if (!(err instanceof SchablonintaktRateNotConfiguredError)) throw err
     schablon = null
     warnings.push(
-      `Räntesatsen för schablonintäkt på periodiseringsfonder för ${input.closingYear} är inte inlagd. Ange beloppet i ruta 7.5a själv.`,
+      `Räntesatsen för schablonintäkt på periodiseringsfonder för ${closingYear} är inte inlagd. Ange beloppet i ruta 7.5a själv.`,
     )
   }
   if (input.fonder.some((f) => f.balance < f.opening_balance - 0.005)) {
@@ -482,6 +527,30 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
     }
   }
 
+  // A figure saved on an income row replaces the books. An account BAS couples
+  // to that row that now sits on another one (3980-3989 and 3993 on 6.3, or
+  // moved by the company's SRU code) may still be inside a figure saved before
+  // it moved, and would then count twice.
+  const movedOffSavedRow = new Map<string, string[]>()
+  for (const account of resultAccounts) {
+    if (account.target.kind !== 'field') continue
+    const bas = ink3BasAccountTarget(account.accountNumber)
+    if (bas?.kind !== 'field' || bas.code === account.target.code) continue
+    if (!INK3R_COMPANY_COUPLED_INCOME_CODES.includes(bas.code)) continue
+    const twin = layout.taxableTwin.get(bas.code) ?? null
+    if (overrides[bas.code] === undefined && (twin === null || overrides[twin] === undefined)) continue
+    movedOffSavedRow.set(bas.code, [
+      ...(movedOffSavedRow.get(bas.code) ?? []),
+      `${account.accountNumber} (ruta ${rutaOf(account.target.code)})`,
+    ])
+  }
+  for (const [code, moved] of movedOffSavedRow) {
+    const one = moved.length === 1
+    warnings.push(
+      `Ruta ${rutaOf(code)} har ett sparat belopp. ${one ? 'Konto' : 'Kontona'} ${moved.join(', ')} hör till ${rutaOf(code)} i BAS kopplingstabell men redovisas i en annan ruta: kontrollera att det sparade beloppet inte också räknar med ${one ? 'kontot' : 'dem'}.`,
+    )
+  }
+
   const sufApplicable = inputs.allmannyttig === true
   const waitingFields = [...fields.values()].filter((f) => f.needsInput)
   if (waitingFields.length > 0) {
@@ -528,7 +597,7 @@ export async function generateInk3Underlag(
 ): Promise<Ink3Underlag> {
   const { data: period, error: periodError } = await supabase
     .from('fiscal_periods')
-    .select('id, name, period_start, period_end, is_closed, closing_entry_id, opening_balance_entry_id')
+    .select('id, name, period_start, period_end, is_closed, closing_entry_id')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
@@ -544,16 +613,18 @@ export async function generateInk3Underlag(
 
   const table = resolveInk3FieldTable(period.period_end as string)
 
-  const [inputs, closed, preClosing, fonder] = await Promise.all([
+  const [inputs, closed, preClosing, chartAccounts] = await Promise.all([
     loadInk3Inputs(supabase, companyId, fiscalPeriodId),
     generateTrialBalance(supabase, companyId, fiscalPeriodId, { closingEntry: 'include' }),
     generateTrialBalance(supabase, companyId, fiscalPeriodId, { closingEntry: 'exclude-final' }),
-    listExistingPeriodiseringsfonder(
-      supabase,
-      companyId,
-      period.period_end as string,
-      period.period_start as string,
-      (period.opening_balance_entry_id as string | null) ?? null,
+    // The company's own coupling of income accounts to 6.1-6.5 (BAS note 1).
+    fetchAllRows<{ account_number: string; sru_code: string | null }>(({ from, to }) =>
+      supabase
+        .from('chart_of_accounts')
+        .select('account_number, sru_code')
+        .eq('company_id', companyId)
+        .order('account_number', { ascending: true })
+        .range(from, to),
     ),
   ])
 
@@ -563,10 +634,14 @@ export async function generateInk3Underlag(
     closedRows: closed.rows,
     preClosingRows: preClosing.rows,
     closingAccount: resultClosingAccounts(entityType).closing,
-    fonder,
-    closingYear: parseInt((period.period_end as string).slice(0, 4), 10),
+    // The fonder as the closed books' trial balance opens and closes them,
+    // the year's IB in it however the year got one.
+    fonder: existingFonderFromTrialBalance(closed.rows, period.period_end as string),
+    periodStart: period.period_start as string,
+    periodEnd: period.period_end as string,
     isClosed: Boolean(period.is_closed),
     hasLinkedClosingEntry: Boolean(period.closing_entry_id),
+    accountSruCodes: new Map(chartAccounts.map((a) => [a.account_number, a.sru_code])),
   })
 
   return {

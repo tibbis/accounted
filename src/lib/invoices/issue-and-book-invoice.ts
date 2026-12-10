@@ -1,8 +1,10 @@
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { invoiceDatePeriodRefusal, type InvoiceDatePeriodRefusal } from '@/lib/invoices/invoice-date-period-refusal'
 import { createInvoiceJournalEntry } from '@/lib/bookkeeping/invoice-entries'
 import { issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
+import { NON_ISSUED_INVOICE_STATUSES } from '@/lib/bookkeeping/matchable-statuses'
 import {
   ACCRUAL_RELEASE_FAILED_WARNING,
   createSchedulesForCustomerInvoice,
@@ -11,6 +13,7 @@ import { emitInvoiceSent } from '@/lib/invoices/invoice-sent-event'
 import { ensureInvoiceNumber, invoiceNumberingFailure } from '@/lib/invoices/ensure-invoice-number'
 import type { CustomIssuanceLine } from '@/lib/invoices/issuance-custom-lines'
 import { paidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
+import { paidAtIssueAccountRefusal, paidAtIssueOrderSeries } from '@/lib/invoices/paid-at-issue-accounts'
 import { settleInvoicePayment } from '@/lib/invoices/settle-invoice-payment'
 import { recordManualInvoiceDelivery } from '@/lib/invoices/invoice-deliveries'
 import { renderInvoicePdfBuffer } from '@/lib/invoices/render-invoice-pdf'
@@ -21,6 +24,7 @@ import {
   invoiceRequiresPaymentAccount,
 } from '@/lib/cash-accounts/invoice-payment-accounts'
 import { hasRequiredSellerVatNumber } from '@/lib/invoices/seller-vat-number'
+import { invoicePartiesVerdict, type InvoicePartiesCustomer, type InvoicePartiesInvoice } from '@/lib/invoices/invoice-parties'
 import { invoiceLacksCustomer } from '@/lib/invoices/invoice-customer'
 import { uploadDocument } from '@/lib/core/documents/document-service'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
@@ -59,9 +63,17 @@ export interface IssueRefusal {
  * frozen payee. A linked credit note has its own issue step, so a door routes
  * it there first (a door without one refuses it); what reaches this question
  * with a total below zero has no original to name (ML 17 kap 22 §).
+ *
+ * The seller's and the buyer's name and address (ML 17 kap 24 § p.5-6) are
+ * read off the joined customer and the lines' deductions
+ * (invoicePartiesVerdict): every door selects the customer with its address
+ * columns and the items with deduction_type.
  */
 export function issuable(
-  invoice: Pick<Invoice, 'credited_invoice_id' | 'currency' | 'document_type' | 'total'> & Partial<Pick<Invoice, 'payment_details'>>,
+  invoice: Pick<Invoice, 'credited_invoice_id' | 'currency' | 'document_type' | 'total' | 'vat_treatment'>
+    & Partial<Pick<Invoice, 'payment_details' | 'total_sek' | 'exchange_rate'>>
+    & Pick<InvoicePartiesInvoice, 'items'>
+    & { customer?: InvoicePartiesCustomer | null },
   settings: CompanySettings,
 ): IssueRefusal | null {
   if (isCreditNoteDocument(invoice)) return { code: 'INVOICE_CREDIT_NOTE_NOT_ISSUABLE' }
@@ -69,6 +81,9 @@ export function issuable(
     return { code: 'INVOICE_SEND_PAYMENT_ACCOUNT_MISSING', details: { currency: invoice.currency } }
   }
   if (!hasRequiredSellerVatNumber(settings, invoice)) return { code: 'INVOICE_SEND_VAT_NUMBER_MISSING' }
+  const parties = invoicePartiesVerdict(invoice, invoice.customer, settings)
+  if (parties === 'seller_missing') return { code: 'INVOICE_SEND_SELLER_ADDRESS_MISSING' }
+  if (parties === 'buyer_missing') return { code: 'INVOICE_SEND_BUYER_ADDRESS_MISSING' }
   return null
 }
 
@@ -81,14 +96,52 @@ export function emailRefusal(invoice: Pick<Invoice, 'document_type'>): IssueRefu
 }
 
 /**
- * A draft with no moms_ruta that is not a momsfri sale: an imported draft, as
- * every write path stamps one. A momsfri sale is the one sale with no ruta to
- * state, a seller outside the VAT register and no VAT on the row:
+ * Which refusal a credit note gets at a door that issues ordinary invoices
+ * (the agent's send and mark-sent): a credit note has its own issue step.
+ */
+export function creditNoteDoorRefusal(
+  invoice: Pick<Invoice, 'status' | 'credited_invoice_id'>,
+): IssueRefusal {
+  // A cancelled credit note is not a valid document: no PDF goes to anyone.
+  if (invoice.status === 'cancelled') return { code: 'INVOICE_SEND_CANCELLED' }
+  if (invoice.status !== 'draft') return { code: 'INVOICE_SEND_CREDIT_NOTE_ISSUED' }
+  return {
+    code: invoice.credited_invoice_id ? 'INVOICE_SEND_CREDIT_NOTE_DRAFT' : 'INVOICE_CREDIT_NOTE_NOT_ISSUABLE',
+  }
+}
+
+/**
+ * Which refusal the agent's email send (gnubok_send_invoice) gives this
+ * document: the code its staging and its approval (commitSendInvoice) both
+ * refuse with, so the agent hears it before a person approves, not after.
+ * That send emails and issues a draft. A credit note has its own step, a
+ * följesedel is marked sent (emailRefusal), an issued invoice is issued
+ * already, and a cancelled one is no faktura.
+ */
+export function emailSendRefusal(
+  invoice: Pick<Invoice, 'status' | 'document_type' | 'credited_invoice_id' | 'total'>,
+): IssueRefusal | null {
+  if (isCreditNoteDocument(invoice)) return creditNoteDoorRefusal(invoice)
+  const notEmailed = emailRefusal(invoice)
+  if (notEmailed) return notEmailed
+  if (invoice.status === 'cancelled') return { code: 'INVOICE_SEND_CANCELLED' }
+  if (!(NON_ISSUED_INVOICE_STATUSES as readonly string[]).includes(invoice.status)) {
+    return { code: 'INVOICE_ALREADY_SENT', details: { currentStatus: invoice.status } }
+  }
+  return null
+}
+
+/**
+ * A draft with no moms_ruta that is not a sale with no ruta to state: an
+ * imported draft, as every write path stamps one. Two sales have none. A
+ * momsfri sale: a seller outside the VAT register and no VAT on the row;
  * deriveInvoiceVatHeader writes null for it, and recreating it writes null
- * again. The treatment alone does not say that: `exempt` also comes from an
- * imported 0 % line, which the mapper cannot tell from reverse charge or
- * export, and from a seller leaving the register with a VAT-bearing draft
- * open. PATCH with items re-derives the header, so those have a way out.
+ * again. And an outside_scope row without VAT (a räntefaktura): not a supply
+ * made in Sweden, so no ruta whoever sells. The treatment alone does not say
+ * the first: `exempt` also comes from an imported 0 % line, which the mapper
+ * cannot tell from reverse charge or export, and from a seller leaving the
+ * register with a VAT-bearing draft open. PATCH with items re-derives the
+ * header, so those have a way out.
  *
  * v1 mark-sent and v1 send refuse it. No other door reads the column (nor do
  * the books or the declaration, which follow the accounts), so it is not part
@@ -99,10 +152,10 @@ export function lacksMomsRuta(
   settings: Pick<CompanySettings, 'vat_registered'>,
 ): boolean {
   if (invoice.moms_ruta) return false
-  const momsfriSale = settings.vat_registered === false
-    && invoice.vat_treatment === 'exempt'
-    && Number(invoice.vat_amount) === 0
-  return !momsfriSale
+  const noVat = Number(invoice.vat_amount) === 0
+  const momsfriSale = settings.vat_registered === false && invoice.vat_treatment === 'exempt' && noVat
+  const outsideScope = invoice.vat_treatment === 'outside_scope' && noVat
+  return !momsfriSale && !outsideScope
 }
 
 export type IssueAndBookResult =
@@ -146,13 +199,15 @@ export interface IssueAndBookOptions {
   customLines?: CustomIssuanceLine[] | null
   /**
    * The kontantfaktura (crm#1281, lib/invoices/paid-at-issue.ts): the invoice
-   * is paid when it is issued, to this 19xx account on the fakturadatum.
+   * is paid when it is issued, to this account on the fakturadatum.
    * The issue books no registration verifikat; the payment books the one
    * cash verifikat, in either accounting method. issueAndBookInvoice refuses
-   * it (INVOICE_PAID_AT_ISSUE_NOT_ALLOWED, paidAtIssueBlockReason) before
-   * anything changes; the account is a 19xx one (MarkInvoiceSentPaidAtIssueSchema,
-   * checked where the request is parsed). The dashboard and v1 mark-sent and
-   * the MCP mark_invoice_sent approval all pass it here.
+   * it before anything changes: a document that cannot be issued paid
+   * (INVOICE_PAID_AT_ISSUE_NOT_ALLOWED, paidAtIssueBlockReason) and an
+   * account outside 19xx, 1686 and the company's store payment-method
+   * accounts (INVOICE_PAID_AT_ISSUE_ACCOUNT_NOT_ALLOWED,
+   * paidAtIssueAccountRefusal). The dashboard and v1 mark-sent and the MCP
+   * mark_invoice_sent approval all pass it here.
    */
   paidAtIssue?: { settlementAccountNumber: string } | null
 }
@@ -192,6 +247,8 @@ export async function archiveIssuedInvoicePdf(args: {
     // underlag carries the same QR code as the document the customer holds
     // (and the preview): it used to archive no payment-link code at all.
     const { buffer: pdfBuffer } = await renderInvoicePdfBuffer({
+      supabase,
+      companyId,
       invoice: renderableInvoice,
       customer: invoice.customer as Customer,
       items,
@@ -250,13 +307,20 @@ export type MarkSentAndBookResult =
         | 'INVOICE_MARK_SENT_RACE'
         | 'INVOICE_MARK_SENT_BOOK_FAILED'
         | 'INVOICE_CUSTOMER_MISSING'
+        /** No open fiscal period on the invoice date (invoiceDatePeriodRefusal). */
+        | InvoiceDatePeriodRefusal['errorCode']
         /** paidAtIssue only: the payment at issue was refused (settleInvoicePayment's code). */
         | PaidAtIssueSettleFailureCode
+      /** INVOICE_BOOK_NO_FISCAL_PERIOD and PERIOD_LOCKED: the invoice date, as the Bokför step answers them. */
+      details?: Record<string, unknown>
+      /** INVOICE_BOOK_NO_FISCAL_PERIOD: the sentence that names the date and what to do. */
+      messageSv?: string
+      messageEn?: string
       /**
        * INVOICE_MARK_SENT_BOOK_FAILED only: why no verifikat was posted, in
        * Swedish (the engine's refusal, such as a required dimension or an
-       * archived dimension value, or no open fiscal period for the date), so
-       * the caller can show it where the user can fix it.
+       * archived dimension value), so the caller can show it where the user
+       * can fix it.
        */
       reason?: string
       /** INVOICE_MARK_SENT_BOOK_FAILED only: the engine's thrown refusal. */
@@ -336,6 +400,7 @@ export async function markInvoiceSentAndBook(
   const partialFailures: IssuePartialFailure[] = []
   let bookingReason = 'Fakturans verifikat kunde inte skapas.'
   let bookingError: unknown
+  let noOpenPeriod = false
 
   // Custom lines only apply where issuance books inline; elsewhere they are
   // deliberately ignored (documented in MarkInvoiceSentSchema). Log it so the
@@ -441,6 +506,8 @@ export async function markInvoiceSentAndBook(
           })
         }
       } else {
+        // The generator's one null: no open fiscal period covers the date.
+        noOpenPeriod = true
         bookingReason = 'Ingen öppen bokföringsperiod hittades för fakturans datum.'
       }
     } catch (err) {
@@ -453,7 +520,16 @@ export async function markInvoiceSentAndBook(
   // Fail-closed only when inline booking was supposed to happen: deferred
   // (#967) and cash-method invoices are legitimately unbooked at this point.
   if (booksOnIssue && !journalEntryId) {
-    await restoreUnbookedDraft(supabase, companyId, id, log)
+    const restored = await restoreUnbookedDraft(supabase, companyId, id, log)
+    // An invoice date without an open fiscal year (the generator's one null)
+    // is the person's to fix (create the year, or change the date), not a
+    // failure of the server: once the draft is back. An invoice the restore
+    // did not put back is no draft to fix, so it keeps the server's failure.
+    const refusal =
+      noOpenPeriod && restored
+        ? await invoiceDatePeriodRefusal(supabase, companyId, invoice.invoice_date, { dateCanChange: true })
+        : null
+    if (refusal) return { ok: false, ...refusal }
     return {
       ok: false,
       errorCode: 'INVOICE_MARK_SENT_BOOK_FAILED',
@@ -489,6 +565,9 @@ async function settleAtIssue(
 
   let settled: Awaited<ReturnType<typeof settleInvoicePayment>>
   try {
+    // Made from a webshop order: the series its store books the order's
+    // payment method in, the one Bokför would use.
+    const voucherSeries = await paidAtIssueOrderSeries(supabase, companyId, invoice.id)
     settled = await settleInvoicePayment(supabase, companyId, userId, {
       invoice: { ...(invoice as Invoice), status: 'sent' },
       paymentAmountInInvoiceCurrency: remaining,
@@ -498,6 +577,7 @@ async function settleAtIssue(
       settlementAccountNumber,
       paymentSource: 'manual',
       recognizeSaleAtPayment: true,
+      ...(voucherSeries ? { voucherSeries } : {}),
     })
   } catch (err) {
     log.error('kontantfaktura: settlement at issue threw', err as Error)
@@ -516,7 +596,10 @@ async function settleAtIssue(
           bookingError: settled.error,
         }
       case 'UPDATE_FAILED':
+      // Refusals of caller-supplied rows: the kontantfaktura passes none, so
+      // these are not reached; fail closed if they ever are.
       case 'INVOICE_PAID_LINES_UNBALANCED':
+      case 'INVOICE_PAID_ORE_LEFT':
         log.error('kontantfaktura: settlement at issue failed', settled.code === 'UPDATE_FAILED' ? settled.error as Error : undefined)
         return { ok: false, errorCode: 'INVOICE_MARK_SENT_BOOK_FAILED' }
       case 'SALE_FIRST_REFUSED':
@@ -601,6 +684,12 @@ export async function issueAndBookInvoice(
     if (reason) {
       return { ok: false, errorCode: 'INVOICE_PAID_AT_ISSUE_NOT_ALLOWED', details: { reason } }
     }
+    // The account it is paid to (crm#2324): 19xx, 1686 or a store's
+    // payment-method account, never anything else.
+    const accountRefusal = await paidAtIssueAccountRefusal(supabase, companyId, opts.paidAtIssue.settlementAccountNumber)
+    if (accountRefusal) {
+      return { ok: false, errorCode: 'INVOICE_PAID_AT_ISSUE_ACCOUNT_NOT_ALLOWED', details: accountRefusal }
+    }
   }
 
   // An invoice that chose a bank account freezes that account's payee now,
@@ -634,6 +723,8 @@ export async function issueAndBookInvoice(
     return {
       ok: false,
       errorCode: issued.errorCode,
+      ...(issued.details ? { details: issued.details } : {}),
+      ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
       ...(issued.reason !== undefined ? { reason: issued.reason } : {}),
       ...(issued.bookingError !== undefined ? { bookingError: issued.bookingError } : {}),
     }

@@ -39,6 +39,7 @@ export function getVatRate(treatment: VatTreatment): number {
     case 'reverse_charge_domestic':
     case 'export':
     case 'exempt':
+    case 'outside_scope':
       return 0
     default:
       return 0.25
@@ -417,6 +418,17 @@ export interface ReverseChargePurchase {
    * on an account that reports ruta 20-24 itself (reverseChargeOnAccount).
    */
   basisBase?: number
+  /**
+   * The part of the fiktiv moms the buyer may not deduct, in SEK: a limited
+   * deduction under omvänd skattskyldighet (ML 2023:200 13 kap. 29 §, for
+   * example blandad verksamhet). The output leg (26x4, ruta 30-32) stays the
+   * whole fiktiv moms, which the buyer owes in full (16 kap.); the input leg
+   * (2645|2647, ruta 48) takes the fiktiv moms less this part. The caller
+   * books this part as cost on the purchase's cost account, so the set
+   * returned is one debit short by exactly this amount. Defaults to 0; held
+   * between 0 and the fiktiv moms.
+   */
+  nonDeductibleVat?: number
 }
 
 /**
@@ -435,12 +447,28 @@ export interface ReverseChargePurchase {
  * there while the 45xx account feeds the declaration box.
  *
  * Domestic goods (ruta 23, 4415-4417) have no kind: no producer books them.
+ *
+ * A base below zero is a price reduction of such a purchase (a supplier's
+ * credit note keyed in as an invoice whose rows net below zero): the same set
+ * for the amount, every line on the other side. The buyer who reported the
+ * fiktiv moms lowers it (ML 2023:200 7 kap. 43-44 §§) and takes back the
+ * deduction to match (7 kap. 48 §), and the basis leaves ruta 20-24, as a
+ * credit note of the purchase (Kreditera) books it. `basisBase` and
+ * `nonDeductibleVat` carry the base's sign.
  */
 export function generateReverseChargePurchaseLines(purchase: ReverseChargePurchase): CreateJournalEntryLineInput[] {
+  if (purchase.base < 0) {
+    return generateReverseChargePurchaseLines({
+      ...purchase,
+      base: -purchase.base,
+      basisBase: purchase.basisBase === undefined ? undefined : -purchase.basisBase,
+      nonDeductibleVat: purchase.nonDeductibleVat === undefined ? undefined : -purchase.nonDeductibleVat,
+    }).map((line) => ({ ...line, debit_amount: line.credit_amount, credit_amount: line.debit_amount }))
+  }
   if (!(purchase.base > 0)) return []
   const rate = purchase.rate ?? 0.25
   return [
-    ...fiktivMomsLines(purchase.base, rate, purchase.kind === 'domestic_services'),
+    ...fiktivMomsLines(purchase.base, rate, purchase.kind === 'domestic_services', purchase.nonDeductibleVat ?? 0),
     ...basisPairLines(purchase.basisBase ?? purchase.base, rate, purchase.kind),
   ]
 }
@@ -496,13 +524,20 @@ function pickBasisAccount(
  * generateReverseChargePurchaseLines.
  * For EU/non-EU purchases: Debit 2645 + Credit 26x4 (offsetting entries)
  * For domestic reverse charge: Debit 2647 + Credit 26x4 (offsetting entries)
+ * With a non-deductible part the input debit is the moms less that part, and
+ * no input line at all when that part is the whole moms.
  */
 function fiktivMomsLines(
   baseAmount: number,
   vatRate: number,
   isDomestic: boolean,
+  nonDeductibleVat: number,
 ): CreateJournalEntryLineInput[] {
   const vatAmount = netVat(baseAmount, vatRate)
+  // A base of a few öre has no moms (0,01 kr at 25 %): no pair, since a line
+  // with nothing on either side is no line, and the basis pair still books.
+  if (vatAmount === 0) return []
+  const deductibleVat = roundOre(vatAmount - Math.min(Math.max(roundOre(nonDeductibleVat), 0), vatAmount))
 
   // Determine output account based on rate
   let outputAccount: string
@@ -525,12 +560,14 @@ function fiktivMomsLines(
   const context = isDomestic ? 'omvänd skattskyldighet i Sverige' : 'omvänd skattskyldighet'
 
   return [
-    {
-      account_number: inputAccount,
-      debit_amount: vatAmount,
-      credit_amount: 0,
-      line_description: `Fiktiv ingående moms ${vatRate * 100}% (${context})`,
-    },
+    ...(deductibleVat > 0 || deductibleVat === vatAmount
+      ? [{
+          account_number: inputAccount,
+          debit_amount: deductibleVat,
+          credit_amount: 0,
+          line_description: `Fiktiv ingående moms ${vatRate * 100}% (${context})`,
+        }]
+      : []),
     {
       account_number: outputAccount,
       debit_amount: 0,
@@ -552,6 +589,11 @@ export function outputVatTreatmentOfAccount(account: string): 'standard_25' | 'r
   const role = bookingVatRole(account)
   return role === 'standard_25' || role === 'reduced_12' || role === 'reduced_6' ? role : null
 }
+
+// The same rule for a fiktiv-moms output account (2614 is 25 %, 2624 12 %),
+// defined beside the ruta table it is read off, and the offset of a basis
+// pair, beside the basis accounts.
+export { fiktivOutputVatRate, isBasisOffsetAccount } from '@/lib/vat/moms-box-mapping'
 
 /**
  * Which kind of booking a moms account belongs to: utgående moms is a sale's,

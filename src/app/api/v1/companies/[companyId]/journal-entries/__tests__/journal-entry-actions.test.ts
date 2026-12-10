@@ -371,6 +371,147 @@ describe('POST /journal-entries/:id/correct-metadata', () => {
   })
 })
 
+// A booked salary run's verifikat keeps its date while Korrigera lönekörning
+// can act: correct_entry_metadata refuses a new date of it (migration
+// 20261128170000) and every door answers SALARY_RUN_CORRECTION_OWN_FLOW with
+// the run, as the line rättelse does. Its text is still corrected.
+describe('POST /journal-entries/:id/correct-metadata: a booked salary run\'s verifikat', () => {
+  const post = (body: unknown, query = '') =>
+    correctMetadata(
+      request(`${BASE}/${ENTRY_ID}/correct-metadata${query}`, { method: 'POST', body: JSON.stringify(body) }),
+      entryParams,
+    )
+  const RUN_ID = '66666666-6666-4666-8666-666666666666'
+  const AVGIFTER_ID = '77777777-7777-4777-8777-777777777777'
+  const SALARY_VOUCHER = { ...POSTED, source_type: 'salary_payment', source_id: RUN_ID }
+  const NEW_DATE = '2026-09-12'
+  const run = (status = 'booked') => ({
+    data: {
+      id: RUN_ID,
+      status,
+      salary_entry_id: ENTRY_ID,
+      avgifter_entry_id: AVGIFTER_ID,
+      vacation_entry_id: null,
+      pension_entry_id: null,
+    },
+    error: null,
+  })
+  /** The run's verifikat: this one on its date, the avgifter on `avgifterDate`. */
+  const runEntries = (avgifterDate = POSTED.entry_date) => ({
+    data: [
+      { id: ENTRY_ID, entry_date: POSTED.entry_date, status: 'posted' },
+      { id: AVGIFTER_ID, entry_date: avgifterDate, status: 'posted' },
+    ],
+    error: null,
+  })
+  /** The verifikat, no storno of it, then the run's verifikat. */
+  const salaryPreviewTables = (overrides: Record<string, Resp | Resp[]> = {}) => ({
+    company_members: OWNER,
+    journal_entries: [{ data: SALARY_VOUCHER, error: null }, { data: [], error: null }, runEntries()],
+    fiscal_periods: OPEN_PERIOD,
+    company_settings: NO_LOCK,
+    salary_runs: run(),
+    ...overrides,
+  })
+  const readRun = (client: ReturnType<typeof makeClient>) => client.calls.some((c) => c.table === 'salary_runs')
+
+  it('409 SALARY_RUN_CORRECTION_OWN_FLOW naming the run when the RPC refuses a new date', async () => {
+    mockServiceClient.mockReturnValue(
+      makeClient({
+        company_members: OWNER,
+        'rpc:correct_entry_metadata': {
+          data: null,
+          error: {
+            code: 'P0001',
+            message: 'Verifikatet hör till en bokförd lönekörning och rättas med Korrigera lönekörning på lönekörningen.',
+            hint: 'salary_run_correction_own_flow',
+            details: RUN_ID,
+          },
+        },
+      }),
+    )
+    const res = await post({ entry_date: NEW_DATE })
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('SALARY_RUN_CORRECTION_OWN_FLOW')
+    expect(body.error.details).toEqual({ salaryRunId: RUN_ID })
+    expect(body.error.message).toMatch(/Korrigera lönekörning/)
+    expect(body.error.recovery_hint).toMatch(/gnubok_correct_salary_run/)
+  })
+
+  it('dry run: a new date is refused the same way, writing nothing', async () => {
+    const client = makeClient(salaryPreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ description: 'Lön september', entry_date: NEW_DATE }, '?dry_run=true')
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('SALARY_RUN_CORRECTION_OWN_FLOW')
+    expect(body.error.details).toEqual({ salaryRunId: RUN_ID })
+    expect(wrote(client)).toBe(false)
+  })
+
+  it.each([
+    ['the text alone', { description: 'Lön september' }],
+    ['the text with the date it already has', { description: 'Lön september', entry_date: POSTED.entry_date }],
+  ])('dry run: %s is previewed as before, without reading the run', async (_label, change) => {
+    const client = makeClient(salaryPreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await post(change, '?dry_run=true')
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview).toMatchObject({
+      changed: true,
+      new_description: 'Lön september',
+      new_entry_date: POSTED.entry_date,
+    })
+    expect(readRun(client)).toBe(false)
+  })
+
+  it.each(['paid', 'approved', 'corrected'])('dry run: a new date on a %s run\'s verifikat is previewed as before', async (status) => {
+    mockServiceClient.mockReturnValue(makeClient(salaryPreviewTables({ salary_runs: run(status) })))
+    const res = await post({ entry_date: NEW_DATE }, '?dry_run=true')
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview).toMatchObject({ changed: true, new_entry_date: NEW_DATE })
+  })
+
+  it('dry run: a new date is previewed when another verifikat of the run lies in a locked year (Korrigera lönekörning could not act)', async () => {
+    mockServiceClient.mockReturnValue(
+      makeClient(
+        salaryPreviewTables({
+          journal_entries: [{ data: SALARY_VOUCHER, error: null }, { data: [], error: null }, runEntries('2025-12-31')],
+          fiscal_periods: [
+            OPEN_PERIOD,
+            {
+              data: [{ id: 'fp-2025', period_start: '2025-01-01', period_end: '2025-12-31', is_closed: false, locked_at: '2026-02-01T00:00:00Z' }],
+              error: null,
+            },
+          ],
+        }),
+      ),
+    )
+    const res = await post({ entry_date: NEW_DATE }, '?dry_run=true')
+    expect(res.status).toBe(200)
+  })
+
+  it('dry run: a new date outside its own period keeps the same-period refusal, before the run is read', async () => {
+    const client = makeClient(salaryPreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ entry_date: '2025-12-31' }, '?dry_run=true')
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('JOURNAL_RATTELSE_REFUSED')
+    expect(readRun(client)).toBe(false)
+  })
+
+  it('dry run: reads the run of this company that the verifikat names', async () => {
+    const client = makeClient(salaryPreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    await post({ entry_date: NEW_DATE }, '?dry_run=true')
+    expect(client.calls.filter((c) => c.table === 'salary_runs' && c.method === 'eq').map((c) => c.args)).toEqual([
+      ['company_id', COMPANY_ID],
+      ['id', RUN_ID],
+    ])
+  })
+})
+
 // ---------------------------------------------------------------------------
 // strike-lines
 // ---------------------------------------------------------------------------
@@ -443,7 +584,11 @@ describe('POST /journal-entries/:id/strike-lines', () => {
         company_members: OWNER,
         'rpc:correct_entry_lines_inline': {
           data: null,
-          error: { code: 'P0001', message: 'Rader i utländsk valuta kan inte strykas: använd rättelseverifikat (storno).' },
+          error: {
+            code: 'P0001',
+            message:
+              'Rättelsen stryker en rad i utländsk valuta. Ange valuta på varje ny rad (valutakod med belopp i valutan och kurs, eller SEK för en rad i kronor), eller använd rättelseverifikat (storno).',
+          },
         },
       }),
     )
@@ -451,7 +596,128 @@ describe('POST /journal-entries/:id/strike-lines', () => {
     expect(res.status).toBe(409)
     const body = await res.json()
     expect(body.error.code).toBe('JOURNAL_RATTELSE_REFUSED')
-    expect(body.error.details.reason).toContain('utländsk valuta')
+    expect(body.error.details.reason).toContain('Ange valuta på varje ny rad')
+  })
+
+  it('commits a currency rättelse: the replacement line\'s currency, amount in currency and rate reach the RPC as stated', async () => {
+    const client = makeClient({
+      company_members: OWNER,
+      'rpc:correct_entry_lines_inline': {
+        data: { log_id: LINE_C, struck_count: 1, added_count: 1, total_debit: 625, total_credit: 625 },
+        error: null,
+      },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({
+      strike_line_ids: [LINE_C],
+      lines: [{ account_number: '1930', credit_amount: 625, currency: 'EUR', amount_in_currency: 56.25, exchange_rate: 11.1111 }],
+    })
+    expect(res.status).toBe(200)
+    expect(client.rpc).toHaveBeenCalledWith(
+      'correct_entry_lines_inline',
+      expect.objectContaining({
+        p_new_lines: [
+          {
+            account_number: '1930',
+            debit_amount: 0,
+            credit_amount: 625,
+            line_description: null,
+            dimensions: {},
+            currency: 'EUR',
+            amount_in_currency: 56.25,
+            exchange_rate: 11.1111,
+          },
+        ],
+      }),
+    )
+  })
+
+  it('dry run: a kronor line given its currency is a change, and the preview shows both sides\' currency facts', async () => {
+    const client = makeClient(strikePreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await post(
+      {
+        strike_line_ids: [LINE_C],
+        lines: [{ account_number: '1930', credit_amount: 625, currency: 'eur', amount_in_currency: 56.254, exchange_rate: 11.1111 }],
+      },
+      '?dry_run=true',
+    )
+    expect(res.status).toBe(200)
+    const { preview } = (await res.json()).data
+    expect(preview.struck_lines).toEqual([
+      expect.objectContaining({ id: LINE_C, account_number: '1930', currency: 'SEK', amount_in_currency: null, exchange_rate: null }),
+    ])
+    // Stored as the RPC stores it: the code in upper case, the amount to the öre.
+    expect(preview.added_lines).toEqual([
+      expect.objectContaining({ account_number: '1930', credit_amount: 625, currency: 'EUR', amount_in_currency: 56.25, exchange_rate: 11.1111 }),
+    ])
+    expect(preview).toMatchObject({ total_debit: 625, total_credit: 625 })
+    expect(wrote(client)).toBe(false)
+
+    // The same facts again change nothing.
+    const eurLines = LINES.map((l) =>
+      l.id === LINE_C ? { ...l, currency: 'EUR', amount_in_currency: '56.25', exchange_rate: '11.11110' } : l,
+    )
+    mockServiceClient.mockReturnValue(makeClient(strikePreviewTables({ journal_entry_lines: { data: eurLines, error: null } })))
+    const same = await post(
+      {
+        strike_line_ids: [LINE_C],
+        lines: [{ account_number: '1930', credit_amount: 625, currency: 'EUR', amount_in_currency: 56.25, exchange_rate: 11.1111 }],
+      },
+      '?dry_run=true',
+    )
+    expect((await same.json()).error.code).toBe('MEANINGLESS_CORRECTION')
+  })
+
+  it('dry run: a foreign line is struck only when every added line names its currency', async () => {
+    const eurLines = LINES.map((l) =>
+      l.id === LINE_A ? { ...l, currency: 'EUR', amount_in_currency: 45, exchange_rate: 11.1111 } : l,
+    )
+    const tables = () => strikePreviewTables({ journal_entry_lines: { data: eurLines, error: null } })
+
+    mockServiceClient.mockReturnValue(makeClient(tables()))
+    const unnamed = await post(SWAP, '?dry_run=true')
+    expect(unnamed.status).toBe(409)
+    const body = await unnamed.json()
+    expect(body.error.code).toBe('JOURNAL_RATTELSE_REFUSED')
+    expect(body.error.details.reason).toContain('Ange valuta på varje ny rad')
+
+    mockServiceClient.mockReturnValue(makeClient(tables()))
+    const named = await post(
+      {
+        strike_line_ids: [LINE_A],
+        lines: [{ account_number: '5420', debit_amount: 500, currency: 'EUR', amount_in_currency: 45, exchange_rate: 11.1111 }],
+      },
+      '?dry_run=true',
+    )
+    expect(named.status).toBe(200)
+
+    mockServiceClient.mockReturnValue(makeClient(tables()))
+    const kronor = await post(
+      { strike_line_ids: [LINE_A], lines: [{ account_number: '5420', debit_amount: 500, currency: 'SEK', amount_in_currency: 45 }] },
+      '?dry_run=true',
+    )
+    expect(kronor.status).toBe(200)
+    expect((await kronor.json()).data.preview.added_lines).toEqual([
+      expect.objectContaining({ currency: 'SEK', amount_in_currency: null, exchange_rate: null }),
+    ])
+  })
+
+  it.each([
+    ['a code that is not three letters', { currency: 'EURO', amount_in_currency: 45, exchange_rate: 11 }, 'Valutakoden "EURO" är ogiltig'],
+    ['no amount in the currency', { currency: 'EUR', exchange_rate: 11 }, 'En rad i EUR måste ha belopp i valutan och kurs'],
+    ['an amount in the currency of zero', { currency: 'EUR', amount_in_currency: 0, exchange_rate: 11 }, 'måste ha belopp i valutan och kurs'],
+    ['no rate', { currency: 'EUR', amount_in_currency: 45 }, 'måste ha belopp i valutan och kurs'],
+  ])('dry run: a foreign added line with %s is refused as the RPC refuses it', async (_name, facts, reason) => {
+    mockServiceClient.mockReturnValue(makeClient(strikePreviewTables()))
+    const res = await post(
+      { strike_line_ids: [LINE_A], lines: [{ account_number: '5420', debit_amount: 500, ...facts }] },
+      '?dry_run=true',
+    )
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('JOURNAL_RATTELSE_REFUSED')
+    expect(body.error.details.reason).toContain(reason)
   })
 
   it('a dry run previews the struck, added and resulting lines, prices the change, and calls neither RPC nor backfill', async () => {
@@ -554,6 +820,134 @@ describe('POST /journal-entries/:id/strike-lines', () => {
     )
     expect(bank.status).toBe(200)
     expect((await bank.json()).data.preview.bank_anchor_check.accounts).toEqual(['1930'])
+  })
+})
+
+// A booked salary run's verifikat is corrected with Korrigera lönekörning while
+// that flow can act: correct_entry_lines_inline refuses it (migration
+// 20261128150000) and every door answers SALARY_RUN_CORRECTION_OWN_FLOW with
+// the run, as the storno track does (own-correction-flow.ts).
+describe('POST /journal-entries/:id/strike-lines: a booked salary run\'s verifikat', () => {
+  const post = (body: unknown, query = '') =>
+    strikeLines(
+      request(`${BASE}/${ENTRY_ID}/strike-lines${query}`, { method: 'POST', body: JSON.stringify(body) }),
+      entryParams,
+    )
+  const SWAP = { strike_line_ids: [LINE_A], lines: [{ account_number: '5420', debit_amount: 500, credit_amount: 0 }] }
+  const RUN_ID = '66666666-6666-4666-8666-666666666666'
+  const AVGIFTER_ID = '77777777-7777-4777-8777-777777777777'
+  const SALARY_VOUCHER = { ...POSTED, source_type: 'salary_payment', source_id: RUN_ID }
+  const run = (status = 'booked') => ({
+    data: {
+      id: RUN_ID,
+      status,
+      salary_entry_id: ENTRY_ID,
+      avgifter_entry_id: AVGIFTER_ID,
+      vacation_entry_id: null,
+      pension_entry_id: null,
+    },
+    error: null,
+  })
+  /** The run's verifikat: this one on its date, the avgifter on `avgifterDate`. */
+  const runEntries = (avgifterDate = POSTED.entry_date) => ({
+    data: [
+      { id: ENTRY_ID, entry_date: POSTED.entry_date, status: 'posted' },
+      { id: AVGIFTER_ID, entry_date: avgifterDate, status: 'posted' },
+    ],
+    error: null,
+  })
+  /** The verifikat, no storno of it, then the run's verifikat. */
+  const salaryPreviewTables = (overrides: Record<string, Resp | Resp[]> = {}) =>
+    strikePreviewTables({
+      journal_entries: [{ data: SALARY_VOUCHER, error: null }, { data: [], error: null }, runEntries()],
+      salary_runs: run(),
+      ...overrides,
+    })
+
+  it('409 SALARY_RUN_CORRECTION_OWN_FLOW naming the run when the RPC refuses it', async () => {
+    const client = makeClient({
+      company_members: OWNER,
+      'rpc:correct_entry_lines_inline': {
+        data: null,
+        error: {
+          code: 'P0001',
+          message: 'Verifikatet hör till en bokförd lönekörning och rättas med Korrigera lönekörning på lönekörningen.',
+          hint: 'salary_run_correction_own_flow',
+          details: RUN_ID,
+        },
+      },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post(SWAP)
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('SALARY_RUN_CORRECTION_OWN_FLOW')
+    expect(body.error.details).toEqual({ salaryRunId: RUN_ID })
+    expect(body.error.message).toMatch(/Korrigera lönekörning/)
+    expect(body.error.recovery_hint).toMatch(/gnubok_correct_salary_run/)
+  })
+
+  it('another P0001 refusal stays JOURNAL_RATTELSE_REFUSED with the RPC\'s rule', async () => {
+    mockServiceClient.mockReturnValue(
+      makeClient({
+        company_members: OWNER,
+        'rpc:correct_entry_lines_inline': {
+          data: null,
+          error: { code: 'P0001', message: 'Rättelsen ändrar ingenting.', hint: '', details: '' },
+        },
+      }),
+    )
+    const body = await (await post(SWAP)).json()
+    expect(body.error.code).toBe('JOURNAL_RATTELSE_REFUSED')
+    expect(body.error.details.reason).toContain('ändrar ingenting')
+  })
+
+  it('dry run: refused the same way, before any line is read, writing nothing', async () => {
+    const client = makeClient(salaryPreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await post(SWAP, '?dry_run=true')
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('SALARY_RUN_CORRECTION_OWN_FLOW')
+    expect(body.error.details).toEqual({ salaryRunId: RUN_ID })
+    expect(client.calls.some((c) => c.table === 'journal_entry_lines')).toBe(false)
+    expect(wrote(client)).toBe(false)
+  })
+
+  it.each(['paid', 'approved', 'corrected'])('dry run: a %s run\'s verifikat is previewed as before', async (status) => {
+    mockServiceClient.mockReturnValue(makeClient(salaryPreviewTables({ salary_runs: run(status) })))
+    const res = await post(SWAP, '?dry_run=true')
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview.struck_lines).toEqual([expect.objectContaining({ id: LINE_A })])
+  })
+
+  it('dry run: previewed when another verifikat of the run lies in a locked year (Korrigera lönekörning could not act)', async () => {
+    mockServiceClient.mockReturnValue(
+      makeClient(
+        salaryPreviewTables({
+          journal_entries: [{ data: SALARY_VOUCHER, error: null }, { data: [], error: null }, runEntries('2025-12-31')],
+          fiscal_periods: [
+            OPEN_PERIOD,
+            {
+              data: [{ id: 'fp-2025', period_start: '2025-01-01', period_end: '2025-12-31', is_closed: false, locked_at: '2026-02-01T00:00:00Z' }],
+              error: null,
+            },
+          ],
+        }),
+      ),
+    )
+    const res = await post(SWAP, '?dry_run=true')
+    expect(res.status).toBe(200)
+  })
+
+  it('dry run: reads the run of this company that the verifikat names', async () => {
+    const client = makeClient(salaryPreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    await post(SWAP, '?dry_run=true')
+    expect(client.calls.filter((c) => c.table === 'salary_runs' && c.method === 'eq').map((c) => c.args)).toEqual([
+      ['company_id', COMPANY_ID],
+      ['id', RUN_ID],
+    ])
   })
 })
 
@@ -675,6 +1069,66 @@ describe('POST /journal-entries/:id/correct: importmoms without its base', () =>
     mockServiceClient.mockReturnValue(tables())
     const res = await post(withVatOn('2614'), '?dry_run=true')
     expect(res.status).toBe(200)
+  })
+})
+
+describe('POST /journal-entries/:id/correct: a reverse-charge purchase counted twice', () => {
+  const post = (body: unknown, query = '') =>
+    correctLines(
+      request(`${BASE}/${ENTRY_ID}/correct${query}`, { method: 'POST', body: JSON.stringify(body) }),
+      entryParams,
+    )
+  // 6541 reports ruta 21 itself in this company's kontoplan.
+  const tables = () =>
+    makeClient({
+      company_members: OWNER,
+      journal_entries: { data: { ...POSTED, correction_of_id: null, reverses_id: null }, error: null },
+      fiscal_periods: OPEN_PERIOD,
+      company_settings: NO_LOCK,
+      chart_of_accounts: {
+        data: [
+          { account_number: '6541', account_name: 'Molntjänster EU', account_class: 6, default_vat_treatment: 'reverse_charge_eu_services', default_vat_rate: 0.25, vat_box: null },
+        ],
+        error: null,
+      },
+    })
+  const purchase = (pair: boolean) => ({
+    lines: [
+      { account_number: '6541', debit_amount: 1000, credit_amount: 0 },
+      { account_number: '1930', debit_amount: 0, credit_amount: 1000 },
+      ...(pair
+        ? [
+            { account_number: '4535', debit_amount: 1000, credit_amount: 0 },
+            { account_number: '4598', debit_amount: 0, credit_amount: 1000 },
+          ]
+        : []),
+      { account_number: '2645', debit_amount: 250, credit_amount: 0 },
+      { account_number: '2614', debit_amount: 0, credit_amount: 250 },
+    ],
+  })
+
+  it('dry run: 200 with warnings[] REVERSE_CHARGE_BASIS_TWICE for a 4535/4598 pair beside 6541', async () => {
+    const client = tables()
+    mockServiceClient.mockReturnValue(client)
+    const res = await post(purchase(true), '?dry_run=true')
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.preview.warnings).toEqual([
+      expect.objectContaining({
+        code: 'REVERSE_CHARGE_BASIS_TWICE',
+        message_sv: expect.stringMatching(/^Rättelsen skulle räkna samma inköp två gånger/),
+        message_en: expect.stringMatching(/^The correction would count the purchase twice/),
+      }),
+    ])
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('dry run: no warning for the same purchase on 6541 without the pair', async () => {
+    mockServiceClient.mockReturnValue(tables())
+    const res = await post(purchase(false), '?dry_run=true')
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.preview.warnings).toBeUndefined()
   })
 })
 
@@ -1175,5 +1629,148 @@ describe('GET /journal-entries/:id/rattelse-log', () => {
     expect(body.data.entries[0]).toMatchObject({ rattelse_id: LINE_A, rattelse_type: 'lines', actor: LINE_B })
     expect(body.data.entries[0].actor_label).toEqual(expect.any(String))
     expect(client.calls).toContainEqual({ table: 'journal_entry_rattelse_log', method: 'eq', args: ['company_id', COMPANY_ID] })
+  })
+})
+
+// Half of a month end's currency revaluation pair is undone only whole: the
+// inline rättelse functions refuse its lines and a new date of it (migration
+// 20261210021600) and every door answers FX_MONTHLY_REVALUATION_CORRECTION_REFUSED
+// naming the verifikat, as correctEntry does. Its text is still corrected.
+describe("inline rättelse of half of a month end's currency revaluation pair", () => {
+  const metadata = (body: unknown, query = '') =>
+    correctMetadata(
+      request(`${BASE}/${ENTRY_ID}/correct-metadata${query}`, { method: 'POST', body: JSON.stringify(body) }),
+      entryParams,
+    )
+  const strike = (body: unknown, query = '') =>
+    strikeLines(
+      request(`${BASE}/${ENTRY_ID}/strike-lines${query}`, { method: 'POST', body: JSON.stringify(body) }),
+      entryParams,
+    )
+  const SWAP = { strike_line_ids: [LINE_A], lines: [{ account_number: '5420', debit_amount: 500, credit_amount: 0 }] }
+  const REVALUATION = {
+    ...POSTED,
+    description: 'Omvärdering utländsk valuta 2026-06-30 (månadsskifte)',
+    entry_date: '2026-06-30',
+    source_type: 'currency_revaluation',
+    source_id: null,
+  }
+  const TURN_BACK = {
+    ...REVALUATION,
+    description: 'Återföring omvärdering utländsk valuta 2026-06-30 (månadsskifte)',
+    entry_date: '2026-07-01',
+    source_id: OTHER_ENTRY,
+  }
+  const PAIR_REFUSAL = {
+    code: 'P0001',
+    message:
+      'Valutaomvärderingen per månadsskifte och dess återföring rättas inte var för sig. Makulera verifikatet på sitt eget datum och omvärdera per månadsskiftet igen.',
+    hint: 'fx_monthly_revaluation_pair',
+    details: ENTRY_ID,
+  }
+  /** The verifikat, no storno of it, then the återföring that turns a revaluation back. */
+  const previewTables = (entry: Record<string, unknown>, turnBack: unknown[] = [{ id: OTHER_ENTRY }]) =>
+    strikePreviewTables({
+      journal_entries: [{ data: entry, error: null }, { data: [], error: null }, { data: turnBack, error: null }],
+    })
+
+  it.each([
+    ['correct-metadata', 'correct_entry_metadata', () => metadata({ entry_date: '2026-06-29' })],
+    ['strike-lines', 'correct_entry_lines_inline', () => strike(SWAP)],
+  ])('%s: 409 FX_MONTHLY_REVALUATION_CORRECTION_REFUSED naming the verifikat when the RPC refuses it', async (_door, rpc, send) => {
+    mockServiceClient.mockReturnValue(makeClient({ company_members: OWNER, [`rpc:${rpc}`]: { data: null, error: PAIR_REFUSAL } }))
+    const res = await send()
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('FX_MONTHLY_REVALUATION_CORRECTION_REFUSED')
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+    expect(body.error.message).toMatch(/omvärdera per månadsskiftet igen/)
+  })
+
+  it.each([
+    ['its revaluation', REVALUATION, '2026-06-29'],
+    ['its återföring', TURN_BACK, '2026-07-02'],
+  ])('correct-metadata dry run: a new date of %s is refused the same way, writing nothing', async (_half, entry, newDate) => {
+    const client = makeClient(previewTables(entry))
+    mockServiceClient.mockReturnValue(client)
+    const res = await metadata({ entry_date: newDate }, '?dry_run=true')
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('FX_MONTHLY_REVALUATION_CORRECTION_REFUSED')
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('correct-metadata dry run: its text alone is previewed', async () => {
+    mockServiceClient.mockReturnValue(makeClient(previewTables(REVALUATION)))
+    const res = await metadata({ description: 'Omvärdering kundfordringar i euro 2026-06-30' }, '?dry_run=true')
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview).toMatchObject({ changed: true, new_entry_date: '2026-06-30' })
+  })
+
+  it.each([
+    ['its revaluation', REVALUATION],
+    ['its återföring', TURN_BACK],
+  ])('strike-lines dry run: %s is refused before any line is read, writing nothing', async (_half, entry) => {
+    const client = makeClient(previewTables(entry))
+    mockServiceClient.mockReturnValue(client)
+    const res = await strike(SWAP, '?dry_run=true')
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('FX_MONTHLY_REVALUATION_CORRECTION_REFUSED')
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+    expect(client.calls.some((c) => c.table === 'journal_entry_lines')).toBe(false)
+    expect(wrote(client)).toBe(false)
+  })
+
+  it("both dry runs: a revaluation on a month end that no återföring turns back is previewed as before (the year's revaluation run on a mid-year date)", async () => {
+    mockServiceClient.mockReturnValue(makeClient(previewTables(REVALUATION, [])))
+    const moved = await metadata({ entry_date: '2026-06-29' }, '?dry_run=true')
+    expect(moved.status).toBe(200)
+    expect((await moved.json()).data.preview).toMatchObject({ changed: true, new_entry_date: '2026-06-29' })
+
+    mockServiceClient.mockReturnValue(makeClient(previewTables(REVALUATION, [])))
+    const struck = await strike(SWAP, '?dry_run=true')
+    expect(struck.status).toBe(200)
+    expect((await struck.json()).data.preview.struck_lines).toEqual([expect.objectContaining({ id: LINE_A })])
+  })
+
+  it("both dry runs: the year-end close's återföring, moved by a date rättelse to 1 February, is previewed as before", async () => {
+    // It names the balansdag revaluation of the year before: no revaluation of
+    // its own year dated the day before turns back, so it is no half.
+    const MOVED = { ...TURN_BACK, description: 'Återföring omvärdering utländsk valuta 2025-12-31', entry_date: '2026-02-01' }
+    mockServiceClient.mockReturnValue(makeClient(previewTables(MOVED, [])))
+    const moved = await metadata({ entry_date: '2026-02-02' }, '?dry_run=true')
+    expect(moved.status).toBe(200)
+    expect((await moved.json()).data.preview).toMatchObject({ changed: true, new_entry_date: '2026-02-02' })
+
+    mockServiceClient.mockReturnValue(makeClient(previewTables(MOVED, [])))
+    const struck = await strike(SWAP, '?dry_run=true')
+    expect(struck.status).toBe(200)
+    expect((await struck.json()).data.preview.struck_lines).toEqual([expect.objectContaining({ id: LINE_A })])
+  })
+
+  it('both dry runs fail closed when the återföring cannot be read', async () => {
+    const failing = () =>
+      makeClient(
+        strikePreviewTables({
+          journal_entries: [
+            { data: REVALUATION, error: null },
+            { data: [], error: null },
+            { data: null, error: { code: '08006', message: 'connection reset' } },
+          ],
+        }),
+      )
+    mockServiceClient.mockReturnValue(failing())
+    expect((await (await metadata({ entry_date: '2026-06-29' }, '?dry_run=true')).json()).error.code).toBe('JOURNAL_RATTELSE_FAILED')
+    mockServiceClient.mockReturnValue(failing())
+    expect((await (await strike(SWAP, '?dry_run=true')).json()).error.code).toBe('JOURNAL_RATTELSE_FAILED')
+  })
+
+  it('strike-lines dry run: a currency revaluation of another shape is previewed as before', async () => {
+    mockServiceClient.mockReturnValue(makeClient(previewTables({ ...REVALUATION, entry_date: '2026-06-15' })))
+    const res = await strike(SWAP, '?dry_run=true')
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview.struck_lines).toEqual([expect.objectContaining({ id: LINE_A })])
   })
 })

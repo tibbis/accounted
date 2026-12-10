@@ -9,6 +9,7 @@ import {
   makeInvoice,
 } from '@/tests/helpers'
 import type { InvoiceItem } from '@/types'
+import { getActor, type CommitActor } from '@/lib/bookkeeping/actor-context'
 import {
   PeppolTransportError,
   registerPeppolTransport,
@@ -252,6 +253,28 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     return call?.[1] as Record<string, unknown> | undefined
   }
 
+  /**
+   * A refusal at the recipient lookup is written on the staged delivery as
+   * one non-terminal event that keeps it staged, and nothing else.
+   */
+  function expectRefusalOnDelivery(detail: string) {
+    expect(serviceRpcMock).toHaveBeenCalledTimes(1)
+    const [fn, args] = serviceRpcMock.mock.calls[0]
+    expect(fn).toBe('record_peppol_delivery_event')
+    expect(args).toMatchObject({
+      p_company_id: 'company-1',
+      p_idempotency_key: IDEMPOTENCY_KEY,
+      p_provider: 'qvalia',
+      p_provider_submission_id: null,
+      p_provider_event_code: 'recipient_lookup_refused',
+      p_normalized_status: 'staged',
+      p_is_terminal: false,
+      p_detail: detail,
+    })
+    // Dated after the staged row, so the same-status event writes the detail.
+    expect(Date.parse(args.p_occurred_at)).toBeGreaterThan(Date.parse(stagedDelivery.status_at))
+  }
+
   function expectRefusalLogged(code: string) {
     expect(logMock.info).toHaveBeenCalledWith('peppol send refused', { invoiceId: INVOICE_ID, code })
   }
@@ -395,6 +418,14 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     const body = await response.json()
     expect(body.error.code).toBe('PEPPOL_FISCAL_PERIOD_MISSING')
     expect(body.error.details).toMatchObject({ invoice_date: '2026-08-13' })
+    // The date and the way on, as every send door says it. An issued
+    // invoice keeps its date, so the year is its only way on.
+    expect(body.error.message).toBe(
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2026-08-13. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.',
+    )
+    expect(body.error.message_en).toBe(
+      'No fiscal year covers the invoice date 2026-08-13. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again.',
+    )
     expect(transport.lookupRecipient).not.toHaveBeenCalled()
     expect(serviceRpcMock).not.toHaveBeenCalled()
     expectRefusalLogged('PEPPOL_FISCAL_PERIOD_MISSING')
@@ -437,9 +468,66 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     expect(response.status).toBe(422)
     const body = await response.json()
     expect(body.error.code).toBe('PEPPOL_RECIPIENT_NOT_REACHABLE')
-    expect(body.error.details).toMatchObject({ identifier: '5566778899', reason: 'participant_not_registered' })
+    expect(body.error.details).toMatchObject({ identifier: '5566778899', reason: 'participant_not_registered', recipient_source: 'org_number' })
+    // The card holds no Peppol id: the org number was looked up, and is what to check.
+    expect(body.error.message).toBe(
+      'Kundens organisationsnummer (0007:5566778899) är inte registrerat för att ta emot e-fakturor via Peppol. Kontrollera organisationsnumret eller skicka fakturan på annat sätt.',
+    )
+    expect(body.error.message_en).toBe(
+      "The customer's organisation number (0007:5566778899) is not registered to receive e-invoices via Peppol. Check the organisation number or deliver the invoice another way.",
+    )
     expect(transport.submit).not.toHaveBeenCalled()
-    expect(serviceRpcMock).not.toHaveBeenCalled()
+    // The staged delivery says why it went no further, and stays staged.
+    expectRefusalOnDelivery('PEPPOL_RECIPIENT_NOT_REACHABLE: participant_not_registered')
+  })
+
+  it('records a recipient that cannot take an invoice on the staged delivery', async () => {
+    const transport = makeTransport({
+      lookupRecipient: vi.fn().mockResolvedValue({
+        reachable: true,
+        participant: { scheme: '0007', identifier: '5566778899' },
+        capabilities: [{ documentTypeId: 'urn:other-document', processId: 'urn:other-process' }],
+        checkedAt: '2026-08-21T10:00:01.000Z',
+      }),
+    })
+    unregister = registerPeppolTransport(transport)
+    realCompany()
+    grantAccess()
+    stageInvoice()
+
+    const response = await send()
+
+    expect(response.status).toBe(422)
+    const body = await response.json()
+    expect(body.error.code).toBe('PEPPOL_RECIPIENT_NOT_REACHABLE')
+    expect(body.error.details.reason).toBe('document_type_not_supported')
+    expectRefusalOnDelivery('PEPPOL_RECIPIENT_NOT_REACHABLE: document_type_not_supported')
+  })
+
+  it('answers the same when the refusal cannot be written on the delivery', async () => {
+    serviceRpcMock.mockResolvedValue({ data: null, error: { message: 'down' } })
+    const transport = makeTransport({
+      lookupRecipient: vi.fn().mockResolvedValue({
+        reachable: false,
+        participant: { scheme: '0007', identifier: '5566778899' },
+        reasonCode: 'participant_not_registered',
+        checkedAt: '2026-08-21T10:00:01.000Z',
+      }),
+    })
+    unregister = registerPeppolTransport(transport)
+    realCompany()
+    grantAccess()
+    stageInvoice()
+
+    const response = await send()
+
+    expect(response.status).toBe(422)
+    expect((await response.json()).error.code).toBe('PEPPOL_RECIPIENT_NOT_REACHABLE')
+    expect(logMock.error).toHaveBeenCalledWith(
+      'Peppol lookup refusal could not be recorded on the delivery',
+      expect.any(Error),
+      { invoiceId: INVOICE_ID, refusalCode: 'PEPPOL_RECIPIENT_NOT_REACHABLE' },
+    )
   })
 
   it('answers 502 and records nothing terminal when the lookup itself fails transiently', async () => {
@@ -460,7 +548,13 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     expect(body.error.code).toBe('PEPPOL_LOOKUP_FAILED')
     expect(body.error.details).toEqual({ reason: 'ECONNRESET', code: 'CONNECTOR_UNREACHABLE' })
     expect(transport.submit).not.toHaveBeenCalled()
-    expect(serviceRpcMock).not.toHaveBeenCalled()
+    // The stable code goes on the row; the adapter's text only in the event's payload.
+    expectRefusalOnDelivery('PEPPOL_LOOKUP_FAILED: CONNECTOR_UNREACHABLE')
+    expect(serviceRpcMock.mock.calls[0][1].p_raw_payload).toMatchObject({
+      refusal_code: 'PEPPOL_LOOKUP_FAILED',
+      code: 'CONNECTOR_UNREACHABLE',
+      error: 'ECONNRESET',
+    })
   })
 
   it('answers 502 too when the lookup failure is not retryable: a lookup is never a document verdict', async () => {
@@ -480,7 +574,7 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     const body = await response.json()
     expect(body.error.code).toBe('PEPPOL_LOOKUP_FAILED')
     expect(body.error.details.code).toBe('CONNECTOR_PROTOCOL_ERROR')
-    expect(serviceRpcMock).not.toHaveBeenCalled()
+    expectRefusalOnDelivery('PEPPOL_LOOKUP_FAILED: CONNECTOR_PROTOCOL_ERROR')
   })
 
   it('keeps the generic handling when the lookup throws something that is not a transport error', async () => {
@@ -540,6 +634,94 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     }
     expect(markSentMock).not.toHaveBeenCalled()
     expect(logMock.info).not.toHaveBeenCalledWith('peppol send refused', expect.anything())
+  })
+
+  describe("the customer's own Peppol id (customers.peppol_id)", () => {
+    const GLN = { scheme: '0088', identifier: '7300010000001' }
+
+    it('looks up, stages and submits to it instead of 0007 and the org number', async () => {
+      const transport = makeTransport({
+        lookupRecipient: vi.fn().mockResolvedValue({
+          reachable: true,
+          participant: GLN,
+          capabilities: [],
+          checkedAt: '2026-08-21T10:00:01.000Z',
+        }),
+      })
+      unregister = registerPeppolTransport(transport)
+      realCompany()
+      grantAccess()
+      stageInvoice(
+        { customer: makeCustomer({ ...customer, peppol_id: '0088:7300010000001' }) },
+        { ...stagedDelivery, recipient_scheme: '0088', recipient_identifier: '7300010000001' },
+      )
+
+      const response = await send()
+
+      expect(response.status).toBe(201)
+      expect((await response.json()).data.recipient).toEqual(GLN)
+      expect(transport.lookupRecipient).toHaveBeenCalledWith(GLN)
+      expect(findStageArgs()).toMatchObject({ p_recipient_scheme: '0088', p_recipient_identifier: '7300010000001' })
+      const submission = (transport.submit as ReturnType<typeof vi.fn>).mock.calls[0][0]
+      expect(submission.recipient).toEqual(GLN)
+      expect(submission.sender).toEqual({ scheme: '0007', identifier: '5560160680' })
+      expect(submission.document).toContain('<cbc:EndpointID schemeID="0088">7300010000001</cbc:EndpointID>')
+    })
+
+    it('names the Peppol id it looked up when Peppol does not know it, and the card to check, not the org number', async () => {
+      const transport = makeTransport({
+        lookupRecipient: vi.fn().mockResolvedValue({
+          reachable: false,
+          participant: GLN,
+          reasonCode: 'participant_not_registered',
+          checkedAt: '2026-08-21T10:00:01.000Z',
+        }),
+      })
+      unregister = registerPeppolTransport(transport)
+      realCompany()
+      grantAccess()
+      stageInvoice(
+        { customer: makeCustomer({ ...customer, peppol_id: '0088:7300010000001' }) },
+        { ...stagedDelivery, recipient_scheme: '0088', recipient_identifier: '7300010000001' },
+      )
+
+      const response = await send()
+
+      expect(response.status).toBe(422)
+      const body = await response.json()
+      expect(transport.lookupRecipient).toHaveBeenCalledWith(GLN)
+      expect(body.error.code).toBe('PEPPOL_RECIPIENT_NOT_REACHABLE')
+      expect(body.error.details).toMatchObject({ scheme: '0088', identifier: '7300010000001', recipient_source: 'peppol_id' })
+      expect(body.error.message).toBe(
+        'Kundens Peppol-id 0088:7300010000001 är inte registrerat för att ta emot e-fakturor via Peppol. Kontrollera Peppol-id:t på kundkortet eller skicka fakturan på annat sätt.',
+      )
+      expect(body.error.message_en).toBe(
+        "The customer's Peppol id 0088:7300010000001 is not registered to receive e-invoices via Peppol. Check the Peppol id on the customer card or deliver the invoice another way.",
+      )
+      expect(transport.submit).not.toHaveBeenCalled()
+    })
+
+    it('refuses a stored id it cannot read before the network, never sending to the org number instead', async () => {
+      const transport = makeTransport()
+      unregister = registerPeppolTransport(transport)
+      realCompany()
+      grantAccess()
+      enqueue({ data: invoiceRow({ customer: makeCustomer({ ...customer, peppol_id: '9999:123' }) }), error: null })
+      enqueue({ data: company, error: null })
+      attachmentRows()
+
+      const response = await send()
+
+      expect(response.status).toBe(400)
+      expect((await response.json()).error.code).toBe('VALIDATION_ERROR')
+      expect(transport.lookupRecipient).not.toHaveBeenCalled()
+      expect(transport.submit).not.toHaveBeenCalled()
+      expect(logMock.info).toHaveBeenCalledWith('peppol send refused', {
+        invoiceId: INVOICE_ID,
+        code: 'VALIDATION_ERROR',
+        issues: ['BUYER_PEPPOL_ID_INVALID'],
+      })
+    })
   })
 
   describe('attachments inside the e-faktura (crm#1545)', () => {
@@ -684,6 +866,65 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     expect(finishIssuedMock.mock.invocationCallOrder[0]).toBeGreaterThan(submitOrder)
   })
 
+  it.each([
+    [{ review_shown: false }, true],
+    [undefined, undefined],
+  ])("issues a draft with review %j: withoutReview %s (the invoice list's send shows no booking)", async (body, withoutReview) => {
+    unregister = registerPeppolTransport(makeTransport())
+    realCompany()
+    grantAccess()
+    stageInvoice({ status: 'draft' })
+    let seen: CommitActor | undefined
+    markSentMock.mockImplementation(async () => {
+      seen = getActor()
+      return { ok: true, journalEntryId: 'je-1', partialFailures: [] }
+    })
+
+    const response = await POST(
+      createMockRequest(`/api/invoices/${INVOICE_ID}/peppol/send`, { method: 'POST', ...(body ? { body } : {}) }),
+      createMockRouteParams({ id: INVOICE_ID }),
+    )
+
+    expect(response.status).toBe(201)
+    expect(seen).toMatchObject({ type: 'user', userId: 'user-1' })
+    expect(seen?.withoutReview).toBe(withoutReview)
+  })
+
+  it("refuses an invoice issued elsewhere when the list planned to issue a draft (draft_only), transmitting nothing", async () => {
+    const transport = makeTransport()
+    unregister = registerPeppolTransport(transport)
+    realCompany()
+    grantAccess()
+    stageInvoice({ status: 'sent' })
+
+    const response = await POST(
+      createMockRequest(`/api/invoices/${INVOICE_ID}/peppol/send`, {
+        method: 'POST',
+        body: { review_shown: false, draft_only: true },
+      }),
+      createMockRouteParams({ id: INVOICE_ID }),
+    )
+    const body = await response.json()
+
+    expect(response.status).toBe(409)
+    expect(body.error.code).toBe('INVOICE_ALREADY_SENT')
+    expect(transport.lookupRecipient).not.toHaveBeenCalled()
+    expect(transport.submit).not.toHaveBeenCalled()
+    expect(markSentMock).not.toHaveBeenCalled()
+    expect(findStageArgs()).toBeUndefined()
+  })
+
+  it('returns 400 for a body other than the optional review flag, before anything is read', async () => {
+    const response = await POST(
+      createMockRequest(`/api/invoices/${INVOICE_ID}/peppol/send`, { method: 'POST', body: { review_shown: 'no' } }),
+      createMockRouteParams({ id: INVOICE_ID }),
+    )
+    const body = await response.json()
+    expect(response.status).toBe(400)
+    expect(body.error.code).toBe('VALIDATION_ERROR')
+    expect(markSentMock).not.toHaveBeenCalled()
+  })
+
   it('a refused verifikat transmits nothing: the engine error comes back and the draft stays', async () => {
     const transport = makeTransport()
     unregister = registerPeppolTransport(transport)
@@ -705,6 +946,30 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
 
     expect(response.status).toBe(400)
     expect(body.error.code).toBe('MANDATORY_DIMENSION_MISSING')
+    expect(transport.submit).not.toHaveBeenCalled()
+    expect(finishIssuedMock).not.toHaveBeenCalled()
+  })
+
+  // A closed year still gives the delivery its retention basis, so the stage
+  // passes and the issue step is what refuses the date.
+  it('a draft dated in a closed year transmits nothing: the issue step\'s PERIOD_LOCKED comes back with the date', async () => {
+    const transport = makeTransport()
+    unregister = registerPeppolTransport(transport)
+    realCompany()
+    grantAccess()
+    markSentMock.mockResolvedValue({
+      ok: false,
+      errorCode: 'PERIOD_LOCKED',
+      details: { reason: 'period_is_closed', fiscal_period_id: 'fp-2025', invoice_date: '2025-12-20' },
+    })
+    stageInvoice({ status: 'draft' })
+
+    const response = await send()
+    const body = await response.json()
+
+    expect(response.status).toBe(400)
+    expect(body.error.code).toBe('PERIOD_LOCKED')
+    expect(body.error.details).toEqual({ reason: 'period_is_closed', fiscal_period_id: 'fp-2025', invoice_date: '2025-12-20' })
     expect(transport.submit).not.toHaveBeenCalled()
     expect(finishIssuedMock).not.toHaveBeenCalled()
   })

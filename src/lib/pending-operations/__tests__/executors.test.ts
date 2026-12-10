@@ -23,6 +23,10 @@ vi.mock('@/lib/import/sie-jobs',async (importOriginal)=>({
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 
+// Every plan emails; the month's free emails have their own tests (lib/usage).
+const freeEmailLimitRefusal = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
+
 // The signed bank payment read: mocked so it takes no slot in the Supabase
 // mock; pinned by lib/payments/orders/__tests__/signed-payment.test.ts.
 vi.mock('@/lib/payments/orders/signed-payment', async (importOriginal) => ({
@@ -207,6 +211,10 @@ beforeEach(() => {
 // No executor of its own: the registry's default branch runs the operation
 // fiscal-periods.unlock (unlockFiscalPeriod over period-service unlockPeriod),
 // the same run() the v1 endpoint and the dashboard use.
+
+
+// A faktura names its seller (ML 17 kap 24 § p.5, crm#2080).
+const SELLER = { company_name: 'Test AB', address_line1: 'Testgatan 1', postal_code: '111 22', city: 'Stockholm' }
 
 describe('commitPendingOperation: unlock_period', () => {
   const FP_ID = 'a8f1c2d3-4e5f-4a6b-8c7d-9e0f1a2b3c4d'
@@ -545,15 +553,20 @@ describe('commitPendingOperation: credit-note issuance guard', () => {
     expect(result.error).toContain('kreditfakturans sida')
   })
 
-  // crm#2061: an issued credit note cannot be emailed by any door, and the
-  // refusal named a send flow that does not exist.
-  it.each(['send_invoice', 'mark_invoice_sent'] as const)(
-    '%s on an issued credit note says how it reaches the customer',
-    async (type) => {
+  // The refusal once named a send flow that does not exist. Mark-sent
+  // never delivers an issued credit note; the agent's send emails one that
+  // is still at sent (invoice-issue-executors.test.ts) and refuses one past
+  // it, as here.
+  it.each([
+    ['send_invoice', 'paid'],
+    ['mark_invoice_sent', 'sent'],
+  ] as const)(
+    '%s on an issued credit note (%s) says how it reaches the customer',
+    async (type, status) => {
       const { supabase, enqueue } = createQueuedMockSupabase()
       enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
       enqueue({
-        data: makeInvoice({ id: 'credit-1', status: 'sent', credited_invoice_id: 'invoice-1' }),
+        data: makeInvoice({ id: 'credit-1', status, credited_invoice_id: 'invoice-1' }),
         error: null,
       })
       enqueue({ data: null, error: null }) // dispatcher's rejected update
@@ -604,7 +617,7 @@ describe('commitPendingOperation: credit-note issuance guard', () => {
       error: null,
     })
     enqueue({
-      data: { accounting_method: 'cash', entity_type: 'enskild_firma', bankgiro: '123-4567' },
+      data: { accounting_method: 'cash', entity_type: 'enskild_firma', bankgiro: '123-4567', ...SELLER },
       error: null,
     })
     enqueue({ data: [{ id: 'invoice-1' }], error: null }) // status flip draft -> sent (compare-and-set)
@@ -667,6 +680,30 @@ describe('commitPendingOperation: credit-note issuance guard', () => {
     expect(mockRecordManualInvoiceDelivery).not.toHaveBeenCalled()
     },
   )
+})
+
+describe('commitPendingOperation: the free emails at each send', () => {
+  it('answers a send past the month\'s free emails 409 before anything is read or numbered, and hands the op back', async () => {
+    freeEmailLimitRefusal
+      .mockResolvedValueOnce(null) // the gate before the claim: room when it was asked
+      .mockResolvedValueOnce({
+        ok: false,
+        code: 'EMAIL_FREE_LIMIT_REACHED',
+        details: { period: '2026-12', included: 25, used: 25, left: 0, requested: 1 },
+        messageSv: 'Månadens 25 mejl som ingår utan abonnemang är skickade.',
+      })
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({ data: null, error: null }) // the op handed back to pending
+
+    const op = makePendingOp({ operation_type: 'send_invoice', params: { invoice_id: 'invoice-1' } })
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result).toMatchObject({ status: 'failed', http_status: 409, code: 'EMAIL_FREE_LIMIT_REACHED' })
+    expect(result.error).toBe('Månadens 25 mejl som ingår utan abonnemang är skickade.')
+    expect(freeEmailLimitRefusal).toHaveBeenNthCalledWith(2, 'company-1')
+    expect(ensureInvoiceNumber).not.toHaveBeenCalled()
+  })
 })
 
 describe('commitPendingOperation: invoice send payment account guard', () => {
@@ -1213,7 +1250,7 @@ describe('commitPendingOperation: import_sie', () => {
         operation_status: 'pending',
         data: { remediation: { tool: 'gnubok_sie_import_status' } },
       })
-      expect(result.error).toMatch(/^En annan SIE-import för företaget är inte klar än\./)
+      expect(result.error).toMatch(/^En SIE-import för företaget är inte klar än\./)
     })
 
     it('closes it at any other door, still with the code instead of a server error', async () => {
@@ -2665,6 +2702,7 @@ describe('commitPendingOperation: mark_invoice_sent honours defer_invoice_bookin
         defer_invoice_booking: true,
         entity_type: 'enskild_firma',
         bankgiro: '123-4567',
+        ...SELLER,
       },
       error: null,
     })

@@ -235,6 +235,17 @@ export function vatBasisAccount(kind: VatBasisKind, rate: number): string | null
   return BASIS_ACCOUNTS.find((b) => b.kind === kind && b.rate === rate)?.account ?? null
 }
 
+/**
+ * The offset leg of a basis pair: a basis booked on a basis account beside
+ * the cost line is offset here on the other side, so the income statement
+ * shows the cost once while the basis account feeds its ruta. BAS 4598, or a
+ * chart's own 4599 kept from another system; no basis account ends in 9x, and
+ * no ruta reads the offset.
+ */
+export function isBasisOffsetAccount(accountNumber: string): boolean {
+  return /^4[45]9\d$/.test(accountNumber)
+}
+
 /** Swedish labels for each momsdeklaration box */
 export const BOX_LABELS: Record<MomsBox, string> = {
   '05': 'Momspliktig försäljning',
@@ -271,6 +282,41 @@ export const BOX_LABELS: Record<MomsBox, string> = {
 /** Get the momsdeklaration box for a BAS account number */
 export function getBoxForAccount(accountNumber: string): MomsBox | undefined {
   return ACCOUNT_TO_BOX[accountNumber]
+}
+
+/**
+ * Vinstmarginalbeskattning (VMB) on the BAS accounts, kept beside
+ * VAT_ACCOUNT_TABLE because ruta 07 is no single account's balance: it is the
+ * beskattningsunderlag, the vinstmarginal less the moms in it (80 % of the
+ * margin at 25 %), never the sales price. Skatteverket's bookkeeping guidance
+ * for normal VMB (Handledning för mervärdesskatt 2014, avsnitt 42.3.2) books the
+ * sale gross on 3211 Försäljning positiv VMB 25 %, moves the moms on the
+ * margin from 3211 to 2616, and moves the sold goods' purchase price from
+ * 1465 Lager av varor VMB to 4211 Sålda varor positiv VMB 25 %: "Det
+ * beskattningsunderlag som ska anges i ruta 07 ... kan beräknas genom att
+ * saldot på kontot Försäljning positiv VMB 25 procent minskas med kontot
+ * Sålda varor positiv VMB 25 procent". So 3211 with the VMB momskod brings
+ * 4211 into ruta 07, read on the credit side: its debit, the purchase price,
+ * lowers the box (addVmbSoldGoodsAccounts in lib/reports/vat-revenue-accounts.ts).
+ *
+ * A sale at a loss is booked on the negative pair, 3212 Försäljning negativ
+ * VMB 25 % and 4212 Sålda varor negativ VMB 25 %. A negative margin gives no
+ * underlag and is never set off against another sale's (the same section,
+ * and Skatteverket's "Vinstmarginalbeskattning av begagnade varor med mera"),
+ * so the pair reaches no ruta, 3212 with the VMB momskod included
+ * (resolveVatTreatmentRuta in ./account-vat-treatment.ts).
+ */
+const VMB_SOLD_GOODS_ACCOUNT: Readonly<Record<string, string>> = { '3211': '4211' }
+const VMB_NEGATIVE_MARGIN_ACCOUNTS: ReadonlySet<string> = new Set(['3212', '4212'])
+
+/** The BAS account a VMB sales account's sold goods are costed on (3211: 4211), or null. */
+export function vmbSoldGoodsAccount(salesAccount: string): string | null {
+  return VMB_SOLD_GOODS_ACCOUNT[salesAccount] ?? null
+}
+
+/** BAS 3212 and 4212, the negative-margin VMB pair, which no ruta reads. */
+export function isVmbNegativeMarginAccount(accountNumber: string): boolean {
+  return VMB_NEGATIVE_MARGIN_ACCOUNTS.has(accountNumber)
 }
 
 /**
@@ -321,4 +367,27 @@ export function bookingVatRole(accountNumber: string): BookingVatRole {
   if (/^264\d$/.test(accountNumber)) return 'input'
   if (accountNumber.startsWith('26')) return 'other_vat'
   return 'not_vat'
+}
+
+/** The rate of each ruta fiktiv moms is declared in: omvänd betalningsskyldighet 30-32, import 60-62. */
+const FIKTIV_OUTPUT_RATE_BY_BOX: Readonly<Partial<Record<MomsBox, VatBasisRate>>> = {
+  '30': 0.25, '31': 0.12, '32': 0.06,
+  '60': 0.25, '61': 0.12, '62': 0.06,
+}
+
+/** A fiktiv-moms output account: 2614/2624/2634 (omvänd betalningsskyldighet) or 2615/2625/2635 (import). */
+export type FiktivOutputVatAccount = '2614' | '2624' | '2634' | '2615' | '2625' | '2635'
+
+/**
+ * The rate of a fiktiv-moms output account, read off the ruta it is declared
+ * in: 2614 is 25 %, 2624 12 % and 2634 6 % (rutor 30-32), import's 2615, 2625
+ * and 2635 the same (rutor 60-62). Null for any other account, the input legs
+ * 2645 and 2647 included: they are for no one rate. bookingVatRole reads the
+ * rate of utgående moms on a sale (2611, 2621, 2631).
+ */
+export function fiktivOutputVatRate(accountNumber: FiktivOutputVatAccount): VatBasisRate
+export function fiktivOutputVatRate(accountNumber: string): VatBasisRate | null
+export function fiktivOutputVatRate(accountNumber: string): VatBasisRate | null {
+  const box = getBoxForAccount(accountNumber)
+  return box ? FIKTIV_OUTPUT_RATE_BY_BOX[box] ?? null : null
 }

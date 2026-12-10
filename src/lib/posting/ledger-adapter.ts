@@ -6,6 +6,7 @@ import {
   commitAssetValueAdjustment,
   commitContractRevenue,
   commitDeferredTax,
+  commitFinanceLeaseYear,
   commitK3Transition,
   commitAssetDepreciation,
   commitAssetDisposal,
@@ -15,6 +16,7 @@ import {
   commitExpensePayoutBatch,
   commitInvoiceVoucherLink,
   commitMatchBatchAllocation,
+  commitMonthlyCurrencyRevaluation,
   commitSupplierInvoiceVoucherLink,
   createDraftEntry,
   createJournalEntry,
@@ -139,10 +141,14 @@ function sqlPostingDoor(fn: SqlPostingFunction): SqlPostingDoors[SqlPostingFunct
       return commitContractRevenue
     case 'commit_k3_transition':
       return commitK3Transition
+    case 'commit_finance_lease_year':
+      return commitFinanceLeaseYear
     case 'commit_accrual_installment':
       return commitAccrualInstallment
     case 'commit_accrual_dissolution':
       return commitAccrualDissolution
+    case 'commit_monthly_currency_revaluation':
+      return commitMonthlyCurrencyRevaluation
     case 'book_counterparty_setoff':
       return commitCounterpartySetoff
     default: {

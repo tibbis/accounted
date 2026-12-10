@@ -26,11 +26,24 @@ beforeEach(() => {
 describe('byraStatementsText', () => {
   it('sums each byrå and lists its clients\' lines under it', () => {
     const text = byraStatementsText(result)
-    // 2 accounts x 20 kr + 2 signings x 10 kr + 2 e-invoices x 1 kr.
-    expect(text).toContain('Byrån AB: 62,00 kr exkl. moms')
+    // 2 accounts x 20 kr + 2 signings x 10 kr + 2 e-invoices x 2 kr.
+    expect(text).toContain('Byrån AB: 64,00 kr exkl. moms')
     expect(text).toContain('Siffran AB: 6,00 kr exkl. moms')
     expect(text).toContain('c1: Kopplade bankkonton, november 2026: 2 st à 20,00 kr = 40,00 kr')
     expect(text).toContain('c3: Utskick till Kivra, november 2026: 2 st à 3,00 kr = 6,00 kr')
+  })
+
+  it('lists companies on an agreement of their own under one heading, to be billed themselves', () => {
+    const text = byraStatementsText({
+      period: '2026-11',
+      manual: [
+        { companyId: 'c4', teamId: null, teamName: null, lines: [usageLine('kivra_send', 3)] },
+        { companyId: 'c5', teamId: null, teamName: null, lines: [usageLine('kivra_send', 1)] },
+      ],
+    })
+    expect(text).toContain('Eget avtal, faktureras företaget: 12,00 kr exkl. moms')
+    expect(text).toContain('c4: Utskick till Kivra, november 2026: 3 st à 3,00 kr = 9,00 kr')
+    expect(text).toContain('c5: Utskick till Kivra, november 2026: 1 st à 3,00 kr = 3,00 kr')
   })
 })
 

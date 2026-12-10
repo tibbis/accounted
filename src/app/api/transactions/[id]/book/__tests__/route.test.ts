@@ -16,6 +16,23 @@ import { CASH_ACCOUNT_BUSY_RETRY } from '@/lib/bookkeeping/cash-account-busy'
 
 const { supabase: mockSupabase, enqueue, reset, findCalls } = createQueuedMockSupabase()
 
+const mockLinkOther = vi.fn()
+// The other accounts' rows a booking links (its own reads) are covered in
+// lib/reconciliation, not by this file's queued client.
+vi.mock('@/lib/reconciliation/voucher-bank-link', () => ({
+  linkOtherAccountRows: (...args: unknown[]) => mockLinkOther(...args),
+}))
+
+// The receipts series reads its own setting and the row's underlag
+// (lib/bookkeeping/receipt-voucher-series, tested there); this file's queued
+// client covers the booking. Blank by default, as for every company until it
+// sets one.
+const mockResolveReceiptSeries = vi.fn()
+vi.mock('@/lib/bookkeeping/receipt-voucher-series', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bookkeeping/receipt-voucher-series')>()),
+  resolveReceiptVoucherSeries: (...args: unknown[]) => mockResolveReceiptSeries(...args),
+}))
+
 const requireAuthMock = vi.fn()
 // suggestion_log is recorded around every booking; its own reads and writes
 // are covered in lib/suggestion-log, not by this file's queued client.
@@ -108,6 +125,20 @@ vi.mock('@/lib/composition/voucher-block-warnings', () => ({
   VOUCHER_BLOCK_WARNINGS: [{ id: 'vat-period-already-filed', module: 'vat', warn: mockBlockWarn }],
 }))
 
+// A clearing proposer's booking (a payout), as categorize-core's own tests
+// stand it in: the record's claim, release and settle are the proposer's.
+const clearing = vi.hoisted(() => ({
+  booking: { lines: vi.fn(), claim: vi.fn(), release: vi.fn(), settle: vi.fn() },
+  upload: vi.fn(),
+}))
+vi.mock('@/lib/composition/clearing-proposals', () => ({
+  CLEARING_PROPOSERS: [{ id: 'test-payouts', module: 'webshop', propose: vi.fn(), booking: clearing.booking }],
+}))
+vi.mock('@/lib/core/documents/document-service', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/core/documents/document-service')>()),
+  uploadDocument: (...args: unknown[]) => clearing.upload(...args),
+}))
+
 import { POST } from '../route'
 import { recordDecisions, snapshotSuggestions } from '@/lib/suggestion-log/record'
 
@@ -131,6 +162,7 @@ describe('POST /api/transactions/[id]/book', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockResolveSettlementAccount.mockResolvedValue('1930')
+    mockLinkOther.mockResolvedValue({ linked: 0, suggested: 0 })
     reset()
     eventBus.clear()
     requireAuthMock.mockResolvedValue({ user: mockUser, supabase: mockSupabase })
@@ -142,6 +174,7 @@ describe('POST /api/transactions/[id]/book', () => {
     mockReverseOrphanedJournalEntry.mockResolvedValue(undefined)
     mockAssertBookable.mockResolvedValue({ ok: true })
     mockFetchDynamicVatAccounts.mockResolvedValue(noCompanyVatClassification())
+    mockResolveReceiptSeries.mockResolvedValue(undefined)
   })
 
   it('returns 401 when not authenticated', async () => {
@@ -567,6 +600,13 @@ describe('POST /api/transactions/[id]/book', () => {
     expect(emitSpy).toHaveBeenCalledWith(
       expect.objectContaining({ type: 'transaction.categorized' })
     )
+    // The verifikat's lines on other bank-fed accounts meet their open rows;
+    // the row's own account holds its line already.
+    expect(mockLinkOther).toHaveBeenCalledWith(
+      mockSupabase, 'company-1', 'user-1',
+      { journalEntryId: 'je-new', entryDate: je.entry_date, lines: validBody.lines },
+      ['1930'], expect.anything(),
+    )
   })
 
   it("books into the bank account's own verifikationsserie when the cash account carries one", async () => {
@@ -639,6 +679,83 @@ describe('POST /api/transactions/[id]/book', () => {
     // No cash_accounts series lookup: the explicit pick short-circuits it.
     const seriesLookups = findCalls('cash_accounts', 'select').filter((args) => args[0] === 'voucher_series')
     expect(seriesLookups).toHaveLength(0)
+  })
+
+  it('books a row whose underlag is a receipt into the receipts series when its bank account has none', async () => {
+    const tx = makeTransaction({ id: 'tx-1', amount: -500, journal_entry_id: null, cash_account_id: 'ca-1' })
+    enqueue({ data: tx, error: null })
+    enqueue({ data: { ledger_account: '1930' }, error: null })
+    enqueue({ data: { voucher_series: null }, error: null }) // the account has no series of its own
+    mockResolveReceiptSeries.mockResolvedValue('K')
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new', voucher_series: 'K' }))
+    enqueue({ data: [{ id: 'tx-1' }], error: null })
+
+    const response = await POST(
+      createMockRequest('/api/transactions/tx-1/book', { method: 'POST', body: validBody }),
+      createMockRouteParams({ id: 'tx-1' }),
+    )
+
+    expect(response.status).toBe(200)
+    expect(mockResolveReceiptSeries).toHaveBeenCalledWith(expect.anything(), 'company-1', { transactionId: 'tx-1' })
+    expect(mockCreateJournalEntry).toHaveBeenCalledWith(
+      expect.anything(),
+      'company-1',
+      'user-1',
+      expect.objectContaining({ source_type: 'bank_transaction', voucher_series: 'K' }),
+      undefined,
+      undefined,
+    )
+  })
+
+  it("keeps the bank account's own series ahead of the receipts series, which is then not read", async () => {
+    const tx = makeTransaction({ id: 'tx-1', amount: -500, journal_entry_id: null, cash_account_id: 'ca-card' })
+    enqueue({ data: tx, error: null })
+    enqueue({ data: { ledger_account: '1930' }, error: null })
+    enqueue({ data: { voucher_series: 'M' }, error: null })
+    mockResolveReceiptSeries.mockResolvedValue('K')
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new', voucher_series: 'M' }))
+    enqueue({ data: [{ id: 'tx-1' }], error: null })
+
+    const response = await POST(
+      createMockRequest('/api/transactions/tx-1/book', { method: 'POST', body: validBody }),
+      createMockRouteParams({ id: 'tx-1' }),
+    )
+
+    expect(response.status).toBe(200)
+    expect(mockResolveReceiptSeries).not.toHaveBeenCalled()
+    expect(mockCreateJournalEntry).toHaveBeenCalledWith(
+      expect.anything(),
+      'company-1',
+      'user-1',
+      expect.objectContaining({ voucher_series: 'M' }),
+      undefined,
+      undefined,
+    )
+  })
+
+  it('lets an explicit voucher_series win over the receipts series', async () => {
+    const tx = makeTransaction({ id: 'tx-1', amount: -500, journal_entry_id: null, cash_account_id: 'ca-1' })
+    enqueue({ data: tx, error: null })
+    enqueue({ data: { ledger_account: '1930' }, error: null })
+    mockResolveReceiptSeries.mockResolvedValue('K')
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new', voucher_series: 'A' }))
+    enqueue({ data: [{ id: 'tx-1' }], error: null })
+
+    const response = await POST(
+      createMockRequest('/api/transactions/tx-1/book', { method: 'POST', body: { ...validBody, voucher_series: 'A' } }),
+      createMockRouteParams({ id: 'tx-1' }),
+    )
+
+    expect(response.status).toBe(200)
+    expect(mockResolveReceiptSeries).not.toHaveBeenCalled()
+    expect(mockCreateJournalEntry).toHaveBeenCalledWith(
+      expect.anything(),
+      'company-1',
+      'user-1',
+      expect.objectContaining({ voucher_series: 'A' }),
+      undefined,
+      undefined,
+    )
   })
 
   it('rejects a malformed voucher_series with 400', async () => {
@@ -1108,10 +1225,11 @@ describe('POST /api/transactions/[id]/book', () => {
     expect(mockAppendProcessingHistory).not.toHaveBeenCalled()
   })
 
-  it('hands the row\'s provider identity to the duplicate detector (crm#1271)', async () => {
+  it('hands the row\'s provider identity and bank balance to the duplicate detector (crm#1271)', async () => {
     const tx = makeTransaction({
       id: 'tx-1', amount: -500, journal_entry_id: null,
       external_id: 'stripe_acct_A_txn_1_fee', import_source: 'stripe', bank_connection_id: null,
+      balance_after: 10_000,
     })
     enqueue({ data: tx, error: null }) // fetch
     mockDetectDup.mockResolvedValue({
@@ -1134,6 +1252,7 @@ describe('POST /api/transactions/[id]/book', () => {
         external_id: 'stripe_acct_A_txn_1_fee',
         import_source: 'stripe',
         bank_connection_id: null,
+        balance_after: 10_000,
       }),
       // No same-batch exclusions on a single booking.
       undefined,
@@ -1277,5 +1396,259 @@ describe('POST /api/transactions/[id]/book', () => {
     const { status } = await parseJsonResponse<{ error: string }>(response)
 
     expect(status).toBe(400)
+  })
+})
+
+// A payout proposal's lines filled in on the booking screen, or handed over
+// from the review's "Ändra rader", post through this door: the payout itself
+// is claimed before the verifikat and settled with its specification after,
+// as the proposal's own booking does (lib/transactions/clearing-booking-steps.ts).
+describe('POST /api/transactions/[id]/book with a payout (clearing_ref)', () => {
+  const PAYOUT_ID = '990e8400-e29b-41d4-a716-446655440444'
+  const clearingRef = { proposer: 'test-payouts', ref: PAYOUT_ID }
+  const payoutBody = {
+    fiscal_period_id: VALID_UUID,
+    entry_date: '2026-12-03',
+    description: 'Utbetalning',
+    lines: [
+      { account_number: '1930', debit_amount: 970, credit_amount: 0 },
+      { account_number: '6570', debit_amount: 30, credit_amount: 0 },
+      { account_number: '1686', debit_amount: 0, credit_amount: 1000 },
+    ],
+    clearing_ref: clearingRef,
+  }
+  const payoutRow = () => makeTransaction({ id: 'tx-1', amount: 970, date: '2026-12-03', journal_entry_id: null })
+  const book = (body: Record<string, unknown> = payoutBody) =>
+    POST(createMockRequest('/api/transactions/tx-1/book', { method: 'POST', body }), createMockRouteParams({ id: 'tx-1' }))
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    reset()
+    eventBus.clear()
+    mockResolveSettlementAccount.mockResolvedValue('1930')
+    mockLinkOther.mockResolvedValue({ linked: 0, suggested: 0 })
+    requireAuthMock.mockResolvedValue({ user: { id: 'user-1', email: 'test@test.se' }, supabase: mockSupabase })
+    requireWriteMock.mockResolvedValue({ ok: true })
+    mockDetectDup.mockResolvedValue(null)
+    mockBlockWarn.mockResolvedValue(null)
+    mockReverseOrphanedJournalEntry.mockResolvedValue(undefined)
+    mockAssertBookable.mockResolvedValue({ ok: true })
+    mockFetchDynamicVatAccounts.mockResolvedValue(noCompanyVatClassification())
+    // The payout's own plan beside the bank leg: the fees and the clearing account gross.
+    clearing.booking.lines.mockResolvedValue({
+      ok: true,
+      lines: [
+        { account_number: '6570', debit_amount: 30, credit_amount: 0, description: 'Avgifter', business_line: true },
+        { account_number: '1686', debit_amount: 0, credit_amount: 1000, description: 'Utbetalning' },
+      ],
+      description: 'Utbetalning',
+    })
+    clearing.booking.claim.mockResolvedValue(true)
+    clearing.booking.release.mockResolvedValue(undefined)
+    clearing.booking.settle.mockResolvedValue({
+      name: 'Utbetalningsspecifikation.pdf',
+      bytes: new Uint8Array([1, 2, 3]),
+      type: 'application/pdf',
+      idempotencyKey: `webshop-payout:${PAYOUT_ID}`,
+    })
+    clearing.upload.mockResolvedValue({ id: 'doc-1' })
+  })
+
+  it('claims the payout before the verifikat, settles it on the verifikat and files its specification', async () => {
+    enqueue({ data: payoutRow(), error: null }) // the row
+    enqueue({ data: { vat_registered: true }, error: null }) // company_settings
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new' }))
+    enqueue({ data: [{ id: 'tx-1' }], error: null }) // the link
+
+    const { status, body } = await parseJsonResponse<{ journal_entry_id: string }>(await book())
+
+    expect(status).toBe(200)
+    expect(body.journal_entry_id).toBe('je-new')
+    // The record fits this row: asked with the row's own figures.
+    expect(clearing.booking.lines).toHaveBeenCalledWith(
+      expect.anything(), 'company-1', { id: 'tx-1', date: '2026-12-03', amount: 970, currency: 'SEK' }, PAYOUT_ID, { vatRegistered: true },
+    )
+    expect(clearing.booking.claim).toHaveBeenCalledWith(expect.anything(), 'company-1', PAYOUT_ID, 'tx-1')
+    expect(clearing.booking.claim.mock.invocationCallOrder[0]).toBeLessThan(mockCreateJournalEntry.mock.invocationCallOrder[0])
+    // The person's lines post as typed.
+    expect(mockCreateJournalEntry).toHaveBeenCalledWith(
+      expect.anything(), 'company-1', 'user-1', expect.objectContaining({ lines: payoutBody.lines }), undefined, undefined,
+    )
+    expect(clearing.booking.settle).toHaveBeenCalledWith(expect.anything(), 'company-1', 'user-1', PAYOUT_ID, 'tx-1', 'je-new')
+    expect(clearing.upload).toHaveBeenCalledWith(
+      expect.anything(), 'user-1', 'company-1',
+      expect.objectContaining({ name: 'Utbetalningsspecifikation.pdf', type: 'application/pdf' }),
+      expect.objectContaining({ upload_source: 'system', journal_entry_id: 'je-new', idempotency_key: `webshop-payout:${PAYOUT_ID}` }),
+    )
+    expect(clearing.booking.release).not.toHaveBeenCalled()
+  })
+
+  it('books nothing when another booking holds the payout', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    clearing.booking.claim.mockResolvedValue(false)
+
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(await book())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('CLEARING_RECORD_TAKEN')
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it("answers the proposer's refusal when the payout does not fit the row, before any claim or draft", async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    clearing.booking.lines.mockResolvedValue({ ok: false, code: 'WEBSHOP_PAYOUT_ROW_MISMATCH', details: { payout_amount: 1000 } })
+
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(await book())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('WEBSHOP_PAYOUT_ROW_MISMATCH')
+    expect(clearing.booking.claim).not.toHaveBeenCalled()
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('refuses a clearing_ref no proposer books, and one on money out', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    const unknown = await parseJsonResponse<{ error: { code: string } }>(
+      await book({ ...payoutBody, clearing_ref: { proposer: 'nobody', ref: PAYOUT_ID } }),
+    )
+    expect(unknown.status).toBe(400)
+    expect(unknown.body.error.code).toBe('VALIDATION_ERROR')
+
+    enqueue({ data: makeTransaction({ id: 'tx-1', amount: -970, journal_entry_id: null }), error: null })
+    const out = await parseJsonResponse<{ error: { code: string } }>(await book())
+    expect(out.status).toBe(400)
+    expect(out.body.error.code).toBe('VALIDATION_ERROR')
+    expect(clearing.booking.claim).not.toHaveBeenCalled()
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('lets go of the payout when the verifikat is not written', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    mockCreateJournalEntry.mockRejectedValue(new Error('engine failed'))
+
+    const { status } = await parseJsonResponse(await book())
+
+    expect(status).toBe(400)
+    expect(clearing.booking.release).toHaveBeenCalledWith(expect.anything(), 'company-1', PAYOUT_ID, 'tx-1')
+    expect(clearing.booking.settle).not.toHaveBeenCalled()
+  })
+
+  it('lets go of the payout after a lost link race only once the orphan is reversed', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new' }))
+    enqueue({ data: [], error: null }) // another booking linked the row
+    enqueue({ data: { status: 'reversed' }, error: null }) // the orphan's status
+
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(await book())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('TX_CATEGORIZE_RACE')
+    expect(mockReverseOrphanedJournalEntry).toHaveBeenCalled()
+    expect(clearing.booking.release).toHaveBeenCalledWith(expect.anything(), 'company-1', PAYOUT_ID, 'tx-1')
+    expect(clearing.booking.settle).not.toHaveBeenCalled()
+  })
+
+  it('keeps the payout claimed when the orphan may still be posted', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new' }))
+    enqueue({ data: [], error: null })
+    enqueue({ data: { status: 'posted' }, error: null })
+
+    const { status } = await parseJsonResponse(await book())
+
+    expect(status).toBe(409)
+    expect(clearing.booking.release).not.toHaveBeenCalled()
+  })
+
+  it('still books the payout when only the fee line was changed', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new' }))
+    enqueue({ data: [{ id: 'tx-1' }], error: null })
+
+    const lines = [
+      { account_number: '1930', debit_amount: 970, credit_amount: 0 },
+      { account_number: '6064', debit_amount: 30, credit_amount: 0 },
+      { account_number: '1686', debit_amount: 0, credit_amount: 1000 },
+    ]
+    const { status } = await parseJsonResponse(await book({ ...payoutBody, lines }))
+
+    expect(status).toBe(200)
+    expect(clearing.booking.claim).toHaveBeenCalled()
+    expect(clearing.booking.settle).toHaveBeenCalledWith(expect.anything(), 'company-1', 'user-1', PAYOUT_ID, 'tx-1', 'je-new')
+  })
+
+  it('leaves the payout alone when the lines no longer clear it, and books them as typed', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new' }))
+    enqueue({ data: [{ id: 'tx-1' }], error: null })
+
+    // The clearing line replaced by hand: the row is booked as something else.
+    const lines = [
+      { account_number: '1930', debit_amount: 970, credit_amount: 0 },
+      { account_number: '2893', debit_amount: 0, credit_amount: 970 },
+    ]
+    const { status } = await parseJsonResponse(await book({ ...payoutBody, lines }))
+
+    expect(status).toBe(200)
+    expect(mockCreateJournalEntry).toHaveBeenCalledWith(
+      expect.anything(), 'company-1', 'user-1', expect.objectContaining({ lines }), undefined, undefined,
+    )
+    expect(clearing.booking.claim).not.toHaveBeenCalled()
+    expect(clearing.booking.settle).not.toHaveBeenCalled()
+    expect(clearing.upload).not.toHaveBeenCalled()
+  })
+
+  it('answers 500 and writes nothing when the claim cannot read its record', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    clearing.booking.claim.mockRejectedValue(new Error('read failed'))
+
+    const { status } = await parseJsonResponse(await book())
+
+    expect(status).toBe(500)
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('lets go of the payout after a failed link only once the orphan is reversed', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    enqueue({ data: { vat_registered: true }, error: null })
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new' }))
+    enqueue({ data: null, error: { message: 'update failed', code: 'XX000' } }) // the link fails
+    enqueue({ data: { status: 'reversed' }, error: null })
+
+    const { status } = await parseJsonResponse(await book())
+
+    expect(status).toBeGreaterThanOrEqual(400)
+    expect(mockReverseOrphanedJournalEntry).toHaveBeenCalled()
+    expect(clearing.booking.release).toHaveBeenCalledWith(expect.anything(), 'company-1', PAYOUT_ID, 'tx-1')
+    expect(clearing.booking.settle).not.toHaveBeenCalled()
+  })
+
+  it('refuses a malformed clearing_ref at validation', async () => {
+    const notUuid = await parseJsonResponse(await book({ ...payoutBody, clearing_ref: { proposer: 'test-payouts', ref: 'nope' } }))
+    expect(notUuid.status).toBe(400)
+    const extraKey = await parseJsonResponse(await book({ ...payoutBody, clearing_ref: { ...clearingRef, amount: 1 } }))
+    expect(extraKey.status).toBe(400)
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('books without a clearing_ref exactly as before: no payout is touched', async () => {
+    enqueue({ data: payoutRow(), error: null })
+    mockCreateJournalEntry.mockResolvedValue(makeJournalEntry({ id: 'je-new' }))
+    enqueue({ data: [{ id: 'tx-1' }], error: null })
+
+    const { status } = await parseJsonResponse(await book({ ...payoutBody, clearing_ref: undefined }))
+
+    expect(status).toBe(200)
+    expect(clearing.booking.lines).not.toHaveBeenCalled()
+    expect(clearing.booking.claim).not.toHaveBeenCalled()
+    expect(clearing.booking.settle).not.toHaveBeenCalled()
   })
 })

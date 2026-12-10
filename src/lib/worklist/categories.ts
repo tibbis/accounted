@@ -21,8 +21,10 @@ import { supersededTwins, type TwinCandidate } from '@/lib/cash-accounts/twins'
 import { toError } from '@/lib/errors/to-error'
 import { roundOre } from '@/lib/money'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { readInSlices } from '@/lib/supabase/read-in-slices'
 import { listExpenseClaimsAwaitingPayout } from '@/lib/salary/expense-claim-payout-state'
 import { INBOX_ITEM_DOCUMENT_HOLD, isOpenInboxItem, whereInboxItemOpen, withDocumentHold, type DocumentHoldRow } from '@/lib/documents/inbox-item-state'
+import { BANK_ROW_PAIRING_LEVELS } from '@/lib/documents/inbox-bank-match'
 import {
   groupExpenseClaimsByPerson,
   matchTransactionsToExpensePayouts,
@@ -42,6 +44,7 @@ import { DAILY_BATCH_TYPES_FILTER } from '@/lib/pending-operations/daily-batches
 import { readPendingReminderBatch } from '@/lib/reminders/pending-batch'
 import { resolveSkattekontoOcr, SKATTEKONTO_BANKGIRO } from '@/lib/skatteverket/skattekonto-ocr'
 import { readSkattekontoOpeningDate, whereSkattekontoRowOpen } from '@/lib/skatteverket/skattekonto-open-rows'
+import { readSkattekontoInBooksOrDefault } from '@/lib/company/skattekonto-in-books'
 import { parseEntityType } from '@/lib/company/entity-type'
 import { readCompanyOrgNumber } from '@/lib/company/org-number'
 import { listPeppolFailedInvoiceIds } from '@/lib/invoices/peppol-failed-invoices'
@@ -54,7 +57,7 @@ import { readPaymentAccounts } from '@/lib/payments/orders/payment-accounts'
 import { paymentsReadiness } from '@/lib/payments/orders/readiness'
 import { ATTESTABLE_SUPPLIER_INVOICE_STATUSES, companyAttestsSupplierInvoices } from '@/lib/supplier-invoices/lifecycle'
 import { attestsAtAnyStep, invoiceNeedsAttest, ruleOnApproval } from '@/lib/supplier-invoices/attest-policy'
-import { loadAttestLimits, loadAttestPolicy, loadAttestTrails, loadInvoiceProjects, withProjects } from '@/lib/supplier-invoices/attest-policy-read'
+import { loadAttestLimits, loadAttestPolicy, loadAttestPolicyOn, loadAttestTrails, loadInvoiceProjects, withProjects } from '@/lib/supplier-invoices/attest-policy-read'
 import { loadToPayQueue } from '@/lib/supplier-invoices/attest-queues'
 import { isAttestRole } from '@/lib/auth/invoicer-role'
 import { listSupplierPayeeAlerts } from '@/lib/payments/payee-alerts'
@@ -203,7 +206,8 @@ export async function countOpenBankRows(supabase: SupabaseClient, companyId: str
 /**
  * The inbox documents Att bokföra shows on their bank row (Kvitto hittat)
  * instead of as rows of their own: one per open bank row without underlag
- * that an open inbox item looks paid by (bank_match_transaction_id), as
+ * that an open inbox item looks paid by (bank_match_transaction_id, at a
+ * level shown on the bank row: BANK_ROW_PAIRING_LEVELS), as
  * lib/bookkeeping/to-book.ts buildToBookRows pairs them. Subtracted from
  * the documents so a receipt and its bank row count once. The scan stops at
  * INBOX_SCAN_CAP matched items, the cap countInboxDocuments counts the
@@ -217,7 +221,8 @@ export async function countFoundPairs(supabase: SupabaseClient, companyId: strin
       .select('bank_match_transaction_id')
       .eq('company_id', companyId)
       .not('document_id', 'is', null)
-      .not('bank_match_transaction_id', 'is', null),
+      .not('bank_match_transaction_id', 'is', null)
+      .in('bank_match_evidence_level', [...BANK_ROW_PAIRING_LEVELS]),
   ).limit(INBOX_SCAN_CAP)
   if (error) return logAndZero('inbox_document', companyId, error)
   const matched = (data ?? []) as { bank_match_transaction_id: string | null }[]
@@ -240,8 +245,10 @@ export async function countFoundPairs(supabase: SupabaseClient, companyId: strin
  * Unbooked skattekonto rows: the open rows of lib/skatteverket/skattekonto-open-rows.ts,
  * the same reading the Transaktioner inbox lists. A row dated before the
  * ingående balans on the skattekonto account is carried by it and never
- * counted (crm#2010). Most companies have no open row at all, so the IB is
- * read only when there is a row to date. When it cannot be read every open
+ * counted (crm#2010). A company that keeps its skattekonto outside the books
+ * (lib/company/skattekonto-in-books.ts) has none. Most companies have
+ * no open row at all, so the IB and the choice are read only when there is a
+ * row to count. When it cannot be read every open
  * row counts: work is never hidden on a failed read.
  */
 export async function countUnbookedSkattekontoRows(
@@ -259,6 +266,15 @@ export async function countUnbookedSkattekontoRows(
   const undated = await countOpen(null)
   if (undated.error) return logAndZero('book_skattekonto', companyId, undated.error)
   if (!undated.count) return 0
+  // A skattekonto kept outside the books has no row to book. A failed read
+  // counts as before: work is never hidden on a failed read.
+  const inBooks = await readSkattekontoInBooksOrDefault(supabase, companyId, (err) =>
+    log.warn('book_skattekonto: in-books read failed; counting the rows', {
+      companyId,
+      error: toError(err).message,
+    }),
+  )
+  if (!inBooks) return 0
 
   let openingDate: string | null = null
   try {
@@ -348,17 +364,18 @@ export async function countSuggestedMatches(
  * of canApproveSupplierInvoice and the list's Registrerade tab). An invoice
  * that passes its due date unattested is stored as 'overdue' and still waits
  * for its attest: counting 'registered' alone dropped it from Att göra the
- * day it fell due (crm#1631). Zero for a company on kontantmetoden: it has no
- * attest step (companyAttestsSupplierInvoices, the rule the detail page and
- * the list read), so every invoice counted here was an item nobody could
- * clear (crm#1156). Every surface reads this count: the Att göra row and
- * total, the AI task list and the MCP attention resource.
+ * day it fell due (crm#1631). Zero for a company without an attest step
+ * (companyAttestsSupplierInvoices, the rule the detail page and the list
+ * read: kontantmetoden, or no attest policy on), where the pages offer no
+ * attest, so every invoice counted here was an item nobody could clear
+ * (crm#1156). Every surface reads this count: the Att göra row and total, the
+ * AI task list and the MCP attention resource.
  */
 export async function countSupplierInvoicesAwaitingApproval(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<number> {
-  const [{ count, error }, { data: settings, error: settingsError }] = await Promise.all([
+  const [{ count, error }, { data: settings, error: settingsError }, policy] = await Promise.all([
     supabase
       .from('supplier_invoices')
       .select('id', { count: 'exact', head: true })
@@ -379,11 +396,16 @@ export async function countSupplierInvoicesAwaitingApproval(
       .select('accounting_method')
       .eq('company_id', companyId)
       .maybeSingle(),
+    loadAttestPolicyOn(supabase, companyId).then(
+      (on) => ({ on, error: null as unknown }),
+      (policyError: unknown) => ({ on: false, error: policyError }),
+    ),
   ])
   if (error) return logAndZero('supplier_invoice_approval', companyId, error)
   if (settingsError) return logAndZero('supplier_invoice_approval', companyId, settingsError)
+  if (policy.error) return logAndZero('supplier_invoice_approval', companyId, policy.error)
   const accountingMethod = (settings as { accounting_method?: string | null } | null)?.accounting_method
-  if (!companyAttestsSupplierInvoices(accountingMethod)) return 0
+  if (!companyAttestsSupplierInvoices(accountingMethod, policy.on)) return 0
   return count ?? 0
 }
 
@@ -430,7 +452,7 @@ export async function listSupplierInvoiceAttestsDue(
     const attesters = new Set(
       ((memberRows ?? []) as Array<{ user_id: string; role: string }>).filter((m) => isAttestRole(m.role)).map((m) => m.user_id),
     )
-    if (!attesters.has(userId) || !companyAttestsSupplierInvoices(accountingMethod)) return []
+    if (!attesters.has(userId) || !companyAttestsSupplierInvoices(accountingMethod, policy.enabled)) return []
 
     const { data: invoices, error } = await supabase
       .from('supplier_invoices')
@@ -1297,23 +1319,28 @@ export async function listInvoiceCombinationSuggestions(
         .map((invoice) => invoice.id)
     const customerIds = fullyOpen(true)
     const supplierIds = fullyOpen(false)
+    // In slices (readInSlices): the ids travel in the GET query string, which
+    // the gateway refuses past its limit, and the sets of 200 bank rows can
+    // name every invoice of a pool of up to 499. Unpaged: only an invoice whose
+    // status leaked has such a row. A slice that cannot be read fails the
+    // guard, as the one read did.
     const [paidCustomer, paidSupplier] = await Promise.all([
-      customerIds.length > 0
-        ? supabase
-            .from('invoice_payments')
-            .select('invoice_id')
-            .eq('company_id', companyId)
-            .in('invoice_id', customerIds)
-            .not('journal_entry_id', 'is', null)
-        : Promise.resolve({ data: [], error: null }),
-      supplierIds.length > 0
-        ? supabase
-            .from('supplier_invoice_payments')
-            .select('supplier_invoice_id')
-            .eq('company_id', companyId)
-            .in('supplier_invoice_id', supplierIds)
-            .not('journal_entry_id', 'is', null)
-        : Promise.resolve({ data: [], error: null }),
+      readInSlices<{ invoice_id: string }>(customerIds, (slice) =>
+        supabase
+          .from('invoice_payments')
+          .select('invoice_id')
+          .eq('company_id', companyId)
+          .in('invoice_id', slice)
+          .not('journal_entry_id', 'is', null),
+      ),
+      readInSlices<{ supplier_invoice_id: string }>(supplierIds, (slice) =>
+        supabase
+          .from('supplier_invoice_payments')
+          .select('supplier_invoice_id')
+          .eq('company_id', companyId)
+          .in('supplier_invoice_id', slice)
+          .not('journal_entry_id', 'is', null),
+      ),
     ])
     const guardError = paidCustomer.error ?? paidSupplier.error
     if (guardError) {
@@ -1490,7 +1517,9 @@ export async function countReconciliationDue(
     .select('id', { count: 'exact', head: true })
     .eq('company_id', companyId)
   if (skvError) return logAndZero('reconciliation_due', companyId, skvError)
-  if ((skvCount ?? 0) > 0) keys.push('skattekonto')
+  // A skattekonto kept outside the books has no reconciliation to sign
+  // (lib/company/skattekonto-in-books.ts).
+  if ((skvCount ?? 0) > 0 && (await readSkattekontoInBooksOrDefault(supabase, companyId))) keys.push('skattekonto')
 
   return keys.filter((k) => !coveredKeys.has(k)).length
 }
@@ -1763,7 +1792,8 @@ const BALANCE_SNAPSHOT_KEY = 'skattekonto_balance_snapshot'
  * What the company's bank payments to the skattekonto (payment_orders with
  * purpose 'skattekonto') already cover and the synced saldo cannot show yet:
  * every order on its way to the bank (approved up to accepted, a signing
- * nobody finished only for as long as it can still finish), and every one
+ * nobody finished only for as long as it can still finish, never a payment a
+ * stopped signing kept at the bank unsigned), and every one
  * the bank executed after the saldo was fetched. A draft nobody approved pays
  * nothing. Without a snapshot (fetchedAtMs null) only the orders on their way
  * count, since nothing tells whether an executed one already reached the
@@ -1777,7 +1807,9 @@ async function skattekontoPaymentsUnderway(
 ): Promise<number> {
   const { data, error } = await supabase
     .from('payment_orders')
-    .select('amount, status, executed_at, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)')
+    .select(
+      'amount, status, executed_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)',
+    )
     .eq('company_id', companyId)
     .eq('purpose', 'skattekonto')
     .in('status', [...SKATTEKONTO_PAYMENT_COVER_STATUSES])

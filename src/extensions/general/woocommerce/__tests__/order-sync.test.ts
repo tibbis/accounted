@@ -25,6 +25,7 @@ import {
   buildRefundVatBreakdown,
   buildVatBreakdown,
   extractOrgnr,
+  extractVatNumber,
   mapOrderToWebshopRow,
   mapRefundToWebshopRow,
   orderImports,
@@ -377,13 +378,178 @@ describe('mapOrderToWebshopRow', () => {
     expect(mapOrderToWebshopRow(connection, 's', makeOrder({ total: '0.00' }))).toEqual([])
   })
 
-  it('captures the billing country uppercased', () => {
+  it('stores the billing country, uppercased, for an order placed without a shipping line', () => {
     const rows = mapOrderToWebshopRow(
       connection,
       's',
       makeOrder({ billing: { first_name: 'A', last_name: 'B', country: 'dk' } }),
     )
-    expect(rows[0].customer_country).toBe('DK')
+    expect(rows[0]).toMatchObject({
+      customer_country: 'DK',
+      customer_country_taxed: true,
+      customer_address_country: 'DK',
+    })
+  })
+
+  it('stores where the goods go as the country, and keeps the billing country for the invoice customer', () => {
+    // Billed in Sweden, shipped to Germany: a distance sale taxed in Germany.
+    const [row] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'SE' },
+        shipping: { country: 'de' },
+        shipping_lines: [{ method_title: 'DHL', total: '80.00', total_tax: '20.00' }],
+      }),
+    )
+    expect(row).toMatchObject({
+      customer_country: 'DE',
+      customer_country_taxed: true,
+      customer_address_country: 'SE',
+    })
+
+    // Billed in Germany, shipped to a Swedish address: taxed in Sweden.
+    const [home] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'DE' },
+        shipping: { country: 'SE' },
+        shipping_lines: [{ method_title: 'Postnord', total: '0.00', total_tax: '0.00' }],
+      }),
+    )
+    expect(home.customer_country).toBe('SE')
+    expect(home.customer_address_country).toBe('DE')
+  })
+
+  it('never guesses the billing country for goods with a shipping line but no address (a local pickup)', () => {
+    const [row] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'DK' },
+        shipping: { country: '' },
+        shipping_lines: [{ method_title: 'Hämta i butik', total: '0.00', total_tax: '0.00' }],
+      }),
+    )
+    expect(row.customer_country).toBeNull()
+    expect(row.customer_country_taxed).toBe(true)
+    expect(row.customer_address_country).toBe('DK')
+  })
+
+  it('never takes the copied address of an order picked up with WooCommerce\'s pickup method', () => {
+    // The classic checkout copies billing into shipping, so a German billing
+    // address shows up as the shipping country of a pickup in Sweden.
+    // legacy_local_pickup: core's own list (woocommerce_local_pickup_methods) names it too.
+    for (const method_id of ['local_pickup', 'pickup_location', 'legacy_local_pickup']) {
+      const [row] = mapOrderToWebshopRow(
+        connection,
+        's',
+        makeOrder({
+          billing: { first_name: 'A', country: 'DE' },
+          shipping: { country: 'DE' },
+          shipping_lines: [{ method_id, method_title: 'Hämta i butik', total: '0.00', total_tax: '0.00' }],
+        }),
+      )
+      expect(row.customer_country).toBeNull()
+      expect(row.customer_country_taxed).toBe(true)
+      expect(row.customer_address_country).toBe('DE')
+    }
+
+    // A pickup line beside a line that ships: the shipping address counts.
+    const [mixed] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'SE' },
+        shipping: { country: 'DE' },
+        shipping_lines: [
+          { method_id: 'local_pickup', total: '0.00', total_tax: '0.00' },
+          { method_id: 'flat_rate', method_title: 'DHL', total: '80.00', total_tax: '20.00' },
+        ],
+      }),
+    )
+    expect(mixed.customer_country).toBe('DE')
+  })
+
+  it('gives a refund row its order\'s country and reading', () => {
+    const [refundRow] = mapRefundToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', country: 'SE' },
+        shipping: { country: 'FI' },
+        shipping_lines: [{ method_title: 'Posti', total: '80.00', total_tax: '20.00' }],
+      }),
+      { id: 79, amount: '250.00', reason: 'Retur', date_created_gmt: '2026-08-03T10:00:00' },
+    )
+    expect(refundRow.customer_country).toBe('FI')
+    expect(refundRow.customer_country_taxed).toBe(true)
+    expect(refundRow.customer_address_country).toBeUndefined()
+  })
+
+  it('captures the billing address for the invoice customer, trimmed, blank as null', () => {
+    const [row] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: {
+          first_name: 'A',
+          last_name: 'B',
+          address_1: ' Storgatan 1 ',
+          address_2: '  ',
+          postcode: '111 22',
+          city: 'Stockholm',
+          country: 'SE',
+        },
+      }),
+    )
+    expect(row).toMatchObject({
+      customer_address_line1: 'Storgatan 1',
+      customer_address_line2: null,
+      customer_postal_code: '111 22',
+      customer_city: 'Stockholm',
+    })
+
+    // A store that withholds the address, or a plugin that sends it as
+    // something other than text, leaves the fields empty.
+    const [bare] = mapOrderToWebshopRow(
+      connection,
+      's',
+      makeOrder({
+        billing: { first_name: 'A', postcode: 11122 as unknown as string },
+      }),
+    )
+    expect(bare).toMatchObject({
+      customer_address_line1: null,
+      customer_address_line2: null,
+      customer_postal_code: null,
+      customer_city: null,
+    })
+  })
+
+  it("captures the buyer's VAT number from the order meta, off refund rows", () => {
+    const order = makeOrder({ meta_data: [{ key: '_billing_vat_number', value: 'DE123456789' }] })
+    expect(mapOrderToWebshopRow(connection, 's', order)[0].customer_vat_number).toBe('DE123456789')
+    expect(mapOrderToWebshopRow(connection, 's', makeOrder())[0].customer_vat_number).toBeNull()
+    const [refundRow] = mapRefundToWebshopRow(connection, 's', order, {
+      id: 78,
+      amount: '250.00',
+      reason: 'Retur',
+      date_created_gmt: '2026-08-03T10:00:00',
+    })
+    expect(refundRow.customer_vat_number).toBeUndefined()
+  })
+
+  it('keeps the billing address off refund rows: a refund never becomes an invoice', () => {
+    const [refundRow] = mapRefundToWebshopRow(
+      connection,
+      's',
+      makeOrder({ billing: { first_name: 'A', address_1: 'Storgatan 1', postcode: '111 22', city: 'Stockholm' } }),
+      { id: 78, amount: '250.00', reason: 'Retur', date_created_gmt: '2026-08-03T10:00:00' },
+    )
+    expect(refundRow.customer_address_line1).toBeUndefined()
+    expect(refundRow.customer_city).toBeUndefined()
   })
 
   it('snapshots shipping and fee lines so the invoice conversion covers order.total', () => {
@@ -681,6 +847,59 @@ describe('extractOrgnr', () => {
   it('returns null when nothing matches', () => {
     expect(extractOrgnr(makeOrder())).toBeNull()
     expect(extractOrgnr(makeOrder({ billing: undefined, meta_data: undefined }))).toBeNull()
+  })
+})
+
+describe('extractVatNumber', () => {
+  const withMeta = (meta: Array<{ key: string; value: unknown }>) => makeOrder({ meta_data: meta })
+
+  it('reads _billing_vat_number, the key the EU VAT plugins write', () => {
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: 'DE123456789' }]))).toBe('DE123456789')
+  })
+
+  it('reads the other plugin keys', () => {
+    for (const key of ['_vat_number', 'vat_number', '_billing_vat_id', 'billing_vat_id', '_billing_eu_vat_number', 'VAT Number', 'billing_vat_no', '_billing_vat']) {
+      expect(extractVatNumber(withMeta([{ key, value: 'FR12345678901' }]))).toBe('FR12345678901')
+    }
+  })
+
+  it('compacts the value and writes a Greek number with the VIES prefix', () => {
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: ' de 123.456-789 ' }]))).toBe('DE123456789')
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: 'GR123456789' }]))).toBe('EL123456789')
+  })
+
+  it("skips a value that is not an EU member state's VAT number", () => {
+    for (const value of ['123456789', 'DE12345', 'NO123456789MVA', 'GB123456789', 'yes', '']) {
+      expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value }]))).toBeNull()
+    }
+    expect(extractVatNumber(withMeta([{ key: '_billing_vat_number', value: 123456789 }]))).toBeNull()
+  })
+
+  it('skips keys that only mention VAT: an exemption flag, a validation result', () => {
+    expect(
+      extractVatNumber(
+        withMeta([
+          { key: 'is_vat_exempt', value: 'DE123456789' },
+          { key: '_vat_number_is_valid', value: 'DE123456789' },
+          { key: '_billing_vat_number_validated', value: 'DE123456789' },
+          { key: '_vat_country', value: 'DE123456789' },
+          { key: '_shipping_vat_id', value: 'DE123456789' },
+          { key: 'vat', value: 'DE123456789' },
+        ]),
+      ),
+    ).toBeNull()
+  })
+
+  it('takes the first well-formed number and returns null without meta', () => {
+    expect(
+      extractVatNumber(
+        withMeta([
+          { key: '_billing_vat_number', value: 'nope' },
+          { key: '_vat_number', value: 'AT U12345678' },
+        ]),
+      ),
+    ).toBe('ATU12345678')
+    expect(extractVatNumber(makeOrder({ meta_data: undefined }))).toBeNull()
   })
 })
 

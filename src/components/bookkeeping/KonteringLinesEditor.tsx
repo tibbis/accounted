@@ -35,10 +35,10 @@ export interface KonteringEditorLabels {
 
 export type KonteringAmountField = 'debit_amount' | 'credit_amount'
 
-/** What a caller may add to an amount input: its keyboard and fill-in flow. */
+/** What a caller may add to an amount input: its keyboard and fill-in flow, and its placeholder. */
 export type KonteringAmountInputExtras = Pick<
   ComponentProps<typeof Input>,
-  'onKeyDown' | 'onFocus' | 'onDoubleClick' | 'title'
+  'onKeyDown' | 'onFocus' | 'onDoubleClick' | 'title' | 'placeholder'
 >
 
 /** A row a line generates (e.g. its momskod's moms rows): shown, never edited. */
@@ -133,6 +133,8 @@ interface KonteringLinesEditorProps {
   onDescriptionKeyDown?: (index: number) => ComponentProps<typeof Input>['onKeyDown']
   /** Under the description input: badges that belong to the row. */
   renderDescriptionExtra?: (index: number) => ReactNode
+  /** Under the account picker: badges that belong to the row, for an editor without a description column. */
+  renderAccountExtra?: (index: number) => ReactNode
   /** One read-only column after the amounts, e.g. the account's saldo. */
   extraColumn?: { label: string; render: (index: number) => ReactNode }
   /**
@@ -182,6 +184,7 @@ export function KonteringLinesEditor({
   amountInputProps,
   onDescriptionKeyDown,
   renderDescriptionExtra,
+  renderAccountExtra,
   extraColumn,
   renderRowActions,
   readOnlyLines,
@@ -257,15 +260,17 @@ export function KonteringLinesEditor({
               <span className="sm:hidden"> {line.line_description}</span>
             </span>
             {withDescription && <span className="hidden min-w-0 truncate sm:block">{line.line_description}</span>}
+            {/* translate="no": a translated page would keep a figure's old value once React updates it.
+                The side label is keyed by its side, so a line that changes side gets a new label node,
+                which the translation reads afresh. */}
             <span className="text-right tabular-nums sm:hidden">
-              {line.debit_amount
-                ? `${labels.debit} ${formatAmount(parseFloat(line.debit_amount))}`
-                : `${labels.credit} ${formatAmount(parseFloat(line.credit_amount))}`}
+              <span key={line.debit_amount ? 'debit' : 'credit'}>{line.debit_amount ? labels.debit : labels.credit}</span>{' '}
+              <span translate="no">{formatAmount(parseFloat(line.debit_amount || line.credit_amount))}</span>
             </span>
-            <span className="hidden text-right tabular-nums sm:block">
+            <span translate="no" className="hidden text-right tabular-nums sm:block">
               {line.debit_amount ? formatAmount(parseFloat(line.debit_amount)) : ''}
             </span>
-            <span className="hidden text-right tabular-nums sm:block">
+            <span translate="no" className="hidden text-right tabular-nums sm:block">
               {line.credit_amount ? formatAmount(parseFloat(line.credit_amount)) : ''}
             </span>
             {trailingCells}
@@ -294,6 +299,9 @@ export function KonteringLinesEditor({
       {lines.map((line, index) => (
         <div
           key={index}
+          // The row's account names the figure it books, for an underlag shown
+          // beside the editor (components/bookkeeping/BookingFigures.tsx).
+          data-kontering-account={line.account_number || undefined}
           className={cn(
             'grid grid-cols-[minmax(0,1fr)_auto] gap-2 border-b pb-3 last:border-0 sm:items-start sm:border-0 sm:pb-0',
             columns,
@@ -315,6 +323,7 @@ export function KonteringLinesEditor({
               inlineName={accountNameInline ? accountName?.(line.account_number) : undefined}
               disabled={accountsDisabled}
             />
+            {renderAccountExtra?.(index)}
           </div>
           {withDescription && (
             <div className="col-span-2 min-w-0 space-y-1 sm:col-span-1">
@@ -353,6 +362,7 @@ export function KonteringLinesEditor({
 
       {totals && (
         <div
+          data-booking-figure="total"
           className={cn(
             'grid grid-cols-[minmax(0,1fr)_auto_auto] gap-4 px-1 pt-2 text-sm font-semibold tabular-nums sm:gap-2',
             columns,
@@ -361,11 +371,11 @@ export function KonteringLinesEditor({
           <span className={cn(withDescription && 'sm:col-span-2')}>{totals.label}</span>
           <span className={cn('text-right', totals.amountClassName)}>
             <span className="sm:hidden">{labels.debit} </span>
-            {totals.debit}
+            <span translate="no">{totals.debit}</span>
           </span>
           <span className={cn('text-right', totals.amountClassName)}>
             <span className="sm:hidden">{labels.credit} </span>
-            {totals.credit}
+            <span translate="no">{totals.credit}</span>
           </span>
           {trailingCells}
         </div>

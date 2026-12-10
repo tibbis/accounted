@@ -18,11 +18,14 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { InvoiceExtractionResult } from '@/types'
 import { getAiService, readAiConfig, extractJsonObject } from '@/lib/ai'
 import { orgNumberKey } from '@/lib/invariants/org-number'
+import { personFieldPaths } from '@/lib/documents/person-corrections'
+import { ownSalesReading } from '@/lib/documents/inbox-kind'
 import { isMalformedEuVatNumber } from '@/lib/invariants/vat-number'
 import type { AiDocumentInput, AiImageMediaType, ExtractionSkipReason } from '@/lib/ai'
 import { createLogger } from '@/lib/logger'
 import { fitImageForModel, HEIC_MIME_TYPES } from '@/lib/documents/read/image'
 import { DUE_DATE_RULE } from '@/lib/documents/due-date-labels'
+import { replaceBlocks, replaceUpToLastCloser } from '@/lib/documents/html-markup'
 import { classifyExtractionError, type ExtractionFailure } from './extraction-failure'
 import {
   AMBIGUOUS_DATE_RULE,
@@ -31,6 +34,7 @@ import {
   type ExtractionEmailContext,
 } from './email-date-context'
 import { OWN_SHARE_RULE, keepOwnShareAsTotal, ownCompanyInstruction } from './own-share'
+import { SERVICE_PERIOD_RULE, settleServicePeriodYears } from './service-period-years'
 
 // Re-exported for callers and tests that import it from here.
 export { extractJsonObject }
@@ -166,7 +170,9 @@ export const ExtractionSchema = z.object({
     // Service/coverage window the invoice charges for (insurance period,
     // license term, "avtalsperiod"). Drives the periodisering prefill in the
     // supplier-invoice form. Optional so cached raw outputs from before this
-    // field still validate.
+    // field still validate. A boundary printed without its year arrives as
+    // --MM-DD or --MM and gets its year right after the parse
+    // (service-period-years.ts), so a stored reading holds full dates or null.
     servicePeriodStart: z.string().nullable().optional(),
     servicePeriodEnd: z.string().nullable().optional(),
     // On a credit note: the number of the invoice it credits, which is how
@@ -343,10 +349,9 @@ export function stripOwnCompanyAsSupplier(
     ownName !== '' &&
     data.supplier.name?.trim().toLowerCase() === ownName
   if (!orgHit && !vatHit && !nameHit) return data
-  const ownSalesDocument = data.documentKind === 'supplier_invoice' || data.documentKind === 'credit_note'
+  if (data.documentKind === 'supplier_invoice' || data.documentKind === 'credit_note') return ownSalesReading(data)
   return {
     ...data,
-    ...(ownSalesDocument ? { documentKind: 'other' as const, sellerIsOwnCompany: true } : {}),
     supplier: {
       name: null,
       orgNumber: null,
@@ -394,21 +399,106 @@ export async function fetchOwnCompanyIdentity(
   }
 }
 
+/** The keys of an object schema that must be present but may be null. */
+function nullableKeysOf(schema: { shape: Record<string, z.core.$ZodType> }): string[] {
+  return Object.entries(schema.shape)
+    .filter(([, field]) => !z.safeParse(field, undefined).success && z.safeParse(field, null).success)
+    .map(([key]) => key)
+}
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+/**
+ * An object schema whose keys that may be null may also be left out: a
+ * missing one reads as null. For an agent's own reading
+ * (gnubok_set_inbox_extracted_data), which sends what the document shows: a
+ * receipt without a bankgiro, or a line without a chosen account, says so by
+ * leaving the key out, and refusing that cost the agent a call for a value
+ * the document does not have. A key that may not be null (a line's
+ * lineTotal, the invoice currency) stays required, and an optional key stays
+ * left out, so the stored reading has the same shape as one that sent the
+ * nulls.
+ *
+ * Only when every key the object carries is the schema's own: a misspelled
+ * key (organizationNumber, vat_rate) is stripped by the schema, so filling
+ * the real one with null would lose the value without a word. Such an
+ * object is refused as before, naming the keys it lacks.
+ */
+function missingAsNull<Shape extends z.ZodRawShape>(schema: z.ZodObject<Shape>) {
+  const known = new Set(Object.keys(schema.shape))
+  const nullableKeys = nullableKeysOf(schema)
+  return z.preprocess((value) => {
+    if (!isPlainObject(value) || Object.keys(value).some((key) => !known.has(key))) return value
+    const filled: Record<string, unknown> = { ...value }
+    for (const key of nullableKeys) {
+      if (filled[key] === undefined) filled[key] = null
+    }
+    return filled
+  }, schema)
+}
+
+/** The parts of a reading the agent's door may leave keys out of, beside the lines. */
+const AGENT_READING_PARTS = {
+  supplier: ExtractionSchema.shape.supplier,
+  invoice: ExtractionSchema.shape.invoice,
+  totals: ExtractionSchema.shape.totals,
+} as const
+
 // Agent-supplied extraction: accountSuggestion is preserved instead of forced
 // to null. Agents (unlike AI extractors) can reliably assign a BAS expense
 // account; the regex enforces the class-4-7 range required for cost accounts.
-export const AgentExtractionSchema = ExtractionSchema.omit({ lineItems: true }).extend({
-  lineItems: z.array(
-    z.object({
-      description: z.string(),
-      quantity: z.number(),
-      unitPrice: z.number().nullable(),
-      lineTotal: z.number(),
-      vatRate: z.number().min(0).max(100).nullable(),
-      accountSuggestion: z.string().regex(/^[4-7]\d{3}$/).nullable(),
-    })
-  ),
+const AGENT_LINE_ITEM = z.object({
+  description: z.string(),
+  quantity: z.number(),
+  unitPrice: z.number().nullable(),
+  lineTotal: z.number(),
+  vatRate: z.number().min(0).max(100).nullable(),
+  accountSuggestion: z.string().regex(/^[4-7]\d{3}$/).nullable(),
 })
+
+// A key that may be null may be left out (missingAsNull).
+export const AgentExtractionSchema = ExtractionSchema.omit({ lineItems: true }).extend({
+  supplier: missingAsNull(AGENT_READING_PARTS.supplier),
+  invoice: missingAsNull(AGENT_READING_PARTS.invoice),
+  totals: missingAsNull(AGENT_READING_PARTS.totals),
+  lineItems: z.array(missingAsNull(AGENT_LINE_ITEM)),
+})
+
+/**
+ * The keys an agent's reading leaves out while the item's stored reading has
+ * a value for them, as paths (`supplier.bankgiro`, `lineItems.0.unitPrice`).
+ * The agent's reading replaces the stored one whole, so such a key would read
+ * as null and wipe what an earlier reading found (a bankgiro, an OCR
+ * reference, a due date, an account an agent chose for a line):
+ * gnubok_set_inbox_extracted_data refuses it by name instead, and a key the
+ * stored reading has no value for may be left out. Lines are compared place
+ * by place when the agent sends as many as are stored; a different number is
+ * a new set of lines. A field a person corrected is skipped: keepPersonChoices
+ * keeps the person's value whatever the agent sends.
+ */
+export function agentReadingWipes(reading: unknown, stored: unknown): string[] {
+  if (!isPlainObject(reading) || !isPlainObject(stored)) return []
+  const personHeld = new Set<string>(personFieldPaths(stored))
+  const wipes: string[] = []
+  const compare = (path: string, sent: unknown, kept: unknown, keys: string[]) => {
+    if (!isPlainObject(sent) || !isPlainObject(kept)) return
+    for (const key of keys) {
+      const at = `${path}.${key}`
+      if (sent[key] === undefined && kept[key] !== null && kept[key] !== undefined && !personHeld.has(at)) wipes.push(at)
+    }
+  }
+  for (const [part, schema] of Object.entries(AGENT_READING_PARTS)) {
+    compare(part, reading[part], stored[part], nullableKeysOf(schema))
+  }
+  const sentLines = reading.lineItems
+  const keptLines = stored.lineItems
+  if (Array.isArray(sentLines) && Array.isArray(keptLines) && sentLines.length === keptLines.length) {
+    const lineKeys = nullableKeysOf(AGENT_LINE_ITEM)
+    sentLines.forEach((line, index) => compare(`lineItems.${index}`, line, keptLines[index], lineKeys))
+  }
+  return wipes
+}
 
 const SYSTEM_PROMPT = `You extract invoice and receipt fields from a single document for a Swedish accounting system.
 
@@ -436,8 +526,8 @@ Return ONLY a single JSON object that matches this schema exactly. No prose, no 
     "dueDate": string | null,          // ISO date YYYY-MM-DD: when payment is due, see the dueDate rule
     "paymentReference": string | null, // OCR / payment reference
     "currency": string,                // ISO 4217 (SEK, USD, EUR, ...). Default "SEK" only if truly indeterminate.
-    "servicePeriodStart": string | null, // ISO date: start of the service/coverage window the invoice charges for
-    "servicePeriodEnd": string | null,   // ISO date: end of that window
+    "servicePeriodStart": string | null, // YYYY-MM-DD, or --MM-DD / --MM when printed without its year: start of the service/coverage window the invoice charges for
+    "servicePeriodEnd": string | null,   // the same, for the end of that window
     "creditedInvoiceNumber": string | null // credit notes only: the number of the invoice it credits
   },
   "lineItems": [
@@ -470,8 +560,9 @@ VAT rate convention: BOTH lineItems[].vatRate AND vatBreakdown[].rate use the sa
 
 Rules:
 - Output JSON only. The first character must be '{' and the last must be '}'.
-- documentKind: "receipt" = point-of-sale proof of a COMPLETED payment (kassakvitto, kortkvitto, taxi/parking slip, webshop order confirmation marked paid). "supplier_invoice" = a request for payment (has due date, OCR/payment reference, bankgiro, "Att betala senast"). "credit_note" = a kreditfaktura, kreditnota or credit note that reduces or cancels an earlier invoice ("Kreditfaktura", "Krediterar faktura", "Er tillgodo", negative amounts): never "supplier_invoice", even though it looks like one. "government_letter" = correspondence from a myndighet (Skatteverket, Bolagsverket, Försäkringskassan...). "other" = contracts, statements, reports. null only when truly indeterminate.
+- documentKind: "receipt" = point-of-sale proof of a COMPLETED payment (kassakvitto, kortkvitto, taxi/parking slip, webshop order confirmation marked paid). "supplier_invoice" = a request for payment (has due date, OCR/payment reference, bankgiro, "Att betala senast"). "credit_note" = a kreditfaktura, kreditnota or credit note that reduces or cancels an earlier invoice ("Kreditfaktura", "Krediterar faktura", "Er tillgodo", negative amounts): never "supplier_invoice", even though it looks like one. "government_letter" = correspondence from a myndighet (Skatteverket, Bolagsverket, Försäkringskassan...). "other" = contracts, statements, reports. null only when truly indeterminate. A self-billing invoice is "supplier_invoice" and a self-billing credit note "credit_note", whichever party is the seller (see the self-billing rule).
 - supplier: ALWAYS the party that ISSUED the document and charges or receives the money (the seller, the bank, the myndighet). NEVER the customer or recipient: blocks labeled "Kund", "Kunduppgifter", "Fakturamottagare", "Mottagare", "Kundens ex", "Er referens" or a delivery/billing address describe the RECEIVING company, and none of their fields (name, org number, address) may be used for supplier. On bank documents (avtal, bankintyg, kontoutdrag) the bank is the supplier even when the customer's company details are printed more prominently than the bank's. If only the customer's identity is readable, leave every supplier field null.
+- Self-billing: only a document that is itself a self-billing invoice or credit note, marked so in its title or on its face ("Self billing invoice", "Självfaktura", "Självfakturering", "This invoice is issued by the buyer", "utfärdad av köparen"), AND that names a seller ("Seller", "Säljare", "Leverantör", "Supplier") apart from its issuer. Such a document is issued by the BUYER in the seller's name, so its header, logo, org number and VAT number at the top are the buyer's. On it, supplier is the party named as seller, the one who supplied the goods or services, even when that is the receiving company; the seller's VAT number may stand in a reference row ("Seller's VAT No"). Never the issuing buyer. This rule overrides the supplier rule above. A mention of self-billing in terms, a payout clause or a footer does not make a document self-billing: then the supplier rule above holds.
 - merchantCategory: judge from the merchant name and line items (a receipt from "Prinsen" listing food and wine is "restaurant" even without the word). Use "other" when unsure. null for non-receipts.
 - legibility: "good" = all key amounts and the merchant are readable. "partial" = some key fields are cut off, blurry, or unreadable. "unreadable" = the document is mostly illegible (too blurry/dark/small). Judge the IMAGE quality, not whether fields exist on the document.
 - payment: only for documents that show how payment was made. "card" for kort/VISA/Mastercard; cardLast4 only when a masked card number like ****1234 is printed. "invoice" means the document says it will be billed separately.
@@ -482,13 +573,13 @@ Rules:
 - "total" is the amount the buyer must pay (look for "Att betala", "Total", "Amount paid", "Amount due", "Balance"). Prefer this over Subtotal.
 - Several parties: ${OWN_SHARE_RULE}
 - prepaidAmount: when the document deducts an amount settled WITHOUT paying this document ("Applied balance", "Credit applied", "Account credit", "Paid in advance", "Avgår förskott", "Förskott", a gift card or voucher) before its amount due, "total" is the amount BEFORE that deduction and prepaidAmount is the deduction as a positive number (Total 7.75, Applied balance -7.75, Amount due 0.00: total 7.75, prepaidAmount 7.75). A card, Swish or bank payment of this document ("Amount paid", "Betalt", "Paid with Visa") is NOT a prepaidAmount. null when nothing is deducted.
-- Dates: convert any format to YYYY-MM-DD. If the document only shows month/year, leave null.
+- Dates: convert any format to YYYY-MM-DD. If the document only shows month/year, leave null. The service period has its own rule below.
 - dueDate: ${DUE_DATE_RULE}
 - Ambiguous numeric dates: ${AMBIGUOUS_DATE_RULE}
 - creditedInvoiceNumber: only on a credit note, the number of the original invoice it refers to ("Krediterar faktura 10234", "Avser faktura", "Original invoice"), exactly as printed. null on every other document and when no invoice number is referenced. invoiceNumber stays the credit note's own number.
 - Identifiers (invoiceNumber, paymentReference/OCR, creditedInvoiceNumber, order numbers): copy them exactly as printed, character for character. When one wraps onto the next line, join the parts and KEEP a hyphen printed at the end of the first line: inside an identifier a line-end hyphen is part of the number, never word hyphenation ("INV-123-202604-" then "0001" on the next line is "INV-123-202604-0001").
 - Credit note amounts: give totals and lineItems with the sign printed on the document (negative when printed negative).
-- servicePeriodStart/servicePeriodEnd: only when the document explicitly states the period the charge covers ("Avtalsperiod", "Period", "Försäkringstid", "Subscription period", coverage dates). Never infer from invoice/due dates. Month-only boundaries map to the first resp. last day of the month.
+- servicePeriodStart/servicePeriodEnd: ${SERVICE_PERIOD_RULE}
 - Bankgiro/Plusgiro: only set when the document is for a Swedish supplier on a Swedish bank rail. Do not invent.
 - Org.nr: only set when it is an actual Swedish organisation number (10 digits, Luhn-valid). For US/EU companies leave null even if they list an EIN/VAT number.
 - VAT number: include the country prefix. Only a VAT registration number in its country's format (EU: the country code and the national number; Swedish: SE and 12 digits ending in 01). A tax code or label printed beside the VAT line ("VAT Code: SESL000D") is not a VAT number: leave null, and never take the seller's country from it.
@@ -535,11 +626,12 @@ export function emptyResult(): InvoiceExtractionResult {
 }
 
 // Photos go through the shared fitter (lib/documents/read/image.ts), the same
-// numbers as every door that reads a photo: over 3.5 MB it rotates by EXIF
-// and fits inside 2000 px as JPEG 80 (the model refuses images above 5 MB of
-// base64), and HEIC/HEIF (the iPhone default) is transcoded to JPEG, with
-// heic-convert when the local sharp cannot decode it. A HEIC nothing could
-// decode stays as it was and is skipped as unsupported below.
+// numbers as every door that reads a photo: over 3.5 MB, or with a side over
+// 8000 px, it rotates by EXIF and fits inside 2000 px as JPEG 80 (the model
+// refuses images above 5 MB of base64 or 8000 px a side), and HEIC/HEIF (the
+// iPhone default) is transcoded to JPEG, with heic-convert when the local
+// sharp cannot decode it. A HEIC nothing could decode stays as it was and is
+// skipped as unsupported below.
 async function fitImageForExtraction(input: ExtractionInput): Promise<ExtractionInput> {
   const isHeic = (HEIC_MIME_TYPES as readonly string[]).includes(input.mimeType)
   const isSupportedImage = input.mimeType.startsWith('image/') && SUPPORTED_MEDIA_TYPES.has(input.mimeType)
@@ -565,13 +657,21 @@ const MAX_EXTRACTION_TEXT_LENGTH = 50_000
  * the model budget; the mail-body underlag renders with a larger one.
  */
 export function htmlToText(html: string, maxLength: number = MAX_EXTRACTION_TEXT_LENGTH): string {
-  const withoutBlocks = html
-    .replace(/<(script|style|head|title)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
-    .replace(/<!--[\s\S]*?-->/g, ' ')
-  const withBreaks = withoutBlocks
-    .replace(/<\/(p|div|tr|li|h[1-6]|table|thead|tbody|section|article|blockquote|pre)\s*>/gi, '\n')
-    .replace(/<(br|hr)\b[^>]*\/?>/gi, '\n')
-  const stripped = withBreaks.replace(/<[^>]+>/g, ' ')
+  // Markup that is never closed is read in time that grows with the body
+  // (html-markup.ts). A comment ends at --> or at --!>, as browsers end it.
+  const withoutBlocks = replaceUpToLastCloser(
+    replaceBlocks(html, ['script', 'style', 'head', 'title'], 'spaces', ' '),
+    /<!--[\s\S]*?--!?>/g,
+    ' ',
+    /--!?>/g,
+  )
+  const withBreaks = replaceUpToLastCloser(
+    withoutBlocks.replace(/<\/(p|div|tr|li|h[1-6]|table|thead|tbody|section|article|blockquote|pre)\s*>/gi, '\n'),
+    /<(br|hr)\b[^>]*\/?>/gi,
+    '\n',
+    '>',
+  )
+  const stripped = replaceUpToLastCloser(withBreaks, /<[^>]+>/g, ' ', '>')
   const decoded = stripped
     .replace(/&nbsp;/gi, ' ')
     .replace(/&lt;/gi, '<')
@@ -591,7 +691,10 @@ export function htmlToText(html: string, maxLength: number = MAX_EXTRACTION_TEXT
     .replace(/&amp;/gi, '&')
   return decoded
     .replace(/[ \t]+/g, ' ')
-    .replace(/\s*\n\s*/g, '\n')
+    // A run of whitespace that holds a line break becomes that one break, as
+    // /\s*\n\s*/g made it; that pattern searched a long run without a break
+    // again from each of its characters.
+    .replace(/\s+/g, (run) => (run.includes('\n') ? '\n' : run))
     .replace(/\n{3,}/g, '\n\n')
     .trim()
     .slice(0, maxLength)
@@ -860,9 +963,15 @@ export async function extractInvoiceFields(
 
     const parsed = JSON.parse(extractJsonObject(rawText))
     const validated = ExtractionSchema.parse(parsed)
-    const { invoice, settled } = settleDatesByEmail(validated.invoice, input.emailContext)
+    const { invoice: byEmail, settled } = settleDatesByEmail(validated.invoice, input.emailContext)
     if (settled.length > 0) {
       log.info('ai_extraction_dates_settled_by_email', { file_name_hash: fileNameHash, fields: settled })
+    }
+    // After the email settled the invoice date: a period printed without its
+    // year takes it from there (service-period-years.ts).
+    const { invoice, settledBy } = settleServicePeriodYears(byEmail)
+    if (settledBy) {
+      log.info('ai_extraction_service_period_year', { file_name_hash: fileNameHash, settled_by: settledBy })
     }
 
     return {

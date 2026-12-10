@@ -318,7 +318,40 @@ const KNOWN_STALE_ON_CONFLICT: Record<string, string> = {}
 // on record whole or not at all before any mail goes out. Every other select,
 // payload and filter of the attest mail is a literal; the lease is a plain
 // lt() against a '-infinity' default, not an .or().
-const UNRESOLVED_CEILING = 451
+// 457 (2026-11-27): +6 for the spend family's shared column lists
+// (lib/spend/types.ts): SPEND_CONNECTION_COLUMNS is the member-readable set
+// the column grants allow (select * is refused, the handle and the OAuth
+// state are withheld), SPEND_CONNECTION_SERVER_COLUMNS adds the server-only
+// ones, and SPEND_ITEM_SUMMARY_COLUMNS is the list row every expense read
+// returns. One definition keeps a read from naming a withheld column; the
+// writes are object literals and stay checked.
+// 462 (2026-12-04): +5 (six sites, one inside the old headroom), from the
+// invoice and payroll changes merged together that day:
+// - lib/invoices/recurring-schedule-run.ts: the run that bills a schedule's
+//   last date before its end date pauses it in the same update that moves
+//   next_run_date, a conditional spread of status.
+// - lib/invoices/partial-credit.ts: a partial credit note's rows are inserted
+//   in one request built from the plan (partialCreditNoteItems), so a failed
+//   insert leaves no half credit note; its header spreads the copied fields.
+// - lib/invoices/issue-credit-note.ts and lib/bookkeeping/payment-sync.ts:
+//   the original's status after a credit or a payment storno writes paid_at
+//   only when the invoice is or stays settled, a conditional spread.
+// - lib/salary/payslip-adjustment.ts: the manual tax and avgifter adjustment
+//   moved here from the employee route (its update(patch) moved with it) and
+//   reads the payslip through one column list shared by the preview and the
+//   approval's staleness check.
+// 463 (2026-12-04): +1 for the agent briefing's Arkiv document count
+// (extensions/general/mcp-server/server.ts), which now applies
+// NOT_STRUCTURED_MIME_FILTER, the shared .or() that every other Arkiv read
+// (list, search, map, graph) already carries, so all of them count the same
+// documents. Its columns (mime_type) are literals in that one definition.
+// 464 (2026-12-10): +1 for the webshop order's buyer card
+// (lib/invoices/create-from-webshop-order.ts), moved out of the Orders page's
+// route so v1 serves it too: the card is built once and either inserted or,
+// on a dry run, used as the draft's customer, so the preview and the write
+// read the same columns. The route inserted the same columns as a literal;
+// the invoice and its rows keep the payloads they had there.
+const UNRESOLVED_CEILING = 464
 
 /**
  * Floor on statically resolved column references. Guards the guard: if a change

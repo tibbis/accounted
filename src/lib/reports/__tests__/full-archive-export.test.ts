@@ -1,22 +1,24 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, type Mock } from 'vitest'
 import JSZip from 'jszip'
 import {
   generateFullArchive,
   streamFullArchive,
-  generateBaseDataArchive,
+  streamBaseDataArchive,
   estimateArchiveSize,
   MASTER_DATA_DUMP_TABLES,
 } from '../full-archive-export'
 import { createQueuedMockSupabase } from '@/tests/helpers'
-import { ArchiveTooLargeError } from '../archive-folder'
+import { ArchiveTooLargeError, collectBytes } from '../archive-folder'
 import { getAuditLog } from '@/lib/core/audit/audit-service'
 import { generateTrialBalance } from '../trial-balance'
 import { balanceSheetFromTrialBalance } from '../balance-sheet'
 import { generateSIEExport } from '../sie-export'
 import { generateJournalRegister } from '../journal-register'
 import { generateSystemdokumentation } from '../systemdokumentation'
+import { vatRutaContributions } from '../vat-declaration'
 import type { AuditLogEntry } from '@/types'
+import { createPagedMockSupabase, manyRows } from '@/tests/helpers'
 
 vi.mock('../sie-export', () => ({
   generateSIEExport: vi.fn().mockResolvedValue('#FLAGGA 0\n#PROGRAM "ERPBase"'),
@@ -75,22 +77,38 @@ vi.mock('@react-pdf/renderer', () => ({ renderToBuffer: vi.fn().mockResolvedValu
 vi.mock('@/lib/reconciliation/attachments-store', () => ({
   listAttachmentRowsInRange: vi.fn().mockResolvedValue([]),
 }))
-vi.mock('../vat-declaration', () => ({
-  calculateVatDeclaration: vi.fn().mockResolvedValue({
-    period: { type: 'yearly', year: 2024, period: 1, start: '2024-01-01', end: '2024-12-31' },
-    rutor: {
-      ruta05: 0, ruta06: 0, ruta07: 0,
-      ruta10: 0, ruta11: 0, ruta12: 0,
-      ruta39: 0, ruta40: 0, ruta48: 0, ruta49: 0,
-    },
-    invoiceCount: 0, transactionCount: 0,
-    breakdown: {
-      invoices: { ruta05: 0, ruta06: 0, ruta07: 0, ruta10: 0, ruta11: 0, ruta12: 0, ruta39: 0, ruta40: 0, base25: 0, base12: 0, base6: 0 },
-      transactions: { ruta48: 0 },
-      receipts: { ruta48: 0 },
-    },
-  }),
-}))
+// The real ruta projection stays: revision/kontoplan.csv reads it. It is a
+// spy so a test can make the CSV fail.
+vi.mock('../vat-declaration', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../vat-declaration')>()
+  return {
+    ...actual,
+    vatRutaContributions: vi.fn(actual.vatRutaContributions),
+    calculateVatDeclaration: vi.fn().mockResolvedValue({
+      period: { type: 'yearly', year: 2024, period: 1, start: '2024-01-01', end: '2024-12-31' },
+      rutor: {
+        ruta05: 0, ruta06: 0, ruta07: 0,
+        ruta10: 0, ruta11: 0, ruta12: 0,
+        ruta39: 0, ruta40: 0, ruta48: 0, ruta49: 0,
+      },
+      invoiceCount: 0, transactionCount: 0,
+      breakdown: {
+        invoices: { ruta05: 0, ruta06: 0, ruta07: 0, ruta10: 0, ruta11: 0, ruta12: 0, ruta39: 0, ruta40: 0, base25: 0, base12: 0, base6: 0 },
+        transactions: { ruta48: 0 },
+        receipts: { ruta48: 0 },
+      },
+    }),
+  }
+})
+
+const logRecords = vi.hoisted(() => [] as { level: string; msg: string; [key: string]: unknown }[])
+vi.mock('@/lib/logger', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/logger')>()
+  return {
+    ...actual,
+    createLogger: (module: string, base = {}) => actual.createTestLogger(module, logRecords as never, base),
+  }
+})
 
 vi.mock('@/lib/core/audit/audit-service', () => ({
   getAuditLog: vi.fn().mockResolvedValue({ data: [], count: 0 }),
@@ -98,7 +116,7 @@ vi.mock('@/lib/core/audit/audit-service', () => ({
 
 const mockGetAuditLog = vi.mocked(getAuditLog)
 
-function installArchiveReadLease(supabase: ReturnType<typeof createQueuedMockSupabase>['supabase']) {
+function installArchiveReadLease(supabase: { rpc: Mock<(...args: any[]) => any> }) {
   const queuedRpc = supabase.rpc.getMockImplementation()!
   supabase.rpc.mockImplementation((name: string, ...args: unknown[]) => {
     if (name === 'acquire_sie_period_read') return Promise.resolve({ data: 'archive-lease', error: null })
@@ -167,7 +185,7 @@ describe('generateFullArchive', () => {
 
   it('refuses an archive before reading anything while an import hold exists', async () => {
     supabase.rpc.mockResolvedValueOnce({ data: null, error: { code: '55000', message: 'SIE_IMPORT_HOLD' } })
-    await expect(generateFullArchive(supabase as any, 'company-1', { scope: 'all' })).rejects.toMatchObject({ code: 'CONFLICT' })
+    await expect(generateFullArchive(supabase as any, 'company-1', { scope: 'all' })).rejects.toMatchObject({ code: 'SIE_IMPORT_UNFINISHED' })
     expect(supabase.from).not.toHaveBeenCalled()
     expect(generateTrialBalance).not.toHaveBeenCalled()
   })
@@ -285,6 +303,60 @@ describe('generateFullArchive', () => {
       await expect(generateFullArchive(supabase as any, 'company-1', {
         scope: 'period', period_id: PERIOD_2024.id, include_documents: false,
       })).rejects.toThrow('statement timeout')
+    })
+
+    it('archives the kontoplan with each account’s moms setting and ruta as revision/kontoplan.csv', async () => {
+      enqueueMany([{ data: COMPANY_ROW }, { data: PERIOD_2024 }])
+      const chart = createQueuedMockSupabase()
+      chart.enqueueMany([{ data: [
+        { account_number: '1930', account_name: 'Företagskonto', account_class: 1, account_type: 'asset', sru_code: '7281', description: null, is_active: true, default_vat_rate: null, default_vat_treatment: null, vat_box: null },
+        { account_number: '4519', account_name: 'Inköp varor EU', account_class: 4, account_type: 'expense', sru_code: null, description: null, is_active: false, default_vat_rate: 0.25, default_vat_treatment: 'reverse_charge_eu_goods', vat_box: null },
+      ] }])
+      const from = supabase.from.getMockImplementation()!
+      supabase.from.mockImplementation((table: string) => table === 'chart_of_accounts' ? chart.supabase.from(table) : from(table))
+
+      const buffer = await generateFullArchive(supabase as any, 'company-1', {
+        scope: 'period', period_id: PERIOD_2024.id, include_documents: false,
+      })
+      const zip = await JSZip.loadAsync(buffer)
+      const csv = await zip.file('revision/kontoplan.csv')!.async('text')
+      expect(csv.replace(/^﻿/, '').split('\r\n')).toEqual([
+        'Konto;Benämning;Status;Momskod;Standard moms;Momsruta;SRU-kod',
+        '1930;Företagskonto;Aktiv;;;;7281',
+        '4519;Inköp varor EU;Inaktiv;EU-varor (ruta 35/20);25 %;20;',
+        '',
+      ])
+      // The JSON kontoplan carries the same moms columns, read once.
+      const documentation = JSON.parse(await zip.file('revision/systemdokumentation.json')!.async('text'))
+      expect(documentation.kontoplan.accounts[1]).toMatchObject({ default_vat_treatment: 'reverse_charge_eu_goods', default_vat_rate: 0.25, vat_box: null })
+      expect(chart.findCalls('chart_of_accounts', 'select')).toHaveLength(1)
+      expect(chart.findCall('chart_of_accounts', 'select')?.[0]).toContain('default_vat_treatment')
+      expect(await zip.file('LÄSMIG.txt')!.async('text')).toContain('kontoplan.csv')
+    })
+
+    it('leaves revision/kontoplan.csv out of the archive and of LÄSMIG.txt when it cannot be built, and logs it without the rows', async () => {
+      enqueueMany([{ data: COMPANY_ROW }, { data: PERIOD_2024 }])
+      const chart = createQueuedMockSupabase()
+      chart.enqueueMany([{ data: [
+        { account_number: '4519', account_name: 'Inköp varor EU', account_class: 4, account_type: 'expense', sru_code: null, description: null, is_active: true, default_vat_rate: 0.25, default_vat_treatment: 'reverse_charge_eu_goods', vat_box: null },
+      ] }])
+      const from = supabase.from.getMockImplementation()!
+      supabase.from.mockImplementation((table: string) => table === 'chart_of_accounts' ? chart.supabase.from(table) : from(table))
+      vi.mocked(vatRutaContributions).mockImplementationOnce(() => {
+        throw new Error('projection failed')
+      })
+      logRecords.length = 0
+
+      const buffer = await generateFullArchive(supabase as any, 'company-1', {
+        scope: 'period', period_id: PERIOD_2024.id, include_documents: false,
+      })
+      const zip = await JSZip.loadAsync(buffer)
+      expect(zip.file('revision/kontoplan.csv')).toBeNull()
+      expect(zip.file('revision/systemdokumentation.json')).not.toBeNull()
+      expect(await zip.file('LÄSMIG.txt')!.async('text')).not.toContain('kontoplan.csv')
+      const record = logRecords.find((r) => r.level === 'error' && r.msg.includes('kontoplan.csv'))
+      expect(record).toMatchObject({ companyId: 'company-1', accountCount: 1 })
+      expect(JSON.stringify(record)).not.toContain('Inköp varor EU')
     })
 
     it('generates a ZIP with expected file structure', async () => {
@@ -1318,7 +1390,7 @@ describe('generateFullArchive', () => {
   })
 })
 
-describe('generateBaseDataArchive', () => {
+describe('streamBaseDataArchive', () => {
   let supabase: ReturnType<typeof createQueuedMockSupabase>['supabase']
   let enqueueMany: ReturnType<typeof createQueuedMockSupabase>['enqueueMany']
 
@@ -1372,7 +1444,7 @@ describe('generateBaseDataArchive', () => {
     ] as unknown as AuditLogEntry[]
     mockGetAuditLog.mockResolvedValueOnce({ data: history, count: 0 })
 
-    const buffer = await generateBaseDataArchive(supabase as any, 'company-1')
+    const buffer = await collectBytes(streamBaseDataArchive(supabase as any, 'company-1'))
     const zip = await JSZip.loadAsync(buffer)
 
     // The same bytes JSON.stringify wrote when the history was one string.
@@ -1469,5 +1541,69 @@ describe('estimateArchiveSize', () => {
 
     expect(result.document_count).toBe(3)
     expect(result.document_bytes).toBe(600)
+  })
+})
+
+// fetchAllRows reads the pages of a long read side by side from the third
+// on. The paged mock answers each read with the range set on its query when
+// it is sent, as PostgREST does, so a query shared between the pages is
+// answered with the last page's range for all of them.
+describe('a year past two pages of posted entries', () => {
+  const ENTRIES = manyRows(2_500, (i) => ({
+    id: `entry-${String(i).padStart(5, '0')}`,
+    fiscal_period_id: PERIOD_2024.id,
+  }))
+  // On the third page of the year's entries, ordered by id.
+  const LATE_ENTRY = ENTRIES[2_100]
+  const LATE_DOCUMENT = {
+    id: 'doc-late',
+    file_name: 'kvitto.pdf',
+    storage_path: 'documents/company-1/user-1/kvitto.pdf',
+    journal_entry_id: LATE_ENTRY.id,
+    journal_entries: { voucher_number: 2_101, voucher_series: 'A', entry_date: '2024-11-29' },
+  }
+
+  function archiveSupabase() {
+    const { supabase } = createPagedMockSupabase({
+      company_settings: [COMPANY_ROW],
+      fiscal_periods: [PERIOD_2024],
+      journal_entries: ENTRIES,
+      document_attachments: [LATE_DOCUMENT],
+    })
+    installArchiveReadLease(supabase)
+    return Object.assign(supabase, {
+      storage: {
+        from: vi.fn().mockReturnValue({
+          download: vi.fn(async (path: string) => ({ data: new Blob([path]), error: null })),
+        }),
+      },
+    })
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mockGetAuditLog.mockResolvedValue({ data: [], count: 0 })
+  })
+
+  it('keeps a document on such an entry in the year archive', async () => {
+    const supabase = archiveSupabase()
+
+    const zip = await JSZip.loadAsync(await generateFullArchive(supabase as any, 'company-1', {
+      scope: 'period', period_id: PERIOD_2024.id,
+    }))
+
+    const manifest = JSON.parse(await zip.file('dokument/manifest.json')!.async('text'))
+    expect(manifest.map((m: { document_id: string }) => m.document_id)).toEqual(['doc-late'])
+    expect(await zip.file('dokument/2024/A2101_kvitto.pdf')!.async('text')).toBe(LATE_DOCUMENT.storage_path)
+  })
+
+  it('names the year of a document on such an entry in the full archive', async () => {
+    const supabase = archiveSupabase()
+
+    const zip = await JSZip.loadAsync(await generateFullArchive(supabase as any, 'company-1', { scope: 'all' }))
+
+    const manifest = JSON.parse(await zip.file('dokument/manifest.json')!.async('text'))
+    expect(manifest).toHaveLength(1)
+    expect(manifest[0]).toMatchObject({ document_id: 'doc-late', fiscal_period_id: PERIOD_2024.id })
   })
 })

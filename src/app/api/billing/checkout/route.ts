@@ -13,8 +13,13 @@ import {
 } from '@/lib/stripe/customer-identity'
 import { payingCompanySubscription, readCompanyStripeRef } from '@/lib/stripe/company-subscription'
 import { guardSandbox, sandboxBlockedResponse } from '@/lib/sandbox/guard'
+import { readByraPayRequest } from '@/lib/byra-billing/actions'
+import { byraClientPrice } from '@/lib/byra-billing/client-price'
+import { byraBillingConfigured } from '@/lib/byra-billing/config'
+import { STRIPE_MIN_DEFER_MS } from '@/lib/byra-billing/defer'
 import { resolveRequestAppOrigin } from '@/lib/domains/trusted-app-origin'
 import { localeFromCookieHeader } from '@/i18n/config'
+import { toError } from '@/lib/errors/to-error'
 
 const CheckoutSchema = z.object({
   plan: z.enum(['monthly', 'yearly']).default('monthly'),
@@ -48,7 +53,24 @@ export const POST = withRouteContext('billing.checkout', async (request, ctx) =>
   if (!validation.success) return validation.response
   const { plan } = validation.data
 
-  const priceId = priceIdForPlan(plan)
+  const service = createServiceClient()
+  // A company inside a byrå pays the byrå price per company, whatever plan
+  // was picked (lib/byra-billing/client-price.ts). A failed read throws (500).
+  const byraPrice = await byraClientPrice(service, getStripe, companyId)
+  if (byraPrice === 'unreadable') {
+    log.warn('billing.checkout: refused, the byrå price could not be read')
+    return NextResponse.json(
+      {
+        error: {
+          code: 'PRICE_LOOKUP_FAILED',
+          message: 'Kunde inte läsa priset. Försök igen om en stund.',
+          message_en: 'Could not read the price. Try again shortly.',
+        },
+      },
+      { status: 502 },
+    )
+  }
+  const priceId = byraPrice === 'list' ? priceIdForPlan(plan) : byraPrice.priceId
   if (!priceId) {
     return NextResponse.json(
       {
@@ -63,7 +85,6 @@ export const POST = withRouteContext('billing.checkout', async (request, ctx) =>
   }
 
   const stripe = getStripe()
-  const service = createServiceClient()
 
   // Reuse the company's Stripe customer if we already created one, and read
   // the trial expiry for the deferred-first-charge decision below. Independent
@@ -85,6 +106,7 @@ export const POST = withRouteContext('billing.checkout', async (request, ctx) =>
   // Fail closed on an uncertain trial state: proceeding on a lookup error
   // would silently charge immediately after the UI promised "0 kr idag".
   if (trialGrantError) {
+    log.error('trial grant read failed', toError(trialGrantError))
     return NextResponse.json(
       {
         error: {
@@ -106,11 +128,17 @@ export const POST = withRouteContext('billing.checkout', async (request, ctx) =>
   // with no active trial, billing starts immediately.
   const trialExpiry = (trialGrant as { expires_at: string | null } | null)?.expires_at ?? null
   const trialExpiryMs = trialExpiry ? new Date(trialExpiry).getTime() : null
-  const STRIPE_MIN_TRIAL_END_MS = 49 * 3600 * 1000 // Stripe's 48h floor + 1h clock margin
-  const trialEnd =
-    trialExpiryMs && trialExpiryMs - Date.now() > STRIPE_MIN_TRIAL_END_MS
-      ? Math.floor(trialExpiryMs / 1000)
-      : undefined
+  // A byrå client its byrå asked to pay itself (lib/byra-billing) holds the
+  // capabilities free until the byrå's test ends: the first charge waits for
+  // that end the same way. Only where byrå billing is on; a failed read
+  // throws (500), like the trial read.
+  // Its date (deferredFirstCharge) already waits for Stripe's floor rather
+  // than charge at once inside the test's last two days.
+  const byraRequest = byraBillingConfigured() ? await readByraPayRequest(service, companyId) : null
+  const byraChargeMs = byraRequest?.chargeFrom ? new Date(byraRequest.chargeFrom).getTime() : null
+  const trialChargeMs = trialExpiryMs && trialExpiryMs - Date.now() > STRIPE_MIN_DEFER_MS ? trialExpiryMs : null
+  const deferUntilMs = Math.max(trialChargeMs ?? 0, byraChargeMs ?? 0) || null
+  const trialEnd = deferUntilMs ? Math.floor(deferUntilMs / 1000) : undefined
 
   // One subscription per company (crm#1373). Stripe lets a customer hold
   // any number, so a second checkout would start a second subscription that

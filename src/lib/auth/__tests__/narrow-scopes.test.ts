@@ -1,6 +1,6 @@
 /**
- * The narrow scopes of crm#1548: invoices:draft, suppliers:register and
- * dimensions:read. Each is included in its broader grant (SCOPE_INCLUDED_IN),
+ * The narrow scopes: invoices:draft, suppliers:register and dimensions:read
+ * (crm#1548), and transactions:bank_invite, the signatory link alone. Each is included in its broader grant (SCOPE_INCLUDED_IN),
  * so no existing key loses a door; a key holding only the narrow scope opens
  * exactly the doors pinned here and nothing else. A door joins a narrow scope
  * only through a reviewed edit of these lists.
@@ -39,6 +39,7 @@ describe('scope inclusion', () => {
     expect(hasScope(['suppliers:write'], 'suppliers:register')).toBe(true)
     expect(hasScope(['reports:read'], 'dimensions:read')).toBe(true)
     expect(hasScope(['invoices:read'], 'dimensions:read')).toBe(true)
+    expect(hasScope(['transactions:write'], 'transactions:bank_invite')).toBe(true)
   })
 
   it('a narrow scope never satisfies the broader door (never widened)', () => {
@@ -47,6 +48,8 @@ describe('scope inclusion', () => {
     expect(hasScope(['suppliers:register'], 'suppliers:write')).toBe(false)
     expect(hasScope(['dimensions:read'], 'reports:read')).toBe(false)
     expect(hasScope(['dimensions:read'], 'invoices:read')).toBe(false)
+    expect(hasScope(['transactions:bank_invite'], 'transactions:write')).toBe(false)
+    expect(hasScope(['transactions:bank_invite'], 'transactions:read')).toBe(false)
   })
 
   it('inclusion is not transitive across unrelated grants', () => {
@@ -54,12 +57,15 @@ describe('scope inclusion', () => {
     expect(hasScope(['reports:read'], 'invoices:draft')).toBe(false)
     expect(hasScope(['bookkeeping:write'], 'suppliers:register')).toBe(false)
     expect(hasScope([], 'dimensions:read')).toBe(false)
+    expect(hasScope(['transactions:read'], 'transactions:bank_invite')).toBe(false)
+    expect(hasScope(['reconciliation:write'], 'transactions:bank_invite')).toBe(false)
   })
 
-  it('only the three narrow scopes are included anywhere, each in grants of its own area', () => {
+  it('only the four narrow scopes are included anywhere, each in grants of its own area', () => {
     expect(SCOPE_INCLUDED_IN).toEqual({
       'invoices:draft': ['invoices:write'],
       'suppliers:register': ['suppliers:write'],
+      'transactions:bank_invite': ['transactions:write'],
       'dimensions:read': ['reports:read', 'invoices:read'],
     })
     for (const scope of ALL_SCOPES) {
@@ -73,12 +79,14 @@ describe('scope inclusion', () => {
 })
 
 describe('invoices:draft opens only the draft doors', () => {
-  it('v1: create, bulk-create and the draft PATCH', () => {
+  it('v1: create, bulk-create, the draft PATCH and the draft\'s attachments', () => {
     expect(endpointsOn('invoices:draft')).toEqual(
       [
         `PATCH ${V1}/invoices/:id`,
         `POST ${V1}/invoices`,
         `POST ${V1}/invoices/bulk-create`,
+        `POST ${V1}/invoices/:id/attachments`,
+        `DELETE ${V1}/invoices/:id/attachments/:documentId`,
       ].sort(),
     )
   })
@@ -127,18 +135,27 @@ describe('invoices:draft opens only the draft doors', () => {
     // ...and gains nothing outside its area.
     expect(roleAllowsScope('invoicer', 'suppliers:register')).toBe(false)
     expect(roleAllowsScope('invoicer', 'dimensions:read')).toBe(false)
+    expect(roleAllowsScope('invoicer', 'transactions:bank_invite')).toBe(false)
   })
 
   it('stages, so a key holding it and pending_operations:approve is a SoD conflict', () => {
     expect(findStageApproveConflict(['invoices:draft', 'pending_operations:approve'])).toBe('invoices:draft')
     expect(findStageApproveConflict(['suppliers:register', 'pending_operations:approve'])).toBe('suppliers:register')
+    expect(findStageApproveConflict(['transactions:bank_invite', 'pending_operations:approve'])).toBe('transactions:bank_invite')
   })
 })
 
 describe('suppliers:register opens only registration and its edit', () => {
-  it('v1: register and the registered-only PATCH; no MCP tool', () => {
+  it('v1: register, the registered-only PATCH, and saving or deleting a self-billing draft; no MCP tool', () => {
+    // A self-billing draft is numbered, posted and archived only when it is
+    // issued (#4105), so saving and deleting one is registration-sized.
     expect(endpointsOn('suppliers:register')).toEqual(
-      [`PATCH ${V1}/supplier-invoices/:id`, `POST ${V1}/supplier-invoices`].sort(),
+      [
+        `PATCH ${V1}/supplier-invoices/:id`,
+        `POST ${V1}/supplier-invoices`,
+        `POST ${V1}/supplier-invoices/self-billing-drafts`,
+        `DELETE ${V1}/supplier-invoices/self-billing-drafts/:id`,
+      ].sort(),
     )
     expect(toolsOn('suppliers:register')).toEqual([])
   })
@@ -151,6 +168,7 @@ describe('suppliers:register opens only registration and its edit', () => {
       `POST ${V1}/supplier-invoices/:id/credit`,
       `POST ${V1}/supplier-invoices/:id/mark-paid`,
       `DELETE ${V1}/supplier-invoices/:id`,
+      `POST ${V1}/supplier-invoices/self-billing-drafts/:id/issue`,
     ]) {
       const scope = byKey.get(door)
       expect(scope, door).toBeDefined()
@@ -164,5 +182,23 @@ describe('dimensions:read', () => {
   it('opens the dimension list (v1 and MCP) and nothing else', () => {
     expect(endpointsOn('dimensions:read')).toEqual([`GET ${V1}/dimensions`])
     expect(toolsOn('dimensions:read')).toEqual(['gnubok_list_dimension_values', 'gnubok_list_dimensions'])
+  })
+})
+
+describe('transactions:bank_invite opens only the signatory link', () => {
+  it('v1: the invite; MCP: the staged connect link', () => {
+    expect(endpointsOn('transactions:bank_invite')).toEqual([`POST ${V1}/bank-feed/invites`])
+    expect(toolsOn('transactions:bank_invite')).toEqual(['gnubok_bank_feed_connect_link'])
+  })
+
+  it('every other bank write stays on transactions:write, which an invite-only key never satisfies', () => {
+    const writes = listEndpoints().filter((e) => e.scope === 'transactions:write')
+    expect(writes.length).toBeGreaterThan(0)
+    for (const e of writes) {
+      expect(hasScope(['transactions:bank_invite'], e.scope as ApiKeyScope), `${e.method} ${e.path}`).toBe(false)
+    }
+    for (const tool of ['gnubok_sync_bank', 'gnubok_categorize_transaction', 'gnubok_ignore_transaction', 'gnubok_undo_bank_import']) {
+      expect(TOOL_SCOPE_MAP[tool], tool).toBe('transactions:write')
+    }
   })
 })

@@ -39,21 +39,27 @@ export interface ShopifyConnection {
   updated_at: string
 }
 
+/** One connection as GET /api/extensions/ext/shopify/status lists it. */
+export type ShopifyConnectionStatus = Pick<
+  ShopifyConnection,
+  | 'id'
+  | 'status'
+  | 'shop_domain'
+  | 'shop_name'
+  | 'currency'
+  | 'error_message'
+  | 'connected_at'
+  | 'transaction_sync_enabled'
+  | 'last_order_synced_at'
+>
+
 /** Status payload returned by GET /api/extensions/ext/shopify/status. */
 export interface ShopifyStatusResponse {
   configured: boolean
-  connection: Pick<
-    ShopifyConnection,
-    | 'id'
-    | 'status'
-    | 'shop_domain'
-    | 'shop_name'
-    | 'currency'
-    | 'error_message'
-    | 'connected_at'
-    | 'transaction_sync_enabled'
-    | 'last_order_synced_at'
-  > | null
+  /** First entry of `connections`; kept for the single-store shape. */
+  connection: ShopifyConnectionStatus | null
+  /** Multi-store: each store's current connection (or the last disconnected one). */
+  connections: ShopifyConnectionStatus[]
 }
 
 /**
@@ -63,6 +69,18 @@ export interface ShopifyStatusResponse {
  */
 export interface ShopifyMoneyBag {
   shopMoney: { amount: string; currencyCode: string }
+}
+
+/**
+ * One payment transaction of an order (OrderTransaction): an attempt, an
+ * authorization, a capture, a refund. Kind and status are Shopify's enum
+ * values (SALE, CAPTURE, ...; SUCCESS, FAILURE, ...).
+ */
+export interface ShopifyOrderTransaction {
+  kind: string
+  status: string
+  /** The gateway handle, as paymentGatewayNames lists it; null when Shopify has none. */
+  gateway: string | null
 }
 
 /** Minimal refund shape; Shopify returns refunds inline on the order. */
@@ -122,8 +140,24 @@ export interface ShopifyOrder {
   processedAt: string
   updatedAt: string
   displayFinancialStatus: string | null
-  /** Gateway display names; the booking dialog's payment-method map key. */
+  /**
+   * When the order was cancelled in Shopify; null when it was not. A
+   * cancelled order's row gets the status 'cancelled' (the Orders page shows
+   * it as Avbruten), whatever its financial status.
+   */
+  cancelledAt: string | null
+  /**
+   * Every gateway used on the order, failed attempts included, so it does
+   * not say which one took the money when it lists more than one. The
+   * payment method (the store's account map key) is one of these names.
+   */
   paymentGatewayNames: string[]
+  /**
+   * The order's transactions, read in a follow-up request only for a paid
+   * order listing more than one gateway (orderTender); absent otherwise, and
+   * when the list could not be read whole.
+   */
+  transactions?: ShopifyOrderTransaction[]
   /**
    * Whether the store's prices include tax (typical Swedish B2C store).
    * Governs how line/shipping totals decompose into net + tax.
@@ -157,4 +191,41 @@ export interface ShopifyShopInfo {
   name: string | null
   /** ISO 4217 shop currency. */
   currency: string | null
+}
+
+/** A MoneyV2 the payout queries read. */
+export interface ShopifyMoney {
+  amount: string
+  currencyCode?: string
+}
+
+/**
+ * A Shopify Payments payout (ShopifyPaymentsPayout) with its summary per
+ * transaction type: gross and fee for charges, refunds, adjustments,
+ * reserved funds, retried payouts and advances. Read with
+ * read_shopify_payments_payouts (and read_shopify_payments_accounts for the
+ * account it hangs on); payout-sync.ts turns it into a payout record.
+ */
+export interface ShopifyPayout {
+  legacyResourceId: string
+  issuedAt: string
+  /** SCHEDULED, IN_TRANSIT, PAID, FAILED, CANCELED. */
+  status: string
+  /** DEPOSIT into the bank account, or WITHDRAWAL back to Shopify Payments. */
+  transactionType: string
+  net: Required<ShopifyMoney>
+  summary: {
+    adjustmentsFee: ShopifyMoney
+    adjustmentsGross: ShopifyMoney
+    advanceFees: ShopifyMoney
+    advanceGross: ShopifyMoney
+    chargesFee: ShopifyMoney
+    chargesGross: ShopifyMoney
+    refundsFee: ShopifyMoney
+    refundsFeeGross: ShopifyMoney
+    reservedFundsFee: ShopifyMoney
+    reservedFundsGross: ShopifyMoney
+    retriedPayoutsFee: ShopifyMoney
+    retriedPayoutsGross: ShopifyMoney
+  }
 }

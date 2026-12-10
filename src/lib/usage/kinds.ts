@@ -16,7 +16,15 @@
  * This file imports nothing, so any module may read it.
  */
 
-export const USAGE_KINDS = ['bank_payment', 'peppol_send', 'kivra_send', 'billo_send', 'signing', 'bank_account', 'ai_document'] as const
+/**
+ * The emails a month includes for a company without the email_send
+ * capability: invoices, credit notes, copies, reminders, payment
+ * confirmations and payslips together. A company with it emails without a
+ * limit. Enforced by lib/usage/free-email.ts; here so the screens can say it.
+ */
+export const FREE_EMAILS_PER_MONTH = 25
+
+export const USAGE_KINDS = ['bank_payment', 'peppol_send', 'kivra_send', 'billo_send', 'signing', 'bank_account', 'ai_document', 'peppol_addon'] as const
 
 export type UsageKind = (typeof USAGE_KINDS)[number]
 
@@ -27,6 +35,12 @@ export interface UsagePrice {
   includedOnce?: number
   /** Öre exkl. moms per unit above the included amount; null when not priced yet, 0 when always included. */
   unitPriceOre: number | null
+  /**
+   * The unit price instead for a company whose Peppol is part of its plan
+   * (peppol_access.included_in_plan); set only where the two differ
+   * (unitPriceOreFor).
+   */
+  inPlanUnitPriceOre?: number
 }
 
 /**
@@ -42,15 +56,23 @@ export interface UsagePrice {
  * The bank payments figure is BANK_PAYMENTS_INCLUDED_PER_MONTH: written out
  * here because lib/payments/usage.ts reads this file, and a test pins the two
  * equal.
+ *
+ * The Peppol add-on (2026-12-07) is a monthly fee for a company whose Peppol
+ * is not part of its plan (peppol_access.included_in_plan): counted as a
+ * state like a live bank account, one while its Peppol is on. It covers
+ * sending and receiving; the sends a month includes stay peppol_send's, the
+ * same for every company. Above them a send costs 2 kr (2026-12-08), and
+ * 1 kr for a company whose Peppol is part of its plan (inPlanUnitPriceOre).
  */
 export const USAGE_PRICES: Readonly<Record<UsageKind, UsagePrice>> = Object.freeze({
   bank_payment: { includedPerMonth: 10, unitPriceOre: 200 },
-  peppol_send: { includedPerMonth: 10, unitPriceOre: 100 },
+  peppol_send: { includedPerMonth: 10, unitPriceOre: 200, inPlanUnitPriceOre: 100 },
   kivra_send: { includedPerMonth: 0, unitPriceOre: 300 },
   billo_send: { includedPerMonth: null, unitPriceOre: 0 },
   signing: { includedPerMonth: null, includedOnce: 3, unitPriceOre: 1000 },
   bank_account: { includedPerMonth: 2, unitPriceOre: 2000 },
   ai_document: { includedPerMonth: 25, unitPriceOre: null },
+  peppol_addon: { includedPerMonth: 0, unitPriceOre: 4900 },
 })
 
 /** What a kind is called on the invoice line (Swedish: the invoice is). */
@@ -62,6 +84,7 @@ export const USAGE_INVOICE_LABELS: Readonly<Record<UsageKind, string>> = Object.
   signing: 'Signerade dokument med BankID',
   bank_account: 'Kopplade bankkonton',
   ai_document: 'Underlag lästa med AI',
+  peppol_addon: 'E-faktura via Peppol, tillägg',
 })
 
 /** The units in a Swedish sentence ("Månadens 10 bankbetalningar som ingår är använda"). */
@@ -73,20 +96,39 @@ export const USAGE_UNITS_SV: Readonly<Record<UsageKind, string>> = Object.freeze
   signing: 'signeringar',
   bank_account: 'kopplade bankkonton',
   ai_document: 'underlag lästa med AI',
+  peppol_addon: 'Peppol-tillägg',
 })
 
 /**
  * The kinds whose paid action stops at the included amount until the
  * company asks for more and an operator opens the charge for it
  * (lib/usage/gate.ts and requests.ts; bank payments in
- * lib/payments/allowance.ts; bank accounts where accounts are switched on).
+ * lib/payments/allowance.ts; bank accounts where accounts are switched on;
+ * the Peppol add-on in lib/invoices/peppol-plan-rule.ts, which switches
+ * Peppol on only once the charge is open).
  * A kind gets a price only once its action is here: a test fails on a priced
  * kind that is not, so nothing is ever charged that nobody asked for.
  */
-export const USAGE_GATED_KINDS: ReadonlySet<UsageKind> = new Set<UsageKind>(['bank_payment', 'peppol_send', 'kivra_send', 'signing', 'bank_account'])
+export const USAGE_GATED_KINDS: ReadonlySet<UsageKind> = new Set<UsageKind>(['bank_payment', 'peppol_send', 'kivra_send', 'signing', 'bank_account', 'peppol_addon'])
 
 export function isUsageKind(value: unknown): value is UsageKind {
   return typeof value === 'string' && (USAGE_KINDS as readonly string[]).includes(value)
+}
+
+/**
+ * What one company pays per unit of a kind above the included amount: the
+ * kind's inPlanUnitPriceOre when the company's Peppol is part of its plan
+ * and the kind has one, else unitPriceOre. A company without Peppol has it
+ * as the add-on when it asks, so it reads as not in the plan.
+ */
+export function unitPriceOreFor(kind: UsageKind, facts: { peppolInPlan: boolean }): number | null {
+  const price = USAGE_PRICES[kind]
+  return facts.peppolInPlan && price.inPlanUnitPriceOre !== undefined ? price.inPlanUnitPriceOre : price.unitPriceOre
+}
+
+/** Whether the kind's price depends on the company (unitPriceOreFor), so a caller must read the company's Peppol first. */
+export function priceDependsOnCompany(kind: UsageKind): boolean {
+  return USAGE_PRICES[kind].inPlanUnitPriceOre !== undefined
 }
 
 /** Whether the kind has a price above zero, so it can be billed at all. */
@@ -138,24 +180,29 @@ export function includedThisMonth(kind: UsageKind, usedBefore: number): number |
  * replaces the registry's included amount for one company: a bank payments
  * allowance an operator set plus bought packs, or what is left of an amount
  * included once (includedThisMonth). Without it a kind included once counts
- * the whole amount as left. Integer arithmetic only: öre never pass through
- * a float.
+ * the whole amount as left. `unitPriceOre` is the company's price
+ * (unitPriceOreFor); without it the kind's unitPriceOre. Integer arithmetic
+ * only: öre never pass through a float.
  */
-export function usageLine(kind: UsageKind, used: number, includedOverride?: number | null): UsageLine {
-  const price = USAGE_PRICES[kind]
+export function usageLine(
+  kind: UsageKind,
+  used: number,
+  includedOverride?: number | null,
+  unitPriceOre: number | null = USAGE_PRICES[kind].unitPriceOre,
+): UsageLine {
   const included = includedOverride ?? includedThisMonth(kind, 0)
-  const unit = price.unitPriceOre
+  const unit = unitPriceOre
   const billable = unit ? Math.max(0, used - (included ?? 0)) : 0
   return { kind, used, included, billable, unit_price_ore: unit, amount_ore: billable * (unit ?? 0) }
 }
 
 /**
- * Kinds counted as a state at the moment of reading (live bank accounts),
- * not as events in the month: the current month shows today's count, and
- * the monthly close bills what is live when it runs, the first of the next
- * month.
+ * Kinds counted as a state at the moment of reading (live bank accounts, a
+ * Peppol add-on that is on), not as events in the month: the current month
+ * shows today's count, and the monthly close bills what is live when it
+ * runs, the first of the next month.
  */
-export const USAGE_GAUGE_KINDS: ReadonlySet<UsageKind> = new Set<UsageKind>(['bank_account'])
+export const USAGE_GAUGE_KINDS: ReadonlySet<UsageKind> = new Set<UsageKind>(['bank_account', 'peppol_addon'])
 
 /** "2,00 kr" for 200 öre: the invoice line's unit price, without a float. */
 export function formatOre(ore: number): string {

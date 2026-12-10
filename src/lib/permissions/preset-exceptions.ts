@@ -11,13 +11,15 @@
  *
  * Route keys are '<METHOD> <path>' with path parameters written as :name.
  */
+import { INVOICER_ROUTE_REFUSAL, isInvoicerRole } from '@/lib/auth/invoicer-role'
 import type { CompanyRole } from '@/types'
 
 /**
  * The invoicer role is a route allowlist (INVOICER_ROUTES), narrower than
  * the invoicing permission its preset holds: these invoicing routes are
  * refused to it today and stay refused by the allowlist, which
- * withRouteContext keeps applying beside the permission.
+ * withRouteContext keeps applying beside the permission. The API doors
+ * refuse what does the same the same way (agentPresetExceptionFor).
  */
 export const INVOICER_OUTSIDE_ALLOWLIST: readonly string[] = [
   'DELETE /api/invoices/:id/attachments/:documentId',
@@ -41,6 +43,7 @@ export const INVOICER_OUTSIDE_ALLOWLIST: readonly string[] = [
   'POST /api/invoices/:id/collection/possible-payments',
   'POST /api/invoices/:id/customer-loss',
   'POST /api/invoices/:id/digital-mailbox/send',
+  'POST /api/invoices/:id/due-date',
   'POST /api/invoices/:id/link-to-voucher',
   'POST /api/invoices/:id/mark-paid',
   'POST /api/invoices/:id/peppol',
@@ -48,6 +51,7 @@ export const INVOICER_OUTSIDE_ALLOWLIST: readonly string[] = [
   'POST /api/invoices/:id/refresh-exchange-rate',
   'POST /api/invoices/:id/resend',
   'POST /api/invoices/:id/send-payment-confirmation',
+  'POST /api/invoices/:id/uncredit',
   'POST /api/invoices/:id/underlag',
   'POST /api/invoices/autogiro/debit-files',
   'POST /api/invoices/autogiro/debit-files/:id/withdraw',
@@ -56,6 +60,7 @@ export const INVOICER_OUTSIDE_ALLOWLIST: readonly string[] = [
   'POST /api/invoices/autogiro/reports',
   'POST /api/invoices/autogiro/settle',
   'POST /api/invoices/bulk-book',
+  'POST /api/invoices/late-payment-interest/invoices',
   'POST /api/invoices/recurring',
   'POST /api/invoices/recurring/:id/run',
   'POST /api/invoices/self-billed',
@@ -95,6 +100,8 @@ export const OWNER_ONLY: readonly string[] = [
   'POST /api/billing/payment-packs',
   'POST /api/company/:id/delete',
   'POST /api/company/:id/migration-reset',
+  'PATCH /api/company/members/:id',
+  'POST /api/company/team-transfer/:id',
 ]
 
 /**
@@ -170,4 +177,16 @@ export function presetExceptionFor(method: string, pathname: string, role: strin
     if (exception.routes.some((key) => routeKeyMatches(key, upper, segments))) return exception.id
   }
   return null
+}
+
+/**
+ * The documented exception an agent's refused call falls under for the role,
+ * or null: the invoicing role's allowlist refusing a door its scopes reach
+ * (INVOICER_ROUTE_REFUSAL: a v1 operation, or an MCP tool that runs on the
+ * call, that does what a dashboard route the role does not reach does).
+ * withApiV1 and the MCP gate keep applying the allowlist beside the
+ * permission, as withRouteContext does.
+ */
+export function agentPresetExceptionFor(refusalCode: string | null | undefined, role: string): PresetException | null {
+  return isInvoicerRole(role) && refusalCode === INVOICER_ROUTE_REFUSAL.code ? 'INVOICER_OUTSIDE_ALLOWLIST' : null
 }

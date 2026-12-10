@@ -28,7 +28,7 @@ describe('proposalFromTemplate', () => {
   it('books a catalog template as the template, keeping its legs and VAT', () => {
     const p = proposalFromTemplate(mobile, 'catalog', 0.3)
     expect(p.booking).toEqual({ kind: 'template', template_id: 'telecom_mobile', category: mobile.fallback_category })
-    expect(p).toMatchObject({ name_sv: 'Mobilabonnemang', debit_account: '6211', credit_account: '1930', vat_treatment: 'standard_25', source: 'catalog', confidence: 0.3 })
+    expect(p).toMatchObject({ name_sv: 'Mobilabonnemang', debit_account: '6212', credit_account: '1930', vat_treatment: 'standard_25', source: 'catalog', confidence: 0.3 })
   })
 })
 
@@ -212,7 +212,7 @@ describe('the basis box of a reverse charge in the review', () => {
 
   it('turns a catalog template into a reverse charge on its business account when a box is picked', () => {
     const p = withReverseChargeKind(proposalFromTemplate(mobile, 'catalog'), 'eu_services', -100)
-    expect(p.booking).toEqual({ kind: 'account', account: '6211', vat_treatment: 'reverse_charge', category: mobile.fallback_category, reverse_charge_kind: 'eu_services' })
+    expect(p.booking).toEqual({ kind: 'account', account: '6212', vat_treatment: 'reverse_charge', category: mobile.fallback_category, reverse_charge_kind: 'eu_services' })
   })
 
   it('carries the box a catalog template books when the person sets another account on it', () => {
@@ -292,6 +292,20 @@ describe('categorizeArgsFor', () => {
     expect(categorizeArgsFor(accountProposal({ ...base, reverse_charge_kind: 'eu_services' }))?.vat_treatment).toBe('reverse_charge_eu_services')
     expect(categorizeArgsFor(accountProposal(base))?.vat_treatment).toBe('reverse_charge')
   })
+  it('hands an agent no arguments for a counterpart whose moms is unknown: never exempt, the underlag states it', () => {
+    const p: BookingProposal = {
+      template_id: 'cp:abc', source: 'counterparty', booking: { kind: 'counterparty', counterparty_template_id: 'abc' },
+      name_sv: 'Forradshyra', name_en: 'Forradshyra', group: 'counterparty', debit_account: '5010', credit_account: '1930', confidence: 0.75,
+      description_sv: '', risk_level: 'NONE', requires_review: true, vat_treatment: null, vat_unknown: true, seen_count: 7,
+    }
+    expect(categorizeArgsFor(p)).toBeNull()
+    // A box the assistant's read disputes is still said after the unknown moms.
+    expect(whyTextSv({ ...p, read_reverse_charge_kind: 'non_eu_services', line_pattern: [{ account: '2641', type: 'vat', side: 'debit' } as never] })).toContain('assistentens läsning säger att säljaren finns utomlands')
+    expect(categorizeArgsFor({ ...p, vat_unknown: undefined, requires_review: false })).toMatchObject({ account_override: '5010', vat_treatment: 'exempt' })
+    expect(whyTextSv(p)).toBe(
+      'Bokförd så 7 gånger tidigare, men momsen på motpartens bokningar är inte 25, 12 eller 6 % av beloppet och går inte att föreslå: bokför momsen som underlaget anger (vat_amount), inte som momsfri',
+    )
+  })
   it('spells the box a catalog template books, so an agent books a non-EU template in ruta 22 (accounted#37)', () => {
     expect(categorizeArgsFor(proposalFromTemplate(getTemplateById('it_saas_non_eu')!, 'catalog'))?.vat_treatment).toBe('reverse_charge_non_eu_services')
     expect(categorizeArgsFor(proposalFromTemplate(getTemplateById('it_saas_eu')!, 'catalog'))?.vat_treatment).toBe('reverse_charge')
@@ -350,5 +364,77 @@ describe('slateAccount', () => {
         ] as BookingProposal['line_pattern'],
       }),
     ).toBe('6211')
+  })
+})
+
+describe('a webshop payout clearing proposal', () => {
+  const evidence = {
+    channel: 'webshop' as const,
+    kind: 'payout' as const,
+    fit: 'payout' as const,
+    provider: 'Kustom',
+    reference: 'PAY123',
+    account: '1686',
+    business_dates: ['2026-11-19'],
+    expected_amount: 934.37,
+    fees: 12.5,
+    fee_vat: 3.13,
+    clearing_amount: 950,
+  }
+  const base = accountProposal({
+    id: 'clearing:webshop-payout:p1',
+    source: 'clearing',
+    account: '1686',
+    label: 'Utbetalning Kustom',
+    category: 'income_other',
+    vat_treatment: 'exempt',
+    amount: 934.37,
+  })
+  const payout: BookingProposal = {
+    ...base,
+    booking: { ...(base.booking as Extract<BookingProposal['booking'], { kind: 'account' }>), clearing_ref: { proposer: 'webshop-payouts', ref: 'p1' } },
+    requires_review: true,
+    clearing: evidence,
+  }
+
+  it('sends the record back instead of an account override', () => {
+    expect(categorizeBodyFor(payout)).toEqual({
+      is_business: true,
+      category: 'income_other',
+      clearing_ref: { proposer: 'webshop-payouts', ref: 'p1' },
+      proposal_id: 'clearing:webshop-payout:p1',
+    })
+    // Dimensions picked in the review travel with the record.
+    expect(categorizeBodyFor(payout, { dimensions: { '1': 'K10' } })).toMatchObject({ dimensions: { '1': 'K10' } })
+  })
+
+  it('gives an agent no one-account booking: the payout books more than one account', () => {
+    expect(categorizeArgsFor(payout)).toBeNull()
+  })
+
+  it('drops the record when the person picks another account', () => {
+    const picked = withAccount(payout, '1930', 'exempt', 934.37)
+    expect(picked.booking).not.toHaveProperty('clearing_ref')
+  })
+
+  it('says what the payout clears and what the fees are, in both languages\' keys and in Swedish', () => {
+    expect(whyKeyFor(payout)).toEqual({
+      key: 'rec_why_clearing_payout',
+      values: { provider: 'Kustom', date: '2026-11-19', fees: expect.stringMatching(/12,5/), vat: expect.stringMatching(/3,13/), account: '1686' },
+    })
+    const text = whyTextSv(payout)
+    expect(text).toContain('Utbetalning från Kustom PAY123 2026-11-19')
+    expect(text).toMatch(/950\skr/)
+    expect(text).toMatch(/12,5/)
+    expect(text).toMatch(/3,13/)
+  })
+
+  it('names no fee VAT for a fee without any', () => {
+    const noVat = { ...payout, clearing: { ...payout.clearing!, provider: 'Shopify Payments', fee_vat: 0 } } as typeof payout
+    expect(whyKeyFor(noVat)).toEqual({
+      key: 'rec_why_clearing_payout_no_vat',
+      values: { provider: 'Shopify Payments', date: '2026-11-19', fees: expect.stringMatching(/12,5/), account: '1686' },
+    })
+    expect(whyTextSv(noVat)).not.toContain('moms')
   })
 })

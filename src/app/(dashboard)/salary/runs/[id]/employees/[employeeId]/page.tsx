@@ -16,6 +16,8 @@ import { DetailSection } from '@/components/ui/detail-section'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
 import { SalaryCalendar } from '@/components/salary/SalaryCalendar'
+import { AbsenceRequestsPanel } from '@/components/salary/AbsenceRequestsPanel'
+import { WorkedHoursReportsPanel } from '@/components/salary/WorkedHoursReportsPanel'
 import { HourlyTotalHours } from '@/components/salary/HourlyTotalHours'
 import { SalaryOverridePanel } from '@/components/salary/SalaryOverridePanel'
 import { AddPayslipLineDialog } from '@/components/salary/AddPayslipLineDialog'
@@ -26,7 +28,7 @@ import {
 } from '@/lib/salary/manual-payslip-lines'
 import { comparePayslipLines, isTextRow } from '@/lib/salary/text-rows'
 import { cn, formatCurrency, formatDate, formatRowAmount } from '@/lib/utils'
-import { hasCustomDeviationWindow } from '@/lib/salary/deviation-period'
+import { hasCustomDeviationWindow, isEmptyDeviationWindow } from '@/lib/salary/deviation-period'
 import { payslipCalendarWindow } from '@/lib/salary/payslip-calendar'
 import type { SalaryRun, SalaryRunEmployee, SalaryLineItem, SalaryLineItemType, EmployeeMasked } from '@/types'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
@@ -97,9 +99,10 @@ function isRemovableLine(li: LineRow): boolean {
   if (li.source_expense_claim_id) return true
   // calculation_source marks an engine row, such as the semestertillägg the
   // calculation derives from a vacation line's days (#85): the vacation line
-  // itself stays removable.
+  // itself stays removable. A Semesterlön rörliga lönedelar row is stored as
+  // semesterersättning, a type the dialog does not offer on its own.
   return (
-    isManualPayslipLineType(li.item_type) &&
+    (isManualPayslipLineType(li.item_type) || li.settles_variable_vacation_pay === true) &&
     !li.source_recurring_line_id &&
     !li.source_benefit_id &&
     !li.calculation_source
@@ -131,6 +134,8 @@ export default function SalaryRunEmployeeDetailPage({
   // Hourly: the calendar's worked hours in the period (null until it has
   // loaded). With any, the calendar is the source and the total is read-only.
   const [calendarHours, setCalendarHours] = useState<number | null>(null)
+  // Remounts the calendar after an approved absence report registered days in it.
+  const [calendarKey, setCalendarKey] = useState(0)
 
   // Reloads overlap now that the content stays mounted while one is in
   // flight (save twice in the calendar, or save and recalculate): only the
@@ -341,10 +346,12 @@ export default function SalaryRunEmployeeDetailPage({
         <>
           {' · '}
           <span className="tabular-nums">
-            {tRun('deviation_period_note', {
-              start: formatDate(calendarWindow.start),
-              end: formatDate(calendarWindow.end),
-            })}
+            {isEmptyDeviationWindow(calendarWindow)
+              ? tRun('deviation_period_none_note')
+              : tRun('deviation_period_note', {
+                  start: formatDate(calendarWindow.start),
+                  end: formatDate(calendarWindow.end),
+                })}
           </span>
         </>
       )}
@@ -429,6 +436,27 @@ export default function SalaryRunEmployeeDetailPage({
         />
       )}
 
+      {/* Absence this employee reported through their own login, waiting
+          for a decision: approving registers the days in the calendar below.
+          Renders nothing while nothing waits. */}
+      <AbsenceRequestsPanel
+        employeeId={employee.id}
+        canWrite={!readOnly}
+        onDecided={() => {
+          setCalendarKey((key) => key + 1)
+          void load()
+        }}
+      />
+      {/* Hours this employee reported through their own login, likewise. */}
+      <WorkedHoursReportsPanel
+        employeeId={employee.id}
+        canWrite={!readOnly}
+        onDecided={() => {
+          setCalendarKey((key) => key + 1)
+          void load()
+        }}
+      />
+
       {/* Unified calendar: worked time (for hourly) + absence on the same grid.
           The how-to lives behind the kicker's "?" (convention 7). */}
       <DetailSection
@@ -452,6 +480,7 @@ export default function SalaryRunEmployeeDetailPage({
           />
         )}
         <SalaryCalendar
+          key={calendarKey}
           employeeId={employee.id}
           salaryType={employee.salary_type}
           periodStart={calendarWindow.start}
@@ -498,6 +527,7 @@ export default function SalaryRunEmployeeDetailPage({
             mealSchablon={mealBenefitSchablonFromRunParams(run.calculation_params)}
             employmentType={employee.employment_type}
             personnelCategory={employee.personnel_category}
+            vacationRule={employee.vacation_rule}
             onAdded={load}
           />
         )}

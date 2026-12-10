@@ -2,6 +2,9 @@ import { Document, Page, Text, View, StyleSheet } from '@react-pdf/renderer'
 import type { ArsredovisningData, StatementRow } from './types'
 import { formatPdfKronor } from './pdf-format'
 import { roundThousands } from '@/lib/bokslut/ixbrl/thousand-kronor'
+import { cashFlowRowPrinted, k3CashFlowInput } from '@/lib/bokslut/ixbrl/k3-adapters'
+import type { K3CashFlowRow } from '@/lib/bokslut/ixbrl/types'
+import { KASSAFLODESANALYS_SECTION_HEADINGS } from '@/lib/reports/kassaflodesanalys-layout'
 import { pdfTextDeep } from '@/lib/pdf/number-text'
 import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
 import { EquitySpecificationTable } from './equity-specification-pdf'
@@ -14,6 +17,7 @@ import {
   PAPER_COPY_CERTIFICATION,
 } from './signature-pages'
 import { SignaturesPdf } from './signatures-pdf'
+import { KONTROLLBALANS_FIXED_SENTENCE, printsFixedKontrollbalansSentence } from './k3-kontrollbalans'
 
 /**
  * K3 årsredovisning PDF template (BFNAR 2012:1).
@@ -165,12 +169,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     paddingVertical: 3,
   },
-  reconciliationBlock: {
-    marginTop: 12,
-    padding: 10,
-    borderWidth: 0.5,
-    borderColor: '#888',
-  },
   // Draft watermark: while the K3 release flag is off (k3-release.ts)
   // completeness.ts classifies every K3 report as AR-K3-DRAFT-ONLY, so the
   // rendered PDF must say so on every page, not just in a cover banner.
@@ -240,6 +238,38 @@ function StatementTable({
   )
 }
 
+/**
+ * The kassaflödesanalys rows the document prints (cashFlowRowPrinted, the
+ * same rows the iXBRL file tags), under a heading per part.
+ */
+function CashFlowTable({ rows, hasPrevious }: { rows: K3CashFlowRow[]; hasPrevious: boolean }) {
+  const printed = rows.filter(cashFlowRowPrinted)
+  return (
+    <>
+      {printed.map((row, index) => {
+        const heading =
+          index === 0 || printed[index - 1].section !== row.section ? KASSAFLODESANALYS_SECTION_HEADINGS[row.section] : null
+        const style =
+          row.kind === 'total' ? styles.tableRowTotal : row.kind === 'subtotal' ? styles.tableRowSubtotal : styles.tableRow
+        return (
+          <View key={row.key} wrap={false}>
+            {heading && (
+              <Text style={{ fontFamily: 'Helvetica-Bold', marginTop: 8, marginBottom: 2 }}>{heading}</Text>
+            )}
+            <View style={style}>
+              <Text style={row.kind === 'line' && row.section !== 'likvida_medel' ? styles.colLabelIndent : styles.colLabel}>
+                {row.label}
+              </Text>
+              <Text style={styles.colAmount}>{fmt(row.current)}</Text>
+              <Text style={styles.colAmount}>{hasPrevious ? fmt(row.previous ?? 0) : ''}</Text>
+            </View>
+          </View>
+        )
+      })}
+    </>
+  )
+}
+
 function PageChrome({
   data,
   pageLabel,
@@ -286,6 +316,12 @@ export function ArsredovisningK3PDF({
   // the figures the iXBRL document tags (roundThousands), so the two agree.
   const overviewTkr = data.forvaltningsberattelse.flerarsoversikt_tkr === true
   const overviewAmount = (kronor: number) => fmt(overviewTkr ? roundThousands(kronor) : kronor)
+  // Balansomslutning, as the iXBRL document tags it (renderFlerarsoversikt).
+  const overviewTotals = data.forvaltningsberattelse.flerarsoversikt.some((row) => row.balance_sheet_total !== undefined)
+  // The kassaflödesanalys as the iXBRL file has it: the chapter 7 statement,
+  // or the summary a version stored before it carries.
+  const cashFlow = k3CashFlowInput(data)
+  const cashFlowHasPrevious = Boolean(cashFlow?.rows.some((row) => row.previous !== null))
   const agmDispositionDecision =
     data.forvaltningsberattelse.agm_disposition_outcome === 'proposal_approved'
       ? `Årsstämman beslutade att godkänna styrelsens förslag: ${data.forvaltningsberattelse.resultatdisposition}`
@@ -316,7 +352,8 @@ export function ArsredovisningK3PDF({
         <PageChrome data={data} pageLabel="Förvaltningsberättelse" />
         <Text style={styles.sectionTitle}>Förvaltningsberättelse</Text>
 
-        <Text style={styles.sectionTitle}>Verksamhet</Text>
+        {/* The taxonomy's heading (VerksamhetenAbstract), as the iXBRL document prints it. */}
+        <Text style={styles.sectionTitle}>Verksamheten</Text>
         <Text style={styles.paragraph}>{data.forvaltningsberattelse.description}</Text>
 
         <Text style={styles.sectionTitle}>Väsentliga händelser under räkenskapsåret</Text>
@@ -329,13 +366,13 @@ export function ArsredovisningK3PDF({
           </View>
         ))}
 
-        {data.forvaltningsberattelse.kontrollbalans_required
-          && !data.k3_forvaltningsberattelse?.some((item) => item.concept === 'Kontrollbalansrakning') && (
+        {printsFixedKontrollbalansSentence(
+          data.forvaltningsberattelse.kontrollbalans_required,
+          data.k3_forvaltningsberattelse,
+        ) && (
           <>
             <Text style={styles.sectionTitle}>Kontrollbalansräkning</Text>
-            <Text style={styles.paragraph}>
-              Kontrollbalansräkning har upprättats under räkenskapsåret enligt ABL 25 kap.
-            </Text>
+            <Text style={styles.paragraph}>{KONTROLLBALANS_FIXED_SENTENCE}</Text>
           </>
         )}
 
@@ -344,6 +381,7 @@ export function ArsredovisningK3PDF({
           <Text style={styles.colLabel}>År</Text>
           <Text style={styles.colAmount}>Nettoomsättning</Text>
           <Text style={styles.colAmount}>Resultat e.fin.poster</Text>
+          {overviewTotals && <Text style={styles.colAmount}>Balansomslutning</Text>}
           <Text style={styles.colAmount}>Soliditet (%)</Text>
         </View>
         {data.forvaltningsberattelse.flerarsoversikt.map((row) => (
@@ -351,6 +389,11 @@ export function ArsredovisningK3PDF({
             <Text style={styles.colLabel}>{row.year}</Text>
             <Text style={styles.colAmount}>{overviewAmount(row.net_revenue)}</Text>
             <Text style={styles.colAmount}>{overviewAmount(row.result_after_financial)}</Text>
+            {overviewTotals && (
+              <Text style={styles.colAmount}>
+                {row.balance_sheet_total === undefined ? '-' : overviewAmount(row.balance_sheet_total)}
+              </Text>
+            )}
             <Text style={styles.colAmount}>
               {row.soliditet_pct === null ? '-' : row.soliditet_pct.toFixed(1)}
             </Text>
@@ -360,7 +403,8 @@ export function ArsredovisningK3PDF({
         {data.equity_specification?.placement === 'management_report' && (
           <>
             <Text style={styles.sectionTitle}>Förändring av eget kapital (kr)</Text>
-            <EquitySpecificationTable year={data.equity_specification.current} />
+            <EquitySpecificationTable year={data.equity_specification.current} framework={data.equity_specification.row_labels} />
+            {data.equity_specification.comment && <Text style={styles.paragraph}>{data.equity_specification.comment}</Text>}
           </>
         )}
 
@@ -417,181 +461,19 @@ export function ArsredovisningK3PDF({
         />
       </Page>
 
-      {/* Kassaflödesanalys: K3 only. Rendered as a flat list of rows so the
-          page is laid out consistently with the other statements in this
-          template. */}
-      {data.kassaflodesanalys && (
-        <Page size="A4" style={styles.page}>
+      {/* Kassaflödesanalys: K3 only, the K3 kapitel 7 statement with its
+          comparative year, line by line as the iXBRL file tags it; no
+          account numbers. */}
+      {cashFlow && (
+        <Page size="A4" style={styles.page} wrap>
           <PageChrome data={data} pageLabel="Kassaflödesanalys" />
           <Text style={styles.sectionTitle}>Kassaflödesanalys (kr)</Text>
-          <Text style={[styles.paragraph, { fontSize: 9, color: '#666' }]}>
-            Indirekt metod enligt BFNAR 2012:1 kap 7.
-          </Text>
-
-          <Text style={styles.sectionTitle}>Den löpande verksamheten</Text>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Resultat efter finansiella poster</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.lopande.resultat_efter_finansiella_poster)}
-            </Text>
+          <View style={styles.tableHeader}>
+            <Text style={styles.colLabel}>Post</Text>
+            <Text style={styles.colAmount}>{data.fiscal_period.name}</Text>
+            <Text style={styles.colAmount}>{cashFlowHasPrevious ? (data.previous_period?.name ?? '') : ''}</Text>
           </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Justeringar för avskrivningar</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.lopande.avskrivningar)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Övriga ej-kassaflödespåverkande poster</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.lopande.ovriga_ej_kassaflodesposter)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Förändring av kortfristiga fordringar</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.lopande.delta_kortfristiga_fordringar)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Förändring av varulager</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.lopande.delta_varulager)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Förändring av kortfristiga skulder</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.lopande.delta_kortfristiga_skulder)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Betald inkomstskatt</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.lopande.skatt_betald)}
-            </Text>
-          </View>
-          {data.kassaflodesanalys.lopande.koncernbidrag !== 0 && (
-            <View style={styles.tableRow}>
-              <Text style={styles.colLabel}>Koncernbidrag</Text>
-              <Text style={styles.colAmount}>
-                {fmt(data.kassaflodesanalys.lopande.koncernbidrag)}
-              </Text>
-            </View>
-          )}
-          {data.kassaflodesanalys.lopande.ovriga_poster !== 0 && (
-            <View style={styles.tableRow}>
-              <Text style={styles.colLabel}>
-                Övriga poster (konto {data.kassaflodesanalys.unclassified_accounts.join(', ')})
-              </Text>
-              <Text style={styles.colAmount}>
-                {fmt(data.kassaflodesanalys.lopande.ovriga_poster)}
-              </Text>
-            </View>
-          )}
-          <View style={styles.tableRowSubtotal}>
-            <Text style={styles.colLabel}>Kassaflöde från den löpande verksamheten</Text>
-            <Text style={styles.colAmount}>{fmt(data.kassaflodesanalys.lopande.total)}</Text>
-          </View>
-
-          <Text style={styles.sectionTitle}>Investeringsverksamheten</Text>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Förvärv av anläggningstillgångar</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.investerings.forvarv_anlaggningar)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Avyttring av anläggningstillgångar</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.investerings.avyttring_anlaggningar)}
-            </Text>
-          </View>
-          {data.kassaflodesanalys.investerings.kortfristiga_placeringar !== 0 && (
-            <View style={styles.tableRow}>
-              <Text style={styles.colLabel}>Förändring av kortfristiga placeringar</Text>
-              <Text style={styles.colAmount}>
-                {fmt(data.kassaflodesanalys.investerings.kortfristiga_placeringar)}
-              </Text>
-            </View>
-          )}
-          <View style={styles.tableRowSubtotal}>
-            <Text style={styles.colLabel}>Kassaflöde från investeringsverksamheten</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.investerings.total)}
-            </Text>
-          </View>
-
-          <Text style={styles.sectionTitle}>Finansieringsverksamheten</Text>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Förändring av lån</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.finansierings.delta_lan)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Utdelningar till ägare</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.finansierings.utdelningar)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Nyemission</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.finansierings.nyemission)}
-            </Text>
-          </View>
-          <View style={styles.tableRow}>
-            <Text style={styles.colLabel}>Erhållna aktieägartillskott</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.finansierings.erhallna_aktieagartillskott)}
-            </Text>
-          </View>
-          <View style={styles.tableRowSubtotal}>
-            <Text style={styles.colLabel}>Kassaflöde från finansieringsverksamheten</Text>
-            <Text style={styles.colAmount}>
-              {fmt(data.kassaflodesanalys.finansierings.total)}
-            </Text>
-          </View>
-
-          <View style={styles.tableRowTotal}>
-            <Text style={styles.colLabel}>Årets kassaflöde</Text>
-            <Text style={styles.colAmount}>{fmt(data.kassaflodesanalys.total_cash_flow)}</Text>
-          </View>
-
-          <View style={styles.reconciliationBlock}>
-            <Text style={{ fontFamily: 'Helvetica-Bold', marginBottom: 4 }}>
-              Avstämning mot likvida medel (19xx)
-            </Text>
-            <View style={styles.tableRow}>
-              <Text style={styles.colLabel}>Ingående saldo</Text>
-              <Text style={styles.colAmount}>
-                {fmt(data.kassaflodesanalys.reconciliation.opening_cash_1xxx)}
-              </Text>
-            </View>
-            <View style={styles.tableRow}>
-              <Text style={styles.colLabel}>Utgående saldo</Text>
-              <Text style={styles.colAmount}>
-                {fmt(data.kassaflodesanalys.reconciliation.closing_cash_1xxx)}
-              </Text>
-            </View>
-            <View style={styles.tableRow}>
-              <Text style={styles.colLabel}>Faktisk förändring</Text>
-              <Text style={styles.colAmount}>
-                {fmt(data.kassaflodesanalys.reconciliation.delta_actual)}
-              </Text>
-            </View>
-            {!data.kassaflodesanalys.reconciliation.is_reconciled && (
-              <View style={styles.tableRow}>
-                <Text style={[styles.colLabel, { color: '#b91c1c' }]}>
-                  Avvikelse: kontrollera bokföringen
-                </Text>
-                <Text style={[styles.colAmount, { color: '#b91c1c' }]}>
-                  {fmt(data.kassaflodesanalys.reconciliation.mismatch_amount)}
-                </Text>
-              </View>
-            )}
-          </View>
+          <CashFlowTable rows={cashFlow.rows} hasPrevious={cashFlowHasPrevious} />
         </Page>
       )}
 
@@ -604,12 +486,15 @@ export function ArsredovisningK3PDF({
             <EquitySpecificationTable
               year={data.equity_specification.previous}
               caption={data.equity_specification.previous.name}
+              framework={data.equity_specification.row_labels}
             />
           )}
           <EquitySpecificationTable
             year={data.equity_specification.current}
             caption={data.equity_specification.current.name}
+            framework={data.equity_specification.row_labels}
           />
+          {data.equity_specification.comment && <Text style={styles.paragraph}>{data.equity_specification.comment}</Text>}
         </Page>
       )}
 

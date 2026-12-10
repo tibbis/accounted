@@ -2,12 +2,14 @@
 
 import { SIEJobFailedError, waitForSIEJob } from '@/lib/import/sie-job-client'
 import InvoiceCompletionRecovery from './InvoiceCompletionRecovery'
+import { FortnoxTopupSwitch } from './FortnoxTopupSwitch'
 import { describeImportResponseFailure, formatImportFailure } from '@/lib/import/import-failure'
 import { createContext, useState, useCallback, useContext, useEffect, useReducer, useRef } from 'react'
 import { useOAuthPopup } from '@/lib/hooks/use-oauth-popup'
 import { useAccounts } from '@/lib/reference-data/hooks'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { useTranslations } from 'next-intl'
+import { MigrationRestartOffer } from '@/components/import/MigrationRestartOffer'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { Badge } from '@/components/ui/badge'
 import { Progress } from '@/components/ui/progress'
@@ -54,16 +56,17 @@ import {
   ArcimDocumentImportRequestError,
   arcimDocumentImportReducer,
   arcimDocumentReconnectPlan,
+  discoverArcimDocuments,
   documentImportProgress,
   documentImportRunNote,
   documentOAuthProblemFromReason,
   documentReconnectRefused,
+  fetchKeptDocumentImport,
   fetchResumableDocumentImport,
   parseArcimDocumentResumeMarker,
   PROVIDER_CONNECTION_REFUSED_CODES,
   PROVIDER_DOCUMENT_SCOPES_UNAVAILABLE,
   PROVIDER_IMPORT_DOCUMENTS_RUNNING_ON_SERVER,
-  requestArcimDocumentImport,
   resumableDocumentImport,
   runArcimDocumentImportToCompletion,
   resolveArcimDocumentFollowUpProvider,
@@ -74,6 +77,7 @@ import {
   type ArcimDocumentImportResult,
   type ArcimDocumentImportState,
   type ArcimUnreachableDocumentSource,
+  type FinishedDocumentImportNote,
 } from './arcim-document-import-flow'
 import { MIGRATION_PROVIDERS, missingTokenCredential, tokenCredentials } from '@/lib/providers/catalog'
 import type { ProviderName } from '@/lib/providers/types'
@@ -195,6 +199,88 @@ function takeConnectAttempt(): ArcimProvider | null {
   }
 }
 
+/** The /connect request that opened the connect step; each provider window repeats it. */
+export interface ArcimConnectRequest {
+  provider: ArcimProvider
+  /** Re-run the provider's auth on the connection it already has (handleReconnect). */
+  reconnect?: boolean
+}
+
+interface ArcimConnectAnswer {
+  consentId: string
+  authType: 'oauth' | 'token'
+  authUrl?: string
+  activationUrl?: string
+  alreadyConnected?: boolean
+}
+
+export type ArcimProviderWindowOutcome =
+  | { kind: 'opened'; answer: ArcimConnectAnswer; popup: Window }
+  /** The popup was blocked: the page itself went to the provider. */
+  | { kind: 'left-page'; answer: ArcimConnectAnswer }
+  | { kind: 'connected'; answer: ArcimConnectAnswer }
+  /** The answer offers no window (no Lundify activation): the key field is the way. */
+  | { kind: 'no-window'; answer: ArcimConnectAnswer }
+  | { kind: 'window-closed'; answer: ArcimConnectAnswer }
+
+/**
+ * Open the provider login, or Lundify's activation for Björn Lundén, for one
+ * click. Its URL carries a one-time state that the callback spends on the
+ * provider's answer and that lapses ten minutes after /connect minted it, so
+ * every click asks /connect for a state of its own. Reopening the URL the
+ * step was entered with sent a retry after a refused callback to a spent
+ * state, which can only end in "ingen giltig migrationssession". The window
+ * opens blank inside the click and is pointed once /connect answers: opened
+ * after the request, the browser blocks it.
+ */
+export async function openArcimProviderWindow(
+  request: ArcimConnectRequest,
+): Promise<ArcimProviderWindowOutcome> {
+  const w = 600
+  const h = 700
+  const left = window.screenX + (window.outerWidth - w) / 2
+  const top = window.screenY + (window.outerHeight - h) / 2
+  const popup = window.open('', 'arcim-oauth', `width=${w},height=${h},left=${left},top=${top}`)
+  let answer: ArcimConnectAnswer
+  try {
+    const res = await fetch('/api/extensions/ext/arcim-migration/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(request),
+    })
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}))
+      throw new Error(apiErrorMessage(data, `HTTP ${res.status}`))
+    }
+    answer = await res.json() as ArcimConnectAnswer
+  } catch (error) {
+    popup?.close()
+    throw error
+  }
+  if (answer.alreadyConnected) {
+    popup?.close()
+    return { kind: 'connected', answer }
+  }
+  const url = answer.authType === 'oauth' ? answer.authUrl : answer.activationUrl
+  if (typeof url !== 'string' || !url) {
+    popup?.close()
+    return { kind: 'no-window', answer }
+  }
+  if (!popup) {
+    // Popup blocked: with the return value discarded, a blocked popup looked
+    // exactly like a successful one. Continue as a full-page redirect: with
+    // no window.opener the callback sends the page to
+    // /import?migration=..., which handleOAuthReturn resumes. Same treatment
+    // as SkatteverketConnectPanel.
+    storeConnectAttempt(request.provider)
+    window.location.href = url
+    return { kind: 'left-page', answer }
+  }
+  if (popup.closed) return { kind: 'window-closed', answer }
+  popup.location.href = url
+  return { kind: 'opened', answer, popup }
+}
+
 /**
  * Read the /migrate NDJSON stream: one JSON object per line. `progress`
  * events carry the orchestrator's real step labels and anchors; the stream
@@ -281,7 +367,11 @@ import type {
   AssetSkipReasons,
 } from '@/extensions/general/arcim-migration/types'
 import type { SieFetchFailure } from '@/extensions/general/arcim-migration/lib/sie-fetcher'
-import type { DocumentImportRunStatus } from '@/extensions/general/arcim-migration/lib/document-import-run'
+import type {
+  DocumentImportRunStatus,
+  FailedUnderlagSample,
+} from '@/extensions/general/arcim-migration/lib/document-import-run'
+import type { FortnoxTopupView } from '@/extensions/general/arcim-migration/lib/fortnox-topup'
 import {
   buildMigrateRequests,
   mergeMigrationResults,
@@ -302,8 +392,10 @@ import {
   enrichChangedAccountMappingWithVat,
   enrichAccountMappingsWithVat,
 } from '@/lib/import/account-vat-treatment'
+import { skippedVouchersSentence } from '@/lib/import/skipped-vouchers'
 import type { TheaterModel } from '@/lib/import/theater-model'
 import type { AccountMapping, ImportResult } from '@/lib/import/types'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import type { AccountVatTreatment } from '@/lib/vat/account-vat-treatment'
 import type { BASAccount } from '@/types'
 
@@ -630,7 +722,7 @@ interface ConnectionStatus {
      * Absent when the server could not tell or predates the field: then the
      * row says nothing about it.
      */
-    keyUse?: 'migration' | 'invoice_rows' | 'supplier_rows' | 'idle'
+    keyUse?: 'migration' | 'invoice_rows' | 'supplier_rows' | 'topup' | 'idle'
   }[]
   /** The 10 newest imports of any status: display only. */
   sieImports: SieImportSummary[]
@@ -658,6 +750,17 @@ interface ConnectionStatus {
    * Optional only for a server that predates the field.
    */
   underlagOnReplacedCopies?: number
+  /**
+   * A ledger import whose underlag no run ever fetched: the provider and how
+   * many imported verifikat came in without any document. Null otherwise;
+   * optional only for a server that predates the field.
+   */
+  underlagNotFetched?: { provider: ArcimProvider; vouchers: number } | null
+  /**
+   * The nightly top-up from Fortnox: its switch and latest run. Null when it
+   * was never turned on; optional only for a server that predates the field.
+   */
+  fortnoxTopup?: FortnoxTopupView | null
   entityCounts: {
     customers: number
     suppliers: number
@@ -717,7 +820,7 @@ export function replacedCopyUnderlagOffer(
   if (!consent) return null
   const runHere = run?.provider === consent.provider ? run : null
   const note = documentImportRunNote(runHere)
-  if (note?.kind === 'running' || note?.kind === 'resuming') return null
+  if (note?.kind === 'running' || note?.kind === 'resuming' || note?.kind === 'queued') return null
   return { consentId: consent.id, provider: consent.provider, count, reconnect: note?.kind === 'reconnect' }
 }
 
@@ -761,6 +864,51 @@ function ProviderMark({
   return <img src={logo} alt={alt} className={cn('h-8 w-8 shrink-0 rounded-sm object-contain', className)} />
 }
 
+/** How a finished run names a source the provider held back. */
+const UNREACHABLE_LEFT_OUT = {
+  supplier_invoice_files: 'ext_arcim_documents_last_run_unreachable',
+  customer_invoice_files: 'ext_arcim_documents_last_run_unreachable_customer_invoices',
+  voucher_files: 'ext_arcim_documents_last_run_unreachable_voucher_files',
+} as const satisfies Record<ArcimUnreachableDocumentSource['source'], string>
+
+/** What a finished underlag run left out, named the same under its connection and in the offer. */
+function documentRunLeftOut(
+  note: FinishedDocumentImportNote,
+  t: ReturnType<typeof useTranslations<'extensions'>>,
+): string[] {
+  return [
+    note.unmatched > 0 ? t('ext_arcim_documents_last_run_unmatched', { count: note.unmatched }) : null,
+    note.locked > 0 ? t('ext_arcim_documents_last_run_locked', { count: note.locked, years: note.lockedYears }) : null,
+    note.failed > 0 ? t('ext_arcim_documents_last_run_failed', { count: note.failed }) : null,
+    ...note.unreachable.map((source) => t(UNREACHABLE_LEFT_OUT[source])),
+  ].filter((item): item is string => item !== null)
+}
+
+/**
+ * A ledger import whose underlag never came: how many verifikat are in the
+ * books without their files, and the two ways to get them (the row's "Hämta
+ * underlag", or the files themselves when the provider can no longer be
+ * reached).
+ */
+export function UnderlagNotFetchedLine({ provider, vouchers }: { provider: string; vouchers: number }) {
+  const t = useTranslations('extensions')
+  const line = 'mt-0.5 text-xs text-muted-foreground tabular-nums'
+  return (
+    <>
+      <p className={line}>{t('ext_arcim_documents_not_fetched', { provider, count: vouchers })}</p>
+      <p className={line}>
+        {t('ext_arcim_documents_not_fetched_files', { provider })}{' '}
+        <Link
+          href={UNDERLAG_UPLOAD_HREF}
+          className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+        >
+          {t('ext_arcim_documents_upload_link')}
+        </Link>
+      </p>
+    </>
+  )
+}
+
 /** The latest underlag run under its connection: what came in, and what did not. */
 export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus }) {
   const t = useTranslations('extensions')
@@ -771,6 +919,7 @@ export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus })
     const provider = ARCIM_PROVIDERS.find(p => p.id === note.provider)?.name ?? note.provider
     return <p className={line}>{t('ext_arcim_documents_last_run_reconnect', { date: formatDate(note.date), provider })}</p>
   }
+  if (note.kind === 'queued') return <p className={line}>{t('ext_arcim_documents_last_run_queued')}</p>
   if (note.kind !== 'complete') {
     return (
       <p className={line}>
@@ -782,18 +931,15 @@ export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus })
       </p>
     )
   }
-  const left = [
-    note.unmatched > 0 ? t('ext_arcim_documents_last_run_unmatched', { count: note.unmatched }) : null,
-    note.locked > 0 ? t('ext_arcim_documents_last_run_locked', { count: note.locked, years: note.lockedYears }) : null,
-    note.failed > 0 ? t('ext_arcim_documents_last_run_failed', { count: note.failed }) : null,
-    note.unreachable ? t('ext_arcim_documents_last_run_unreachable') : null,
-  ].filter((item): item is string => item !== null)
+  const left = documentRunLeftOut(note, t)
+  const provider = ARCIM_PROVIDERS.find(p => p.id === run.provider)?.name ?? run.provider
   return (
     <>
       <p className={line}>
         {t('ext_arcim_documents_last_run_complete', { date: formatDate(note.date), present: note.present, total: note.total })}
       </p>
       {left.length > 0 && <p className={line}>{t('ext_arcim_documents_last_run_left', { items: left.join(', ') })}</p>}
+      <FailedUnderlagList samples={note.failedSamples} failed={note.failed} provider={provider} />
     </>
   )
 }
@@ -804,6 +950,7 @@ export function ProviderStep({
   onFetchDocuments,
   onReconnectDocuments,
   onDisconnect,
+  onTopupChanged,
   connectionStatus,
   isLoadingStatus,
 }: {
@@ -817,6 +964,8 @@ export function ProviderStep({
    */
   onReconnectDocuments?: (consentId: string, provider: ArcimProvider) => void
   onDisconnect: (consentId: string) => void
+  /** The nightly top-up was switched: read the connections again (the key's line depends on it). */
+  onTopupChanged?: () => void
   connectionStatus: ConnectionStatus | null
   isLoadingStatus: boolean
 }) {
@@ -964,6 +1113,16 @@ export function ProviderStep({
                       && connectionStatus?.latestDocumentImport?.provider === consent.provider && (
                       <DocumentImportRunLine run={connectionStatus.latestDocumentImport} />
                     )}
+                    {/* No run ever fetched the underlag: the verifikat are in
+                        the books without their files, said with the count and
+                        the two ways to get them, so the migration does not
+                        read as failed. */}
+                    {connectionStatus?.underlagNotFetched?.provider === consent.provider && (
+                      <UnderlagNotFetchedLine
+                        provider={providerInfo?.name ?? consent.provider}
+                        vouchers={connectionStatus.underlagNotFetched.vouchers}
+                      />
+                    )}
                     {/* What the stored key is for now (crm#1476): customers
                         asked whether it is still used and whether Accounted
                         can change anything in the source. It only reads. */}
@@ -976,6 +1135,15 @@ export function ProviderStep({
                       <p className="mt-0.5 text-xs text-muted-foreground">
                         {t('ext_arcim_key_in_use_rows', { provider: providerInfo?.name ?? consent.provider })}
                       </p>
+                    )}
+                    {/* A company still booking in Fortnox after the move
+                        tops the imported years up every night. */}
+                    {hasSieImport && consent.provider === 'fortnox' && (
+                      <FortnoxTopupSwitch
+                        consentId={consent.id}
+                        initial={connectionStatus?.fortnoxTopup ?? null}
+                        onChanged={onTopupChanged}
+                      />
                     )}
                     {underlagWaitsForLedger && (
                       <p id={`underlag-after-ledger-${consent.id}`} className="mt-0.5 text-xs text-muted-foreground">
@@ -1178,13 +1346,15 @@ function ConnectStep({
   authType: 'oauth' | 'token' | null
   isLoading: boolean
   error: string | null
+  /** Set when the provider offers a login: each click opens one of its own. */
   authUrl: string | null
-  /** Björn Lundén only: Lundify's activation redirect, when BL issued us a key. */
+  /** Björn Lundén only: set when Lundify's activation is offered (BL issued us a key). */
   activationUrl: string | null
   consentId: string | null
-  /** Opens the provider login (or Lundify activation) popup: the parent owns
-   *  it so the click and its outcome can be counted. */
-  onOpenProviderWindow: (url: string) => void
+  /** Opens the provider login (or Lundify activation) popup with a state of
+   *  its own (openArcimProviderWindow): the parent owns it so the click and
+   *  its outcome can be counted. */
+  onOpenProviderWindow: () => void
   onTokenSubmit: (apiToken: string, companyId: string) => void
   onBack: () => void
 }) {
@@ -1209,19 +1379,19 @@ function ConnectStep({
   const hasLundifyActivation = isClientCredentials && !!activationUrl
   const manualKeyVisible = !hasLundifyActivation || showManualKey
 
-  // WINT has no API keys: the "token" is the user's WINT login (e-post +
-  // lösenord), exchanged server-side for ett tokenpar; lösenordet sparas aldrig.
-  const isWintLogin = provider === 'wint'
+  // WINT: the username and API key of an app the customer creates inside
+  // WINT (why, and not the account's login: submitProviderToken).
+  const isWint = provider === 'wint'
   // The fields come from the catalog rule /submit-token checks. Briox: the
   // account ID is the `clientid` half of the token exchange; WINT reuses the
-  // company field for the login e-mail.
+  // company field for the app's username.
   const { secret: needsApiToken, companyId: needsCompanyId } = tokenCredentials(provider)
   const companyIdLabel = provider === 'briox'
     ? 'Konto-ID'
     : provider === 'bjornlunden'
       ? 'Företagsnyckel (User-Key)'
       : provider === 'wint'
-        ? 'E-postadress'
+        ? t('ext_arcim_wint_username_label')
         : provider === 'bokio'
           ? t('ext_arcim_bokio_company_id_label')
           : 'Företags-ID'
@@ -1230,8 +1400,8 @@ function ConnectStep({
     ? t('ext_arcim_bl_activate_description', { appName: branding.appName })
     : isClientCredentials
     ? t('ext_arcim_bl_token_description', { appName: branding.appName })
-    : isWintLogin
-      ? `Logga in med dina WINT-uppgifter för att ge ${branding.appName.toLowerCase()} tillgång att läsa din bokföringsdata. Lösenordet används en gång för att skapa anslutningen och sparas aldrig.`
+    : isWint
+      ? t('ext_arcim_wint_token_description', { appName: branding.appName.toLowerCase() })
       : provider === 'briox'
         ? `Ange ditt konto-ID och din applikationstoken från Briox för att ge ${branding.appName.toLowerCase()} tillgång att läsa din bokföringsdata.`
         : provider === 'bokio'
@@ -1242,8 +1412,8 @@ function ConnectStep({
 
   const tokenHelpText = isClientCredentials
     ? t('ext_arcim_bl_token_help')
-    : isWintLogin
-      ? `Använd samma e-postadress och lösenord som när du loggar in på app.wint.se. Kräver ditt WINT-konto BankID-inloggning kan anslutningen inte skapas ännu: be i så fall WINT om en SIE-fil och importera den manuellt.`
+    : isWint
+      ? t('ext_arcim_wint_token_help')
       : provider === 'bokio'
       ? t('ext_arcim_bokio_token_help')
       : provider === 'briox'
@@ -1278,7 +1448,7 @@ function ConnectStep({
             Klicka nedan för att logga in i {providerName}.
             Fönstret stängs automatiskt när du är klar.
           </p>
-          <Button onClick={() => onOpenProviderWindow(authUrl)}>
+          <Button onClick={() => onOpenProviderWindow()}>
             Logga in i {providerName}
             <ArrowTopRightOnSquareIcon className="h-4 w-4" />
           </Button>
@@ -1290,7 +1460,7 @@ function ConnectStep({
           providers, so the same listener resumes the wizard. */}
       {authType === 'token' && consentId && !isLoading && hasLundifyActivation && activationUrl && (
         <div className="space-y-4">
-          <Button onClick={() => onOpenProviderWindow(activationUrl)}>
+          <Button onClick={() => onOpenProviderWindow()}>
             {t('ext_arcim_bl_activate_button')}
             <ArrowTopRightOnSquareIcon className="h-4 w-4" />
           </Button>
@@ -1312,20 +1482,18 @@ function ConnectStep({
           <p className="text-sm text-muted-foreground">
             {tokenHelpText}
           </p>
-          {/* WINT is a login form: e-mail reads above password (CSS order;
-              the button keeps its place). Other token providers keep
-              token-first order. */}
-          <div className={cn('space-y-3', isWintLogin && 'flex flex-col gap-3 space-y-0')}>
+          {/* WINT shows the pair the way its own screen does: username above
+              API key (CSS order; the button keeps its place). Other token
+              providers keep token-first order. */}
+          <div className={cn('space-y-3', isWint && 'flex flex-col gap-3 space-y-0')}>
             {needsApiToken && (
-              <div className={cn(isWintLogin && 'order-2')}>
+              <div className={cn(isWint && 'order-2')}>
                 <label htmlFor="apiToken" className="text-sm font-medium">
                   {provider === 'briox'
                     ? 'Applikationstoken'
-                    : isWintLogin
-                      ? 'Lösenord'
-                      : provider === 'bokio'
-                        ? t('ext_arcim_bokio_token_label')
-                        : 'API-nyckel'}
+                    : provider === 'bokio'
+                      ? t('ext_arcim_bokio_token_label')
+                      : 'API-nyckel'}
                 </label>
                 <Input
                   id="apiToken"
@@ -1335,10 +1503,8 @@ function ConnectStep({
                   placeholder={
                     provider === 'briox'
                       ? 'Klistra in din applikationstoken'
-                      : isWintLogin
-                        ? 'Ditt lösenord hos WINT'
-                        : provider === 'bokio'
-                          ? t('ext_arcim_bokio_token_placeholder')
+                      : provider === 'bokio'
+                        ? t('ext_arcim_bokio_token_placeholder')
                         : 'Klistra in din API-nyckel'
                   }
                   value={apiToken}
@@ -1347,22 +1513,22 @@ function ConnectStep({
               </div>
             )}
             {needsCompanyId && (
-              <div className={cn(isWintLogin && 'order-1')}>
+              <div className={cn(isWint && 'order-1')}>
                 <label htmlFor="companyId" className="text-sm font-medium">
                   {companyIdLabel}
                 </label>
                 <Input
                   id="companyId"
                   name="companyId_nocomplete"
-                  type={isWintLogin ? 'email' : 'text'}
+                  type="text"
                   autoComplete="new-password"
                   placeholder={
                     isClientCredentials
                       ? 'Företagsnyckel, t.ex. 1f0e2d3c-4b5a-...'
                       : provider === 'briox'
                         ? 'Det långa numret inom parentes, t.ex. 35649125'
-                        : isWintLogin
-                          ? 'namn@foretaget.se'
+                        : isWint
+                          ? t('ext_arcim_wint_username_placeholder')
                           : 'GUID från URL:en, t.ex. 14ccad83-67f6-49bd-...'
                   }
                   value={companyId}
@@ -1371,7 +1537,7 @@ function ConnectStep({
               </div>
             )}
             <Button
-              className={cn(isWintLogin && 'order-3')}
+              className={cn(isWint && 'order-3')}
               onClick={() => onTokenSubmit(apiToken, companyId)}
               disabled={!canSubmit}
             >
@@ -1432,9 +1598,9 @@ export function sieErrorRemedy(sieError: SieFetchFailure): SieErrorRemedy {
     case 'PROVIDER_UNREACHABLE':
       return { kind: 'unavailable', action: 'retry', file: 'provider' }
     default:
-      // PROVIDER_SIE_FETCH_FAILED: a timeout, an empty export, an error the
-      // classifier has no class for. Nothing says it will pass, so the
-      // sentence does not promise that it is temporary.
+      // PROVIDER_TIMEOUT, and PROVIDER_SIE_FETCH_FAILED: an empty export, an
+      // error the classifier has no class for. Nothing says it will pass, so
+      // the sentence does not promise that it is temporary.
       return { kind: 'failed', action: 'retry', file: 'provider' }
   }
 }
@@ -1926,6 +2092,9 @@ export function OptionsStep({
                 {importedYears.length > 0 && (
                   <p className="pt-1 text-xs text-muted-foreground">{t('ext_arcim_option_sie_replace_help')}</p>
                 )}
+                {/* A year imported again stornos its earlier import; the
+                    clean restart is named beside the choice. */}
+                {yearsToReplace.length > 0 && <MigrationRestartOffer className="pt-2" />}
               </div>
             )}
             {/* Verifikationsserie: one aligned row, not a nested box. */}
@@ -2262,24 +2431,7 @@ function FiscalYearLine({ result, index }: { result: ImportResult; index: number
     : `Räkenskapsår ${index + 1}`
 
   // The one ochre sentence: vouchers the import could not carry over.
-  let skippedSentence: string | null = null
-  if (d?.skippedVouchers && d.skippedVouchers.total > 0) {
-    const parts: string[] = []
-    if (d.skippedVouchers.empty > 0) parts.push(`${d.skippedVouchers.empty} tomma`)
-    if (d.skippedVouchers.unbalanced > 0) parts.push(`${d.skippedVouchers.unbalanced} obalanserade`)
-    if (d.skippedVouchers.singleLine > 0) parts.push(`${d.skippedVouchers.singleLine} enradiga`)
-    if (d.skippedVouchers.unmapped > 0) {
-      // Name the accounts (issue #2212): a count alone sends the user to diff
-      // the general ledger against the source system by hand.
-      const perAccount = (d.skippedVouchers.unmappedAccounts ?? [])
-        .map((a) => `konto ${a.account}: ${a.vouchers}`)
-        .join(', ')
-      parts.push(
-        `${d.skippedVouchers.unmapped} med ej kopplade konton${perAccount ? ` (${perAccount})` : ''}`
-      )
-    }
-    skippedSentence = `${d.skippedVouchers.total} verifikationer hoppades över (${parts.join(', ')}): saldon har justerats automatiskt via omföringsverifikation.`
-  }
+  const skippedSentence = skippedVouchersSentence(d)
 
   const remarks = remainingWarnings(result)
   const infoLines = fiscalYearInfoLines(result)
@@ -2407,6 +2559,62 @@ function DocumentDisclosure({ summary, children }: { summary: string; children: 
   )
 }
 
+/** How a failed file is named: by the verifikat it was meant for, or by its invoice. */
+const FAILED_UNDERLAG_ITEM = {
+  voucher: 'ext_arcim_documents_failed_item_voucher',
+  supplier_invoice: 'ext_arcim_documents_failed_item_supplier_invoice',
+  customer_invoice: 'ext_arcim_documents_failed_item_customer_invoice',
+} as const satisfies Record<FailedUnderlagSample['kind'], string>
+
+/**
+ * Which files "Kunde inte hämtas" counts, one click down: each by its
+ * verifikat (a link when the verifikat is here) or its invoice, in the
+ * source's own numbering. A count alone left a byrå unable to find the few
+ * among thousands of verifikat without underlag before cancelling the old
+ * system. Runs stored before the names were kept show nothing here. A copy
+ * the provider will not hand out (a credited Bokio invoice) says so: asking
+ * again does not bring it, so its copy is kept from the provider.
+ */
+function FailedUnderlagList({
+  samples,
+  failed,
+  provider,
+}: {
+  samples: FailedUnderlagSample[]
+  failed: number
+  provider: string
+}) {
+  const t = useTranslations('extensions')
+  if (samples.length === 0) return null
+  const more = failed - samples.length
+  return (
+    <DocumentDisclosure summary={t('ext_arcim_documents_failed_show')}>
+      <ul className="space-y-0.5 tabular-nums">
+        {samples.map((sample) => {
+          const name = t(FAILED_UNDERLAG_ITEM[sample.kind], { label: sample.label, provider })
+          const dated = sample.date ? `${name}, ${formatDate(sample.date)}` : name
+          const text = sample.refused ? `${dated}: ${t('ext_arcim_documents_failed_item_refused', { provider })}` : dated
+          return (
+            <li key={sample.uploadId}>
+              {sample.journalEntryId ? (
+                <Link
+                  href={`/bookkeeping/${sample.journalEntryId}`}
+                  className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+                >
+                  {text}
+                </Link>
+              ) : (
+                text
+              )}
+            </li>
+          )
+        })}
+        {more > 0 && <li>{t('ext_arcim_documents_failed_more', { count: more })}</li>}
+      </ul>
+    </DocumentDisclosure>
+  )
+}
+
 /** The icon column of a documents state, aligned with the first line of its lead. */
 const DOCUMENT_STATE_ICON = 'mt-1 h-4 w-4 shrink-0'
 
@@ -2466,6 +2674,7 @@ function DocumentOutcomeRow({
   label,
   hint,
   tone = 'muted',
+  detail,
   children,
 }: {
   count: number
@@ -2473,6 +2682,8 @@ function DocumentOutcomeRow({
   hint: string
   /** `failed` is the one count that is a failure, so the one in the failure colour. */
   tone?: 'muted' | 'failed'
+  /** Under the hint: which items the count is, one click down. */
+  detail?: React.ReactNode
   children?: React.ReactNode
 }) {
   return (
@@ -2489,6 +2700,7 @@ function DocumentOutcomeRow({
         <div className="min-w-0 flex-1">
           <p className="text-[13px] leading-5">{label}</p>
           <p className="text-xs leading-5 text-muted-foreground">{hint}</p>
+          {detail}
         </div>
         {children && <div className="flex shrink-0 flex-wrap items-center gap-2">{children}</div>}
       </div>
@@ -2517,9 +2729,21 @@ export function DocumentImportFollowUp({
 }) {
   const t = useTranslations('extensions')
 
-  if (state.phase === 'hidden' || state.phase === 'dismissed') return null
+  if (state.phase === 'hidden') return null
 
   const provider = ARCIM_PROVIDERS.find(p => p.id === state.provider)?.name ?? state.provider ?? ''
+
+  // "Inte nu" leaves the migration's result as it is, with one line that the
+  // underlag found did not come and how to get them later: without it the
+  // verifikat read as having come in without their files for good.
+  if (state.phase === 'dismissed') {
+    if (state.found <= 0) return null
+    return (
+      <p className="max-w-3xl text-[13px] leading-5 text-muted-foreground tabular-nums">
+        {t('ext_arcim_documents_dismissed', { provider, count: state.found })}
+      </p>
+    )
+  }
 
   // Underlag whose verifikat sits in a klarmarkerat or locked year: the
   // database refuses those links, so a retry cannot help. Say which years and
@@ -2551,7 +2775,7 @@ export function DocumentImportFollowUp({
     (entry: ArcimUnreachableDocumentSource) => {
       const scope = t(`ext_arcim_documents_scope_${entry.scope}`)
       const answer = entry.providerMessage
-        ? t('ext_arcim_documents_provider_message', { provider: 'Fortnox', message: entry.providerMessage })
+        ? t('ext_arcim_documents_provider_message', { provider, message: entry.providerMessage })
         : null
       return (
         <DocumentNote
@@ -2560,18 +2784,25 @@ export function DocumentImportFollowUp({
           action={entry.scope === reconnectScope ? (
             <Button variant="outline" onClick={onReconnect}>
               <ArrowPathIcon className="h-3.5 w-3.5" />
-              {t('ext_arcim_documents_reconnect_action')}
+              {state.provider === 'fortnox'
+                ? t('ext_arcim_documents_reconnect_action')
+                : t('ext_arcim_documents_reconnect_provider', { provider })}
             </Button>
           ) : undefined}
         >
           <p>
             {entry.source === 'customer_invoice_files'
-              ? t(`ext_arcim_documents_customer_invoice_files_${entry.reason}`, { scope })
-              : t(`ext_arcim_documents_supplier_files_${entry.reason}`, { scope })}
+              ? t(`ext_arcim_documents_customer_invoice_files_${entry.reason}`, { scope, provider })
+              : entry.source === 'voucher_files'
+                ? t(`ext_arcim_documents_voucher_files_${entry.reason}`, { scope, provider })
+                : t(`ext_arcim_documents_supplier_files_${entry.reason}`, { scope })}
           </p>
-          {entry.reason === 'permission' ? (
+          {/* The voucher files are held back by the access the connection
+              was given, not by the user's rights in Fortnox: the reconnect
+              beside the note asks for it, so the rights remedy is not shown. */}
+          {entry.reason === 'permission' && entry.source !== 'voucher_files' ? (
             <DocumentDisclosure summary={t('ext_arcim_documents_supplier_files_how')}>
-              <p>{t('ext_arcim_documents_supplier_files_remedy', { provider: 'Fortnox', scope })}</p>
+              <p>{t('ext_arcim_documents_supplier_files_remedy', { provider, scope })}</p>
               {answer && <p>{answer}</p>}
             </DocumentDisclosure>
           ) : answer ? (
@@ -2650,9 +2881,49 @@ export function DocumentImportFollowUp({
         : []),
       ...unreachableNotes,
     ]
-    // After a migration, say once that the files can come later on their
-    // own: re-running the migration for them is what this replaces.
-    body = (
+    const finished = state.finished ?? null
+    const leftOut = finished ? documentRunLeftOut(finished, t) : []
+    // A run the server finished on this connection leads: its files are on
+    // their verifikat, and fetching again (for files added in the source
+    // since) is the quiet way on that says it only adds what is missing. An
+    // offer led by "Hämta N underlag" had customers whose files were all in
+    // place fetch every one of them again.
+    // Otherwise, after a migration, say once that the files can come later
+    // on their own: re-running the migration for them is what this replaces.
+    body = finished ? (
+      <DocumentState
+        icon={<CheckCircleIcon className={cn(DOCUMENT_STATE_ICON, 'text-foreground')} aria-hidden="true" />}
+        lead={t('ext_arcim_documents_last_run_complete', {
+          date: formatDate(finished.date),
+          present: finished.present,
+          total: finished.total,
+        })}
+        sub={leftOut.length > 0 ? (
+          <>
+            {t('ext_arcim_documents_last_run_left', { items: leftOut.join(', ') })}
+            <FailedUnderlagList samples={finished.failedSamples} failed={finished.failed} provider={provider} />
+          </>
+        ) : undefined}
+      >
+        {notes.length > 0 && <ul className="space-y-2">{notes}</ul>}
+        <div className="space-y-2">
+          <p className="text-[13px] leading-5 text-muted-foreground">
+            {t('ext_arcim_documents_fetch_again_hint', { provider })}
+          </p>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+            <Button variant="outline" onClick={onImport}>
+              <ArrowPathIcon className="h-4 w-4" />
+              {t('ext_arcim_documents_fetch_again')}
+            </Button>
+            {!standalone && (
+              <Button variant="ghost" onClick={onDismiss}>
+                {t('ext_arcim_documents_not_now')}
+              </Button>
+            )}
+          </div>
+        </div>
+      </DocumentState>
+    ) : (
       <DocumentState
         lead={standalone
           ? t('ext_arcim_documents_prompt_standalone', { count: state.found, provider })
@@ -2693,8 +2964,8 @@ export function DocumentImportFollowUp({
       // The run is a success with exceptions, never a scoreboard: what landed
       // leads, and only the counts above zero follow, each with its own way
       // forward.
-      const { linked, skipped, unmatched, failed, customerInvoicePdfs } = state.result
-      // Customer invoice copies (Fortnox) say where they went: a copy on the
+      const { linked, skipped, unmatched, failed, failedSamples, customerInvoicePdfs } = state.result
+      // Customer invoice copies (Fortnox, Visma, Bokio) say where they went: a copy on the
       // invoice only is archived but not on a verifikat, so the lead, which
       // counts what is on the verifikat, leaves it out.
       const invoiceOnly = customerInvoicePdfs?.invoiceOnly ?? 0
@@ -2708,11 +2979,11 @@ export function DocumentImportFollowUp({
           : null,
         // Among "Kunde inte hämtas" below: the ones a retry will not bring.
         (customerInvoicePdfs?.refused ?? 0) > 0
-          ? t('ext_arcim_documents_customer_invoice_pdfs_refused', { count: customerInvoicePdfs?.refused ?? 0 })
+          ? t('ext_arcim_documents_customer_invoice_pdfs_refused', { count: customerInvoicePdfs?.refused ?? 0, provider })
           : null,
       ].filter((part): part is string => part !== null)
       const customerSummary = customerParts.length > 0
-        ? t('ext_arcim_documents_customer_invoice_pdfs', { items: customerParts.join(', ') })
+        ? t('ext_arcim_documents_customer_invoice_pdfs', { provider, items: customerParts.join(', ') })
         : null
       const skippedLine = skipped > 0 ? t('ext_arcim_documents_result_skipped', { count: skipped }) : null
       body = (
@@ -2734,6 +3005,7 @@ export function DocumentImportFollowUp({
                   tone="failed"
                   label={t('ext_arcim_documents_failed')}
                   hint={t('ext_arcim_documents_partial_failure')}
+                  detail={<FailedUnderlagList samples={failedSamples ?? []} failed={failed} provider={provider} />}
                 >
                   <Button variant="outline" onClick={onImport}>
                     <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
@@ -2987,6 +3259,8 @@ export function ResultStep({
     // the underlag flow is the whole page.
     const documentProvider =
       ARCIM_PROVIDERS.find(p => p.id === documentImportState.provider)?.name ?? documentImportState.provider ?? ''
+    // From Visma the import reads only the customer invoices' own PDFs.
+    const invoicePdfsOnly = documentImportState.provider === 'visma'
     // One title, one short promise (the bookkeeping does not change), the
     // mechanics behind the "?": the page says what it does before the user
     // presses anything.
@@ -3002,11 +3276,17 @@ export function ResultStep({
                 {t('ext_arcim_documents_title_standalone', { provider: documentProvider })}
               </h2>
               <HelpPopover>
-                <p>{t('ext_arcim_documents_standalone_help', { provider: documentProvider })}</p>
+                <p>
+                  {t(invoicePdfsOnly ? 'ext_arcim_documents_standalone_help_invoice_pdfs' : 'ext_arcim_documents_standalone_help', {
+                    provider: documentProvider,
+                  })}
+                </p>
               </HelpPopover>
             </div>
             <p className="mt-1 text-[13px] leading-5 text-muted-foreground">
-              {t('ext_arcim_documents_standalone_lede', { provider: documentProvider })}
+              {t(invoicePdfsOnly ? 'ext_arcim_documents_standalone_lede_invoice_pdfs' : 'ext_arcim_documents_standalone_lede', {
+                provider: documentProvider,
+              })}
             </p>
           </div>
         </div>
@@ -3019,13 +3299,15 @@ export function ResultStep({
           onReconnect={onReconnectDocuments}
         />
         {/* Tillbaka is always there; the way on to the vouchers only once
-            the files are on them, so no state has two primary actions. */}
+            the files are on them (this run, or a finished one the server
+            keeps), so no state has two primary actions. */}
         <div className="flex flex-col-reverse gap-3 border-t-hairline pt-6 sm:flex-row sm:justify-between">
           <Button variant="outline" onClick={onDone}>
             <ArrowLeftIcon className="h-4 w-4" />
             {t('ext_arcim_documents_standalone_back')}
           </Button>
-          {documentImportState.phase === 'complete' && (
+          {(documentImportState.phase === 'complete'
+            || (documentImportState.phase === 'offered' && documentImportState.finished != null)) && (
             <Button asChild>
               <Link href="/bookkeeping">
                 {t('ext_arcim_documents_view_entries')}
@@ -3690,9 +3972,10 @@ export default function ArcimMigrationWorkspace({
 
   // ── Fetch connection status on mount ───────────────────────────
 
-  const fetchStatus = useCallback(async () => {
+  const fetchStatus = useCallback(async (options: { quiet?: boolean } = {}) => {
     try {
-      setIsLoadingStatus(true)
+      // A quiet read keeps the page as it is until the answer is in.
+      if (!options.quiet) setIsLoadingStatus(true)
       const res = await fetch('/api/extensions/ext/arcim-migration/status')
       if (res.ok) {
         const data = await res.json()
@@ -3701,9 +3984,10 @@ export default function ArcimMigrationWorkspace({
     } catch {
       // Non-critical: just means we can't show existing connections
     } finally {
-      setIsLoadingStatus(false)
+      if (!options.quiet) setIsLoadingStatus(false)
     }
   }, [])
+  const refreshStatusQuietly = useCallback(() => { void fetchStatus({ quiet: true }) }, [fetchStatus])
 
   useEffect(() => {
     fetchStatus()
@@ -3793,7 +4077,12 @@ export default function ArcimMigrationWorkspace({
     }
   }, [])
 
+  // The /connect request that opened the connect step: its provider window
+  // repeats it, so every window carries a state of its own.
+  const connectRequestRef = useRef<ArcimConnectRequest | null>(null)
+
   const handleSelectProvider = useCallback(async (provider: ArcimProvider) => {
+    connectRequestRef.current = { provider }
     setSelectedProvider(provider)
     setDocumentsOnly(false)
     setStep('connect')
@@ -3875,39 +4164,53 @@ export default function ArcimMigrationWorkspace({
   }, [])
 
   // First connect: the provider login, or Lundify's activation for Björn
-  // Lundén. Both answer through the same popup and postMessage listener.
-  const handleOpenProviderWindow = useCallback((url: string) => {
-    if (selectedProvider) startConnectAttempt(selectedProvider)
-    const w = 600
-    const h = 700
-    const left = window.screenX + (window.outerWidth - w) / 2
-    const top = window.screenY + (window.outerHeight - h) / 2
-    const popup = window.open(url, 'arcim-oauth', `width=${w},height=${h},left=${left},top=${top}`)
-    if (!popup) {
-      // Popup blocked: with the return value discarded, a blocked
-      // popup looked exactly like a successful one (nothing opens,
-      // nothing is said, the user clicks again). Fall back to the
-      // full-page flow instead. The callback already supports it:
-      // with no window.opener it redirects to
-      // /import?migration=connected&consentId=..., which
-      // handleOAuthReturn consumes and resumes the wizard at the
-      // preview step. Same treatment as SkatteverketConnectPanel.
-      if (selectedProvider) storeConnectAttempt(selectedProvider)
-      window.location.href = url
-      return
+  // Lundén. Both answer through the same popup and postMessage listener. The
+  // window gets a fresh state from /connect on every click, so a retry after
+  // a refused callback no longer reopens the state that callback spent.
+  const handleOpenProviderWindow = useCallback(async () => {
+    const request = connectRequestRef.current
+      ?? (selectedProvider ? { provider: selectedProvider } : null)
+    if (!request) return
+    startConnectAttempt(request.provider)
+    setError(null)
+    setIsLoading(true)
+    try {
+      const outcome = await openArcimProviderWindow(request)
+      const { answer } = outcome
+      // The click's /connect may have replaced the step's consent: the key
+      // field and the next click go on with this one.
+      setConsentId(answer.consentId)
+      setAuthType(answer.authType)
+      setAuthUrl(answer.authType === 'oauth' && answer.authUrl ? answer.authUrl : null)
+      setActivationUrl(typeof answer.activationUrl === 'string' ? answer.activationUrl : null)
+      if (outcome.kind === 'connected') {
+        finishConnectAttempt('success')
+        await loadPreview(answer.consentId)
+        return
+      }
+      if (outcome.kind === 'window-closed') {
+        finishConnectAttempt('window_closed')
+        return
+      }
+      if (outcome.kind !== 'opened') return
+      oauthPopupRef.current = outcome.popup
+      // Closing the login window before it answers is an outcome of its own.
+      // The popup posts its result and then closes, but the message can reach
+      // this window after the close is observed. Here the close only records
+      // telemetry, so the watch waits 3 s instead of the default 0.5 s: a late
+      // success or error stops it first and is recorded as what it was.
+      clearOAuthPopupWatch()
+      stopOAuthPopupWatchRef.current = watchArcimOAuthPopup(outcome.popup, () => {
+        stopOAuthPopupWatchRef.current = null
+        finishConnectAttempt('window_closed')
+      }, 500, 3000)
+    } catch (err) {
+      finishConnectAttempt('provider_error')
+      setError(err instanceof Error ? getUserErrorMessage(err) : 'Anslutning misslyckades')
+    } finally {
+      setIsLoading(false)
     }
-    oauthPopupRef.current = popup
-    // Closing the login window before it answers is an outcome of its own.
-    // The popup posts its result and then closes, but the message can reach
-    // this window after the close is observed. Here the close only records
-    // telemetry, so the watch waits 3 s instead of the default 0.5 s: a late
-    // success or error stops it first and is recorded as what it was.
-    clearOAuthPopupWatch()
-    stopOAuthPopupWatchRef.current = watchArcimOAuthPopup(popup, () => {
-      stopOAuthPopupWatchRef.current = null
-      finishConnectAttempt('window_closed')
-    }, 500, 3000)
-  }, [selectedProvider, startConnectAttempt, clearOAuthPopupWatch, finishConnectAttempt, oauthPopupRef])
+  }, [selectedProvider, startConnectAttempt, clearOAuthPopupWatch, finishConnectAttempt, loadPreview, oauthPopupRef])
 
   const clearDocumentReconnectFailureCleanup = useCallback(() => {
     if (documentReconnectFailureCleanupRef.current) {
@@ -4003,7 +4306,9 @@ export default function ArcimMigrationWorkspace({
       } else {
         popup?.close()
         if (data.authType === 'token') {
-          // Re-enter credentials for token-based providers
+          // Re-enter credentials for token-based providers. Lundify's
+          // window repeats this reconnect, on the same connection.
+          connectRequestRef.current = { provider, reconnect: true }
           setActivationUrl(typeof data.activationUrl === 'string' ? data.activationUrl : null)
           setStep('connect')
         }
@@ -4034,8 +4339,9 @@ export default function ArcimMigrationWorkspace({
     if (!supportsUnderlagImport(provider) || !migrationSucceeded) return
 
     try {
-      const result = await requestArcimDocumentImport(currentConsentId, true)
-      dispatchDocumentImport({ type: 'discovery-succeeded', result })
+      // With the run the server keeps: a finished one on this connection
+      // leads the offer, so files already in place are not fetched as new.
+      dispatchDocumentImport(await discoverArcimDocuments(currentConsentId))
     } catch (documentError) {
       dispatchDocumentImport({
         type: 'discovery-failed',
@@ -4057,9 +4363,12 @@ export default function ArcimMigrationWorkspace({
       const kept = resumableDocumentImport(resumeFrom) ? null : await fetchResumableDocumentImport(currentConsentId)
       if (kept) dispatchDocumentImport({ type: 'import-progress', result: kept })
       // One route call per time-budgeted slice; the helper loops until the
-      // server reports the end and feeds running totals back for the UI.
+      // server reports the end and feeds running totals back for the UI. A
+      // slice whose answer never came (a phone that slept) goes on from the
+      // run the server kept, or ends with it once the server finished it.
       const result = await runArcimDocumentImportToCompletion(currentConsentId, {
         resumeFrom: kept ?? resumeFrom,
+        keptRun: () => fetchKeptDocumentImport(currentConsentId),
         onProgress: (progress) =>
           dispatchDocumentImport({ type: 'import-progress', result: progress }),
       })
@@ -4131,10 +4440,12 @@ export default function ArcimMigrationWorkspace({
 
   const handleDocumentReconnect = useCallback(() => {
     if (!consentId) return
-    // A Bokio integration token is replaced in the credential form, not in a
-    // Fortnox login (B11: a refused Bokio token stops the run too).
-    if (documentImportState.provider === 'bokio') {
-      void handleReconnect('bokio', consentId)
+    // Only Fortnox reconnects in the login that asks for the attachment
+    // scopes. Every other provider reconnects its own way: a Bokio integration
+    // token in the credential form, a Visma connection in Visma's login (B11:
+    // a refused token or login stops the run on either).
+    if (documentImportState.provider && documentImportState.provider !== 'fortnox') {
+      void handleReconnect(documentImportState.provider, consentId)
       return
     }
     const { resume: reconnectAction, returnTo } = arcimDocumentReconnectPlan(documentImportState.phase)
@@ -4549,6 +4860,10 @@ export default function ArcimMigrationWorkspace({
             // voucher that failed validation, the accounts without a target)
             // and the reference for support: never the fallback text alone.
             const data = await res.json().catch(() => ({}))
+            // A company switch in another tab stopped this year before it
+            // started: the tab guard checks which company is active and
+            // raises its dialog.
+            noteActiveCompanyChanged(data?.error?.code)
             const failure = describeImportResponseFailure({ status: res.status, body: data })
             throw new UserFacingError(`${yearLabel}${formatImportFailure(failure)}`)
           }
@@ -4793,6 +5108,7 @@ export default function ArcimMigrationWorkspace({
           onFetchDocuments={handleFetchDocuments}
           onReconnectDocuments={handleReconnectDocuments}
           onDisconnect={handleDisconnect}
+          onTopupChanged={refreshStatusQuietly}
           connectionStatus={connectionStatus}
           isLoadingStatus={isLoadingStatus}
         />

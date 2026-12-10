@@ -29,8 +29,10 @@ import {
   payeeOf,
 } from '@/lib/payments/batch-operations'
 import { formatPayeeLabel } from '@/lib/payments/supplier-payee'
+import { maskIban } from '@/lib/payments/account-mask'
 import type { SupplierPaymentBatch } from '@/types'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const FORMAT = z
   .enum(['pain001', 'bg_lb'])
@@ -64,7 +66,7 @@ const PAYING_ACCOUNT = z.object({
 const WARNING = z
   .enum(['unattested', 'already_batched', 'ocr_invalid', 'payee_city_missing'])
   .describe(
-    'unattested: not attested yet; already_batched: sits in another active batch; ocr_invalid: the OCR fails its check digit, so the invoice number is sent as a message instead; payee_city_missing: the supplier has no city, which some banks (Swedbank) reject.',
+    'unattested: not attested yet; already_batched: sits in another active batch; ocr_invalid: the OCR fails its check digit, so it is sent as written as a message instead; payee_city_missing: the supplier has no city, which some banks (Swedbank) reject.',
   )
 
 const Payee = z.object({
@@ -156,13 +158,6 @@ const EXAMPLE_SUMMARY = {
 // preview
 // ─────────────────────────────────────────────────────────────────
 
-/** Country and check digits plus the last four: enough to recognise the account. */
-export function maskIban(iban: string): string {
-  const compact = iban.replace(/\s/g, '')
-  if (compact.length < 8) return compact ? '****' : ''
-  return `${compact.slice(0, 4)} **** ${compact.slice(-4)}`
-}
-
 export const supplierPaymentBatchesPreview = defineOperation({
   id: 'supplier-payment-batches.preview',
   kind: 'read',
@@ -172,12 +167,12 @@ export const supplierPaymentBatchesPreview = defineOperation({
   docs: {
     summary: 'Check which supplier invoices can go into a payment file (betalfil), with amounts, payees and warnings.',
     description:
-      'Evaluates the given supplier invoices exactly as create will: eligible lines with the default amount (the remaining amount), payment date (the due date, the banking day before it when it falls on a weekend or holiday, or today when that has passed), payee (bankgiro, plusgiro or bank account from the supplier) and reference (OCR when valid, else the invoice number), plus non-blocking warnings; excluded invoices with the reason; the file form the company\'s bank takes (format: pain001, or bg_lb for Svea Bank); and whether the company\'s own bank details are complete. The file pays from the company\'s primary bank account, the account salaries are booked on, with that account\'s IBAN and BIC; org number, and the bankgiro an LB file is sent from, come from company settings. Reads only; creates nothing.',
+      'Evaluates the given supplier invoices exactly as create will: eligible lines with the default amount (the remaining amount), payment date (the due date, the banking day before it when it falls on a weekend or holiday, or today when that has passed), payee (bankgiro, plusgiro or bank account from the supplier) and reference (OCR when valid, else the invoice\'s payment reference as written as a message, else the invoice number), plus non-blocking warnings; excluded invoices with the reason; the file form the company\'s bank takes (format: pain001, or bg_lb for Svea Bank); and whether the company\'s own bank details are complete. The file pays from the company\'s primary bank account, the account salaries are booked on, with that account\'s IBAN and BIC; org number, and the bankgiro an LB file is sent from, come from company settings. Reads only; creates nothing.',
     useWhen: 'Before creating a payment batch, to see what would be paid and what blocks it.',
     doNotUseFor:
       'Creating the batch (POST /supplier-payment-batches) or listing unpaid supplier invoices (GET /supplier-invoices).',
     pitfalls: [
-      'Excluded reasons: not_payable (draft, paid, credited...), nothing_remaining, credit_note, foreign_currency (only SEK), payee_missing / payee_invalid (fix the supplier\'s bankgiro, plusgiro or clearing + account number), reference_missing (no valid OCR and no supplier invoice number: add one of them to the invoice), payee_unconfirmed / payee_rejected (the invoice states bank details the supplier card lacks and a person has not approved them, or rejected them: a person decides in Accounted under Att göra; gnubok_confirm_supplier_payee stages the approval), attest_required (the attest policy of the company requires attest for the invoice and it has not been given: an attester approves it first), not_found, in_bank_payment, swedbank_iso2_giro_payee (the company pays through Swedbank, whose ISO 2.0 file agreement pays to bank accounts only: a supplier with a bankgiro or plusgiro is left out; pay those invoices with a bank payment or in the internet bank), lb_bank_account_payee (the company\'s bank takes only an LB file, which here pays to bankgiro and plusgiro only: a supplier paid to a bank account is left out; pay it in the internet bank).',
+      'Excluded reasons: not_payable (draft, paid, credited...), nothing_remaining, credit_note, foreign_currency (only SEK), payee_missing / payee_invalid (fix the supplier\'s bankgiro, plusgiro or clearing + account number), reference_missing (no payment reference and no supplier invoice number: add one of them to the invoice), payee_unconfirmed / payee_rejected (the invoice states bank details the supplier card lacks and a person has not approved them, or rejected them: a person decides in Accounted under Att göra; gnubok_confirm_supplier_payee stages the approval), attest_required (the attest policy of the company requires attest for the invoice and it has not been given: an attester approves it first), not_found, in_bank_payment, swedbank_iso2_giro_payee (the company pays through Swedbank, whose ISO 2.0 file agreement pays to bank accounts only: a supplier with a bankgiro or plusgiro is left out; pay those invoices with a bank payment or in the internet bank), lb_bank_account_payee (the company\'s bank takes only an LB file, which here pays to bankgiro and plusgiro only: a supplier paid to a bank account is left out; pay it in the internet bank).',
       'debtor_ok false means create will refuse with SI_BATCH_DEBTOR_INCOMPLETE: debtor_missing names what to fill in (iban or bic: the paying account, named in debtor_account, has no IBAN or its bank cannot be determined; fill it in on that account under Inställningar → Fakturor, Bankkonton för kundfakturor, or make another account primary under Inställningar → Bokföring. org_number, swedbank_ids: a Swedbank company\'s swedbank_signer_id and swedbank_corporate_pay_id, which Swedbank assigns and refuses a file without, nordea_signer_id and nordea_agreement_id: a Nordea company\'s Signer ID and CCM agreement id, which Nordea assigns and refuses a file without (nordea_signer_id is named while the Signer ID is missing, nordea_agreement_id when only the agreement id is), or bankgiro: the company\'s bankgiro, which an LB file is sent from).',
       'already_batched is a warning here but a refusal at create unless confirm_already_batched is true: paying the same invoice twice is the risk.',
       'Only SEK invoices; at most 100 per call.',
@@ -412,7 +407,9 @@ export const supplierPaymentBatchesCreate = defineOperation({
       pendingType: 'create_supplier_payment_batch',
       title: (input) => {
         const count = Array.isArray(input.items) ? input.items.length : 0
-        return `Ny betalfil: ${count} ${count === 1 ? 'leverantörsfaktura' : 'leverantörsfakturor'}`
+        return count === 1
+          ? stagedTitle('create_supplier_payment_batch_one')`Ny betalfil: ${count} leverantörsfaktura`
+          : stagedTitle('create_supplier_payment_batch')`Ny betalfil: ${count} leverantörsfakturor`
       },
       // The approver approves the payees and amounts the preview showed; the
       // commit refuses (SI_BATCH_PAYEE_CHANGED) if a supplier's payment
@@ -785,7 +782,7 @@ export const supplierPaymentBatchesCancel = defineOperation({
     description:
       'Stage cancelling a betalfil: Accounted stops serving its file and frees its invoices for a new batch. A file already uploaded to the bank is not recalled; stop it in the bank too. Cannot be undone.',
     keywords: ['makulera betalfil', 'avbryt betalfil', 'ta bort betalfil', 'stoppa betalning'],
-    stage: { pendingType: 'cancel_supplier_payment_batch', title: () => 'Makulera betalfil' },
+    stage: { pendingType: 'cancel_supplier_payment_batch', title: () => stagedTitle('cancel_supplier_payment_batch')`Makulera betalfil` },
   },
   run: async (ctx, { supplier_payment_batch_id }, { dryRun }) => {
     const outcome = await cancelPaymentBatch(ctx, supplier_payment_batch_id, { dryRun })

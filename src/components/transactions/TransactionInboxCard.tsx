@@ -50,6 +50,8 @@ export interface RowProposal {
   why: string
   /** The person set it in the review (lib/transactions/review-choice.ts): theirs, not a recommendation. */
   own?: boolean
+  /** The row's button books it on the click (direct booking allows it); otherwise the click opens the review. */
+  direct?: boolean
 }
 
 // True when the AI tier is active: gates user-facing strings that promise
@@ -301,7 +303,11 @@ export default function TransactionInboxCard({
     else if (onOpenBookingScreen) onOpenBookingScreen(transaction)
     else onOpenCategoryDialog(transaction, anchor)
   }
-  const primaryLabel = matchLabel ?? salaryRunLabel ?? 'Bokför'
+  // A bare "Bokför" only where the click books; a click that opens the
+  // review or the booking screen says so, so nobody fears it. The row says
+  // the short "Granska" while the table is too narrow for the whole label.
+  const opensReview = !matchLabel && !salaryRunLabel && !proposal?.direct
+  const primaryLabel = matchLabel ?? salaryRunLabel ?? (proposal?.direct ? t('book') : t('review_and_book'))
 
   // Manual invoice-match affordance. Hidden once an auto-detected match is
   // already shown as the primary button: having both makes the row noisy.
@@ -364,7 +370,7 @@ export default function TransactionInboxCard({
   // the same list, in the same order, from one place.
   const overflowItems: DrawerAction[] = []
   if (showInvoiceMatchButton)
-    overflowItems.push({ key: 'invoice', label: invoiceMatchLabel, icon: LinkIcon, onSelect: () => onOpenMatchInvoicePicker(transaction) })
+    overflowItems.push({ key: 'invoice', label: invoiceMatchLabel, icon: LinkIcon, onSelect: () => onOpenMatchInvoicePicker(transaction), prominent: true })
   if (showMatchVoucherItem)
     overflowItems.push({ key: 'voucher', label: t('match_voucher_btn'), icon: DocumentMagnifyingGlassIcon, onSelect: () => onOpenMatchVoucher!(transaction) })
   if (showMatchExpenseItem)
@@ -436,8 +442,11 @@ export default function TransactionInboxCard({
             />
           )}
         </td>
+        {/* Datum, Kategori and Konto hide on a phone (below sm), where the
+            row is the description, the amount and Bokför; the drawer shows
+            all three. */}
         {show('date') && (
-          <td className={cn(TD_CLASS, '!pl-0 whitespace-nowrap date-figures text-muted-foreground')}>
+          <td className={cn(TD_CLASS, 'hidden !pl-0 whitespace-nowrap date-figures text-muted-foreground sm:table-cell')}>
             {formatDate(transaction.date)}
           </td>
         )}
@@ -487,10 +496,27 @@ export default function TransactionInboxCard({
                 {t('parts_hint', { count: partsCount })}
               </span>
             )}
+            {/* A Stripe sale's two countries, kept apart: they can differ. */}
+            {(transaction.billing_country || transaction.card_country) && (
+              <span className="hidden shrink-0 text-xs text-muted-foreground md:inline" title={t('buyer_countries_title')}>
+                {[
+                  transaction.billing_country ? t('buyer_country_billing', { code: transaction.billing_country }) : null,
+                  transaction.card_country ? t('buyer_country_card', { code: transaction.card_country }) : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
+              </span>
+            )}
+            {/* A sale Stripe made as the seller: its VAT is Stripe's, not the buyer country's. */}
+            {transaction.stripe_managed_payments && (
+              <span className="hidden shrink-0 text-xs text-muted-foreground md:inline" title={t('managed_payments_title')}>
+                {t('managed_payments_marker')}
+              </span>
+            )}
           </span>
         </td>
         {columns.has('category') && (
-          <td className={cn(TD_CLASS, 'whitespace-nowrap')} onClick={(e) => e.stopPropagation()}>
+          <td className={cn(TD_CLASS, 'hidden whitespace-nowrap sm:table-cell')} onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
               className={cn(
@@ -515,7 +541,7 @@ export default function TransactionInboxCard({
           </td>
         )}
         {columns.has('account') && (
-          <td className={cn(TD_CLASS, 'whitespace-nowrap text-muted-foreground')}>
+          <td className={cn(TD_CLASS, 'hidden whitespace-nowrap text-muted-foreground sm:table-cell')}>
             <span className="inline-flex items-center gap-2">
               {accountLogo && (
                 // eslint-disable-next-line @next/next/no-img-element
@@ -552,15 +578,24 @@ export default function TransactionInboxCard({
               title={lockedTitle}
               loading={isProcessing}
             >
-              {primaryLabel}
+              {opensReview ? (
+                <>
+                  <span className="@2xl:hidden">{t('review')}</span>
+                  <span className="hidden @2xl:inline">{primaryLabel}</span>
+                </>
+              ) : (
+                primaryLabel
+              )}
             </Button>
+            {/* The ⋯ menu hides on a phone (below sm): a tap on the row
+                opens the drawer, which lists the same actions. */}
             {showOverflowMenu && (
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
                   <Button
                     variant="ghost"
                     size="icon"
-                    className={cn('text-muted-foreground hover:text-foreground data-[state=open]:opacity-100', HOVER_REVEAL_CLASS)}
+                    className={cn('text-muted-foreground hover:text-foreground data-[state=open]:opacity-100', HOVER_REVEAL_CLASS, 'hidden sm:inline-flex')}
                     onClick={(e) => e.stopPropagation()}
                     aria-label={t('more_actions_aria')}
                     title={t('more_actions_aria')}

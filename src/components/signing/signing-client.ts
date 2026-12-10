@@ -42,7 +42,8 @@ export function signingErrorCode(error: unknown): string | null {
   return error instanceof SigningClientError ? error.code : null
 }
 
-async function send<T>(input: string, init?: RequestInit): Promise<T> {
+/** One call to a signing route: its `data`, or a SigningClientError with the envelope. Also the door of a proposal's BankID link. */
+export async function send<T>(input: string, init?: RequestInit): Promise<T> {
   const res = await fetch(input, {
     ...init,
     headers: { ...(init?.body ? { 'Content-Type': 'application/json' } : {}), ...(init?.headers ?? {}) },
@@ -205,8 +206,11 @@ export function cancelSigningRequest(signingRequestId: string): Promise<{ signin
   return send(`/api/signing-requests/${encodeURIComponent(signingRequestId)}/cancel`, { method: 'POST' })
 }
 
-export function remindSigner(signingRequestId: string, signerId: string): Promise<RemindedSigner> {
-  return send<RemindedSigner>(`/api/signing-requests/${encodeURIComponent(signingRequestId)}/signers/${encodeURIComponent(signerId)}/remind`, { method: 'POST' })
+/** Påminn; with revokeEarlier (Ny länk) every link the signer had stops working and a new one is mailed. */
+export function remindSigner(signingRequestId: string, signerId: string, options: { revokeEarlier?: boolean } = {}): Promise<RemindedSigner> {
+  const path = `/api/signing-requests/${encodeURIComponent(signingRequestId)}/signers/${encodeURIComponent(signerId)}/remind`
+  if (!options.revokeEarlier) return send<RemindedSigner>(path, { method: 'POST' })
+  return send<RemindedSigner>(path, { method: 'POST', body: JSON.stringify({ revoke_earlier_links: true }) })
 }
 
 /** The members of the active company (GET /api/company/members), as the signer picker needs them. */

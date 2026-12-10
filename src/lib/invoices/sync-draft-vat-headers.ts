@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CustomerType } from '@/types'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { readSmallBusinessExemption, smallBusinessExemptionApplies } from '@/lib/invoices/small-business-exemption'
 import {
   deriveInvoiceVatHeader,
   resolveInvoiceVatRules,
@@ -14,7 +15,8 @@ interface DraftRow {
   reverse_charge_text: string | null
   vat_treatment_override: InvoiceVatTreatmentOverride | null
   delivery_country: string | null
-  items: { vat_rate: number | null; line_type: string | null }[] | null
+  document_type: string | null
+  items: { vat_rate: number | null; line_type: string | null; revenue_account?: string | null }[] | null
 }
 
 /**
@@ -22,7 +24,13 @@ interface DraftRow {
  * (resolveInvoiceVatRules). A write that changes one of them moves the
  * header of that customer's open drafts.
  */
-export const DRAFT_VAT_CUSTOMER_FIELDS = ['customer_type', 'vat_number', 'vat_number_validated', 'country'] as const
+export const DRAFT_VAT_CUSTOMER_FIELDS = [
+  'customer_type',
+  'vat_number',
+  'vat_number_validated',
+  'country',
+  'services_supplied_abroad',
+] as const
 
 /**
  * The invoices whose VAT header follows their customer: open drafts that are
@@ -85,7 +93,7 @@ export async function syncDraftVatHeadersForCustomer(
     const { data: drafts } = await followingDrafts(
       supabase,
       companyId,
-      'id, vat_treatment, moms_ruta, reverse_charge_text, vat_treatment_override, delivery_country, items:invoice_items(vat_rate, line_type)',
+      'id, vat_treatment, moms_ruta, reverse_charge_text, vat_treatment_override, delivery_country, document_type, items:invoice_items(vat_rate, line_type, revenue_account)',
     ).eq('customer_id', customerId)
     if (!drafts || drafts.length === 0) return 0
 
@@ -95,6 +103,10 @@ export async function syncDraftVatHeadersForCustomer(
       .eq('company_id', companyId)
       .maybeSingle()
     const vatRegistered = settings?.vat_registered !== false
+    // A failed read leaves every draft as it is (best effort, as above).
+    const exemptionRead = vatRegistered ? null : await readSmallBusinessExemption(supabase, companyId)
+    if (exemptionRead && !exemptionRead.ok) return 0
+    const smallBusinessExemption = exemptionRead?.exemption === true
 
     // The select is built from DRAFT_VAT_CUSTOMER_FIELDS, so its row type is
     // not inferred from a literal: the fields are named here instead.
@@ -104,6 +116,7 @@ export async function syncDraftVatHeadersForCustomer(
       vat_number: string | null
       vat_number_validated: boolean | null
       country: string | null
+      services_supplied_abroad: boolean | null
     }
     const customerDefault = resolveInvoiceVatRules(current)
 
@@ -126,7 +139,12 @@ export async function syncDraftVatHeadersForCustomer(
       const fallback = !resolved.ok
       const rules = resolved.ok ? resolved.rules : customerDefault.ok ? customerDefault.rules : null
       if (!rules) continue
-      const header = deriveInvoiceVatHeader(rules, lineRates, { vatRegistered })
+      const header = deriveInvoiceVatHeader(rules, lineRates, {
+        vatRegistered,
+        smallBusinessExemption: smallBusinessExemptionApplies(smallBusinessExemption, current, draft.items ?? [], {
+          documentType: draft.document_type,
+        }),
+      })
       if (
         !fallback &&
         header.vat_treatment === draft.vat_treatment &&

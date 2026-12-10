@@ -17,7 +17,7 @@ Accounted har en [MCP](https://modelcontextprotocol.io)-server som exponerar hel
 https://app.accounted.se/api/extensions/ext/mcp-server/mcp?tool_namespace=accounted
 \`\`\`
 
-Det finns tre vägar in, beroende på vilken klient du använder. Alla tre når samma verktyg och samma godkännandemodell: läsverktyg svarar direkt, medan skrivverktyg (kontera, markera betald, skapa verifikat, bokslut) **lägger upp en pending operation** som du godkänner under **Att göra › Rutin** (**/pending**) i appen, eller i chatten om du bockade i **Godkänn** när du anslöt, innan något bokförs.
+Det finns tre vägar in, beroende på vilken klient du använder. Alla tre når samma verktyg och samma godkännandemodell: läsverktyg svarar direkt, medan skrivverktyg (kontera, markera betald, skapa verifikat, bokslut) **lägger upp en pending operation** som du godkänner under **Att göra › Att godkänna** (**/pending**) i appen, eller i chatten om du bockade i **Godkänn** när du anslöt, innan något bokförs.
 
 ## Väg A: claude.ai eller Claude Desktop (ett klick)
 
@@ -130,6 +130,18 @@ Fråga om alla på en gång: \`accounted_client_overview\` ger en rad per bolag 
 I Claude Code knyter du en mapp till ett bolag med \`/accounted:use <namn eller organisationsnummer>\`: kommandot skriver \`.accounted.json\` i mappen, och varje flöde som startas därifrån går mot det bolaget. En mapp per klient är byråmönstret; \`/accounted:clients\` visar hela portföljen varifrån som helst.
 
 En nyckel kan också begränsas till några av dina bolag när du skapar den eller ansluter, och en begränsad nyckel når aldrig de övriga, hur anropet än formuleras. För varje bolag väljer du också Läsa och skriva eller Bara läsa: i ett bolag med Bara läsa kan agenten läsa allt men inte ändra något, oavsett vilka behörigheter nyckeln har. Vill du låsa en anslutning till ett enda bolag lägger du till \`?company=<bolagets id>\` i adressen (eller sätter \`ACCOUNTED_COMPANY\` för bryggan): bolagsväxlingen försvinner helt, varje anrop går mot det bolaget, och ett anrop som anger ett annat \`company_id\` avvisas.
+
+Vill du skicka någon från din egen app direkt in i ett bolag länkar du till \`/oppna/<bolagets id>?next=<sökväg>\` på adressen de loggar in på (byråns egen domän när bolaget är byråns klient). Accounted öppnar bolaget och sedan \`next\`, en sökväg i appen som \`/invoices\`; utan \`next\` hamnar de på sin startsida. Den som är utloggad loggar in först och kommer tillbaka till länken, och ett konto utan tillgång till bolaget får veta det och kan logga in med ett annat. Bolaget öppnas direkt när webbläsaren anger att en person klickade på länken; skickar ett skript webbläsaren dit ber sidan om ett klick först. Länken bär ingen token: den öppnar inget som det inloggade kontot inte själv kan öppna.
+
+## Verktyg som ändrar vart pengar går
+
+Vissa indata avgör vart pengar går: en leverantörs eller anställds bankuppgifter, företagets egna betaluppgifter och kontot som fakturorna visar, kontot en betalfil betalar från och en betallänk på en faktura. Varje verktyg med sådan indata namnger den i sin definition:
+
+\`\`\`json
+"_meta": { "accounted/money_destination": ["bankgiro", "plusgiro", "bank_account", "iban", "bic", "bank_name"] }
+\`\`\`
+
+Varje post är en egenskap i indata, eller en punktad sökväg till en inbäddad egenskap; ett markerat objekt omfattar allt i det. Markeringen finns på verktyget i \`tools/list\` och i \`accounted_search_tools\` med \`detail: "full"\`, som också når verktygen som \`tools/list\` utelämnar (\`accounted_update_supplier\`, \`accounted_prepare_payments\` med flera, som förbereds via \`accounted_stage_tool\`). \`requires_approval\` bredvid säger om skrivningen väntar på ett godkännande. Läs markeringarna när en session börjar i stället för att hålla en egen lista: ett verktyg som får sådan indata namnger den i markeringen från den release som lägger till den, så en ändrad definition är signalen.
 
 ## Testa med de här frågorna
 

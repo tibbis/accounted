@@ -1,7 +1,8 @@
 /**
  * "Rättelse, inte momsredovisning" for agents (crm#1849). The momsdeklaration
  * takes a verifikat shaped like a momsredovisning (a declaration account and
- * a 2650/1650 line) for the period's momsredovisning: the rutor leave it out
+ * a 2650/1650 line, not a sale or a purchase with a same-side 2650/1650 line)
+ * for the period's momsredovisning: the rutor leave it out
  * and the period counts as settled. A correction can have that shape. The Moms
  * page lets a person mark such a verifikat as a correction; these operations
  * let an agent propose the same mark, or its withdrawal. The approval runs
@@ -21,6 +22,7 @@ import {
   withdrawNotMomsredovisning,
 } from '@/lib/vat/momsredovisning-marks'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -61,6 +63,11 @@ function stagePreview(preview: Record<string, unknown>, markedWhenDone: boolean)
   }
 }
 
+/** The verifikat a staged mark names: its label, or "verifikatet" when the preview has none. */
+function verifikatTitle(preview: Record<string, unknown> | undefined) {
+  return preview?.verifikat != null ? String(preview.verifikat) : stagedTitle('the_voucher')`verifikatet`
+}
+
 export const vatMomsredovisningMarksMark = defineOperation({
   id: 'vat-momsredovisning-marks.mark',
   kind: 'write',
@@ -70,7 +77,7 @@ export const vatMomsredovisningMarksMark = defineOperation({
   docs: {
     summary: 'Mark a verifikat the momsdeklaration takes for a momsredovisning as a correction, so the rutor read it.',
     description:
-      'The momsdeklaration leaves out a verifikat shaped like a momsredovisning (a line on a declaration account and one on 2650/1650, or a pure movement between VAT accounts and the skattekonto) and counts it as a momsredovisning of the period. A correction can have that shape, e.g. output VAT moved to 1650 next to a sales correction. Marked, the verifikat and its storno are read like any other verifikat and no longer count as a momsredovisning; when it was the period\'s only one, the period\'s momsredovisning can then be booked. Nothing in the books changes and nothing is sent to Skatteverket. Withdrawable while the period is open and its VAT return not filed.',
+      'The momsdeklaration leaves out a verifikat shaped like a momsredovisning (a line on a declaration account and one on 2650/1650, except a sale or a purchase whose lines all stand on the side of its 2650/1650 line, or a pure movement between VAT accounts and the skattekonto) and counts it as a momsredovisning of the period. A correction can have that shape, e.g. output VAT moved to 1650 next to a sales correction. Marked, the verifikat and its storno are read like any other verifikat and no longer count as a momsredovisning; when it was the period\'s only one, the period\'s momsredovisning can then be booked. Nothing in the books changes and nothing is sent to Skatteverket. Withdrawable while the period is open and its VAT return not filed.',
     useWhen:
       'gnubok_get_vat_settlement_proposal lists a verifikat in existing_entries, or booking answers VAT_SETTLEMENT_ALREADY_BOOKED, for a verifikat the user confirms is a correction, not the period\'s momsredovisning.',
     doNotUseFor:
@@ -98,7 +105,7 @@ export const vatMomsredovisningMarksMark = defineOperation({
     keywords: ['rättelse', 'inte momsredovisning', 'momsredovisning', 'redan bokförd', 'momsdeklaration', 'existing_entries', 'VAT_SETTLEMENT_ALREADY_BOOKED'],
     stage: {
       pendingType: 'mark_not_momsredovisning',
-      title: (_input, preview) => `Räkna ${String(preview?.verifikat ?? 'verifikatet')} som rättelse, inte momsredovisning`,
+      title: (_input, preview) => stagedTitle('mark_not_momsredovisning')`Räkna ${verifikatTitle(preview)} som rättelse, inte momsredovisning`,
       preview: (_input, preview) => stagePreview(preview, true),
     },
   },
@@ -150,7 +157,7 @@ export const vatMomsredovisningMarksWithdraw = defineOperation({
     keywords: ['ångra rättelse', 'ta tillbaka markering', 'momsredovisning', 'momsdeklaration'],
     stage: {
       pendingType: 'withdraw_not_momsredovisning',
-      title: (_input, preview) => `Ta bort markeringen som rättelse på ${String(preview?.verifikat ?? 'verifikatet')}`,
+      title: (_input, preview) => stagedTitle('withdraw_not_momsredovisning')`Ta bort markeringen som rättelse på ${verifikatTitle(preview)}`,
       preview: (_input, preview) => stagePreview(preview, false),
     },
   },

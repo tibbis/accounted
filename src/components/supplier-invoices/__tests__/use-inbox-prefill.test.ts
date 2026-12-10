@@ -3,10 +3,11 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { InvoiceExtractionResult } from '@/types'
 import { roundOre } from '@/lib/money'
-import { rowsStandAsPut } from '@/lib/supplier-invoices/reading-rows'
+import type { SupplierInvoiceLineItem } from '@/lib/supplier-invoices/form-payload'
+import { accountOfReading, rowsStandAsPut } from '@/lib/supplier-invoices/reading-rows'
 import { reverseChargeRateOf } from '@/lib/supplier-invoices/reverse-charge-rate'
 import { totalFirstFill, rowNetFromInvoiceTotals } from '@/lib/supplier-invoices/total-first'
-import { readingFormRows, readingRowsForNewTreatment, useInboxPrefill, type InboxItemData } from '../use-inbox-prefill'
+import { accountAfterInvoiceWords, ownRowAccrual, readingFormRows, readingRowsForNewTreatment, useInboxPrefill, type InboxItemData } from '../use-inbox-prefill'
 
 vi.mock('next-intl', () => ({ useTranslations: () => (key: string) => key }))
 
@@ -137,6 +138,165 @@ describe('useInboxPrefill', () => {
     expect(replace.mock.calls[0][0]).toEqual([
       expect.objectContaining({ account_number: '5010', description: 'Abonnemang', amount: 908.8, vat_rate: 0.25 }),
     ])
+  })
+
+  describe('an account the read lines name (set_inbox_extracted_data)', () => {
+    // The reported receipt: an association's annual membership, 200 kr
+    // without moms, whose line an agent put on 6982 (ej avdragsgill), while
+    // the supplier's default account is 6981 (its deductible lab fee).
+    const membership = {
+      invoice,
+      totals: { total: 200, subtotal: 200, vatAmount: 0 },
+      lineItems: [{ description: 'Membership Subscription 1 år', quantity: 1, unitPrice: 200, lineTotal: 200, vatRate: 0, accountSuggestion: '6982' }],
+    }
+
+    it('opens the row on that account instead of leaving it empty for the supplier default', () => {
+      const replace = vi.fn()
+      captureApply(vi.fn(), { replace })(item(membership as unknown as Partial<InvoiceExtractionResult>))
+      expect(replace.mock.calls[0][0]).toEqual([expect.objectContaining({ account_number: '6982', amount: 200, vat_rate: 0 })])
+    })
+
+    it('puts it before the Inkorg plan\'s account, as the MCP path puts it before the supplier default', () => {
+      const replace = vi.fn()
+      captureApply(vi.fn(), { replace, prefillAccount: '6981' })(item(membership as unknown as Partial<InvoiceExtractionResult>))
+      expect(replace.mock.calls[0][0][0].account_number).toBe('6982')
+    })
+
+    describe('on lines of one sats', () => {
+      const named = (accounts: Array<string | null>, total = 961.25) =>
+        item({
+          invoice,
+          totals: { total, subtotal: null, vatAmount: total === 961.25 ? 192.25 : 227.2 },
+          lineItems: readLines.map((line, index) => ({ ...line, accountSuggestion: accounts[index] })),
+        })
+      const opened = (accounts: Array<string | null>, total?: number) => {
+        const replace = vi.fn()
+        captureApply(vi.fn(), { replace, prefillAccount: '6200' })(named(accounts, total))
+        const [rows, filledNet] = replace.mock.calls[0]
+        return { rows: rows.map((row: { amount: number; account_number: string }) => [row.amount, row.account_number]), filledNet }
+      }
+
+      it('opens one row on the account they all name', () => {
+        expect(opened(['6212', '6212', '6212']).rows).toEqual([[769, '6212']])
+      })
+
+      it('opens on the invoice\'s own lines when they name different accounts, or only some of them one: each line as MCP books it', () => {
+        expect(opened(['6212', '6211', '6212'])).toEqual({ rows: [[299, '6212'], [250, '6211'], [220, '6212']], filledNet: null })
+        expect(opened(['6212', null, '6212']).rows).toEqual([[299, '6212'], [250, '6200'], [220, '6212']])
+      })
+
+      it('stays one row on the plan\'s account when the lines do not add up to the invoice and cannot be offered', () => {
+        // The reported telecom reading: the lines stop 174,75 kr short of the total.
+        expect(opened(['6212', '6211', null], 1136).rows).toEqual([[908.8, '6200']])
+      })
+    })
+
+    // Review on #4664: rows proposed again for a changed treatment took the
+    // first account on screen (accountCarriedFrom), so a line that named none
+    // got its sibling's, and accounts the reading set apart were merged.
+    describe('when the treatment changes after the reading', () => {
+      const options = { thresholdFor: undefined, chart: [], prefillAccount: null }
+      const accountsOf = (rows: Array<{ amount: number; account_number: string }>) => rows.map((row) => [row.amount, row.account_number])
+      const openedRows = (reading: InboxItemData, vatRegistered = true) => {
+        const replace = vi.fn()
+        captureApply(vi.fn(), { replace, vatRegistered })(reading)
+        return replace.mock.calls[0][0] as SupplierInvoiceLineItem[]
+      }
+
+      const ordinary = { vatRegistered: true, reverseCharge: false }
+      const reverseCharge = { vatRegistered: true, reverseCharge: true }
+      const withTheEditorsSats = (rows: SupplierInvoiceLineItem[]) => rows.map((row) => ({ ...row, reverse_charge_rate: reverseChargeRateOf(row) }))
+      // The rows as the hook puts them when the reading opens.
+      const asOpened = (rows: SupplierInvoiceLineItem[], split: boolean) => ({ rows, split, accountsOfReading: true, opened: true })
+      // 600 that names 6212 and 400 that names none, at 25 %: opened on the invoice's own lines.
+      const partlyNamed = item({
+        invoice,
+        totals: { total: 1250, subtotal: null, vatAmount: 250 },
+        lineItems: [
+          { description: 'Licens', quantity: 1, unitPrice: 600, lineTotal: 600, vatRate: 25, accountSuggestion: '6212' },
+          { description: 'Support', quantity: 1, unitPrice: 400, lineTotal: 400, vatRate: 25, accountSuggestion: null },
+        ],
+      })
+
+      it('keeps a line that names no account empty when reverse charge comes on, not on its sibling\'s', () => {
+        const reading = partlyNamed
+        const rows = openedRows(reading)
+        expect(accountsOf(rows)).toEqual([[600, '6212'], [400, '']])
+        const onScreen = rows.map((row) => ({ ...row, reverse_charge_rate: reverseChargeRateOf(row) }))
+        const after = readingRowsForNewTreatment(reading.extracted_data!, reverseCharge, asOpened(rows, true), onScreen, options)
+        expect(accountsOf(after!.rows)).toEqual([[600, '6212'], [400, '']])
+      })
+
+      it('carries the person\'s own account through a change and back, never returning to the reading\'s', () => {
+        const rows = openedRows(partlyNamed)
+        // The person puts both lines on 6540.
+        const picked = rows.map((row) => ({ ...row, account_number: '6540' }))
+        const on = readingRowsForNewTreatment(partlyNamed.extracted_data!, reverseCharge, asOpened(rows, true), withTheEditorsSats(picked), options)
+        expect(accountsOf(on!.rows)).toEqual([[600, '6540'], [400, '6540']])
+        const off = readingRowsForNewTreatment(partlyNamed.extracted_data!, ordinary, on!, on!.rows, options)
+        expect(accountsOf(off!.rows)).toEqual([[600, '6540'], [400, '6540']])
+      })
+
+      it('leaves lines the person combined as one row', () => {
+        // The toggle's combine: one row, on no account, since the lines differ.
+        const combined = readingFormRows(partlyNamed.extracted_data!, ordinary, false, { thresholdFor: undefined, chart: [], accountFor: accountOfReading(null) })
+        expect(accountsOf(combined.rows)).toEqual([[1000, '']])
+        const put = { ...combined, accountsOfReading: true, opened: false }
+        const after = readingRowsForNewTreatment(partlyNamed.extracted_data!, reverseCharge, put, withTheEditorsSats(combined.rows), options)
+        expect(accountsOf(after!.rows)).toEqual([[1000, '']])
+      })
+
+      it('opens as the reading opens under the new treatment, so accounts set apart per sats are not merged onto the first', () => {
+        // 800 at 25 % on 5460 and 500 at 6 % on 5800: a row per sats, each on its account.
+        const reading = item({
+          invoice,
+          totals: { total: 1530, subtotal: null, vatAmount: 230 },
+          lineItems: [
+            { description: 'Varor', quantity: 1, unitPrice: 800, lineTotal: 800, vatRate: 25, accountSuggestion: '5460' },
+            { description: 'Böcker', quantity: 1, unitPrice: 500, lineTotal: 500, vatRate: 6, accountSuggestion: '5800' },
+          ],
+        })
+        const rows = openedRows(reading)
+        expect(accountsOf(rows)).toEqual([[800, '5460'], [500, '5800']])
+        const after = readingRowsForNewTreatment(reading.extracted_data!, { vatRegistered: false, reverseCharge: false }, asOpened(rows, false), rows, options)
+        // Not one row of 1 530 on 5460: each line with its moms as cost, on the account it names.
+        expect(accountsOf(after!.rows)).toEqual([[1000, '5460'], [530, '5800']])
+        expect(after!.rows).toEqual(openedRows(reading, false))
+      })
+
+      it('goes back to a row per sats when the treatment changes again, as the reading opens there', () => {
+        const reading = item({
+          invoice,
+          totals: { total: 1530, subtotal: null, vatAmount: 230 },
+          lineItems: [
+            { description: 'Varor', quantity: 1, unitPrice: 500, lineTotal: 500, vatRate: 25, accountSuggestion: '6212' },
+            { description: 'Frakt', quantity: 1, unitPrice: 300, lineTotal: 300, vatRate: 25, accountSuggestion: '6212' },
+            { description: 'Böcker', quantity: 1, unitPrice: 500, lineTotal: 500, vatRate: 6, accountSuggestion: null },
+          ],
+        })
+        const unregistered = openedRows(reading, false)
+        expect(unregistered).toHaveLength(3)
+        const after = readingRowsForNewTreatment(reading.extracted_data!, ordinary, asOpened(unregistered, true), unregistered, options)
+        expect(accountsOf(after!.rows)).toEqual([[800, '6212'], [500, '']])
+        expect(after!.rows).toEqual(openedRows(reading))
+      })
+
+      it('carries an account that has changed since, as before', () => {
+        const reading = item({
+          invoice,
+          totals: { total: 1250, subtotal: null, vatAmount: 250 },
+          lineItems: [
+            { description: 'Licens', quantity: 1, unitPrice: 600, lineTotal: 600, vatRate: 25, accountSuggestion: null },
+            { description: 'Support', quantity: 1, unitPrice: 400, lineTotal: 400, vatRate: 25, accountSuggestion: null },
+          ],
+        })
+        const rows = openedRows(reading)
+        // The supplier's default landed on the one row meanwhile.
+        const onScreen = rows.map((row) => ({ ...row, account_number: '6540', reverse_charge_rate: reverseChargeRateOf(row) }))
+        const after = readingRowsForNewTreatment(reading.extracted_data!, reverseCharge, asOpened(rows, false), onScreen, options)
+        expect(after!.rows.every((row) => row.account_number === '6540')).toBe(true)
+      })
+    })
   })
 
   // Review round 1, finding 5: a row without a text is refused by the API
@@ -392,6 +552,11 @@ describe('useInboxPrefill', () => {
       const split = put(true)
       expect(split.rows.map((row) => [row.description, row.amount])).toEqual([['Licens', 3600], ['Support', 2400]])
       expect(split).toMatchObject({ split: true, lineCount: 2, filledNet: null })
+      // The limit is measured on the invoice: its two lines carry the periodisering the summed row does.
+      expect(split.rows.map((row) => [row.accrual_period_start, row.accrual_period_end, row.accrual_balance_account])).toEqual([
+        ['2026-11-01', '2027-10-31', '1790'],
+        ['2026-11-01', '2027-10-31', '1790'],
+      ])
     })
 
     it('still stands as put after the supplier\'s default account has landed on the rows', () => {
@@ -425,14 +590,14 @@ describe('useInboxPrefill', () => {
       { description: 'Support', quantity: 1, unitPrice: 3000, lineTotal: 3000, vatRate: 25, accountSuggestion: null },
     ]
 
-    it('opens on the row the lines are summed into, by the limit the lines were held to', () => {
+    it('opens on the row the lines are summed into, by the limit the invoice is held to', () => {
       const replace = vi.fn()
       const apply = captureApply(vi.fn(), { replace, accrualThresholdFor: () => 7000 })
-      // 6 000 kr on one row is under the 7 000 kr limit: nothing opens.
+      // A 6 000 kr invoice is under the 7 000 kr limit: nothing opens.
       apply(item({ invoice: year, totals: { total: 7500, subtotal: 6000, vatAmount: 1500 }, lineItems: lines }))
       expect(replace.mock.calls[0][0]).toEqual([expect.objectContaining({ amount: 6000, accrual_period_start: undefined })])
 
-      // At the 5 000 kr limit the row is over it, though neither line was.
+      // At the 5 000 kr limit the invoice is over it, though neither line is.
       const older = captureApply(vi.fn(), { replace, accrualThresholdFor: () => 5000 })
       older(item({ invoice: year, totals: { total: 7500, subtotal: 6000, vatAmount: 1500 }, lineItems: lines }))
       expect(replace.mock.calls[1][0]).toEqual([
@@ -443,6 +608,21 @@ describe('useInboxPrefill', () => {
           accrual_balance_account: '1790',
         }),
       ])
+    })
+
+    it('holds the invoice to the limit, never a row: rows of two satser open or stay closed together', () => {
+      // 3 000 kr at 25 % and 3 000 kr at 6 %: two rows, a 6 000 kr invoice.
+      const twoRates = {
+        invoice: year,
+        totals: { total: 6930, subtotal: 6000, vatAmount: 930 },
+        lineItems: [lines[0], { ...lines[1], description: 'Tidning', vatRate: 6 }],
+      } as unknown as InvoiceExtractionResult
+      const rowsAt = (limit: number | null) =>
+        readingFormRows(twoRates, { vatRegistered: true, reverseCharge: false }, false, { thresholdFor: () => limit, accountFor: () => '', chart: [] }).rows
+      expect(rowsAt(5000).map((row) => [row.amount, row.accrual_period_start])).toEqual([[3000, '2026-11-01'], [3000, '2026-11-01']])
+      expect(rowsAt(7000).map((row) => [row.amount, row.accrual_period_start])).toEqual([[3000, undefined], [3000, undefined]])
+      // K3 has no limit.
+      expect(rowsAt(null).every((row) => row.accrual_period_start === '2026-11-01')).toBe(true)
     })
 
     it('never lets a date that is not ISO reach the form', () => {
@@ -456,5 +636,79 @@ describe('useInboxPrefill', () => {
       expect(replace.mock.calls[0][0][0].accrual_period_start).toBeUndefined()
       expect(replace.mock.calls[0][0][0].accrual_period_end).toBeUndefined()
     })
+  })
+})
+
+describe('ownRowAccrual: the row the editor makes for an invoice read without lines', () => {
+  const invoice = { invoiceNumber: '1001', invoiceDate: '2026-10-31', dueDate: null, paymentReference: null, currency: 'SEK' }
+  const stated = { ...invoice, servicePeriodStart: '2026-11-01', servicePeriodEnd: '2027-10-31' }
+  // Read without lines: rowsFromReading proposes no rows, the editor keeps its own.
+  const noLines = { invoice: stated, totals: { total: 12500, subtotal: 10000, vatAmount: 2500 }, lineItems: [] } as unknown as InvoiceExtractionResult
+  const ordinary = { vatRegistered: true, reverseCharge: false }
+  const form = { invoiceDate: '2026-10-31', currency: 'SEK', thresholdSek: 7000 }
+
+  it('puts the stated period on the row that is the whole invoice, on the account its cost suggests', () => {
+    expect(ownRowAccrual(noLines, ordinary, { amount: 10000, account: '6310' }, form)).toEqual({
+      accrual_period_start: '2026-11-01',
+      accrual_period_end: '2027-10-31',
+      accrual_balance_account: '1730',
+    })
+    // No account chosen yet: the general 1790.
+    expect(ownRowAccrual(noLines, ordinary, { amount: 10000, account: '' }, form)?.accrual_balance_account).toBe('1790')
+  })
+
+  it('gives none below the limit of the form\'s year, and any amount above zero under K3', () => {
+    expect(ownRowAccrual(noLines, ordinary, { amount: 6999, account: '6310' }, form)).toBeNull()
+    expect(ownRowAccrual(noLines, ordinary, { amount: 6999, account: '6310' }, { ...form, thresholdSek: 5000 })).not.toBeNull()
+    expect(ownRowAccrual(noLines, ordinary, { amount: 400, account: '6310' }, { ...form, thresholdSek: null })).not.toBeNull()
+    expect(ownRowAccrual(noLines, ordinary, { amount: 0, account: '6310' }, { ...form, thresholdSek: null })).toBeNull()
+  })
+
+  it('gives none under reverse charge, without a stated period of two months, or without a reading', () => {
+    expect(ownRowAccrual(noLines, { vatRegistered: true, reverseCharge: true }, { amount: 10000, account: '6310' }, form)).toBeNull()
+    const oneMonth = { ...noLines, invoice: { ...stated, servicePeriodEnd: '2026-11-30' } } as InvoiceExtractionResult
+    expect(ownRowAccrual(oneMonth, ordinary, { amount: 10000, account: '6310' }, form)).toBeNull()
+    const none = { ...noLines, invoice } as unknown as InvoiceExtractionResult
+    expect(ownRowAccrual(none, ordinary, { amount: 10000, account: '6310' }, form)).toBeNull()
+    expect(ownRowAccrual(null, ordinary, { amount: 10000, account: '6310' }, form)).toBeNull()
+  })
+
+  it('gives none where the reading proposes rows of its own: they carry theirs', () => {
+    const withLines = {
+      ...noLines,
+      lineItems: [{ description: 'Licens', quantity: 1, unitPrice: 10000, lineTotal: 10000, vatRate: 25, accountSuggestion: null }],
+    } as unknown as InvoiceExtractionResult
+    expect(ownRowAccrual(withLines, ordinary, { amount: 10000, account: '6310' }, form)).toBeNull()
+  })
+
+  it('measures as the form stands: its invoice date decides the account, its rate the kronor', () => {
+    // The period lies wholly before the form's invoice month: an upplupen kostnad.
+    expect(ownRowAccrual(noLines, ordinary, { amount: 10000, account: '6310' }, { ...form, invoiceDate: '2027-11-05' })?.accrual_balance_account).toBe('2990')
+    const euro = { ...form, currency: 'EUR' }
+    expect(ownRowAccrual(noLines, ordinary, { amount: 500, account: '6310' }, { ...euro, exchangeRate: 11.5 })).toBeNull()
+    expect(ownRowAccrual(noLines, ordinary, { amount: 700, account: '6310' }, { ...euro, exchangeRate: 11.5 })).not.toBeNull()
+    // A rate the form does not have yet (an empty field parses to NaN): a person judges it.
+    expect(ownRowAccrual(noLines, ordinary, { amount: 500, account: '6310' }, { ...euro, exchangeRate: NaN })).not.toBeNull()
+  })
+})
+
+describe('accountAfterInvoiceWords', () => {
+  const words = { itemId: 'item-a', moved: { '5616': '5612' } }
+
+  it('moves the account while the item that read the words is on the form', () => {
+    expect(accountAfterInvoiceWords('5616', words, 'item-a')).toBe('5612')
+  })
+
+  it('keeps an account the table does not list', () => {
+    expect(accountAfterInvoiceWords('5611', words, 'item-a')).toBe('5611')
+  })
+
+  it("never moves an account on another item's words: an underlag removed and another uploaded", () => {
+    expect(accountAfterInvoiceWords('5616', words, 'item-b')).toBe('5616')
+  })
+
+  it('moves nothing with no underlag on the form, or before any reading', () => {
+    expect(accountAfterInvoiceWords('5616', words, null)).toBe('5616')
+    expect(accountAfterInvoiceWords('5616', null, 'item-a')).toBe('5616')
   })
 })

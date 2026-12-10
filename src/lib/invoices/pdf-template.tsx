@@ -14,11 +14,15 @@ import {
 import type { ReactNode } from 'react'
 import type { Invoice, InvoiceItem, Customer, CompanySettings, InvoiceDocumentType } from '@/types'
 import type { InvoicePdfPaymentQr } from '@/lib/invoices/payment-qr'
+import { invoicePdfProjectText, type InvoicePdfProject } from '@/lib/invoices/pdf-project'
 import { getAmountToPay } from '@/lib/bookkeeping/invoice-rounding'
+import { computeLineVat } from '@/lib/bookkeeping/invoice-line-amounts'
 import { isTextLikeLine } from '@/lib/invoices/display'
+import { printsAmountOnly } from '@/lib/invoices/amount-only-line'
 import { maskedDeductionPersonnummer } from '@/lib/invoices/deduction-personnummer'
 import { GRON_TEKNIK_WORK_TYPES, workTypeLabel } from '@/lib/bookkeeping/rot-rut-rules'
 import { getCountryName } from '@/lib/vat/country-codes'
+import { SMALL_BUSINESS_EXEMPTION_NOTICE_SV } from '@/lib/invoices/vat-rules'
 import { unitLabel } from '@/lib/invoices/unit-labels'
 import { deliveryAddressLines } from '@/lib/invoices/delivery-address'
 import { formatPostalAddress, postalPlaceLine } from '@/lib/invoices/postal-address'
@@ -37,6 +41,7 @@ import {
   localizeVatNotice,
 } from '@/lib/invoices/pdf/labels'
 import {
+  INVOICE_LAYOUT_SPECS,
   createStyles,
   resolveBranding,
   type InvoiceBranding,
@@ -69,27 +74,24 @@ import {
 // The template's public surface: the render entry point, the routes, the
 // editor and the tests import these from here.
 export { formatPdfCurrency } from '@/lib/invoices/pdf/format'
-export { resolvePdfPaidState, type PdfPaidState } from '@/lib/invoices/pdf/payment-area'
+export { resolvePdfPaidState } from '@/lib/invoices/pdf/payment-area'
 export { GRON_TEKNIK_BASE_NOTICE, localizeVatNotice } from '@/lib/invoices/pdf/labels'
 export {
   DRAFT_WATERMARK_COLOR,
   DRAFT_WATERMARK_FONT_SIZE_PT,
   DRAFT_WATERMARK_OPACITY,
   DRAFT_WATERMARK_ROTATION_DEG,
-  STATUS_STAMP_ROTATION_DEG,
   brandingFromCompanySettings,
   type InvoiceBranding,
 } from '@/lib/invoices/pdf/styles'
 export * from '@/lib/invoices/pdf/text-fit'
 export {
-  FOOTER_BOTTOM_PT,
   PAGE_MARGIN_PT,
   PAGE_PADDING_BOTTOM_PT,
   PAGE_PADDING_TOP_PT,
   PAYMENT_AREA_GAP_PT,
   PAYMENT_AREA_HEIGHT_PT,
   PAYMENT_QR_PT,
-  RUNNING_HEADER_HEIGHT_PT,
   USABLE_PAGE_HEIGHT_PT,
 } from '@/lib/invoices/pdf/geometry'
 
@@ -104,6 +106,35 @@ export function articleNumberColumnShown(
 ): boolean {
   if (company.invoice_show_article_number !== true) return false
   return items.some((item) => !isTextLikeLine(item) && Boolean(item.article_number?.trim()))
+}
+
+/**
+ * Whether the line table prints the prices including moms after the ex-VAT
+ * columns: on a document with prices to a private person, when a row carries
+ * VAT. The ex-VAT unit price and amount (ML 17 kap 24 § p.9) stay as they
+ * are; these two columns come in addition. A document without VAT on any row
+ * (a seller that is not VAT-registered, an export) would print the same
+ * figures twice, so it gets none.
+ */
+export function inclVatColumnsShown(
+  customer: Pick<Customer, 'customer_type'>,
+  documentType: InvoiceDocumentType,
+  items: InvoiceItem[],
+): boolean {
+  if (customer.customer_type !== 'individual') return false
+  if (documentType === 'delivery_note') return false
+  return items.some((item) => !isTextLikeLine(item) && (item.vat_rate ?? 0) > 0)
+}
+
+/**
+ * A row's unit price including moms: the unit price plus its VAT at the
+ * row's own rate (computeLineVat, the one per-line VAT rule), to the öre. A
+ * row that carries no VAT prints its unit price unchanged, like its amount.
+ */
+export function unitPriceInclVat(item: Pick<InvoiceItem, 'unit_price' | 'vat_rate' | 'vat_amount'>): number {
+  const unitPrice = item.unit_price ?? 0
+  const rate = (item.vat_amount ?? 0) === 0 ? 0 : (item.vat_rate ?? 0)
+  return roundOre(unitPrice + computeLineVat(unitPrice, rate))
 }
 
 export function buildPdfVatBreakdown(items: InvoiceItem[]): Map<number, { base: number; vat: number }> {
@@ -244,7 +275,7 @@ function renderPaymentArea(area: PdfPaymentArea, styles: PdfStyles, lang: PdfLan
  */
 export type InvoicePdfInvoice = Invoice & { deduction_personnummer_masked?: string | null }
 
-interface InvoicePDFProps {
+export interface InvoicePDFProps {
   invoice: InvoicePdfInvoice
   customer: Customer
   items: InvoiceItem[]
@@ -263,6 +294,36 @@ interface InvoicePDFProps {
    * or a vector path (bank app), with its caption. null/omitted prints none.
    */
   paymentQr?: InvoicePdfPaymentQr | null
+  /**
+   * Draw the payment area on this page, the one the summary ends on, and
+   * start a long fine print on the page after it instead of above it. Set by
+   * the render entry point when a first render showed the fine print pushing
+   * the payment area off that page. Ignored without a long fine print.
+   */
+  paymentAreaPage?: number
+  /** Filled in while react-pdf lays the document out: where the summary and the payment area landed. */
+  placement?: InvoicePdfPlacement
+  /**
+   * The invoice's project, printed as its own row under Vår referens.
+   * Resolved by the render entry point (lib/invoices/pdf-project.ts): null
+   * or omitted when the company's invoice_show_project is off or the invoice
+   * has no project.
+   */
+  project?: InvoicePdfProject | null
+}
+
+/**
+ * Where a rendered invoice put its summary and its payment area, as react-pdf
+ * laid it out: each page is recorded by a `render` callback on the page it is
+ * drawn on, in the final pass, when the page count is known.
+ */
+export interface InvoicePdfPlacement {
+  /** A long fine print and a payment area: a second render may move the fine print after the payment area. */
+  finePrintCanFollow?: boolean
+  /** The page the summary (Delsumma to Att betala) is on. */
+  summaryPage?: number
+  /** The page the payment area's reservation is on: where the payment area is drawn. */
+  paymentAreaPage?: number
 }
 
 /**
@@ -272,7 +333,7 @@ interface InvoicePDFProps {
  * breaks depend only on the rows and the note, never on the status, the
  * payment settings or the QR code.
  */
-export function InvoicePDF({ invoice, customer, items, company, originalInvoiceNumber, isPreview, language, branding, paymentQr }: InvoicePDFProps) {
+export function InvoicePDF({ invoice, customer, items, company, originalInvoiceNumber, isPreview, language, branding, paymentQr, paymentAreaPage, placement, project }: InvoicePDFProps) {
   const lang: PdfLang = language ?? customer.language ?? 'sv'
   const L = LABELS[lang]
   // Build the stylesheet per-render so each invoice picks up its company's
@@ -280,7 +341,10 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
   const styles = createStyles(branding)
   // How many estimated lines of free text a table row or the note may hold
   // and still be kept on one page, in this render's font.
-  const fontFamily = resolveBranding(branding).fontFamily
+  const { fontFamily, layout } = resolveBranding(branding)
+  // The company's layout: how the identity band is arranged and how the
+  // rows are ruled. Every layout prints the same fields.
+  const layoutSpec = INVOICE_LAYOUT_SPECS[layout]
   const rowLineCap = keepTogetherLineCap(fontFamily, TABLE_ROW_FONT_SIZE_PT, TABLE_ROW_CHROME_PT)
   const noteLineCap = keepTogetherLineCap(fontFamily, NOTICE_FONT_SIZE_PT, NOTICE_BOX_CHROME_PT)
   const isCreditNote = !!invoice.credited_invoice_id
@@ -352,6 +416,10 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
   // payable faktura), no payment link. Its expiry replaces the due date.
   const isQuote = docType === 'quote'
 
+  // À-pris and belopp including moms for a private person, after the ex-VAT
+  // columns (inclVatColumnsShown).
+  const showInclVatColumns = inclVatColumnsShown(customer, docType, items)
+
   // Shared with the invoice email (lib/email/invoice-templates.ts) so the
   // mail and the PDF always state the same "Att betala".
   const amountToPay = getAmountToPay(invoice, company)
@@ -422,11 +490,18 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
   // actually carries no VAT: a non-registered seller who chose to state VAT
   // (warned at create time per ML 16 kap. 23 §) gets the normal reverse-charge
   // / exempt notices instead, since the "ej momsregistrerad" line would
-  // contradict the VAT shown in the totals block.
+  // contradict the VAT shown in the totals block. The reference to the
+  // small-business exemption (ML 18 kap. 4 §) stamped on a momsbefriad
+  // seller's invoice (deriveInvoiceVatHeader) takes its place while the
+  // company still applies the exemption; a draft stamped before the company
+  // registered or turned the exemption off never prints it.
+  const smallBusinessNotice = invoice.reverse_charge_text === SMALL_BUSINESS_EXEMPTION_NOTICE_SV
   const vatNotice =
     company.vat_registered === false && invoice.vat_amount === 0
-      ? L.notVatRegisteredNotice
-      : invoice.reverse_charge_text
+      ? smallBusinessNotice && company.vat_small_business_exemption === true
+        ? L.smallBusinessExemptionNotice
+        : L.notVatRegisteredNotice
+      : invoice.reverse_charge_text && !smallBusinessNotice
         ? localizeVatNotice(invoice.reverse_charge_text, lang)
         : invoice.vat_treatment === 'exempt'
           ? L.exemptNotice
@@ -443,11 +518,35 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
   // document that asks for a payment: never on a quote, a kreditfaktura or a
   // följesedel. In the invoice's language: the English texts on an English
   // invoice, each falling back to the Swedish one (crm#1735).
-  const { lateFee, creditTerms } = invoiceFinePrint(company, lang)
+  const { lateFee, creditTerms } = invoiceFinePrint(company, lang, {
+    lateInterestInvoice: invoice.is_late_interest_invoice === true,
+  })
   const finePrint = isQuote || isDeliveryNote || isCreditNote
     ? []
     : [lateFee, creditTerms].filter((t): t is string => t !== null)
   const finePrintTravelsWhole = fitsOnOnePage(finePrint.join('\n'), FULL_WIDTH_BOX_PT, FINE_PRINT_KEEP_TOGETHER_LINES)
+  // A long fine print may follow the payment area instead: the payment area
+  // then stays on the page the summary ends on, and the fine print starts on
+  // the next page. renderInvoiceDocument asks for it only when the fine print
+  // pushed the payment area off that page.
+  const finePrintCanFollow = hasPaymentArea && finePrint.length > 0 && !finePrintTravelsWhole
+  const finePrintFollows = finePrintCanFollow && paymentAreaPage !== undefined
+  // A zero-height mark that records, for renderInvoiceDocument, the page it is
+  // drawn on and whether the fine print may follow the payment area. Only the
+  // final layout pass knows the page count, and only its page numbers are kept.
+  const pageMark = (key: 'summaryPage' | 'paymentAreaPage') =>
+    placement ? (
+      <View
+        render={(context) => {
+          const { pageNumber, totalPages } = context as PdfPageContext
+          if (totalPages !== undefined) {
+            placement[key] = pageNumber
+            placement.finePrintCanFollow = finePrintCanFollow
+          }
+          return null
+        }}
+      />
+    ) : null
   const finePrintBlock = finePrint.length > 0 ? (
     <View style={styles.finePrint}>
       {finePrint.map((text, index) => (
@@ -604,6 +703,134 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
     </View>
   ) : null
 
+  // Zone A's parts. Each layout arranges them (INVOICE_LAYOUT_SPECS); none
+  // leaves one out, so every layout prints the same fields.
+  const logoSlot = (
+    <View style={styles.logoSlot}>
+      {logoUrl ? (
+        <Image src={logoUrl} style={styles.logo} />
+      ) : (
+        // Without a logo the slot always carries the company name: the
+        // fixed layout has no switch for it (the settings control was
+        // removed with the company-name placement setting).
+        <Text style={styles.slotName} hyphenationCallback={wrapDescriptionWords}>{company.company_name}</Text>
+      )}
+    </View>
+  )
+  const titleBlock = (
+    <View style={styles.titleBlock}>
+      <Text style={styles.title}>{names.title}</Text>
+      <Text style={styles.titleNumber}>{numberLine}</Text>
+    </View>
+  )
+  const headerLine = headerText ? (
+    <Text style={styles.headerText} hyphenationCallback={wrapDescriptionWords}>{headerText}</Text>
+  ) : null
+  // Document facts
+  const factsColumn = (style: PdfStyles[keyof PdfStyles]) => (
+    <View style={style}>
+      {isQuote ? (
+        <>
+          {metaItem('date', L.quoteDate, formatPdfDate(invoice.invoice_date))}
+          {metaItem('valid', L.validUntil, formatPdfDate(invoice.valid_until || invoice.due_date))}
+        </>
+      ) : (
+        <>
+          {metaItem('date', isDeliveryNote ? L.documentDate : L.invoiceDate, formatPdfDate(invoice.invoice_date))}
+          {!isCreditNote && !isDeliveryNote && metaItem('due', L.dueDate, formatPdfDate(invoice.due_date))}
+        </>
+      )}
+      {invoice.delivery_date && invoice.delivery_date !== invoice.invoice_date &&
+        metaItem('delivery', L.deliveryDate, formatPdfDate(invoice.delivery_date))}
+      {isCreditNote && originalInvoiceNumber && (
+        <Text style={[styles.metaLineFull, styles.metaSmall]} hyphenationCallback={wrapDescriptionWords}>{L.creditNoteRef(originalInvoiceNumber)}</Text>
+      )}
+    </View>
+  )
+  // Seller
+  const sellerColumn = (style: PdfStyles[keyof PdfStyles]) => (
+    <View style={style}>
+      <Text style={styles.metaLabel}>{L.fromHeading}</Text>
+      <Text style={styles.metaNameFull} hyphenationCallback={wrapDescriptionWords}>{company.company_name}</Text>
+      {sellerAddressLines.map((line, index) => (
+        <Text key={`seller-address-${index}`} style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{line}</Text>
+      ))}
+      {company.email && <Text style={styles.metaLine} hyphenationCallback={wrapDescriptionWords}>{company.email}</Text>}
+      {invoice.our_reference && (
+        <Text style={styles.metaReference} hyphenationCallback={wrapDescriptionWords}>
+          <Text style={styles.metaMuted}>{L.ourReference}</Text> {invoice.our_reference}
+        </Text>
+      )}
+      {/* The invoice's project, directly under Vår referens (or where it
+          would be): the company's own marking, never the buyer's. */}
+      {project && (
+        <Text style={invoice.our_reference ? styles.metaLine : styles.metaReference} hyphenationCallback={wrapDescriptionWords}>
+          <Text style={styles.metaMuted}>{L.project}</Text> {invoicePdfProjectText(project)}
+        </Text>
+      )}
+    </View>
+  )
+  // Buyer
+  const buyerColumn = (style: PdfStyles[keyof PdfStyles]) => (
+    <View style={style}>
+      <Text style={styles.metaLabel}>{L.toHeading}</Text>
+      <Text style={styles.metaNameFull} hyphenationCallback={wrapDescriptionWords}>{customer.name}</Text>
+      {buyerAddressLines.map((line, index) => (
+        <Text key={`buyer-address-${index}`} style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{line}</Text>
+      ))}
+      {/* No identifier rows for a private customer: their personnummer
+          is not required on a B2C invoice (ML 17 kap 24§ asks for name
+          + address only) and printing it is a GDPR data-minimisation
+          regression; the ROT/RUT underlag carries the masked one when
+          Skatteverket needs it. A VAT number of a private person works
+          as a personal tax identifier in some EU jurisdictions. */}
+      {customer.customer_type !== 'individual' && customer.org_number && (
+        <Text style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{bareLabel(L.orgNo)} {customer.org_number}</Text>
+      )}
+      {customer.customer_type !== 'individual' && customer.vat_number && (
+        <Text style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{bareLabel(L.vat)} {customer.vat_number}</Text>
+      )}
+      {/* Seller-assigned kundnummer: identifies the customer in the
+          seller's own register and carries no personal data. */}
+      {customer.customer_number && (
+        <Text style={styles.metaLine} hyphenationCallback={wrapDescriptionWords}>{bareLabel(L.custNo)} {customer.customer_number}</Text>
+      )}
+      {invoice.your_reference && (
+        <Text style={styles.metaReference} hyphenationCallback={wrapDescriptionWords}>
+          <Text style={styles.metaMuted}>{L.yourReference}</Text> {invoice.your_reference}
+        </Text>
+      )}
+      {/* Fakturamärkning: one buyer-required marking string. */}
+      {invoice.invoice_marking && (
+        <Text style={styles.metaLine} hyphenationCallback={wrapDescriptionWords}>
+          <Text style={styles.metaMuted}>{L.invoiceMarking}</Text> {invoice.invoice_marking.trim()}
+        </Text>
+      )}
+      {deliveryLines.length > 0 && (
+        <Text style={styles.metaReference} hyphenationCallback={wrapDescriptionWords}>
+          <Text style={styles.metaMuted}>{L.deliveryAddress}</Text>
+        </Text>
+      )}
+      {deliveryLines.map((line, index) => (
+        <Text key={`delivery-${index}`} style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{line}</Text>
+      ))}
+    </View>
+  )
+  // Status stamp: out of the flow, page 1, under the title (beside it in
+  // the letter band, in the logo row in the centred one). Painted after the
+  // band's own content.
+  const stampMark = stamp ? (
+    <View style={styles.stampFrame}>
+      <View style={stamp.tone === 'paid' ? styles.stampPaid : styles.stampVoid}>
+        <Text style={stamp.tone === 'paid' ? styles.stampPaidText : styles.stampVoidText}>{stamp.text}</Text>
+      </View>
+    </View>
+  ) : null
+
+  // A row's style: the striped table tints every other row.
+  const rowStyle = (index: number) =>
+    layoutSpec.table === 'striped' && index % 2 === 1 ? [styles.tableRow, styles.tableRowStripe] : styles.tableRow
+
   const descriptionCellBudget = (item: InvoiceItem) =>
     (item.discount_percent ?? 0) > 0 ? `${item.description ?? ''}\n${L.discountLine(item.discount_percent ?? 0)}` : item.description
 
@@ -631,117 +858,60 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
           }}
         />
 
-        {/* Zone A: identity band (page 1). Fixed shape: logo slot and title
-            row, at most one line of header text, three meta columns. */}
+        {/* Zone A: identity band (page 1). Fixed shape per layout: the logo
+            slot and the title, at most one line of header text, the dates,
+            the seller and the buyer. */}
         <View style={styles.band} wrap={false}>
-          <View style={styles.bandTop}>
-            <View style={styles.logoSlot}>
-              {logoUrl ? (
-                <Image src={logoUrl} style={styles.logo} />
-              ) : (
-                // Without a logo the slot always carries the company name: the
-                // fixed layout has no switch for it (the settings control was
-                // removed with the company-name placement setting).
-                <Text style={styles.slotName} hyphenationCallback={wrapDescriptionWords}>{company.company_name}</Text>
-              )}
-            </View>
-            <View style={styles.titleBlock}>
-              <Text style={styles.title}>{names.title}</Text>
-              <Text style={styles.titleNumber}>{numberLine}</Text>
-            </View>
-          </View>
-          {headerText && <Text style={styles.headerText} hyphenationCallback={wrapDescriptionWords}>{headerText}</Text>}
-
-          <View style={styles.meta}>
-            {/* Document facts */}
-            <View style={styles.metaColumn}>
-              {isQuote ? (
-                <>
-                  {metaItem('date', L.quoteDate, formatPdfDate(invoice.invoice_date))}
-                  {metaItem('valid', L.validUntil, formatPdfDate(invoice.valid_until || invoice.due_date))}
-                </>
-              ) : (
-                <>
-                  {metaItem('date', isDeliveryNote ? L.documentDate : L.invoiceDate, formatPdfDate(invoice.invoice_date))}
-                  {!isCreditNote && !isDeliveryNote && metaItem('due', L.dueDate, formatPdfDate(invoice.due_date))}
-                </>
-              )}
-              {invoice.delivery_date && invoice.delivery_date !== invoice.invoice_date &&
-                metaItem('delivery', L.deliveryDate, formatPdfDate(invoice.delivery_date))}
-              {isCreditNote && originalInvoiceNumber && (
-                <Text style={[styles.metaLineFull, styles.metaSmall]} hyphenationCallback={wrapDescriptionWords}>{L.creditNoteRef(originalInvoiceNumber)}</Text>
-              )}
-            </View>
-
-            {/* Seller */}
-            <View style={styles.metaColumn}>
-              <Text style={styles.metaLabel}>{L.fromHeading}</Text>
-              <Text style={styles.metaNameFull} hyphenationCallback={wrapDescriptionWords}>{company.company_name}</Text>
-              {sellerAddressLines.map((line, index) => (
-                <Text key={`seller-address-${index}`} style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{line}</Text>
-              ))}
-              {company.email && <Text style={styles.metaLine} hyphenationCallback={wrapDescriptionWords}>{company.email}</Text>}
-              {invoice.our_reference && (
-                <Text style={styles.metaReference} hyphenationCallback={wrapDescriptionWords}>
-                  <Text style={styles.metaMuted}>{L.ourReference}</Text> {invoice.our_reference}
-                </Text>
-              )}
-            </View>
-
-            {/* Buyer */}
-            <View style={styles.metaColumnLast}>
-              <Text style={styles.metaLabel}>{L.toHeading}</Text>
-              <Text style={styles.metaNameFull} hyphenationCallback={wrapDescriptionWords}>{customer.name}</Text>
-              {buyerAddressLines.map((line, index) => (
-                <Text key={`buyer-address-${index}`} style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{line}</Text>
-              ))}
-              {/* No identifier rows for a private customer: their personnummer
-                  is not required on a B2C invoice (ML 17 kap 24§ asks for name
-                  + address only) and printing it is a GDPR data-minimisation
-                  regression; the ROT/RUT underlag carries the masked one when
-                  Skatteverket needs it. A VAT number of a private person works
-                  as a personal tax identifier in some EU jurisdictions. */}
-              {customer.customer_type !== 'individual' && customer.org_number && (
-                <Text style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{bareLabel(L.orgNo)} {customer.org_number}</Text>
-              )}
-              {customer.customer_type !== 'individual' && customer.vat_number && (
-                <Text style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{bareLabel(L.vat)} {customer.vat_number}</Text>
-              )}
-              {/* Seller-assigned kundnummer: identifies the customer in the
-                  seller's own register and carries no personal data. */}
-              {customer.customer_number && (
-                <Text style={styles.metaLine} hyphenationCallback={wrapDescriptionWords}>{bareLabel(L.custNo)} {customer.customer_number}</Text>
-              )}
-              {invoice.your_reference && (
-                <Text style={styles.metaReference} hyphenationCallback={wrapDescriptionWords}>
-                  <Text style={styles.metaMuted}>{L.yourReference}</Text> {invoice.your_reference}
-                </Text>
-              )}
-              {/* Fakturamärkning: one buyer-required marking string. */}
-              {invoice.invoice_marking && (
-                <Text style={styles.metaLine} hyphenationCallback={wrapDescriptionWords}>
-                  <Text style={styles.metaMuted}>{L.invoiceMarking}</Text> {invoice.invoice_marking.trim()}
-                </Text>
-              )}
-              {deliveryLines.length > 0 && (
-                <Text style={styles.metaReference} hyphenationCallback={wrapDescriptionWords}>
-                  <Text style={styles.metaMuted}>{L.deliveryAddress}</Text>
-                </Text>
-              )}
-              {deliveryLines.map((line, index) => (
-                <Text key={`delivery-${index}`} style={styles.metaLineFull} hyphenationCallback={wrapDescriptionWords}>{line}</Text>
-              ))}
-            </View>
-          </View>
-
-          {/* Status stamp: out of the flow, page 1, under the title. Painted
-              after the band's own content. */}
-          {stamp && (
-            <View style={styles.stampFrame}>
-              <View style={stamp.tone === 'paid' ? styles.stampPaid : styles.stampVoid}>
-                <Text style={stamp.tone === 'paid' ? styles.stampPaidText : styles.stampVoidText}>{stamp.text}</Text>
+          {layoutSpec.band === 'customer_top_right' ? (
+            // Letter: the buyer top right, as in a letter; the title, the
+            // dates and the seller under it.
+            <>
+              <View style={styles.bandTop}>
+                {logoSlot}
+                {buyerColumn(styles.bandCustomer)}
               </View>
-            </View>
+              <View style={styles.titleRow}>
+                {titleBlock}
+                {stampMark}
+              </View>
+              {headerLine}
+              <View style={styles.meta}>
+                {factsColumn(styles.metaColumn)}
+                {sellerColumn(styles.metaColumnLast)}
+              </View>
+            </>
+          ) : layoutSpec.band === 'centred_logo' ? (
+            // The stamp in the logo row's right-hand strip, out of the flow:
+            // a centred title with a long number cannot reach it.
+            <>
+              {logoSlot}
+              <View style={styles.titleRow}>
+                {titleBlock}
+              </View>
+              {headerLine}
+              <View style={styles.meta}>
+                {factsColumn(styles.metaColumn)}
+                {sellerColumn(styles.metaColumn)}
+                {buyerColumn(styles.metaColumnLast)}
+              </View>
+              {stampMark}
+            </>
+          ) : (
+            <>
+              <View style={styles.bandTop}>
+                {logoSlot}
+                {titleBlock}
+              </View>
+              {headerLine}
+
+              <View style={styles.meta}>
+                {factsColumn(styles.metaColumn)}
+                {sellerColumn(styles.metaColumn)}
+                {buyerColumn(styles.metaColumnLast)}
+              </View>
+
+              {stampMark}
+            </>
           )}
         </View>
 
@@ -763,6 +933,13 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
             {!isDeliveryNote && (
               <Text style={[styles.colTotal, styles.tableHeaderText]}>{L.colTotal}</Text>
             )}
+            {/* Two lines each: the figure, then "inkl. moms". */}
+            {showInclVatColumns && (
+              <Text style={[styles.colPrice, styles.tableHeaderText]}>{L.colUnitPriceInclVat}</Text>
+            )}
+            {showInclVatColumns && (
+              <Text style={[styles.colTotal, styles.tableHeaderText]}>{L.colTotalInclVat}</Text>
+            )}
           </View>
 
           {items.map((item, index) =>
@@ -771,7 +948,7 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
               // numeric columns. An empty description renders as a spacer.
               <View
                 key={index}
-                style={styles.tableRow}
+                style={rowStyle(index)}
                 wrap={!fitsOnOnePage(item.description, FULL_WIDTH_BOX_PT, rowLineCap)}
               >
                 <Text style={[styles.colDescription, styles.textRow, { width: '100%' }]} hyphenationCallback={wrapFullWidthWords}>
@@ -781,7 +958,7 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
             ) : (
               <View
                 key={index}
-                style={styles.tableRow}
+                style={rowStyle(index)}
                 wrap={!fitsOnOnePage(descriptionCellBudget(item), DESCRIPTION_COLUMN_PT, rowLineCap)}
               >
                 {showArticleNumberColumn && (
@@ -798,15 +975,36 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
                     <Text style={styles.rowSubline} hyphenationCallback={wrapDescriptionWords}>{L.discountLine(item.discount_percent ?? 0)}</Text>
                   )}
                 </View>
-                <Text style={styles.colQty}>{formatPdfQuantity(item.quantity, lang)} {unitLabel(item.unit, lang, item.quantity)}</Text>
+                {/* A fixed-price row (amount_only) prints its description and
+                    amount only: at one unit without a discount the amount
+                    is the unit price (ML 17 kap 24 § p.9). A följesedel
+                    keeps the delivered quantity. The cells stay so the
+                    columns line up. */}
+                <Text style={styles.colQty}>
+                  {printsAmountOnly(item, docType) ? (
+                    ' '
+                  ) : (
+                    <>
+                      {formatPdfQuantity(item.quantity, lang)} {unitLabel(item.unit, lang, item.quantity)}
+                    </>
+                  )}
+                </Text>
                 {!isDeliveryNote && (
-                  <Text style={styles.colPrice}>{formatPdfAmount(item.unit_price, lang)}</Text>
+                  <Text style={styles.colPrice}>{printsAmountOnly(item, docType) ? ' ' : formatPdfAmount(item.unit_price, lang)}</Text>
                 )}
                 {!isDeliveryNote && showVatColumn && (
                   <Text style={styles.colVat}>{item.vat_rate ?? 0}%</Text>
                 )}
                 {!isDeliveryNote && (
                   <Text style={styles.colTotal}>{formatPdfAmount(item.line_total, lang)}</Text>
+                )}
+                {/* The row's own figures with its VAT; the totals below are
+                    the stored ones, never a sum of these. */}
+                {showInclVatColumns && (
+                  <Text style={styles.colPrice}>{printsAmountOnly(item, docType) ? ' ' : formatPdfAmount(unitPriceInclVat(item), lang)}</Text>
+                )}
+                {showInclVatColumns && (
+                  <Text style={styles.colTotal}>{formatPdfAmount(lineInclVat(item), lang)}</Text>
                 )}
               </View>
             )
@@ -840,11 +1038,15 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
             may move to the next page on their own (a long fine print is its
             own unit and may break, crm#1787); the page the spacer lands
             on is the last one, where the payment area, which states the
-            amount again, is drawn over it. A ROT/RUT breakdown too long to
-            keep whole comes first instead and may split. */}
+            amount again, is drawn over it. A long fine print may instead
+            come after the spacer, from the next page on, so the payment area
+            stays on the summary's page (paymentAreaPage). A ROT/RUT
+            breakdown too long to keep whole comes first instead and may
+            split. */}
         <View style={styles.totalsBlock}>
           {!deductionFits && deductionBox}
           <View style={deductionFits ? undefined : styles.totalsAfterDeduction} wrap={false}>
+            {pageMark('summaryPage')}
             {!isDeliveryNote && (
               <View style={styles.totals} wrap={false}>
                 <View style={styles.totalRow}>
@@ -874,7 +1076,10 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
                   // A non-registered seller who states VAT (warned at create time
                   // per ML 16 kap. 23 §) still gets the totals row so the printed
                   // invoice matches what the customer is being asked to pay.
-                  !(company.vat_registered === false && invoice.vat_amount === 0) && (
+                  // Nor on an outside_scope invoice without VAT: not a supply,
+                  // so no rate, not even 0 %; its notice says why.
+                  !(company.vat_registered === false && invoice.vat_amount === 0) &&
+                  !(invoice.vat_treatment === 'outside_scope' && invoice.vat_amount === 0) && (
                     <View style={styles.totalRow}>
                       <Text style={styles.totalLabel}>{bareLabel(L.vatRow(invoice.vat_rate ?? (vatByRate.size === 1 ? (vatByRate.keys().next().value ?? 0) : 0)))}</Text>
                       <Text style={styles.totalValue}>{formatPdfAmount(invoice.vat_amount, lang)}</Text>
@@ -956,28 +1161,37 @@ export function InvoicePDF({ invoice, customer, items, company, originalInvoiceN
           {/* A long fine print follows the summary as ordinary text and may
               break across pages, so it never drags a unit kept whole to a
               fresh page and leaves the page above mostly empty (crm#1787). */}
-          {!finePrintTravelsWhole && finePrintBlock}
+          {!finePrintTravelsWhole && !finePrintFollows && finePrintBlock}
 
-          {/* The payment area's reservation, one unit so the last page always
-              has room for the payment area. A short fine print travels with
-              it, so it is never stranded without it. */}
+          {/* The payment area's reservation, one unit so the page it is drawn
+              on always has room for it. A short fine print travels with it,
+              so it is never stranded without it. */}
           {hasPaymentArea && (
             <View wrap={false}>
+              {pageMark('paymentAreaPage')}
               {finePrintTravelsWhole && finePrintBlock}
               <View style={{ height: PAYMENT_AREA_HEIGHT_PT + PAYMENT_AREA_GAP_PT }} />
             </View>
           )}
+
+          {/* Or the long fine print starts on the page after the payment
+              area, which stays on the page the summary ends on. */}
+          {finePrintFollows && <View break>{finePrintBlock}</View>}
         </View>
 
         {/* Zone E: the payment area, drawn over the spacer at the bottom of
-            the last page. Fixed height for every status (R8). */}
+            the last page, or of the summary's page when the long fine print
+            follows it. Fixed height for every status (R8). */}
         {paymentArea && (
           <View
             fixed
             style={styles.paymentAreaFrame}
             render={(context) => {
               const { pageNumber, totalPages } = context as PdfPageContext
-              return pageNumber === totalPages ? renderPaymentArea(paymentArea, styles, lang) : null
+              const drawnHere = finePrintFollows
+                ? totalPages !== undefined && pageNumber === paymentAreaPage
+                : pageNumber === totalPages
+              return drawnHere ? renderPaymentArea(paymentArea, styles, lang) : null
             }}
           />
         )}

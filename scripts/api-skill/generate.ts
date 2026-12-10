@@ -57,9 +57,9 @@ const GROUPS: Array<{ file: string; title: string; members: string[]; blurb: str
   {
     file: 'core.md',
     title: 'Core',
-    members: ['health', 'api-key', 'companies', 'capabilities', 'packages', 'operations', 'settings', 'peppol', 'service-accounts'],
+    members: ['health', 'api-key', 'companies', 'company-lookup', 'capabilities', 'packages', 'operations', 'settings', 'peppol', 'service-accounts'],
     blurb:
-      'Connectivity, the calling key\'s own grant, company discovery, which modules a company can use (capabilities), its packages with their status and the staged switch (packages), async-operation polling, company settings, and service accounts (an integration\'s own principal, with a human sponsor). ' +
+      'Connectivity, the calling key\'s own grant, company discovery, a company in the public register by organisationsnummer (company-lookup), which modules a company can use (capabilities), its packages with their status and the staged switch (packages), async-operation polling, company settings, and service accounts (an integration\'s own principal, with a human sponsor). ' +
       'Every session starts with GET /companies to resolve the companyId that all other URLs need.',
   },
   {
@@ -106,11 +106,13 @@ const GROUPS: Array<{ file: string; title: string; members: string[]; blurb: str
   {
     file: 'invoices.md',
     title: 'Invoices (AR)',
-    members: ['invoices', 'collections', 'setoffs'],
+    members: ['invoices', 'recurring-invoice-schedules', 'collections', 'setoffs'],
     blurb:
       'Accounts receivable invoices: draft -> send -> paid/credited; the F-series number is ' +
       'assigned at send, not create. Supplier bills you receive are a different resource: see ' +
-      'suppliers.md. Customer and article registers: customers.md. Collections: overdue invoices ' +
+      'suppliers.md. Customer and article registers: customers.md. Recurring invoice schedules ' +
+      '(återkommande fakturor) create an invoice from the same lines every 1-12 months; ' +
+      '?stage=true proposes a schedule or a change for a person to approve. Collections: overdue invoices ' +
       'handed to the collections provider the company activated (the handover and escalations are ' +
       'staged for a person to approve in Accounted), the case on each invoice, and booking what the ' +
       'provider collected and paid out. Setting a customer invoice off against a supplier invoice ' +
@@ -177,24 +179,26 @@ const GROUPS: Array<{ file: string; title: string; members: string[]; blurb: str
   {
     file: 'banking.md',
     title: 'Banking',
-    members: ['transactions', 'cash-accounts', 'bank-connections', 'bank-feed', 'reconciliation', 'imports', 'pos-sales', 'webshop-orders'],
+    members: ['transactions', 'cash-accounts', 'bank-connections', 'bank-feed', 'reconciliation', 'imports', 'pos-sales', 'webshop-orders', 'spend'],
     blurb:
       'Bank transactions (ingest, categorize, match against invoices), cash accounts with the ' +
       'bank-reported balance, PSD2 connection health (sync freshness, consent expiry), the Open ' +
       'Payments bank feed (reachable banks, connections, the switch from Enable Banking, the signatory link), ' +
       'bank reconciliation runs, file imports (SIE, bank statements), the point-of-sale ' +
-      'business days a connected POS system delivers, booked as daily takings vouchers, and the ' +
-      'webshop orders the Shopify, WooCommerce and Zettle syncs deliver, booked one by one with your own lines.',
+      'business days a connected POS system delivers, booked as daily takings vouchers, the ' +
+      'webshop orders the Shopify, WooCommerce and Zettle syncs deliver, booked one by one with your own lines, and the ' +
+      'card expenses a connected spend platform delivers with their receipts, booked one verifikat each.',
   },
   {
     file: 'employees.md',
     title: 'Employees',
-    members: ['employees', 'salary'],
+    members: ['employees', 'salary', 'mileage-trips'],
     blurb:
       'The employee register plus absence (frånvaro), worked days (tidrapport for hourly staff ' +
       'and OB), benefits (förmåner), recurring lines (standing monthly rows), vacation balances ' +
-      'and year close, payroll cutover opening balances, and the company salary settings (pay ' +
-      'day, avvikelseperiod, payment file format). Running payroll itself: salary-runs.md.',
+      'and year close, payroll cutover opening balances, the company salary settings (pay ' +
+      'day, avvikelseperiod, payment file format) and the körjournal (mileage trips). Running ' +
+      'payroll itself: salary-runs.md.',
   },
   {
     file: 'salary-runs.md',
@@ -266,6 +270,16 @@ const GROUPS: Array<{ file: string; title: string; members: string[]; blurb: str
       'members, multi-company owners): one call over a membership-checked company scope instead ' +
       'of one call per company. The scope is capped at 25 companies per call; the response names ' +
       'the ids beyond the cap so the next call can list them explicitly.',
+  },
+  {
+    file: 'byra-tasks.md',
+    title: 'Firm tasks',
+    members: ['byra', 'byra-tasks'],
+    blurb:
+      "An accounting firm's recurring tasks per client, as Uppgifter in the app: the week across " +
+      "the clients the key's user reaches in their byrå team (GET /byra/tasks), and creating, " +
+      'changing, removing and ticking a task on one client company. Planning, not bookkeeping: ' +
+      'the writes commit directly under tasks:write, with no approval.',
   },
 ]
 

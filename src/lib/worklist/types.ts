@@ -70,9 +70,9 @@ export const WORKLIST_CATEGORIES = [
    *           approved_at null (ATTESTABLE_SUPPLIER_INVOICE_STATUSES: an
    *           unattested invoice past its due date still waits, crm#1631),
    *           not a credit note (a credit note is a reversal, never a
-   *           payable), in a company that attests at all: never under
-   *           kontantmetoden, which has no attest step
-   *           (companyAttestsSupplierInvoices).
+   *           payable), in a company that attests at all: faktureringsmetoden
+   *           with the attest policy on (companyAttestsSupplierInvoices);
+   *           kontantmetoden and a company without a policy have no attest step.
    * Done:     attested (approved_at set), or the status moves to
    *           paid/partially_paid/credited/….
    */
@@ -740,8 +740,38 @@ export const NEEDS_DOC_SOURCE_TYPES = [
   // (lib/pos-sales/book-day.ts); a verifikat whose report did not attach
   // must surface here.
   'pos_daily_sales',
+  // A company card expense rests on the receipt files the provider sent
+  // (lib/spend/book-item.ts); a verifikat booked without one, or whose
+  // receipt did not attach, must surface here.
+  'spend_item',
   // An inbox item booked directly (book-direct) rests on the item's archived
   // document; an item without one (error row, upload that never completed)
   // books a verifikat with no underlag and must surface here (#1317).
   'inbox_item',
 ] as const
+
+/**
+ * The source type of a verifikat imported from the company's earlier books:
+ * an SIE file, or a migration from another program.
+ */
+export const IMPORTED_SOURCE_TYPE = 'import'
+
+/**
+ * Whether a verifikat's underlag is kept where the earlier books were kept
+ * (the earlier program, the byrå or paper), not in Accounted: an imported
+ * verifikat. BFL 5 kap 7 § asks a verifikation to say where the documents
+ * behind it are available ("samt var dessa finns tillgängliga"), and
+ * 7 kap 2 § that they stay available through the bevarandetid; neither asks
+ * that they move into the program the books moved to. So an imported
+ * verifikat without an underlag here is "Importerat, underlag i tidigare
+ * system", never "Underlag saknas": every missing-underlag list and count
+ * leaves it out unless asked for (include_imported), and no "Inget underlag
+ * krävs" is needed for it.
+ *
+ * Mirrored in SQL by p_include_imported in verifikat_without_documents,
+ * list_verifikat_missing_underlag and transactions_without_documents
+ * (migration 20261127194500).
+ */
+export function underlagInEarlierSystem(sourceType: string | null | undefined): boolean {
+  return sourceType === IMPORTED_SOURCE_TYPE
+}

@@ -63,6 +63,40 @@ export function normalizeImportedDescription(raw: string | null | undefined): st
 }
 
 /**
+ * Whether a text from the bank is the bank's own words: not one ingest stores
+ * as FALLBACK_DESCRIPTION (empty, 'Unknown', or the placeholder itself, which
+ * the bank-feed service gives a row whose message and counterparty name it
+ * found empty).
+ */
+export function isBankText(text: string | null | undefined): text is string {
+  return normalizeImportedDescription(text).toLowerCase() !== FALLBACK_DESCRIPTION.toLowerCase()
+}
+
+/**
+ * A bank-feed row's title: the bank's message, else the counterparty's name,
+ * else the structured remittance (`reference`). Swedbank and the savings
+ * banks read through it send the only text of a bank fee, an interest
+ * posting or a transfer there ("Pris banktjänster enligt faktura",
+ * "Utlåningsränta"). FALLBACK_DESCRIPTION only when the bank sent no text.
+ *
+ * The one definition of the Open Payments feed's title (mapBankFeedRows in
+ * lib/bank-feed/sync.ts), and of the text dedup compares a row that feed
+ * stored under the placeholder by, read from the name and the remittance
+ * stored beside it (IngestFeed.titlesFromRemittance, storedDedupText in
+ * lib/transactions/ingest.ts).
+ */
+export function bankFeedRowTitle(row: {
+  message: string | null | undefined
+  counterpartyName: string | null | undefined
+  reference: string | null | undefined
+}): string {
+  if (isBankText(row.message)) return row.message
+  if (isBankText(row.counterpartyName)) return row.counterpartyName
+  if (isBankText(row.reference)) return row.reference.trim()
+  return FALLBACK_DESCRIPTION
+}
+
+/**
  * Build stable, collision-safe `external_id`s for a batch of bank transactions
  * whose provider does not supply a reliable stable id (e.g. Enable Banking).
  *
@@ -212,7 +246,13 @@ interface BankIdKey {
   date: string
   ore: string
   family: string
-  /** Feed, connection, account scope and bank id: one bank entry. */
+  /**
+   * Connection, account scope and bank id: one bank entry. The feed is not
+   * part of it: both aggregators (BOOKING_DATE_ID_SOURCES) write the one
+   * 'eb' key, and a switch hands the Enable Banking rows over to the Open
+   * Payments connection, so an entry the bank re-dates across the switch is
+   * still the row the switch took over.
+   */
   key: string
 }
 
@@ -223,19 +263,20 @@ function bankIdKey(externalId: string | null, ref: BankEntryRef): BankIdKey | nu
   const match = BOOKING_DATE_ID.exec(externalId)
   if (!match) return null
   const [, head, date, ore] = match
-  return { head, date, ore, family: `${head}_${date}_${ore}`, key: JSON.stringify([source, ref.bankConnectionId ?? null, head, bankId]) }
+  return { head, date, ore, family: `${head}_${date}_${ore}`, key: JSON.stringify([ref.bankConnectionId ?? null, head, bankId]) }
 }
 
 /**
  * Incoming bank-feed rows the bank's own id pairs with a stored row: incoming
  * index to the stored row's external_id.
  *
- * A pair needs one bank entry on both sides: the same feed (import_source),
- * bank connection, account scope and bank id, an id that occurs once among
- * the incoming rows and once among the stored ones (a bank that repeats an
- * id in a response, or two stored rows under one id, prove nothing), and the
- * same amount. On the same day that is the pair. On another day it is the
- * same entry re-dated by the bank (crm#2024) only when all of this holds:
+ * A pair needs one bank entry on both sides: a bank-feed row of either
+ * aggregator (see BankIdKey.key), the same bank connection, account scope
+ * and bank id, an id that occurs once among the incoming rows and once among
+ * the stored ones (a bank that repeats an id in a response, or two stored
+ * rows under one id, prove nothing), and the same amount. On the same day
+ * that is the pair. On another day it is the same entry re-dated by the bank
+ * (crm#2024) only when all of this holds:
  * the days are at most BANK_REDATE_MAX_DAYS apart, the descriptions bridge,
  * the read covers the stored row's day, and every incoming row on that day
  * and amount is paired with another stored row. Otherwise a row on the stored
@@ -244,8 +285,8 @@ function bankIdKey(externalId: string | null, ref: BankEntryRef): BankIdKey | nu
  * visible duplicate rather than a lost row.
  */
 function pairByBankId(
-  incoming: ReadonlyArray<{ external_id: string; description: string } & BankEntryRef>,
-  stored: ReadonlyArray<{ externalId: string | null; desc: string } & BankEntryRef>,
+  incoming: ReadonlyArray<{ external_id: string; description: string; wasPlaceholderTitled?: boolean } & BankEntryRef>,
+  stored: ReadonlyArray<{ externalId: string | null; desc: string; originalDesc?: string } & BankEntryRef>,
 ): Map<number, string> {
   const incomingKeys = incoming.map((tx) => bankIdKey(tx.external_id, tx))
   const storedKeys = stored.map((row) => bankIdKey(row.externalId, row))
@@ -301,7 +342,10 @@ function pairByBankId(
       const twin = storedKeys[j]!
       const gap = Math.abs(daysBetweenIso(twin.date, row.date))
       if (gap > BANK_REDATE_MAX_DAYS) continue
-      if (!descriptionsBridge(incoming[i].description, stored[j].desc)) continue
+      if (
+        !descriptionsBridge(incoming[i].description, stored[j].desc) &&
+        !bridgesFormerPlaceholder(incoming[i].wasPlaceholderTitled, stored[j].originalDesc ?? stored[j].desc)
+      ) continue
       const range = rangeByHead.get(twin.head)
       if (!range || twin.date < range.from || twin.date > range.to) continue
       if ((incomingByFamily.get(twin.family) ?? []).some((k) => !pairs.has(k))) continue
@@ -324,13 +368,16 @@ function pairByBankId(
  * duplicate, while the displaced stored transaction takes the fresh index and
  * is content-bridged to its own stored twin: the new transaction is lost.
  *
- * First, a bank-feed row whose bank id names exactly one stored row of the
- * same feed and amount takes that row's id (pairByBankId): on the same day,
- * or on another day when the bank has re-dated the entry (crm#2024).
+ * First, a bank-feed row whose bank id names exactly one stored bank-feed row
+ * of the same connection and amount takes that row's id (pairByBankId): on
+ * the same day, or on another day when the bank has re-dated the entry
+ * (crm#2024), also across a switch of aggregator.
  * Then, within each id family that already has stored rows, the remaining
  * incoming rows pair with the remaining stored rows by: the same id with a
  * bridging description, then any bridging description (longest stored
- * description first, as in the content bridge), then the same id alone (a
+ * description first, as in the content bridge), then a stored placeholder copy
+ * for a row that was titled with the placeholder before
+ * (bridgesFormerPlaceholder), then the same id alone (a
  * description that drifted without bridging dedups exactly as before). Paired
  * rows take the stored row's id; the rest are new and keep their id, or take
  * the lowest index no stored or paired row holds. Ids outside the stable
@@ -343,8 +390,8 @@ function pairByBankId(
  * instead of being skipped as its duplicate.
  */
 export function reconcileStableExternalIds(
-  incoming: Array<{ external_id: string; description: string } & BankEntryRef>,
-  stored: Array<{ externalId: string | null; desc: string; notBooked?: boolean } & BankEntryRef>
+  incoming: Array<{ external_id: string; description: string; wasPlaceholderTitled?: boolean } & BankEntryRef>,
+  stored: Array<{ externalId: string | null; desc: string; originalDesc?: string; notBooked?: boolean } & BankEntryRef>
 ): string[] {
   const ids = incoming.map((tx) => tx.external_id)
   const notBookedStored = new Set(stored.filter((row) => row.notBooked && row.externalId).map((row) => row.externalId))
@@ -391,8 +438,19 @@ export function reconcileStableExternalIds(
       }
       return best
     }
+    // A row titled from its structured remittance whose copy was stored under
+    // the placeholder (bridgesFormerPlaceholder): its own id first, then any.
+    // Only after every row has tried its own text, so a row whose text is the
+    // placeholder takes a stored placeholder copy before this one can.
+    const formerPlaceholderTwin = (i: number): string | null => {
+      if (!incoming[i].wasPlaceholderTitled) return null
+      const candidates = [ids[i], ...unpaired]
+      return candidates.find((storedId) =>
+        unpaired.has(storedId) && bridgesFormerPlaceholder(true, storedDesc.get(storedId))) ?? null
+    }
     let pending = members.filter((i) => !(unpaired.has(ids[i]) && bridges(i, ids[i]) && tryPair(i, ids[i])))
     pending = pending.filter((i) => !tryPair(i, longestBridging(i)))
+    pending = pending.filter((i) => !tryPair(i, formerPlaceholderTwin(i)))
     pending = pending.filter((i) => !tryPair(i, ids[i]))
 
     const taken = new Set([...storedDesc.keys(), ...members.filter((i) => !pending.includes(i)).map((i) => ids[i])])
@@ -466,6 +524,30 @@ export function descriptionsBridge(
   // A blank never wildcards a described row; only two blanks bridge each other.
   if (x === '' || y === '') return x === y
   return x.startsWith(y) || y.startsWith(x)
+}
+
+/**
+ * The bridge an incoming row keeps from its former title. A bank-feed row
+ * whose title now comes from the bank's structured remittance was titled
+ * FALLBACK_DESCRIPTION before (RawTransaction.was_placeholder_titled), and a
+ * copy stored then keeps that placeholder as its original description. Dedup
+ * reads a copy that holds the remittance by it (storedDedupText in ingest.ts),
+ * so this bridge is for a copy stored before the bank sent the remittance.
+ * Such a row also bridges what the placeholder bridged, so its re-read still
+ * pairs with that copy: exactly the pairing it had under its former title,
+ * never a wider one. `storedDesc` is the text dedup reads the stored row by,
+ * except in the bank-id pairing of a re-dated entry (pairByBankId): the bank
+ * id names the entry there, so it is the stored row's own text
+ * (BucketEntry.originalDesc), and a copy under a remittance the bank has since
+ * changed still pairs. Callers try it only after descriptionsBridge found no
+ * twin, so a stored row that carries the row's own text is always the better
+ * match.
+ */
+export function bridgesFormerPlaceholder(
+  wasPlaceholderTitled: boolean | null | undefined,
+  storedDesc: string | null | undefined,
+): boolean {
+  return wasPlaceholderTitled === true && descriptionsBridge(FALLBACK_DESCRIPTION, storedDesc)
 }
 
 /**

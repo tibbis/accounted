@@ -9,8 +9,11 @@ import {
   resolveSkattekontoAccount,
   type SkattekontoLedgerAccount,
 } from '@/lib/skatteverket/skattekonto-account'
+import { assertSkattekontoInBooks } from '@/lib/company/skattekonto-in-books'
 import { resolvePrimaryBankAccount } from '@/lib/bookkeeping/settlement-account'
 import { createLogger } from '@/lib/logger'
+import { isLockDateRefusal, isPeriodLockRefusal } from '@/lib/errors/get-structured-error'
+import { linkOpenBankRowsToVoucher } from '@/lib/reconciliation/voucher-bank-link'
 import { accountBalanceThrough } from '@/lib/bookkeeping/account-balance'
 import {
   getSkattekontoReconciliationStatus,
@@ -1102,8 +1105,7 @@ export function duplicateOverrideNote(
  * source_id = the skattekonto row id, so a second Bokför racing the first for
  * the same row fails at the draft INSERT with 23505 before any draft exists.
  * The engine wraps the failure in BookkeepingDatabaseError and keeps only the
- * Postgres message, which names the index: match on that, the same technique
- * as isPeriodLockTriggerError.
+ * Postgres message, which names the index: match on that.
  */
 const SYSTEM_SOURCE_LIVE_UNIQUE_INDEX = 'journal_entries_system_source_live_unique'
 
@@ -1322,6 +1324,11 @@ export async function bokforSkattekontoTransaction(
     ledgerDirect?: { counter: SkattekontoCounterLine; holders: SkattekontoLedgerTwin[] }
   },
 ): Promise<JournalEntry> {
+  // A company that keeps its skattekonto outside the books books nothing
+  // from it (lib/company/skattekonto-in-books.ts). A batch caller has
+  // asked once for every row.
+  if (!ruleContext) await assertSkattekontoInBooks(supabase, companyId)
+
   // 1. Load the transaction
   const { data: tx, error: txError } = await supabase
     .from('skattekonto_transactions')
@@ -1561,6 +1568,24 @@ export async function bokforSkattekontoTransaction(
         'ALREADY_BOOKED',
       )
     }
+    // Step 4's findFiscalPeriod skips only a closed year: a period locked but
+    // not closed, or a date the company lock date covers, passes it, and the
+    // engine's lock trigger refuses the draft instead. The same PERIOD_LOCKED
+    // the precheck answers, so every door says the lock, not a server error.
+    if (isLockDateRefusal(err)) {
+      throw new SkattekontoBookingError(
+        `Bokföringens låsdatum täcker ${tx.transaktionsdatum}. ` +
+          'Flytta låsdatumet under Inställningar → Bokföring eller hoppa över raden.',
+        'PERIOD_LOCKED',
+      )
+    }
+    if (isPeriodLockRefusal(err)) {
+      throw new SkattekontoBookingError(
+        `Datumet ${tx.transaktionsdatum} ligger i en låst räkenskapsperiod. ` +
+          'Lås upp perioden eller hoppa över raden.',
+        'PERIOD_LOCKED',
+      )
+    }
     throw err
   }
 
@@ -1614,23 +1639,7 @@ export async function bokforSkattekontoTransaction(
   return entry
 }
 
-export type { SkattekontoBatchResult, SkattekontoBatchRowResult }
-
-/**
- * The period-lock enforcement trigger (migration 20240101000017) raises
- * 'Cannot write to locked/closed fiscal period "..." (is_closed=..., locked_at=...)'.
- * findFiscalPeriod's precheck only filters is_closed=false, so a period that
- * is locked (locked_at set) but not closed passes the precheck and the draft
- * INSERT throws this instead. Detect the signature (also when wrapped by
- * BookkeepingDatabaseError, which appends the DB message) so the batch can
- * report PERIOD_LOCKED rather than UNKNOWN with raw English trigger text.
- */
-function isPeriodLockTriggerError(err: unknown): boolean {
-  return (
-    err instanceof Error &&
-    err.message.includes('locked/closed fiscal period')
-  )
-}
+export type { SkattekontoBatchResult }
 
 /**
  * Book several skattekonto rows in one server-side pass: draft + commit per
@@ -1662,6 +1671,8 @@ export async function bokforSkattekontoTransactionsBatch(
   ids: string[],
   options?: { allowDuplicateIds?: string[]; duplicateReason?: string; voucherSeries?: string },
 ): Promise<SkattekontoBatchResult> {
+  // Outside the books: the whole batch is refused, not row by row.
+  await assertSkattekontoInBooks(supabase, companyId)
   const ruleContext = await loadRuleContext(supabase, companyId)
   // An override without a reason is no override: the guard stays on.
   const reason = normaliseDuplicateReason(options?.duplicateReason)
@@ -1736,14 +1747,6 @@ export async function bokforSkattekontoTransactionsBatch(
           ...(err.ledgerCover ? { ledger_cover: err.ledgerCover } : {}),
           ...(err.ledgerDirect ? { ledger_direct: err.ledgerDirect } : {}),
         })
-      } else if (isPeriodLockTriggerError(err)) {
-        results.push({
-          id,
-          ok: false,
-          error_code: 'PERIOD_LOCKED',
-          error_message:
-            'Raden ligger i en låst räkenskapsperiod. Lås upp perioden eller hoppa över raden.',
-        })
       } else {
         results.push({
           id,
@@ -1756,9 +1759,10 @@ export async function bokforSkattekontoTransactionsBatch(
       continue
     }
 
+    let committed: JournalEntry
     try {
       // The draft carries its event link already: the commit is commitEntry's own.
-      const committed = await postingPort.commitJournalEntry({
+      committed = await postingPort.commitJournalEntry({
         supabase,
         companyId,
         userId,
@@ -1783,7 +1787,29 @@ export async function bokforSkattekontoTransactionsBatch(
             ? err.message
             : 'Utkastet skapades men kunde inte bokföras.',
       })
+      continue
     }
+    // An inbetalning books the bank account (the __PRIMARY_SEK__ rule), and
+    // the bank row of that payment is usually in already, dated a day or two
+    // before Skatteverket's. The verifikat meets the open row as every door
+    // that posts a verifikat does (lib/reconciliation/voucher-bank-link.ts):
+    // left unmet, the row waits under Att bokföra with nothing proposed and
+    // invites booking the payment a second time. Suggestions only: the
+    // verifikat carries Skatteverket's date, so a row on that very date is as
+    // likely another payment of the same amount. Best-effort: the verifikat
+    // stands whatever happens there.
+    await linkOpenBankRowsToVoucher(
+      supabase,
+      companyId,
+      userId,
+      {
+        journalEntryId: committed.id,
+        entryDate: committed.entry_date,
+        lines: committed.lines ?? [],
+        suggestOnly: true,
+      },
+      log,
+    )
   }
 
   const succeeded = results.filter(r => r.ok).length

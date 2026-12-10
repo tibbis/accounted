@@ -8,12 +8,15 @@ import { PageHeader } from '@/components/ui/page-header'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { EmptyNoFiscalYear, EmptyState } from '@/components/ui/empty-state'
 import { ReportBodyLoading, ReportPageLoading } from '@/components/reports/ReportLoading'
-import { REPORT_TOOLBAR_SLOT_ID } from '@/components/reports/ReportExportMenu'
+import { StepBarSkeleton } from '@/components/ui/step-bar'
+import { REPORT_FILTER_SLOT_ID, REPORT_TOOLBAR_SLOT_ID } from '@/components/reports/ReportExportMenu'
 import { useCompany } from '@/contexts/CompanyContext'
 import { useFiscalScope } from '@/components/providers/FiscalScopeProvider'
 import { ReportDateRange, type DateRangeValue } from '@/components/common/ReportDateRange'
 import { DimensionFilter, type DimensionFilterValue } from '@/components/reports/DimensionFilter'
 import { BudgetPicker } from '@/components/reports/BudgetPicker'
+import { SegmentedControl } from '@/components/ui/segmented-control'
+import { useResultatrapportView } from '@/components/reports/useResultatrapportView'
 import { ReportPrintHeader } from '@/components/reports/ReportPrintHeader'
 import { Ink2FilingHelp } from '@/components/reports/Ink2FilingHelp'
 import { NeFilingHelp } from '@/components/reports/NeFilingHelp'
@@ -26,6 +29,7 @@ import {
 } from '@/lib/reports/report-drilldown'
 import { prepareFiscalPeriods } from '@/lib/reference-data/fiscal-scope'
 import type { AccountDrilldown } from '@/components/reports/drilldown-click'
+import type { ResultatrapportView as ResultatrapportViewChoice } from '@/lib/reports/month-grid'
 import type { FiscalPeriod } from '@/types'
 
 import { filesIncomeReturn, isEntityType, usesInk2 } from '@/lib/company/entity-type'
@@ -33,9 +37,17 @@ const TrialBalanceView = dynamic(() => import('./lazy-views/TrialBalanceView'), 
 const IncomeStatementView = dynamic(() => import('./lazy-views/IncomeStatementView'), { loading: ReportBodyLoading })
 const BalanceSheetView = dynamic(() => import('./lazy-views/BalanceSheetView'), { loading: ReportBodyLoading })
 const ResultatrapportView = dynamic(() => import('./lazy-views/ResultatrapportView'), { loading: ReportBodyLoading })
+const ResultatrapportMonthsView = dynamic(() => import('./lazy-views/ResultatrapportMonthsView'), { loading: ReportBodyLoading })
 const BalansrapportView = dynamic(() => import('./lazy-views/BalansrapportView'), { loading: ReportBodyLoading })
 // Standalone: the view owns its title bar, so the import stage shows one too.
-const VatDeclarationView = dynamic(() => import('./lazy-views/VatDeclarationView'), { loading: ReportPageLoading })
+const VatDeclarationView = dynamic(() => import('./lazy-views/VatDeclarationView'), {
+  loading: () => (
+    <>
+      <ReportPageLoading />
+      <StepBarSkeleton />
+    </>
+  ),
+})
 const SupplierLedgerView = dynamic(() => import('./lazy-views/SupplierLedgerView'), { loading: ReportBodyLoading })
 const GeneralLedgerView = dynamic(() => import('./lazy-views/GeneralLedgerView'), { loading: ReportBodyLoading })
 const JournalRegisterView = dynamic(() => import('./lazy-views/JournalRegisterView'), { loading: ReportBodyLoading })
@@ -97,6 +109,15 @@ const MENU_REPORT_LABEL_KEYS: Record<string, string> = {
 const BUDGET_SLUGS = new Set(['resultatrapport', 'dimension-pnl'])
 
 /**
+ * The filterable reports that sum several values of a dimension (a group of
+ * kostnadsställen). The huvudbok pages one value's lines, so it takes one.
+ */
+const SEVERAL_DIMENSION_VALUES_SLUGS = new Set(['resultatrapport', 'income-statement'])
+
+/** The window of a view that always covers the whole fiscal year (the resultatrapport per month). */
+const WHOLE_YEAR: DateRangeValue = {}
+
+/**
  * The focused single-report experience at /reports/[slug]. Carries one report:
  * a back link to the library, the shared fiscal-year selector (restored from
  * localStorage so it matches the year picked on the landing), the report's
@@ -110,10 +131,12 @@ function FocusedReportInner({
   slug,
   initialPeriods,
   initialCompanyId,
+  ownerTaxHref,
 }: {
   slug: string
   initialPeriods: FiscalPeriod[]
   initialCompanyId: string | null
+  ownerTaxHref: string | null
 }) {
   const router = useRouter()
   const searchParams = useSearchParams()
@@ -127,7 +150,8 @@ function FocusedReportInner({
   // the page's own controls own the state, and the effect below writes it back.
   const [fromUrl] = useState(() => parseDrilldownParams(searchParams))
   // The year is app-wide context (the sidebar). The year the URL's window
-  // lies in opens instead of it, and the sidebar follows that year once.
+  // lies in opens instead of it, and the sidebar follows that year for this
+  // visit, never persisted: a link to last year's report is not a pick.
   const [urlPeriod] = useState(() =>
     initialCompanyId === company?.id
       ? periodForWindow(prepareFiscalPeriods(initialPeriods, true), fromUrl.range)
@@ -138,7 +162,7 @@ function FocusedReportInner({
   useEffect(() => {
     if (!scope.ready || urlYearAdopted || !urlPeriod) return
     setUrlYearAdopted(true)
-    if (scope.periodId !== urlPeriod.id) scope.setPeriodId(urlPeriod.id)
+    if (scope.periodId !== urlPeriod.id) scope.followPeriodId(urlPeriod.id)
   }, [scope, urlYearAdopted, urlPeriod])
   const shownPeriod = urlYearAdopted ? scope.period : urlPeriod
   const selectedPeriod = shownPeriod?.id ?? ''
@@ -147,8 +171,11 @@ function FocusedReportInner({
     [shownPeriod],
   )
   const [dateRange, setDateRange] = useState<DateRangeValue>({})
+  const severalDimensionValues = SEVERAL_DIMENSION_VALUES_SLUGS.has(slug)
   const [dimensionFilter, setDimensionFilter] = useState<DimensionFilterValue | null>(() =>
-    DIMENSION_FILTER_SLUGS.has(slug) ? fromUrl.dimension : null,
+    DIMENSION_FILTER_SLUGS.has(slug) && fromUrl.dimension && (severalDimensionValues || fromUrl.dimension.codes.length === 1)
+      ? fromUrl.dimension
+      : null,
   )
   // The budget the report compares with (accounted#134): a year's own, so it
   // resets with the year.
@@ -165,12 +192,20 @@ function FocusedReportInner({
   }
   const isReady = scope.ready
 
+  // The resultatrapport reads one period or the year per month, the view
+  // first in its toolbar and remembered per company. The per-month view
+  // always covers the whole year: it has no period picker and no budget.
+  const resultView = useResultatrapportView(slug === 'resultatrapport' ? company?.id : null)
+  const showView = slug === 'resultatrapport' && !!selectedPeriod
+  const monthView = slug === 'resultatrapport' && resultView.view === 'months'
+  const shownRange = monthView ? WHOLE_YEAR : dateRange
+
   const report = getReport(slug)
   // The nav names Rapporter, so no back link over the title, and the period
   // presets and the dimension picker share one row.
-  const showRange = DATE_RANGE_SLUGS.has(slug) && !!selectedPeriodBounds
+  const showRange = DATE_RANGE_SLUGS.has(slug) && !!selectedPeriodBounds && !monthView
   const showDim = DIMENSION_FILTER_SLUGS.has(slug) && !!selectedPeriod
-  const showBudget = BUDGET_SLUGS.has(slug) && !!selectedPeriod
+  const showBudget = BUDGET_SLUGS.has(slug) && !!selectedPeriod && !monthView
   // Calendar (VAT family) and param-less reports don't need a fiscal period.
   const isPeriodless = report?.params === 'calendar' || report?.params === 'none'
   // Nav-promoted pages (Momsdeklaration) drop the library chrome: no back
@@ -183,8 +218,8 @@ function FocusedReportInner({
   const printPeriod =
     !isPeriodless && selectedPeriodBounds
       ? {
-          start: dateRange.fromDate ?? selectedPeriodBounds.start,
-          end: dateRange.toDate ?? selectedPeriodBounds.end,
+          start: shownRange.fromDate ?? selectedPeriodBounds.start,
+          end: shownRange.toDate ?? selectedPeriodBounds.end,
         }
       : null
   const accountFilter = searchParams.get('account')
@@ -197,25 +232,26 @@ function FocusedReportInner({
   // so a page opening on it does not fall back to its own remembered preset.
   const windowFrom = isPeriodless ? undefined : (dateRange.fromDate ?? selectedPeriodBounds?.start)
   const windowTo = isPeriodless ? undefined : (dateRange.toDate ?? selectedPeriodBounds?.end)
-  const dimNo = showDim ? dimensionFilter?.dimNo : undefined
-  const dimCode = showDim ? dimensionFilter?.code : undefined
+  const shownDimension = showDim ? dimensionFilter : null
 
   // The report's window and filter live in its URL as well (crm#1279), so the
   // browser's back button, a reload or a second window opens on exactly this
   // report. replaceState, not a navigation: a filter change is not a step to
   // go back through, and it needs no server round trip.
   useEffect(() => {
-    if (!windowFrom || !windowTo) return
+    // The per-month view has no window of its own: the URL keeps the one the
+    // period view opens on.
+    if (monthView || !windowFrom || !windowTo) return
     const params = new URLSearchParams(window.location.search)
     const next = withReportState(params, {
       fromDate: windowFrom,
       toDate: windowTo,
-      dimension: dimNo && dimCode ? { dimNo, code: dimCode } : null,
+      dimension: shownDimension,
     })
     if (next.toString() !== params.toString()) {
       window.history.replaceState(null, '', `${window.location.pathname}?${next.toString()}`)
     }
-  }, [windowFrom, windowTo, dimNo, dimCode])
+  }, [monthView, windowFrom, windowTo, shownDimension])
 
   // Drilling from a report into the general ledger is a route change, so the
   // account lands in the URL and the browser back button returns to the
@@ -227,7 +263,7 @@ function FocusedReportInner({
       huvudbokDrilldownHref(accountNumber, {
         fromDate: windowFrom,
         toDate: windowTo,
-        dimension: dimNo && dimCode ? { dimNo, code: dimCode } : null,
+        dimension: shownDimension,
       }),
     navigate: (href) => router.push(href),
   }
@@ -282,8 +318,20 @@ function FocusedReportInner({
 
       {/* One toolbar row per report: its pickers. A report with no filter
           renders no row, which would still take the stack's gap. */}
-      {(showRange || showDim || showBudget) && (
+      {(showView || showRange || showDim || showBudget) && (
         <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          {showView && (
+            <SegmentedControl<ResultatrapportViewChoice>
+              className="print:hidden"
+              aria-label={t('resultatrapport_view_label')}
+              value={resultView.view}
+              onChange={resultView.setView}
+              options={[
+                { value: 'period', label: t('resultatrapport_view_period') },
+                { value: 'months', label: t('resultatrapport_view_months') },
+              ]}
+            />
+          )}
           {showRange && selectedPeriodBounds && (
             <ReportDateRange
               // The print header states the range on paper.
@@ -297,12 +345,19 @@ function FocusedReportInner({
               storageKeyPrefix={report?.defaultRange ? `Accounted:report-range-preset:${slug}:` : undefined}
             />
           )}
-          {showDim && <DimensionFilter value={dimensionFilter} onChange={setDimensionFilter} />}
+          {showDim && (
+            <DimensionFilter value={dimensionFilter} onChange={setDimensionFilter} multiple={severalDimensionValues} />
+          )}
           {showBudget && <BudgetPicker periodId={selectedPeriod} value={budgetId} onChange={setBudgetId} />}
+          {/* A report's own quick filters, search and facts portal in here
+              (REPORT_FILTER_SLOT_ID). It is as wide as what it holds and grows
+              into the rest of the row, so when that does not fit beside the
+              pickers it moves to a line of its own instead of overflowing. */}
+          <div id={REPORT_FILTER_SLOT_ID} className="flex min-w-0 grow flex-wrap items-center gap-x-2 gap-y-3 print:hidden" />
         </div>
       )}
 
-      {!isReady && !isPeriodless ? (
+      {(!isReady && !isPeriodless) || (slug === 'resultatrapport' && !resultView.ready) ? (
         <ReportBodyLoading />
       ) : isPeriodless || selectedPeriod ? (
         <FocusedView
@@ -310,14 +365,16 @@ function FocusedReportInner({
           // The standalone page's top bar says what its menu row says (Moms).
           reportName={slug === 'vat-declaration' ? tNav('vat_declaration') : reportName}
           periodId={selectedPeriod}
-          dateRange={dateRange}
+          dateRange={shownRange}
           dimensionFilter={dimensionFilter}
           budgetId={showBudget ? budgetId : null}
+          resultView={resultView.view}
           accountFilter={accountFilter}
           isEnskildFirma={isEnskildFirma}
           filesInk2={filesInk2}
           filesInk3={filesInk3}
           drilldown={accountDrilldown}
+          ownerTaxHref={ownerTaxHref}
         />
       ) : (
         <EmptyNoFiscalYear />
@@ -338,6 +395,8 @@ function FocusedView({
   filesInk2,
   filesInk3,
   drilldown,
+  resultView,
+  ownerTaxHref,
 }: {
   slug: string
   reportName: string
@@ -350,10 +409,19 @@ function FocusedView({
   filesInk2: boolean
   filesInk3: boolean
   drilldown: AccountDrilldown
+  resultView: ResultatrapportViewChoice
+  /** Where the owner's K10 underlag lives (Bolaget › Ägarskatt), when the company has it. */
+  ownerTaxHref: string | null
 }) {
+  // A report over several dimension values has no drill-down: the huvudbok
+  // shows one value's lines, which would not add up to the clicked sum.
+  const filteredDrilldown = dimensionFilter && dimensionFilter.codes.length > 1 ? undefined : drilldown
   switch (slug) {
     case 'resultatrapport':
-      return <ResultatrapportView periodId={periodId} dateRange={dateRange} dimensionFilter={dimensionFilter} budgetId={budgetId} drilldown={drilldown} />
+      if (resultView === 'months') {
+        return <ResultatrapportMonthsView periodId={periodId} dimensionFilter={dimensionFilter} />
+      }
+      return <ResultatrapportView periodId={periodId} dateRange={dateRange} dimensionFilter={dimensionFilter} budgetId={budgetId} drilldown={filteredDrilldown} />
     case 'dimension-pnl':
       return <DimensionPnlView periodId={periodId} dateRange={dateRange} budgetId={budgetId} />
     case 'dimension-cross':
@@ -363,7 +431,7 @@ function FocusedView({
     case 'trial-balance':
       return <TrialBalanceView periodId={periodId} dateRange={dateRange} drilldown={drilldown} />
     case 'income-statement':
-      return <IncomeStatementView periodId={periodId} dateRange={dateRange} dimensionFilter={dimensionFilter} drilldown={drilldown} />
+      return <IncomeStatementView periodId={periodId} dateRange={dateRange} dimensionFilter={dimensionFilter} drilldown={filteredDrilldown} />
     case 'balance-sheet':
       return <BalanceSheetView periodId={periodId} dateRange={dateRange} drilldown={drilldown} />
     case 'vat-declaration':
@@ -375,7 +443,7 @@ function FocusedView({
     case 'ne-declaration':
       return isEnskildFirma ? <NEDeclarationView periodId={periodId} /> : <ReportNotApplicable />
     case 'ink2-declaration':
-      return filesInk2 ? <INK2DeclarationView periodId={periodId} /> : <ReportNotApplicable />
+      return filesInk2 ? <INK2DeclarationView periodId={periodId} ownerTaxHref={ownerTaxHref} /> : <ReportNotApplicable />
     case 'ink3-declaration':
       return filesInk3 ? <INK3UnderlagView key={periodId} periodId={periodId} /> : <ReportNotApplicable />
     case 'huvudbok':
@@ -405,10 +473,13 @@ export function FocusedReport({
   slug,
   initialPeriods,
   initialCompanyId,
+  ownerTaxHref = null,
 }: {
   slug: string
   initialPeriods: FiscalPeriod[]
   initialCompanyId: string | null
+  /** The INK2 page's link to the owner's K10 underlag; null where the company has no Ägarskatt. */
+  ownerTaxHref?: string | null
 }) {
   return (
     <Suspense fallback={<div className="space-y-8" />}>
@@ -416,6 +487,7 @@ export function FocusedReport({
         slug={slug}
         initialPeriods={initialPeriods}
         initialCompanyId={initialCompanyId}
+        ownerTaxHref={ownerTaxHref}
       />
     </Suspense>
   )

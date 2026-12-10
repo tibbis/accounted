@@ -29,7 +29,9 @@
  * a question closed as settled is also told in the chat, and the next open
  * question follows; a staged operation linked to a question that was
  * answered in the chat is told to the person who answered (the
- * company_question.* event handlers below).
+ * company_question.* event handlers below). The words "inga frågor" and
+ * "frågor" (or the panel's switch, POST /link/questions) turn the questions
+ * off and on for the link without pausing anything else.
  *
  * Deferred to PR5: retention cron, FieldsRail surfacing, booking-notes
  * threading.
@@ -43,6 +45,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 import { createServiceClient } from '@/lib/supabase/server'
 import { createLogger } from '@/lib/logger'
+import { toError } from '@/lib/errors/to-error'
 import type { WhatsAppConversation, WhatsAppPhoneLink } from '@/types'
 import { verifyMetaSignature, verifyChallengeToken } from './lib/webhook-verify'
 import { parseWebhookEnvelope, type ParsedInboundMessage } from './lib/webhook-parse'
@@ -55,7 +58,7 @@ import {
   lookupActiveLink,
   mintLinkCode,
 } from './lib/linking'
-import { sendText, sendReaction, getDisplayPhoneNumber, MAX_REPLY_BUTTONS } from './lib/graph-api'
+import { sendText, sendReaction, getDisplayPhoneNumber, MAX_REPLY_BUTTONS, type SendMessageBase } from './lib/graph-api'
 import { botCopy, TEMPLATE } from './lib/messages'
 import { kickInboundProcessing } from './lib/process-inbound'
 import { CHAT_ALLOWED_MIME_TYPES, normalizeChatMime } from './lib/chat-mime'
@@ -75,7 +78,9 @@ import { applyCompanyChoice, type CompanyChoiceVia } from './lib/company-questio
 import {
   applyListQuestionTap,
   clearEndedListQuestion,
+  dropListQuestionInFlight,
   listQuestionReplyMarker,
+  listQuestionsReachPerson,
   offerFiledListQuestion,
   offerListQuestionOnText,
   parseQuestionButtonId,
@@ -116,6 +121,16 @@ const START_KEYWORD = 'start'
 // reply is a company, and 'byt' gets the re-prompt instead of being swallowed
 // as answer text on someone's receipt).
 const BYT_KEYWORD = 'byt'
+// The questions from the company's question list (lib/list-question.ts), off
+// and on again for this link. Unlike stopp they pause nothing else: receipts
+// and the questions about a receipt go on. Matched like the words above, the
+// whole message trimmed in any case, with a run of spaces inside read as one.
+const QUESTIONS_OFF_KEYWORDS = new Set(['inga frågor', 'inga fragor', 'stoppa frågor', 'stoppa fragor', 'stop questions'])
+const QUESTIONS_ON_KEYWORDS = new Set(['frågor', 'fragor', 'start frågor', 'start fragor', 'questions', 'start questions'])
+
+const QuestionsSettingSchema = z.object({
+  questionsOff: z.boolean(),
+})
 
 const DefaultCompanySchema = z.object({
   companyId: z.string().uuid().nullable(),
@@ -323,6 +338,17 @@ async function handleUnknownSender(
         .is('companies.archived_at', null)
       const companyIds = [...new Set((memberships ?? []).map((m) => m.company_id as string))]
 
+      // The welcome names the words for the question list only to a person
+      // it can reach. A read that fails leaves them out: the panel has the switch.
+      let questionList = false
+      try {
+        questionList = await listQuestionsReachPerson(supabase, consumed.userId)
+      } catch (err) {
+        log.warn('question list reach could not be read; the welcome leaves its words out', {
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+
       let companyName: string | null = null
       if (companyIds.length === 1) {
         const { data: company } = await supabase
@@ -335,7 +361,7 @@ async function handleUnknownSender(
 
       await sendText(supabase, {
         to: msg.from,
-        body: copy.m3Linked({ companyName, companyCount: Math.max(companyIds.length, 1) }),
+        body: copy.m3Linked({ companyName, companyCount: Math.max(companyIds.length, 1), questionList }),
         template: TEMPLATE.m3Linked,
         senderPhoneHash: phoneHash,
         phoneLinkId: link.id,
@@ -389,6 +415,8 @@ type Disposition =
   | { kind: 'media' }
   | { kind: 'stop' }
   | { kind: 'start' }
+  | { kind: 'questions_off' }
+  | { kind: 'questions_on' }
   | { kind: 'help' }
   | { kind: 'byt' }
   | { kind: 'company_digit'; digit: number }
@@ -400,16 +428,19 @@ type Disposition =
   | { kind: 'text_open' }
   | { kind: 'voice' }
   | { kind: 'unsupported' }
+  | { kind: 'album' }
   | { kind: 'fallback' }
   | { kind: 'silence'; reason: SilenceReason }
 
-/** Dispositions with a durable side effect (mute, pin, company routing, an
- *  answer to a list question).
+/** Dispositions with a durable side effect (mute, the questions off or on,
+ *  pin, company routing, an answer to a list question).
  *  Their effect runs BEFORE the terminal row is written: see
  *  handleLinkedSender. Reply-only dispositions keep the persist-first shape. */
 const DURABLE_DISPOSITIONS: ReadonlySet<Disposition['kind']> = new Set([
   'stop',
   'start',
+  'questions_off',
+  'questions_on',
   'byt',
   'company_digit',
   'company_interactive',
@@ -438,6 +469,11 @@ function classify(
     if (STOP_KEYWORDS.has(normalized)) return { kind: 'stop' }
     if (HELP_KEYWORDS.has(normalized)) return { kind: 'help' }
     if (normalized === START_KEYWORD) return { kind: 'start' }
+    // Read before any answer below, so these words are never taken as the
+    // answer to a question in flight, a receipt's or the question list's.
+    const phrase = normalized.normalize('NFC').replace(/\s+/g, ' ')
+    if (QUESTIONS_OFF_KEYWORDS.has(phrase)) return { kind: 'questions_off' }
+    if (QUESTIONS_ON_KEYWORDS.has(phrase)) return { kind: 'questions_on' }
     if (normalized === BYT_KEYWORD && state !== 'awaiting_company') return { kind: 'byt' }
     if (state === 'awaiting_company' || companyChoiceOpen) {
       // The answer is a tapped button/row (interactive) or a typed digit.
@@ -482,6 +518,9 @@ function classify(
     return msg.media ? { kind: 'media' } : { kind: 'unsupported' }
   }
   if (msg.type === 'audio') return { kind: 'voice' }
+  // An album's photos may still follow as messages of their own: the worker
+  // waits for them and tells the sender only when none came.
+  if (msg.type === 'album') return { kind: 'album' }
   if (msg.type === 'video' || msg.type === 'sticker' || msg.type === 'location' || msg.type === 'contacts') {
     return { kind: 'unsupported' }
   }
@@ -544,6 +583,22 @@ async function touchInbound(
   }
 }
 
+/**
+ * The questions setting could not be written: no confirmation goes out (it
+ * would promise what was not saved), the person is asked to send the message
+ * again, and the reason for the terminal row is returned.
+ */
+async function refuseUnsavedQuestionsSetting(
+  supabase: SupabaseClient,
+  to: string,
+  replyBase: Omit<SendMessageBase, 'to' | 'template'>,
+  error: { message: string },
+): Promise<string> {
+  log.error('questions setting could not be saved', error)
+  await sendText(supabase, { to, body: botCopy('sv').m22LookupRetry(), template: TEMPLATE.m22LookupRetry, ...replyBase })
+  return 'Questions setting not saved'
+}
+
 async function handleLinkedSender(
   supabase: SupabaseClient,
   msg: ParsedInboundMessage,
@@ -585,6 +640,9 @@ async function handleLinkedSender(
   if (DURABLE_DISPOSITIONS.has(disposition.kind)) {
     if (await inboundAlreadyPersisted(supabase, msg.wamid)) return
     await touchInbound(supabase, link, conversationId, now, false)
+    // Set when the effect itself could not be written: the terminal row then
+    // says so, and the person was asked to send the message again.
+    let effectFailed: string | null = null
 
     switch (disposition.kind) {
       case 'company_digit':
@@ -663,6 +721,36 @@ async function handleLinkedSender(
         }
         await sendText(supabase, { to: msg.from, body: copy.m12Start(), template: TEMPLATE.m12Start, ...replyBase })
         break
+      case 'questions_off': {
+        // Keeps the first time on a link whose questions are already off.
+        const { error } = await supabase
+          .from('whatsapp_phone_links')
+          .update({ questions_off_at: now.toISOString() })
+          .eq('id', link.id)
+          .is('questions_off_at', null)
+        if (error) {
+          effectFailed = await refuseUnsavedQuestionsSetting(supabase, msg.from, replyBase, error)
+          break
+        }
+        // The question in flight leaves the conversation without a word; it
+        // stays open on the list for the app.
+        if (conversation) await dropListQuestionInFlight(supabase, conversation, now)
+        await sendText(supabase, { to: msg.from, body: copy.m32QuestionsOff(), template: TEMPLATE.m32QuestionsOff, ...replyBase })
+        break
+      }
+      case 'questions_on': {
+        const { error } = await supabase
+          .from('whatsapp_phone_links')
+          .update({ questions_off_at: null })
+          .eq('id', link.id)
+        if (error) {
+          effectFailed = await refuseUnsavedQuestionsSetting(supabase, msg.from, replyBase, error)
+          break
+        }
+        // Only the confirmation: the next question waits for the next moment one may be sent.
+        await sendText(supabase, { to: msg.from, body: copy.m33QuestionsOn(), template: TEMPLATE.m33QuestionsOn, ...replyBase })
+        break
+      }
     }
 
     // Terminal row last. A concurrent redelivery that won the race 23505s.
@@ -675,7 +763,8 @@ async function handleLinkedSender(
       message_type: msg.type,
       body_text: msg.type === 'text' ? msg.text : (msg.caption ?? null),
       raw_payload: redactRawPayload(msg.raw),
-      processing_status: 'done',
+      processing_status: effectFailed ? 'error' : 'done',
+      error_message: effectFailed,
       correlation_id: correlationId,
     })
     if (durableInsertError && durableInsertError.code !== '23505') {
@@ -688,7 +777,10 @@ async function handleLinkedSender(
   // Dedupe on the inbound-wamid partial unique index. A redelivered wamid
   // violates it (23505): already handled, stop entirely.
   const initialStatus =
-    disposition.kind === 'media' || disposition.kind === 'answer' || disposition.kind === 'question_text'
+    disposition.kind === 'media' ||
+    disposition.kind === 'answer' ||
+    disposition.kind === 'question_text' ||
+    disposition.kind === 'album'
       ? 'received'
       : disposition.kind === 'silence'
         ? 'skipped'
@@ -759,6 +851,11 @@ async function handleLinkedSender(
           await sendReaction(msg.from, msg.wamid)
         }
       }
+      return
+    case 'album':
+      // No reaction and no reply here: the photos usually arrive within
+      // seconds as messages of their own (process-inbound.ts).
+      if (messageId) deferredMessageIds.push(messageId)
       return
     case 'company_retry': {
       const options = conversation ? (getContext(conversation).company_options ?? []) : []
@@ -1011,7 +1108,7 @@ export const whatsappInboxExtension: Extension = {
       handler: async (_request: Request, ctx: ExtensionContext) => {
         const { data } = await ctx.supabase
           .from('whatsapp_phone_links')
-          .select('id, phone_masked, default_company_id, muted_at, verified_at')
+          .select('id, phone_masked, default_company_id, muted_at, questions_off_at, verified_at')
           .eq('user_id', ctx.userId)
           .is('revoked_at', null)
           .maybeSingle()
@@ -1022,6 +1119,7 @@ export const whatsappInboxExtension: Extension = {
           phone_masked: string
           default_company_id: string | null
           muted_at: string | null
+          questions_off_at: string | null
           verified_at: string
         }
 
@@ -1069,6 +1167,18 @@ export const whatsappInboxExtension: Extension = {
           .not('error_message', 'is', null)
           .gte('created_at', weekAgo)
 
+        // Whether the panel's questions switch means anything to the person:
+        // the question list is on for a company they keep the books of. A
+        // read that fails shows the switch, which is never wrong to show.
+        let questionListOn = true
+        try {
+          questionListOn = await listQuestionsReachPerson(ctx.supabase, ctx.userId)
+        } catch (err) {
+          log.warn('question list reach could not be read; the switch is shown', {
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+
         const inboundRow = lastInbound as {
           created_at: string
           processing_status: string
@@ -1081,6 +1191,8 @@ export const whatsappInboxExtension: Extension = {
             phoneMasked: row.phone_masked,
             defaultCompanyId: row.default_company_id,
             muted: row.muted_at != null,
+            questionsOff: row.questions_off_at != null,
+            questionListOn,
             verifiedAt: row.verified_at,
             lastInboundAt: inboundRow?.created_at ?? null,
             lastInboundEvent: inboundRow ? summarizeInboundEvent(inboundRow) : null,
@@ -1137,6 +1249,58 @@ export const whatsappInboxExtension: Extension = {
 
     {
       method: 'POST',
+      path: '/link/questions',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        // The panel's switch for the questions from the company's question
+        // list (the in-chat counterparts are the words `inga frågor` and
+        // `frågor`). The user-scoped client is deliberate: RLS
+        // (whatsapp_phone_links_update_own) proves the caller owns the row,
+        // and the user_id filter keeps the write to their own active link.
+        const parsed = QuestionsSettingSchema.safeParse(await request.json().catch(() => null))
+        if (!parsed.success) {
+          return NextResponse.json({ error: 'Ogiltig förfrågan.' }, { status: 400 })
+        }
+        const { questionsOff } = parsed.data
+
+        const { data, error } = await ctx.supabase
+          .from('whatsapp_phone_links')
+          .update({ questions_off_at: questionsOff ? new Date().toISOString() : null })
+          .eq('user_id', ctx.userId)
+          .is('revoked_at', null)
+          .select('id')
+        if (error) {
+          log.error('questions choice save failed', toError(error))
+          return NextResponse.json({ error: 'Kunde inte spara valet för frågor.' }, { status: 500 })
+        }
+        if (!Array.isArray(data) || data.length === 0) {
+          return NextResponse.json(
+            { error: 'Ingen aktiv WhatsApp-koppling hittades.' },
+            { status: 404 },
+          )
+        }
+
+        if (questionsOff) {
+          // The question in flight leaves the chat without a word, as with
+          // the words. whatsapp_conversations is service-role only, so read
+          // with the service client, keyed strictly by the link row RLS just
+          // proved the caller owns.
+          const linkId = (data[0] as { id: string }).id
+          const serviceClient = createServiceClient()
+          const { data: conversation } = await serviceClient
+            .from('whatsapp_conversations')
+            .select('*')
+            .eq('phone_link_id', linkId)
+            .maybeSingle()
+          if (conversation) {
+            await dropListQuestionInFlight(serviceClient, conversation as WhatsAppConversation)
+          }
+        }
+        return NextResponse.json({ data: { questionsOff } })
+      },
+    },
+
+    {
+      method: 'POST',
       path: '/link/default-company',
       handler: async (request: Request, ctx: ExtensionContext) => {
         let parsedBody: z.infer<typeof DefaultCompanySchema>
@@ -1161,6 +1325,7 @@ export const whatsappInboxExtension: Extension = {
             .limit(1)
             .maybeSingle()
           if (membershipError) {
+            log.error('default company membership read failed', toError(membershipError))
             return NextResponse.json(
               { error: 'Kunde inte kontrollera medlemskapet. Försök igen om en stund.' },
               { status: 500 },
@@ -1180,6 +1345,7 @@ export const whatsappInboxExtension: Extension = {
           .eq('user_id', ctx.userId)
           .is('revoked_at', null)
         if (error) {
+          log.error('default company save failed', toError(error))
           return NextResponse.json(
             { error: 'Kunde inte spara standardföretaget.' },
             { status: 500 },

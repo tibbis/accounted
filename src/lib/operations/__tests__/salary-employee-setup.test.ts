@@ -217,7 +217,7 @@ describe('operation contract', () => {
       // pending_operations.params is JSON; the commit parses it again.
       const restaged = op.input.parse(JSON.parse(JSON.stringify(parsed)))
       expect(restaged).toEqual(parsed)
-      const title = op.mcp!.stage!.title(parsed as Record<string, unknown>)
+      const title = op.mcp!.stage!.title(parsed as Record<string, unknown>).text
       expect(title.length).toBeGreaterThan(0)
       expect(title).not.toMatch(/undefined|null|\[object/)
     },
@@ -294,6 +294,7 @@ describe('employees.worked-days.list (gnubok_list_worked_days)', () => {
           start_time: '22:00:00',
           end_time: '06:00:00',
           notes: null,
+          carried_to_run_id: null,
           created_at: STAMP,
           updated_at: STAMP,
         },
@@ -346,6 +347,7 @@ describe('employees.worked-days.upsert (gnubok_set_worked_days)', () => {
         { work_date: '2026-03-03', hours: 4, start_time: null, end_time: null, notes: 'Halvdag' },
         { work_date: '2026-03-02', hours: 8, start_time: '22:00', end_time: '06:00', notes: null },
       ],
+      carriedToRunId: null,
       dryRun: true,
     })
     expect(preview).toMatchObject({ employee_id: EMPLOYEE_ID, count: 2, from: '2026-03-02', to: '2026-03-03', days: previewDays })
@@ -406,8 +408,8 @@ describe('employees.worked-days.upsert (gnubok_set_worked_days)', () => {
 
   it('titles the approval with the day count and the dates', () => {
     const input = op.input.parse(valid) as Record<string, unknown>
-    expect(op.mcp!.stage!.title(input)).toBe('Registrera arbetade timmar (2 dagar, 2026-03-02 till 2026-03-03)')
-    expect(op.mcp!.stage!.title(op.input.parse(day({})) as Record<string, unknown>)).toBe(
+    expect(op.mcp!.stage!.title(input).text).toBe('Registrera arbetade timmar (2 dagar, 2026-03-02 till 2026-03-03)')
+    expect(op.mcp!.stage!.title(op.input.parse(day({})) as Record<string, unknown>).text).toBe(
       'Registrera arbetade timmar (1 dag, 2026-03-02)',
     )
   })
@@ -453,7 +455,7 @@ describe('employees.worked-days.delete (gnubok_delete_worked_days)', () => {
   })
 
   it('titles the approval with the range', () => {
-    expect(employeesWorkedDaysDelete.mcp!.stage!.title(op.input.parse(valid) as Record<string, unknown>)).toBe(
+    expect(employeesWorkedDaysDelete.mcp!.stage!.title(op.input.parse(valid) as Record<string, unknown>).text).toBe(
       'Ta bort arbetade timmar 2026-03-02 till 2026-03-03',
     )
   })
@@ -594,7 +596,7 @@ describe('employees.benefits.create (gnubok_add_employee_benefit)', () => {
   })
 
   it('titles the approval with the description', () => {
-    expect(op.mcp!.stage!.title(op.input.parse(valid) as Record<string, unknown>)).toBe('Lägg till förmån: Bilförmån Volvo XC40')
+    expect(op.mcp!.stage!.title(op.input.parse(valid) as Record<string, unknown>).text).toBe('Lägg till förmån: Bilförmån Volvo XC40')
   })
 })
 
@@ -975,6 +977,6 @@ describe('employees.delete (gnubok_delete_employee)', () => {
   })
 
   it('titles the approval as what happens: a deactivation', () => {
-    expect(op.mcp!.stage!.title(op.input.parse(valid) as Record<string, unknown>)).toBe('Inaktivera anställd')
+    expect(op.mcp!.stage!.title(op.input.parse(valid) as Record<string, unknown>).text).toBe('Inaktivera anställd')
   })
 })

@@ -14,17 +14,18 @@ import { BulkSelectionBar } from '@/components/ui/bulk-selection-bar'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
+import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { AttnLine } from '@/components/ui/attn-line'
 import { UpgradeNote } from '@/components/billing/UpgradeNote'
-import { TH_CLASS, TD_CLASS, QUIET_LINK_CLASS, HOVER_REVEAL_CLASS, CHECKBOX_REVEAL_CLASS } from '@/components/ui/dry-table'
+import { TH_CLASS, TD_CLASS, TOTAL_TD_CLASS, QUIET_LINK_CLASS, HOVER_REVEAL_CLASS, CHECKBOX_REVEAL_CLASS } from '@/components/ui/dry-table'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { DialogLoadingSkeleton } from '@/components/ui/dialog-loading-skeleton'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { useBulkSelection } from '@/lib/hooks/use-bulk-selection'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
-import { cn, formatDate, formatRowAmount } from '@/lib/utils'
+import { cn, formatCurrency, formatDate, formatRowAmount } from '@/lib/utils'
 import { parsePaymentSigningReturn, stripPaymentSigningReturn, type PaymentSigningReturn } from '@/lib/payments/orders/return-url'
 import { ApprovePaymentOrdersDialog } from './ApprovePaymentOrdersDialog'
 import { ResolvePaymentOrderDialog } from './ResolvePaymentOrderDialog'
@@ -33,7 +34,9 @@ import { RequestSigningLinkButton, RequestSigningLinkDialog, SigningLinkRowNote 
 import { listOpenSigningLinks, openLinksByOrder, type OpenSigningLink } from './signing-links-client'
 import {
   bankSilentSince,
+  byPaymentDay,
   canCancel,
+  debitTotals,
   needsResolution,
   PAYMENT_ORDER_SECTIONS,
   PAYMENT_ORDER_STATUS_BADGE,
@@ -68,6 +71,8 @@ const VERIFICATION_POLL_MS = 15_000
 
 // Ny betalning till Skatteverket: the skattekonto payment, loaded when opened.
 const PaySkattekontoViaBankDialog = dynamic(() => import('./PaySkattekontoViaBankDialog'), { loading: DialogLoadingSkeleton })
+// Ny betalning: a payment entered by hand, with no invoice behind it, loaded when opened.
+const NewManualPaymentDialog = dynamic(() => import('./NewManualPaymentDialog'), { loading: DialogLoadingSkeleton })
 
 /**
  * Betalningar: every bank payment the company asked its bank to make, by where
@@ -100,6 +105,7 @@ export function PaymentOrdersPage() {
   const [verificationUrl, setVerificationUrl] = useState<string | null>(null)
   const [verificationBusy, setVerificationBusy] = useState(false)
   const [payingSkattekonto, setPayingSkattekonto] = useState(false)
+  const [enteringPayment, setEnteringPayment] = useState(false)
   const [orders, setOrders] = useState<PaymentOrder[] | null>(null)
   /** The last read of the orders failed: with none on screen the page says so in their place; orders on screen stay. */
   const [ordersFailed, setOrdersFailed] = useState(false)
@@ -230,6 +236,8 @@ export function PaymentOrdersPage() {
     const groups = new Map<PaymentOrderSection, PaymentOrder[]>()
     for (const section of PAYMENT_ORDER_SECTIONS) groups.set(section, [])
     for (const order of orders ?? []) groups.get(sectionOf(order))!.push(order)
+    // Planerade reads as when money leaves the account: by payment day.
+    groups.set('planned', byPaymentDay(groups.get('planned')!))
     return groups
   }, [orders])
 
@@ -370,11 +378,11 @@ export function PaymentOrdersPage() {
       )
     }
     // The step by state (lib/payments/orders/readiness verificationStep): a
-    // form this page opened is opened again; one with the firmatecknare is
-    // waited for; one opened elsewhere, or none, gets a fresh link.
+    // form this page opened is opened again; one opened elsewhere or handed
+    // to a firmatecknare, or none, gets a fresh link.
     const step = verificationStep(verification.state, { formAtHand: verificationUrl !== null })
     const action =
-      verificationBusy || step === 'wait' || step === 'none'
+      verificationBusy || step === 'none'
         ? undefined
         : step === 'open_form' && verificationUrl
           ? { label: t('verification_open_form'), onClick: () => window.open(verificationUrl, '_blank', 'noopener,noreferrer') }
@@ -395,10 +403,16 @@ export function PaymentOrdersPage() {
       help={<HelpPopover>{t('help_body')}</HelpPopover>}
       action={
         available && canWrite ? (
-          <Button size="toolbar" variant="outline" onClick={() => setPayingSkattekonto(true)}>
-            <PlusIcon className="h-4 w-4" />
-            {t('new_skattekonto_payment')}
-          </Button>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button size="toolbar" variant="outline" onClick={() => setEnteringPayment(true)}>
+              <PlusIcon className="h-4 w-4" />
+              {t('new_manual_payment')}
+            </Button>
+            <Button size="toolbar" variant="outline" onClick={() => setPayingSkattekonto(true)}>
+              <PlusIcon className="h-4 w-4" />
+              {t('new_skattekonto_payment')}
+            </Button>
+          </div>
         ) : undefined
       }
     />
@@ -408,17 +422,18 @@ export function PaymentOrdersPage() {
     return (
       <div className="space-y-8">
         {header}
-        <LateReveal>
-          <Skeleton className="mb-3 h-3 w-32" />
-          {[1, 2, 3, 4].map((i) => (
-            <div key={i} className="flex h-11 items-center gap-8 border-b-hairline">
-              <Skeleton className="h-3.5 w-48" />
-              <Skeleton className="h-3.5 w-20" />
-              <Skeleton className="ml-auto h-3.5 w-20" />
-              <Skeleton className="h-3.5 w-24" />
-            </div>
-          ))}
-        </LateReveal>
+        <div>
+          <LateReveal><Skeleton className="mb-3 h-3 w-32" /></LateReveal>
+          <TableSkeleton
+            rows={4}
+            columns={[
+              { bar: 'w-48', cell: 'w-full' },
+              { bar: 'w-20' },
+              { bar: 'w-20', right: true },
+              { bar: 'w-24', right: true },
+            ]}
+          />
+        </div>
       </div>
     )
   }
@@ -503,6 +518,8 @@ export function PaymentOrdersPage() {
           // Every row under "Att godkänna" is a draft whose status is the
           // section heading itself: no status column there (convention 5).
           const showStatus = !isToApprove
+          // Planerade sums what the payments will take from the accounts, under the amount column.
+          const totals = section === 'planned' ? debitTotals(rows) : []
           return (
             <section key={section} className="space-y-3">
               <div className="flex items-center justify-between gap-4">
@@ -528,6 +545,10 @@ export function PaymentOrdersPage() {
               {/* What Väntar på andra firmatecknare asks for, for whoever closed the signing before reading it. */}
               {section === 'in_progress' && rows.some((o) => o.sign_second) && (
                 <p className="text-xs text-muted-foreground">{t('second_signer_hint', { count: rows.filter((o) => o.sign_second).length })}</p>
+              )}
+              {/* A stopped signing left payments unsigned at the bank that it could not cancel: nothing pays them, Avbryt lets them go. */}
+              {section === 'in_progress' && rows.some((o) => o.signing_stopped) && (
+                <AttnLine>{t('signing_stopped_hint', { count: rows.filter((o) => o.signing_stopped).length })}</AttnLine>
               )}
               <div className="-mx-2 overflow-x-auto">
                 <table className="w-full border-collapse text-[13px]">
@@ -575,12 +596,21 @@ export function PaymentOrdersPage() {
                             <Badge variant="outline" className="font-normal">
                               {tStatus('status_bank_confirming')}
                             </Badge>
+                          ) : order.signing_stopped ? (
+                            <Badge variant="warning" className="font-normal">
+                              {tStatus('status_signing_stopped')}
+                            </Badge>
                           ) : variant ? (
                             <Badge variant={variant} className="font-normal">
                               {order.sign_second ? tStatus('status_awaiting_second_signer_here') : statusLabel(order.status)}
                             </Badge>
                           ) : (
                             <span className="text-muted-foreground">{statusLabel(order.status)}</span>
+                          )}
+                          {order.approval_note && (
+                            <span className="ml-2 inline-block max-w-[16rem] truncate align-bottom text-xs text-muted-foreground" title={order.approval_note} data-ph-mask="">
+                              {t('approval_note', { note: order.approval_note })}
+                            </span>
                           )}
                           {order.status === 'approved' && linkByOrder.has(order.id) && (
                             <SigningLinkRowNote link={linkByOrder.get(order.id)!} canCancel={canWrite} onCancelled={refresh} />
@@ -696,6 +726,10 @@ export function PaymentOrdersPage() {
                                 ) : null
                               })()}
                               {formatRowAmount(Number(order.amount), order.currency)}
+                              {/* A payment abroad: the kronor its quote debits, the fee included. */}
+                              {order.fx_total_amount != null && (
+                                <span className="text-xs text-muted-foreground">({formatRowAmount(Number(order.fx_total_amount), 'SEK')})</span>
+                              )}
                             </span>
                           </td>
                           <td className={cn(TD_CLASS, 'hidden whitespace-nowrap text-right sm:table-cell')}>
@@ -705,6 +739,24 @@ export function PaymentOrdersPage() {
                       )
                     })}
                   </tbody>
+                  {totals.length > 0 && (
+                    <tfoot>
+                      <tr>
+                        {isToSign && <td className={cn(TOTAL_TD_CLASS, 'px-2')} aria-hidden="true"></td>}
+                        <td className={cn(TOTAL_TD_CLASS, 'px-2')}>{t('planned_total')}</td>
+                        <td className={cn(TOTAL_TD_CLASS, 'hidden px-2 sm:table-cell')} aria-hidden="true"></td>
+                        <td className={cn(TOTAL_TD_CLASS, 'hidden px-2 sm:table-cell')} aria-hidden="true"></td>
+                        {showStatus && <td className={cn(TOTAL_TD_CLASS, 'hidden px-2 sm:table-cell')} aria-hidden="true"></td>}
+                        {/* One line per currency: a payment abroad counts the kronor its quote debits. */}
+                        <td className={cn(TOTAL_TD_CLASS, 'whitespace-nowrap px-2 text-right rr-mask')}>
+                          {totals.map((total) => (
+                            <div key={total.currency}>{formatCurrency(total.amount, total.currency)}</div>
+                          ))}
+                        </td>
+                        <td className={cn(TOTAL_TD_CLASS, 'hidden px-2 sm:table-cell')} aria-hidden="true"></td>
+                      </tr>
+                    </tfoot>
+                  )}
                 </table>
               </div>
             </section>
@@ -769,6 +821,15 @@ export function PaymentOrdersPage() {
             if (!open) setPayingSkattekonto(false)
           }}
           onDone={refresh}
+        />
+      )}
+      {enteringPayment && (
+        <NewManualPaymentDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setEnteringPayment(false)
+          }}
+          onCreated={refresh}
         />
       )}
     </div>

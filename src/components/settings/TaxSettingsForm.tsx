@@ -10,9 +10,13 @@ import {
   SettingsInput,
   SettingsReveal,
   SettingsRow,
+  SettingsRowEnd,
   SettingsRowNote,
   SettingsSelect,
 } from '@/components/settings/SettingsRows'
+import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
+import { useFormat } from '@/lib/hooks/use-format'
+import { registrationShownAsFact, type RegistryRegistrations } from '@/lib/company/registry-registrations'
 import { formatAmount } from '@/lib/utils'
 import type { KuSignalTrigger } from '@/lib/tax/ku-signal'
 import type { CompanySettings } from '@/types'
@@ -33,6 +37,31 @@ interface TaxSettingsFormProps {
    * form): named beside the form the books follow (PH 237).
    */
   registryFormLabel?: string | null
+  /** What the registry snapshot says about F-skatt and moms, and when it was read. */
+  registryRegistrations?: RegistryRegistrations | null
+}
+
+/**
+ * A registration the registry snapshot and the saved setting both answer yes:
+ * shown as that fact with its source and date instead of a switch. "Ändra"
+ * brings back the switch, the correction the row always had.
+ */
+function RegistryFact({ readAt, onChange }: { readAt: string | null; onChange: () => void }) {
+  const t = useTranslations('settings_tax_form')
+  const { formatDateLong } = useFormat()
+  return (
+    <>
+      <span>{t('registry_fact_yes')}</span>
+      <SettingsRowNote>
+        {readAt ? t('registry_fact_source_dated', { date: formatDateLong(readAt) }) : t('registry_fact_source')}
+      </SettingsRowNote>
+      <SettingsRowEnd>
+        <button type="button" className={QUIET_LINK_CLASS} onClick={onChange}>
+          {t('registry_fact_change')}
+        </button>
+      </SettingsRowEnd>
+    </>
+  )
 }
 
 /**
@@ -56,10 +85,29 @@ export function TaxSettingsForm({
   kuTriggers = [],
   rotRutSignalDetected = false,
   registryFormLabel = null,
+  registryRegistrations = null,
 }: TaxSettingsFormProps) {
   const t = useTranslations('settings_tax_form')
   const [vatRegistered, setVatRegistered] = useState(settings.vat_registered ?? false)
+  const [smallBusinessExemption, setSmallBusinessExemption] = useState(settings.vat_small_business_exemption ?? false)
+  // A save that registers the company turns the exemption off on the server:
+  // follow the stored value when a save changes the exemption or the
+  // registration, so turning registration off later neither shows nor resends
+  // what the server cleared. Turning registration on clears it here too.
+  const storedExemption = settings.vat_small_business_exemption ?? false
+  const storedPair = `${settings.vat_registered ?? false}:${storedExemption}`
+  const [followedPair, setFollowedPair] = useState(storedPair)
+  if (storedPair !== followedPair) {
+    setFollowedPair(storedPair)
+    setSmallBusinessExemption(storedExemption)
+  }
   const [fSkatt, setFSkatt] = useState(settings.f_skatt ?? true)
+  // A switch once opened stays a switch: the snapshot loads after the form,
+  // and a fact must never stand over a value the person changed.
+  const [fSkattAsked, setFSkattAsked] = useState(false)
+  const [vatAsked, setVatAsked] = useState(false)
+  const fSkattFact = !fSkattAsked && fSkatt && registrationShownAsFact(settings.f_skatt, registryRegistrations?.fTax)
+  const vatFact = !vatAsked && vatRegistered && registrationShownAsFact(settings.vat_registered, registryRegistrations?.vat)
   const [momsPeriod, setMomsPeriod] = useState(settings.moms_period || '')
   const [vatTaxableBaseOver40m, setVatTaxableBaseOver40m] = useState(
     settings.vat_taxable_base_over_40m ?? false,
@@ -101,32 +149,70 @@ export function TaxSettingsForm({
           )}
         </SettingsRow>
 
-        <SettingsRow label={t('f_skatt_label')} htmlFor="f_skatt" help={t('f_skatt_help')}>
-          <Switch
-            id="f_skatt"
-            checked={fSkatt}
-            onCheckedChange={(v) => setFSkatt(v === true)}
-          />
+        <SettingsRow label={t('f_skatt_label')} htmlFor={fSkattFact ? undefined : 'f_skatt'} help={t('f_skatt_help')}>
+          {fSkattFact ? (
+            <RegistryFact readAt={registryRegistrations?.readAt ?? null} onChange={() => setFSkattAsked(true)} />
+          ) : (
+            <Switch
+              id="f_skatt"
+              // Opened through Ändra: focus lands on the switch it brought back.
+              autoFocus={fSkattAsked}
+              checked={fSkatt}
+              onCheckedChange={(v) => setFSkatt(v === true)}
+            />
+          )}
           <input type="hidden" name="f_skatt" value={fSkatt ? 'true' : 'false'} />
         </SettingsRow>
 
         <SettingsRow
           label={t('vat_registered_label')}
-          htmlFor="vat_registered"
+          htmlFor={vatFact ? undefined : 'vat_registered'}
           help={t('vat_registered_help')}
-          borderless={vatRegistered}
+          // A block opens below either way: the VAT block when registered,
+          // the small-business exemption when not.
+          borderless
         >
-          <Switch
-            id="vat_registered"
-            checked={vatRegistered}
-            onCheckedChange={(value) => {
-              const checked = value === true
-              setVatRegistered(checked)
-              if (checked && vatTaxableBaseOver40m) setMomsPeriod('monthly')
-            }}
-          />
+          {vatFact ? (
+            <RegistryFact readAt={registryRegistrations?.readAt ?? null} onChange={() => setVatAsked(true)} />
+          ) : (
+            <Switch
+              id="vat_registered"
+              autoFocus={vatAsked}
+              checked={vatRegistered}
+              onCheckedChange={(value) => {
+                const checked = value === true
+                setVatRegistered(checked)
+                // Registered means not momsbefriad, as the row's trigger
+                // holds: the switch never comes back on by itself.
+                if (checked) setSmallBusinessExemption(false)
+                if (checked && vatTaxableBaseOver40m) setMomsPeriod('monthly')
+              }}
+            />
+          )}
           <input type="hidden" name="vat_registered" value={vatRegistered ? 'true' : 'false'} />
         </SettingsRow>
+
+        {/* Momsbefriad (ML 18 kap.): only for a seller outside the VAT
+            register. It decides the VAT notice on the invoices
+            (deriveInvoiceVatHeader). */}
+        <SettingsReveal open={!vatRegistered} indent>
+          <SettingsRow
+            label={t('vat_small_business_exemption_label')}
+            htmlFor="vat_small_business_exemption"
+            help={t('vat_small_business_exemption_help')}
+          >
+            <Switch
+              id="vat_small_business_exemption"
+              checked={smallBusinessExemption}
+              onCheckedChange={(value) => setSmallBusinessExemption(value === true)}
+            />
+            <input
+              type="hidden"
+              name="vat_small_business_exemption"
+              value={smallBusinessExemption ? 'true' : 'false'}
+            />
+          </SettingsRow>
+        </SettingsReveal>
 
         {euSalesDetected && vatRegistered && (!hasEuTrade || !psEnabled) && (
           <SignalLine
@@ -315,7 +401,7 @@ export function TaxSettingsForm({
             id="tax_contact_phone"
             name="tax_contact_phone"
             defaultValue={settings.tax_contact_phone || ''}
-            placeholder="08-123 45 67"
+            placeholder="08-1234567"
           />
         </SettingsRow>
         <SettingsRow label={t('tax_contact_email_label')} htmlFor="tax_contact_email" align="baseline">
@@ -406,6 +492,20 @@ export function TaxSettingsForm({
             type="number"
             defaultValue={settings.preliminary_tax_monthly || ''}
             className="max-w-32 flex-none tabular-nums"
+          />
+        </SettingsRow>
+        <SettingsRow
+          label={t('preliminary_tax_first_due_date_label')}
+          htmlFor="preliminary_tax_first_due_date"
+          help={t('preliminary_tax_first_due_date_help')}
+          align="baseline"
+        >
+          <SettingsInput
+            id="preliminary_tax_first_due_date"
+            name="preliminary_tax_first_due_date"
+            type="date"
+            defaultValue={settings.preliminary_tax_first_due_date || ''}
+            className="max-w-44 flex-none tabular-nums"
           />
         </SettingsRow>
       </SettingsGroup>

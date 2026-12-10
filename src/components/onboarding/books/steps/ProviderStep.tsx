@@ -19,13 +19,14 @@ import { InkText } from '@/components/onboarding/journey/ink'
 import type { TheaterApi } from '../engines/theater-engine'
 import { Theater, type TheaterLine, type TheaterModelInput } from '../ui/Theater'
 import { Wait } from '../ui/Verdicts'
+import { BooksOnward } from '../ui/BooksOnward'
 import { InsightPanel } from '../ui/InsightPanel'
 import { Pill, Pills } from '../ui/Pills'
 import { OptRow, OptRows, Sentence, Switch } from '../ui/Sentence'
 import {
   openProviderWindow, pointWindow, providerAccept, providerConnect, providerImportRegisters, providerImportSie, providerMigrate,
-  providerPreview, providerSieData, providerSubmitToken, takeReturnedConsentId, useProviderMessage, type MigrateResults,
-  type ProviderPreview, type ProviderSieData,
+  providerBooksRefused, providerBooksRefusedMessage, providerPreview, providerSieData, providerStepTitle, providerSubmitToken,
+  takeReturnedConsentId, useProviderMessage, type MigrateResults, type ProviderPreview, type ProviderSieData,
 } from '../lib/provider'
 import { migrationRefusalMessageValues, type MigrationResource } from '@/lib/providers/migration-contract'
 import type { BooksCtx } from '../context'
@@ -179,6 +180,15 @@ export function ProviderStep({ ctx }: { ctx: BooksCtx }) {
     const l = login.current
     l.left = false
     return () => { l.left = true; l.popup?.close() }
+  }, [])
+
+  // The register job is followed while this step is on screen: leaving it
+  // ends the polling (the job runs on, and the Import page shows it).
+  const onScreen = useRef<AbortController | null>(null)
+  useEffect(() => {
+    const controller = new AbortController()
+    onScreen.current = controller
+    return () => controller.abort()
   }, [])
 
   async function connect() {
@@ -427,7 +437,7 @@ export function ProviderStep({ ctx }: { ctx: BooksCtx }) {
         const results: MigrateResults = resources.length > 0
           ? await providerImportRegisters(consentId, resources, (imported, total) => {
             setRegText(total > 0 ? t('reg_progress', { imported, total }) : t('reg_running'))
-          })
+          }, onScreen.current?.signal)
           : {}
         if (opts.anl) {
           const assets = await providerMigrate(consentId, { importAssets: true }, (step) => { if (step) setRegText(step) })
@@ -471,13 +481,29 @@ export function ProviderStep({ ctx }: { ctx: BooksCtx }) {
     }
   }
 
+  // The sources arrangement: once every selected year is in, the step says so
+  // and its one way on stands right under the title, over the theater, in
+  // view without scrolling, as on the SIE step (books.css, .is-done).
+  const doneView = flags.sourcesFlow === true && phase === 'imported' && !importError
+  // A provider that hands over no SIE brought registers, not books: the title says only what is true of it.
+  const doneTitle = preview?.sieAvailable === false ? t('provider_done_title') : t('sie_done_title')
+  // No books from the provider and none in place: a run could only be refused.
+  const booksRefused = providerBooksRefused(preview)
+  const titleKind = providerStepTitle({ phase, importError: importError !== null, doneView, booksRefused })
+  const title = titleKind === 'done'
+    ? doneTitle
+    : titleKind === 'refused'
+      ? tx('ext_arcim_sie_error_title', { provider: provName })
+      : titleKind === 'stopped' ? t('provider_title_stopped') : t('provider_title')
+
   /* ── render ──────────────────────────────────────────────────────── */
   return (
-    <div className="bks-host">
+    <div className={doneView ? 'bks-host is-done' : 'bks-host'}>
       <div className="jny-qstep" style={{ textAlign: 'center' }}>
-        <h1 className="jny-qtitle"><InkText text={t('provider_title')} /></h1>
+        <h1 className="jny-qtitle"><InkText text={title} /></h1>
         {phase === 'connect' || phase === 'connecting' || phase === 'token' ? <p className="jny-qsub">{t('provider_sub')}</p> : null}
         {error ? <p className="jny-attn">{error}</p> : null}
+        {doneView ? <BooksOnward ctx={ctx} bringIntoView /> : null}
       </div>
 
       {phase === 'connect' ? (
@@ -522,18 +548,25 @@ export function ProviderStep({ ctx }: { ctx: BooksCtx }) {
               ? t('provider_sie_instead_note', { provider: provName })
               : t('provider_sie_instead_note_generic')}
           </p>
+          {/* The login is not at hand: the bank need not wait for it, and the act comes back here after. */}
+          {phase === 'connect' && flags.hasBanking && !ctx.findings?.bank.connected ? (
+            <Button variant="ghost" className="mt-2 text-muted-foreground" onClick={() => dispatch({ type: 'BANK_FIRST', flags })}>
+              {t('bank_first')}
+            </Button>
+          ) : null}
         </div>
       ) : null}
       {phase === 'loading' ? <Wait text={t('provider_reading', { provider: provName })} /> : null}
       {phase === 'token' ? (
         <div className="tokfields">
           {credentials.companyId ? (
-            <input type="text" value={tokenB} onChange={(e) => setTokenB(e.target.value)} placeholder={providerId === 'bjornlunden' ? t('tok_bl_key') : t('tok_company', { provider: provName })} />
+            <input type="text" value={tokenB} onChange={(e) => setTokenB(e.target.value)} placeholder={providerId === 'bjornlunden' ? t('tok_bl_key') : providerId === 'wint' ? tx('ext_arcim_wint_username_placeholder') : t('tok_company', { provider: provName })} />
           ) : null}
           {credentials.secret ? (
             <input type="password" value={tokenA} onChange={(e) => setTokenA(e.target.value)} placeholder={t('tok_token', { provider: provName })} autoComplete="off" />
           ) : null}
           {providerId === 'bjornlunden' ? <p className="brandhint">{tx('ext_arcim_bl_token_help')}</p> : null}
+          {providerId === 'wint' ? <p className="brandhint">{tx('ext_arcim_wint_token_help')}</p> : null}
           <div className="jny-qactions" style={{ marginTop: 12 }}>
             <Button variant="ghost" className="text-muted-foreground" onClick={() => setPhase('connect')}>‹ {t('back')}</Button>
             <Button size="lg" disabled={missingTokenCredential(providerId ?? '', { apiToken: tokenA, companyId: tokenB }) !== null} onClick={() => void submitToken()}>{t('tok_connect')}</Button>
@@ -555,6 +588,24 @@ export function ProviderStep({ ctx }: { ctx: BooksCtx }) {
             <span>{t('provider_connected', { provider: provName })}</span>
             {companyName ? <span style={{ color: 'hsl(var(--muted-foreground))' }}>· {companyName}</span> : null}
           </p>
+          {/* The provider refused the books and none are in place: the
+              register import would be refused without them, so the step
+              names the cause and offers the SIE file or another try. */}
+          {booksRefused ? (
+            <>
+              <p className="jny-attn" role="status">{providerBooksRefusedMessage(preview, locale)}</p>
+              <div className="jny-qactions">
+                <Button size="lg" onClick={() => dispatch({ type: 'PICK_SIE' })}>{t('provider_sie_instead')}</Button>
+                <Button variant="ghost" className="text-muted-foreground" onClick={() => { if (consentId) void loadPreview(consentId) }}>
+                  {t('provider_retry')}
+                </Button>
+              </div>
+            </>
+          ) : null}
+        </>
+      ) : null}
+      {phase === 'preview' && preview && !booksRefused ? (
+        <>
           {/* The facts speak for the ticked years (crm#1037). The account and
               voucher counts were read from the default years only, so they
               show while exactly those years are ticked; otherwise the tile
@@ -654,13 +705,7 @@ export function ProviderStep({ ctx }: { ctx: BooksCtx }) {
           are ignored by the overlap check) and the opening balance it may
           have written is skipped, not duplicated, on the next run. Years
           that did complete are skipped by the retry, not sent again. */}
-      {phase === 'imported' && !importError ? (
-        <div className="jny-qactions">
-          <Button size="lg" onClick={() => dispatch({ type: 'AFTER_BOOKS', flags })}>
-            {flags.hasBanking ? t('to_bank') : flags.hasSkatteverket ? t('to_skv') : t('to_done')}
-          </Button>
-        </div>
-      ) : null}
+      {phase === 'imported' && !importError && !doneView ? <BooksOnward ctx={ctx} /> : null}
       {phase === 'imported' && importError ? (
         <div className="jny-qactions">
           <Button size="lg" onClick={() => { setShown(0); setTick(0); void runImport() }}>

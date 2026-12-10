@@ -47,6 +47,8 @@ function render(
     createElement(TransactionHistoryList, {
       transactions: [{ ...transaction }],
       sourceFilter: 'all',
+      sort: { column: 'date', direction: 'desc' },
+      onSort: () => undefined,
       filter,
       onFilterChange: () => undefined,
       onUnignore: () => undefined,
@@ -95,14 +97,16 @@ describe('TransactionHistoryList ignored row', () => {
     const html = render(ignored())
     expect(html).toContain('ignored_badge')
     expect(html).toContain('>unignore<')
-    expect(html).not.toContain('>book<')
+    expect(html).not.toContain('>review_and_book<')
   })
 
   it('shows under the Ignorerade chip, and an ordinary unbooked row does not', () => {
     expect(render(ignored(), 'ignored')).toContain('data-tx-id="tx-ign"')
     const pending = makeTransaction({ id: 'tx-pend', journal_entry_id: null, is_business: null, is_ignored: false })
     expect(render(pending, 'ignored')).not.toContain('data-tx-id="tx-pend"')
-    expect(render(pending)).toContain('>book<')
+    // The button opens the booking screen or the picker, so it is not a bare Bokför.
+    expect(render(pending)).toContain('>review_and_book<')
+    expect(render(pending)).not.toContain('>book<')
   })
 
   it('drops Ladda fler under Ignorerade, where every ignored row is already loaded', () => {
@@ -111,6 +115,8 @@ describe('TransactionHistoryList ignored row', () => {
         createElement(TransactionHistoryList, {
           transactions: [ignored()],
           sourceFilter: 'all',
+          sort: { column: 'date', direction: 'desc' },
+          onSort: () => undefined,
           filter,
           onFilterChange: () => undefined,
           onOpenMatchDialog: () => undefined,

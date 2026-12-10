@@ -40,6 +40,7 @@ const HEADER_SCAN_LIMIT = 15
 export const HANDELSBANKEN_EXPECTED_COLUMNS: ExpectedColumns = {
   date: ['Reskontradatum', 'Transaktionsdatum', 'Ledger date'],
   amount: ['Belopp', 'Amount'],
+  required: [],
   optional: ['Text', 'Saldo'],
 }
 
@@ -209,7 +210,7 @@ export const handelsbankenFormat: BankFileFormat = {
         date: normalizedDate,
         description: (description || 'Unknown').trim(),
         amount,
-        currency: 'SEK',
+        currency: null,
         balance: isNaN(balance as number) ? null : balance,
         reference: null,
         counterparty: null,

@@ -6,6 +6,10 @@ import { requireByraBrandAccess } from '@/lib/byra/brand-access'
 import { clearBrandCache } from '@/lib/branding/resolve'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { LOGO_UPLOAD_MAX_BYTES, LOGO_UPLOAD_MAX_MB } from '@/lib/invoices/branding-constants'
+import { toError } from '@/lib/errors/to-error'
+import { createLogger } from '@/lib/logger'
+
+const log = createLogger('byra/brand/logo')
 
 /**
  * POST/DELETE /api/byra/brand/logo
@@ -33,16 +37,29 @@ const LOGO_TYPE_EXTENSIONS: Record<string, string> = {
   'image/webp': 'webp',
 }
 
+/** Whether a public URL (brands.favicon_url) names the object at `path` in the logos bucket. */
+function urlNamesObject(url: string | null | undefined, path: string): boolean {
+  return !!url && url.split(/[?#]/)[0].endsWith(`/logos/${path}`)
+}
+
+/**
+ * Clears the team's folder for a new logo, or when the logo goes. The folder
+ * also holds the tab icon ops set up (brands.favicon_url, which this route
+ * never writes): that file stays, or every page of the branded host asks
+ * for a tab icon that is gone.
+ */
 async function purgeLogoFiles(
   serviceClient: ReturnType<typeof createServiceClient>,
   teamId: string,
+  faviconUrl: string | null | undefined,
 ): Promise<void> {
   const prefix = `byra/${teamId}`
   const { data: existing } = await serviceClient.storage.from('logos').list(prefix)
-  if (existing && existing.length > 0) {
-    await serviceClient.storage
-      .from('logos')
-      .remove(existing.map((f) => `${prefix}/${f.name}`))
+  const paths = (existing ?? [])
+    .map((f) => `${prefix}/${f.name}`)
+    .filter((path) => !urlNamesObject(faviconUrl, path))
+  if (paths.length > 0) {
+    await serviceClient.storage.from('logos').remove(paths)
   }
 }
 
@@ -55,7 +72,7 @@ export async function POST(request: Request) {
 
   const { data: brand } = await serviceClient
     .from('brands')
-    .select('id')
+    .select('id, favicon_url')
     .eq('team_id', teamId)
     .maybeSingle()
   if (!brand) {
@@ -86,12 +103,13 @@ export async function POST(request: Request) {
   }
   const storagePath = `byra/${teamId}/logo-${Date.now()}.${ext}`
 
-  await purgeLogoFiles(serviceClient, teamId)
+  await purgeLogoFiles(serviceClient, teamId, brand.favicon_url)
 
   const { error: uploadError } = await serviceClient.storage
     .from('logos')
     .upload(storagePath, buffer, { contentType: detectedType, upsert: true })
   if (uploadError) {
+    log.error('logo upload failed', toError(uploadError))
     return NextResponse.json(
       { error: `Uppladdning misslyckades: ${getUserErrorMessage(uploadError)}` },
       { status: 500 },
@@ -105,6 +123,7 @@ export async function POST(request: Request) {
     .update({ logo_url: urlData.publicUrl })
     .eq('team_id', teamId)
   if (updateError) {
+    log.error('brand logo save failed', toError(updateError))
     return NextResponse.json({ error: 'Kunde inte uppdatera varumärket.' }, { status: 500 })
   }
 
@@ -121,20 +140,21 @@ export async function DELETE() {
 
   const { data: brand } = await serviceClient
     .from('brands')
-    .select('id, logo_url')
+    .select('id, logo_url, favicon_url')
     .eq('team_id', teamId)
     .maybeSingle()
   if (!brand) {
     return NextResponse.json({ error: 'Ingen varumärkesprofil är aktiverad ännu.' }, { status: 404 })
   }
 
-  await purgeLogoFiles(serviceClient, teamId)
+  await purgeLogoFiles(serviceClient, teamId, brand.favicon_url)
 
   const { error: updateError } = await serviceClient
     .from('brands')
     .update({ logo_url: null })
     .eq('team_id', teamId)
   if (updateError) {
+    log.error('brand logo removal failed', toError(updateError))
     return NextResponse.json({ error: 'Kunde inte uppdatera varumärket.' }, { status: 500 })
   }
 

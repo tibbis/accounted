@@ -25,6 +25,12 @@
  *         UtbetaldUtdelning 574 (whole kronor, öre dropped)
  *         InkomsttagareKU31: Inkomsttagare 215, Fornamn 216, Efternamn 217,
  *         and for a samordningsnummer Gatuadress 218, Postnummer 219, Postort 220
+ *     Blankett nummer="2322" per kontrolluppgift withdrawn (borttag), first:
+ *       Inkomstar 203, Borttag 205, Specifikationsnummer 570,
+ *       InkomsttagareKU31 (215), UppgiftslamnareKU31 (201), nothing else
+ *       (control 055; Teknisk beskrivning, "Borttag av inlämnad KU": "Några
+ *       ytterligare uppgifter får inte förekomma"; the official sample file
+ *       with a removal mark)
  *
  * Identity numbers are 12 digits (personnummer or samordningsnummer with
  * century; an org number prefixed 16), as IdentitetsbeteckningForPersonTYPE
@@ -34,6 +40,10 @@
  *
  * Pure: no I/O. validateKu31File lists every rule the input breaks before
  * anything is written; buildKu31Xml refuses an input with errors.
+ *
+ * `npm run validate:ku-xsd` validates this file and the KU20 file against
+ * Skatteverket's schema itself; run it after changing either builder or the
+ * schema version.
  */
 
 import { isLegalPersonOrgNumber } from '@/lib/invariants/org-number'
@@ -67,6 +77,17 @@ export interface Ku31Recipient {
   amount: number
 }
 
+/**
+ * A filed kontrolluppgift to withdraw (borttag, field 205): its identifiers
+ * as the original carried them. Payer, KU type and inkomstår are the file's.
+ */
+export interface KuBorttag {
+  /** 12 digits: the personnummer or samordningsnummer on the original. */
+  identity: string
+  /** Field 570 on the original. */
+  specification_number: number
+}
+
 export interface Ku31FileInput {
   income_year: number
   /** The paying company's org number, 10 digits. */
@@ -81,6 +102,8 @@ export interface Ku31FileInput {
   created_at: string
   program_name: string
   recipients: Ku31Recipient[]
+  /** Kontrolluppgifter an earlier file carried that no longer hold. */
+  withdrawals?: KuBorttag[]
 }
 
 export interface Ku31Issue {
@@ -127,7 +150,14 @@ export function fileOrgNumber(orgNumber10: string): string {
   return `16${orgNumber10}`
 }
 
-const EMAIL = /^[\wåäöÅÄÖ]+([-+.'_\wåäöÅÄÖ]+)*@[\wåäöÅÄÖ]+([-.][\wåäöÅÄÖ]+)*\.[\wåäöÅÄÖ]+([-.][\wåäöÅÄÖ]+)*$/
+/**
+ * The contact email's shape. The part before the @ is one letter, digit or _
+ * followed by any of those and - + . ': the same strings as
+ * `[\wåäöÅÄÖ]+([-+.'_\wåäöÅÄÖ]+)*`, written without a repetition inside a
+ * repetition, which could split a refused address in exponentially many ways
+ * and keep the check busy for minutes on a typo.
+ */
+const EMAIL = /^[\wåäöÅÄÖ][-+.'_\wåäöÅÄÖ]*@[\wåäöÅÄÖ]+([-.][\wåäöÅÄÖ]+)*\.[\wåäöÅÄÖ]+([-.][\wåäöÅÄÖ]+)*$/
 
 function textOk(value: string | null | undefined, max: number): value is string {
   return typeof value === 'string' && value.trim().length > 0 && value.length <= max
@@ -156,7 +186,7 @@ export function validateKuCommon(input: KuFileCommon, prefix: 'KU31' | 'KU20'): 
   }
   if (!/^\d{10}$/.test(input.payer_org_number) || !luhnValid(input.payer_org_number) || !isLegalPersonOrgNumber(input.payer_org_number)) {
     // OrganisationsnummerTYPE: 16 followed by a third digit 2-9 (a legal person), and the check digit.
-    push('PAYER_ORG_NUMBER', '201', 'Bolagets organisationsnummer saknas eller är ogiltigt. Kontrollera det under Inställningar, Företag.')
+    push('PAYER_ORG_NUMBER', '201', 'Bolagets organisationsnummer saknas eller är ogiltigt. Kontrollera det under Inställningar → Företaget → Företagsuppgifter.')
   }
   if (!textOk(input.payer_name, 50)) push('PAYER_NAME', '202', 'Bolagets namn saknas.')
   if (!textOk(input.contact.name, 50)) push('CONTACT_NAME', 'Kontaktperson.Namn', 'Ange kontaktpersonens namn (högst 50 tecken).')
@@ -165,6 +195,26 @@ export function validateKuCommon(input: KuFileCommon, prefix: 'KU31' | 'KU20'): 
     push('CONTACT_EMAIL', 'Kontaktperson.Epostadress', 'Ange en giltig e-postadress till kontaktpersonen.')
   }
   if (!textOk(input.program_name, 50)) push('PROGRAM', 'Programnamn', 'Programnamn saknas.')
+  return issues
+}
+
+/**
+ * The borttag a KU31 or KU20 file carries: each names a person as the
+ * original did (215) and its field 570, no two alike, and none is a
+ * kontrolluppgift the same file reports.
+ */
+export function validateKuBorttag(withdrawals: readonly KuBorttag[], reported: ReadonlyArray<{ identity: string; specification_number: number }>, prefix: 'KU31' | 'KU20'): Ku31Issue[] {
+  const issues: Ku31Issue[] = []
+  const push = (code: string, field: string, message_sv: string, specification_number: number) => issues.push({ code: `${prefix}_${code}`, field, message_sv, specification_number })
+  const seen = new Set(reported.map((r) => `${r.identity}:${r.specification_number}`))
+  for (const w of withdrawals) {
+    const spec = w.specification_number
+    if (!Number.isInteger(spec) || spec < 1 || spec > 9_999_999_999) push('BORTTAG_SPECIFICATION_NUMBER', '570', 'Specifikationsnumret på en kontrolluppgift som ska tas bort är ogiltigt.', spec)
+    if (!personIdentityKind(w.identity)) push('BORTTAG_IDENTITY_INVALID', '215', 'Personnumret på en kontrolluppgift som ska tas bort är ogiltigt.', spec)
+    const pair = `${w.identity}:${spec}`
+    if (seen.has(pair)) push('BORTTAG_DUPLICATE', '205', 'Samma kontrolluppgift finns två gånger i filen.', spec)
+    seen.add(pair)
+  }
   return issues
 }
 
@@ -177,7 +227,9 @@ export function validateKu31File(input: Ku31FileInput): Ku31Issue[] {
   issues.push(...common.filter((i) => i.field === '203' || i.field === '201' || i.field === '202'))
   if (!textOk(input.share_name, 50)) push('KU31_SHARE_NAME', '571', 'Aktiens namn saknas.')
   issues.push(...common.filter((i) => !(i.field === '203' || i.field === '201' || i.field === '202')))
-  if (input.recipients.length === 0) push('KU31_NO_RECIPIENTS', 'Blankett', 'Det finns ingen utdelning att lämna kontrolluppgift för.')
+  const withdrawals = input.withdrawals ?? []
+  if (input.recipients.length === 0 && withdrawals.length === 0) push('KU31_NO_RECIPIENTS', 'Blankett', 'Det finns ingen utdelning att lämna kontrolluppgift för.')
+  issues.push(...validateKuBorttag(withdrawals, input.recipients, 'KU31'))
 
   const specs = new Set<number>()
   for (const r of input.recipients) {
@@ -246,6 +298,35 @@ export function kuFileOpening(input: Pick<KuFileCommon, 'payer_org_number' | 'co
   ]
 }
 
+/**
+ * One borttag blankett (KU31 or KU20): the identifiers as on the original
+ * and field 205, nothing else. The order follows Skatteverket's sample file
+ * with a removal mark; the schema takes the fields in any order (xs:all).
+ */
+export function kuBorttagBlankett(form: 'KU31' | 'KU20', blankettNumber: string, payerFileOrgNumber: string, year: string, w: KuBorttag): string[] {
+  return [
+    `  <ku:Blankett nummer="${blankettNumber}">`,
+    '    <ku:Arendeinformation>',
+    `      ${el('Arendeagare', payerFileOrgNumber)}`,
+    `      ${el('Period', year)}`,
+    '    </ku:Arendeinformation>',
+    '    <ku:Blankettinnehall>',
+    `      <ku:${form}>`,
+    `        ${el('Inkomstar', year, '203')}`,
+    `        ${el('Borttag', 1, '205')}`,
+    `        ${el('Specifikationsnummer', w.specification_number, '570')}`,
+    `        <ku:Inkomsttagare${form}>`,
+    `          ${el('Inkomsttagare', w.identity, '215')}`,
+    `        </ku:Inkomsttagare${form}>`,
+    `        <ku:Uppgiftslamnare${form}>`,
+    `          ${el('UppgiftslamnarId', payerFileOrgNumber, '201')}`,
+    `        </ku:Uppgiftslamnare${form}>`,
+    `      </ku:${form}>`,
+    '    </ku:Blankettinnehall>',
+    '  </ku:Blankett>',
+  ]
+}
+
 export class Ku31ValidationError extends Error {
   constructor(readonly issues: Ku31Issue[]) {
     super(`KU31 file invalid: ${issues.map((i) => i.code).join(', ')}`)
@@ -260,6 +341,10 @@ export function buildKu31Xml(input: Ku31FileInput): string {
   const payer = fileOrgNumber(input.payer_org_number)
   const year = String(input.income_year)
   const out: string[] = kuFileOpening(input)
+  // Withdrawals first: the wrong kontrolluppgift goes before the corrected one is sent.
+  for (const w of [...(input.withdrawals ?? [])].sort((a, b) => a.specification_number - b.specification_number)) {
+    out.push(...kuBorttagBlankett('KU31', KU31_BLANKETT_NUMBER, payer, year, w))
+  }
   for (const r of [...input.recipients].sort((a, b) => a.specification_number - b.specification_number)) {
     const kind = personIdentityKind(r.identity)
     const recipient = [el('Inkomsttagare', r.identity, '215')]

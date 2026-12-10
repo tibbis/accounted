@@ -41,6 +41,10 @@ export const SE_BAS_ACCOUNT_ROLES: Readonly<Record<AccountRole, string>> = Objec
   operating_fx_gain: '3960',
   /** 7960 Valutakursförluster på fordringar och skulder av rörelsekaraktär. */
   operating_fx_loss: '7960',
+  /** 8331 Valutakursvinster på kortfristiga fordringar och placeringar. */
+  financial_fx_gain: '8331',
+  /** 8336 Valutakursförluster på kortfristiga fordringar och placeringar. */
+  financial_fx_loss: '8336',
   /** 2645 Beräknad ingående moms på förvärv från utlandet. */
   input_vat_reverse_charge_foreign: '2645',
   /** 2647 Ingående moms omvänd betalningsskyldighet varor och tjänster i Sverige. */
@@ -57,4 +61,21 @@ export const SE_BAS_ACCOUNT_ROLES: Readonly<Record<AccountRole, string>> = Objec
   foreign_per_diem_tax_free: '7323',
   /** 7324 Skattepliktiga traktamenten, utlandet. */
   foreign_per_diem_taxable: '7324',
+  /** 8313 Ränteintäkter från kortfristiga fordringar. */
+  late_payment_interest_income: '8313',
+  /** 2614 Utgående moms omvänd betalskyldighet, 25 %. */
+  output_vat_reverse_charge_25: '2614',
+  /** 1686 Fordringar för kontokort och kuponger. */
+  payment_provider_balance: '1686',
+})
+
+/**
+ * The account a role sat on in BAS 2025 where BAS 2026 moved it. A ledger
+ * kept on the earlier chart, or moved in from another system, still carries
+ * the role there, so a reader that judges booked lines by what they mean
+ * reads this account beside the role's own. Nothing is booked on it.
+ */
+export const SE_BAS_2025_ROLE_ACCOUNTS: Readonly<Partial<Record<AccountRole, string>>> = Object.freeze({
+  /** 1580 Fordringar för kontokort och kuponger: 1686 from BAS 2026. */
+  payment_provider_balance: '1580',
 })

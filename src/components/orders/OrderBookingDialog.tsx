@@ -18,7 +18,10 @@ import { Label } from '@/components/ui/label'
 import { useToast } from '@/components/ui/use-toast'
 import JournalEntryForm, { type FormLine } from '@/components/bookkeeping/JournalEntryForm'
 import {
+  bookingBreakdown,
   buildOrderBooking,
+  orderDialogVoucherSeries,
+  rememberPaymentAccount,
   resolveBookingWarnings,
   resolvePaymentAccount,
 } from '@/lib/webshop-orders/booking-lines'
@@ -65,6 +68,9 @@ export default function OrderBookingDialog({
     () => resolvePaymentAccount(order, storeSettings),
     [order, storeSettings],
   )
+  // The store's series for the payment method, as the bulk sweep, the day
+  // booking and the kontantfaktura take it; undefined keeps the company's.
+  const storeSeries = orderDialogVoucherSeries(order, storeSettings)
   const [paymentAccount, setPaymentAccount] = useState(resolved.account)
   const [remember, setRemember] = useState(false)
   // The verifikat of a booking whose orderunderlag could not be archived.
@@ -97,7 +103,13 @@ export default function OrderBookingDialog({
             }
           : {}),
       }))
-      return { lines, gapUnbooked: booking.gap?.booked === null }
+      // No split at all (no breakdown from the store, no lines that name
+      // the rates): the person chooses the rate, the lines hold the gross.
+      return {
+        lines,
+        gapUnbooked: booking.gap?.booked === null,
+        rateUnknown: bookingBreakdown(order).length === 0,
+      }
     } catch {
       return null
     }
@@ -108,10 +120,12 @@ export default function OrderBookingDialog({
 
   async function persistMapping() {
     if (!order.payment_method) return
-    const map = {
-      ...(storeSettings?.payment_method_account_map ?? {}),
-      [order.payment_method]: { mode: 'book' as const, account: paymentAccount },
-    }
+    // The method's series stays: the PUT replaces the whole map.
+    const map = rememberPaymentAccount(
+      storeSettings?.payment_method_account_map,
+      order.payment_method,
+      paymentAccount,
+    )
     try {
       const res = await fetch('/api/webshop-orders/settings', {
         method: 'PUT',
@@ -228,12 +242,16 @@ export default function OrderBookingDialog({
             {(() => {
               // A gap the prefill leaves out first: the lines do not balance.
               if (prefill?.gapUnbooked) {
-                return <p className="attn text-xs">{t('warning_vat_breakdown_gap')}</p>
+                return (
+                  <p className="attn text-xs">
+                    {t(prefill.rateUnknown ? 'warning_vat_rate_unknown' : 'warning_vat_breakdown_gap')}
+                  </p>
+                )
               }
               const warnings = resolveBookingWarnings(order, storeSettings)
               if (warnings.length > 0) {
                 return (
-                  <p className="attn text-xs">{t(`warning_${warnings[0]}`)}</p>
+                  <p className="attn text-xs">{t(`warning_${warnings[0]}`, { platform: order.platform })}</p>
                 )
               }
               if (resolved.invoiceMode && !isRefund) {
@@ -296,6 +314,7 @@ export default function OrderBookingDialog({
                 bare
                 initialLines={initialLines}
                 initialDate={order.paid_date ?? order.order_date}
+                initialVoucherSeries={storeSeries}
                 initialDescription={
                   isRefund
                     ? `Återbetalning order ${order.order_number}`

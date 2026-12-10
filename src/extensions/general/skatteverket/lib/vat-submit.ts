@@ -15,7 +15,9 @@
  * same ledger state. The completeness verdict (vatFilingVerdict, the web
  * UI's "Kontroll av underlaget" gate) runs on those figures before any call
  * to Skatteverket, on both callers: a blocked declaration stops at stage
- * `completeness` with nothing sent.
+ * `completeness` with nothing sent. Figures and verdict are read together by
+ * readVatDeclarationForFiling, inside the SIE import's read lease; the panel's
+ * "Spara utkast" (POST /declaration/draft) reads them the same way.
  *
  * SkatteverketAuthError propagates to the caller: the route maps it through
  * handleSkvError, the commit service through mapServiceError. Any other
@@ -23,19 +25,28 @@
  * what Skatteverket answered as a sentence, `skv` the same answer in fields.
  *
  * Audit: the transport writes one row per call under the labels
- * 'declaration/validate', 'declaration/draft' and 'declaration/lock'. The
- * reset guards read 'declaration/lock' with outcome 'ok'; never relabel it.
+ * 'declaration/validate', 'declaration/draft' and 'declaration/lock', and
+ * 'inlamnat' for the read of the filings on file after the lock
+ * (vat-lock-state.ts). The reset guards read 'declaration/lock' with outcome
+ * 'ok'; never relabel it.
  * Nothing here is labelled 'declaration/submit': filing is the user's BankID
  * signature at Skatteverket after the lock, not a call we make.
  */
+import type { SupabaseClient } from '@supabase/supabase-js'
 import type { ExtensionContext } from '@/lib/extensions/types'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { withSIEPeriodRead } from '@/lib/import/sie-period-read'
-import { toCompletenessFindings, type VatCompletenessFinding, vatFilingVerdict } from '@/lib/reports/vat-close-check'
+import {
+  toCompletenessFindings,
+  type VatCompletenessFinding,
+  vatFilingVerdict,
+  type VatFilingVerdict,
+} from '@/lib/reports/vat-close-check'
 import type { VatPeriodType } from '@/types'
 import { skvRequest } from './api-client'
-import { buildMomsuppgift } from './declaration-prep'
+import { buildMomsuppgift, type VatDeclarationPrep } from './declaration-prep'
 import { readVatRefusal, type VatRefusalDetails } from './vat-refusal'
+import { lockedSubmissionState } from './vat-lock-state'
 import type { SkatteverketKontroll, SkatteverketKontrollResultat, SkatteverketUtkastResponse } from '../types'
 
 export interface VatSubmitChainParams {
@@ -94,27 +105,42 @@ export function vatDeclarationIncompleteFailure(
   }
 }
 
+/**
+ * The momsdeklaration a door saves or sends to Skatteverket: the momsuppgift
+ * from the books and the completeness verdict on it, read inside the SIE
+ * import's read lease (withSIEPeriodRead). While an SIE import of the company
+ * is unfinished nothing is read and the lease's refusal is thrown
+ * (SIE_IMPORT_UNFINISHED), so no figures from half-imported books reach
+ * Skatteverket. The verdict reads in the same lease, so it judges the ledger
+ * state the figures describe. The lease is released before the caller's first
+ * call to Skatteverket: the payload is this complete snapshot, and a late
+ * answer from there cannot turn a successful call into an apparent failure
+ * merely because the lease expired.
+ */
+export async function readVatDeclarationForFiling(
+  supabase: SupabaseClient,
+  companyId: string,
+  params: VatSubmitChainParams,
+): Promise<VatDeclarationPrep & { verdict: VatFilingVerdict }> {
+  return withSIEPeriodRead(supabase, companyId, 'vat_submission', async () => {
+    const prep = await buildMomsuppgift(supabase, companyId, params)
+    return {
+      ...prep,
+      verdict: await vatFilingVerdict(supabase, companyId, prep.declaration, {
+        fiscalPeriodId: params.fiscalPeriodId,
+      }),
+    }
+  })
+}
+
 export async function submitVatDeclarationChain(
   ctx: ExtensionContext,
   params: VatSubmitChainParams,
   options: { validate?: boolean } = {}
 ): Promise<VatSubmitChainResult> {
   const { supabase, userId, companyId } = ctx
-  // Validate and release the read lease before any external write. The filed
-  // payload is this complete snapshot; a late response cannot turn a successful
-  // submission into an apparent failure merely because the read lease expired.
-  // The completeness verdict reads inside the same lease, so it judges the
-  // same ledger state the figures describe.
   const { redovisare, redovisningsperiod, momsuppgift, verdict } =
-    await withSIEPeriodRead(supabase, companyId, 'vat_submission', async () => {
-      const prep = await buildMomsuppgift(supabase, companyId, params)
-      return {
-        ...prep,
-        verdict: await vatFilingVerdict(supabase, companyId, prep.declaration, {
-          fiscalPeriodId: params.fiscalPeriodId,
-        }),
-      }
-    })
+    await readVatDeclarationForFiling(supabase, companyId, params)
 
   // The web UI's "Kontroll av underlaget" gate, on the server: an incomplete
   // declaration (an ERROR finding, e.g. fiktiv moms without its basbelopp, the
@@ -193,6 +219,7 @@ export async function submitVatDeclarationChain(
       kontrollresultat: utkastData.kontrollResultat ?? null, draftSaved: true,
     }
   }
+  const lockedAt = new Date()
   const lasData = (await las.json()) as SkatteverketUtkastResponse
   if (!lasData.signeringsLank) {
     return {
@@ -202,14 +229,15 @@ export async function submitVatDeclarationChain(
     }
   }
 
-  // Persist locked state so the UI/poller can resume (mirrors /declaration/lock).
+  // Persist locked state so the UI/poller can resume, through the same writer
+  // as /declaration/lock: with the lock's time and the filings Skatteverket
+  // already had, so an earlier filing is never taken for this one's signature.
   await ctx.settings.set(
     `submission_${redovisningsperiod}`,
-    JSON.stringify({
-      status: 'draft_locked', redovisare, redovisningsperiod,
+    await lockedSubmissionState(ctx, {
+      redovisare, redovisningsperiod, signeringsLank: lasData.signeringsLank,
       periodType: params.periodType, year: params.year, period: params.period,
-      signeringsLank: lasData.signeringsLank, updatedAt: new Date().toISOString(),
-    }),
+    }, lockedAt),
   )
 
   return {

@@ -67,6 +67,7 @@ import {
 import { companyRoleLabelKey, createdLabels, formatCreatedMoment } from '@/lib/company/company-copies'
 import { performCompanySwitch } from '@/lib/company/switch-client'
 import JourneyOrb, { type OrbState } from './JourneyOrb'
+import ByraClientQuestion from './ByraClientQuestion'
 import { stockholmYearMonth } from '@/lib/dates/iso'
 
 /** The two chips every picker shows (AB first, as before). */
@@ -127,7 +128,7 @@ function plannedFormLabel(code: string | null | undefined): string | null {
 }
 import JourneyTrack from './JourneyTrack'
 import Question from './Question'
-import ChipRow from './ChipRow'
+import ChipRow, { type ChipOption } from './ChipRow'
 import YearBand from './YearBand'
 import JourneyDatePicker from './JourneyDatePicker'
 import AddressFields from './AddressFields'
@@ -240,6 +241,9 @@ export default function OnboardingJourney({
   // Säte as the register gave it at creation (SCB Säteskommun). The postal
   // town in settings.city is never shown as säte.
   const [registeredOffice, setRegisteredOffice] = useState<string | null>(null)
+  // The byrå the done screen asks about, with the company just created: set
+  // only when the server says the creator runs a byrå (byraQuestion).
+  const [byraAsk, setByraAsk] = useState<{ companyId: string; byraName: string } | null>(null)
   // The server's own sentence for a failed company creation (a refused role,
   // a legal form it does not take), shown on the attn line in place of the
   // generic one; only read while serverError is 'generic', so it needs no reset.
@@ -603,6 +607,7 @@ export default function OnboardingJourney({
           return
         }
         setRegisteredOffice(result.registeredOffice ?? null)
+        setByraAsk(result.byraQuestion ? { companyId: result.companyId, byraName: result.byraQuestion.byraName } : null)
         dispatch({ type: 'SUBMIT_SUCCEEDED' })
         const initial = (s.settings.company_name || 'A').trim().charAt(0).toUpperCase()
         window.setTimeout(() => setMonogram(initial), reduced ? 0 : 1600)
@@ -920,14 +925,6 @@ export default function OnboardingJourney({
                 .
               </p>
             )}
-            {/* Someone who has not formed the company yet: the formation
-                flow prepares it and sets it up here once registered. */}
-            <p className="jny-more">
-              {t('journey_start_ab_pre')}{' '}
-              <Link className="jny-link" href={FORMATION_PATH}>
-                {t('journey_start_ab_link')}
-              </Link>
-            </p>
           </Question>
         )
 
@@ -951,6 +948,16 @@ export default function OnboardingJourney({
               }
               {...flyProps}
             />
+            {/* A company that is not registered yet: the formation flow
+                prepares it and sets it up here once registered. */}
+            {firmByPersonnummer ? null : (
+              <p className="jny-more">
+                {t('journey_start_ab_pre')}{' '}
+                <Link className="jny-link" href={FORMATION_PATH}>
+                  {t('journey_start_ab_link')}
+                </Link>
+              </p>
+            )}
           </Question>
         )
       }
@@ -1126,7 +1133,6 @@ export default function OnboardingJourney({
                 }
                 {...flyProps}
               />
-              <FirstYearLine t={t} onPick={() => dispatch({ type: 'FY_FIRST_SELECTED' })} />
             </Question>
           )
         }
@@ -1140,6 +1146,21 @@ export default function OnboardingJourney({
           : false
         const confirmMode = startMonth !== null
         const title = confirmMode ? t('journey_fy_confirm_title') : t('journey_fy_ask_title')
+        // With the registered year on screen, the answer that agrees with it
+        // is the one chip; the other answers sit on a quiet line under it. A
+        // first year the registration day points at stays a chip.
+        const firstChip: ChipOption<'confirm' | 'other' | 'first'> = {
+          key: 'first',
+          label: t('journey_fy_first'),
+          rec: firstYearSuggested ? t('journey_suggested') : undefined,
+        }
+        const fyChips: ChipOption<'confirm' | 'other' | 'first'>[] = confirmMode
+          ? [{ key: 'confirm', label: t('journey_fy_yes') }, ...(firstYearSuggested ? [firstChip] : [])]
+          : [
+              { key: 'confirm', label: t('journey_fy_calendar') },
+              { key: 'other', label: t('journey_fy_other') },
+              firstChip,
+            ]
         const sub = confirmMode
           ? startMonth === 1
             ? t('journey_fy_confirm_sub_calendar')
@@ -1156,18 +1177,7 @@ export default function OnboardingJourney({
             attn={state.serverError === 'period_invalid' ? t('journey_err_period') : undefined}
           >
             <ChipRow
-              options={[
-                {
-                  key: 'confirm',
-                  label: confirmMode ? t('journey_fy_yes') : t('journey_fy_calendar'),
-                },
-                { key: 'other', label: t('journey_fy_other') },
-                {
-                  key: 'first',
-                  label: t('journey_fy_first'),
-                  rec: firstYearSuggested ? t('journey_suggested') : undefined,
-                },
-              ]}
+              options={fyChips}
               onPick={(k) => {
                 if (k === 'other') dispatch({ type: 'FY_OTHER_SELECTED' })
                 else if (k === 'first') dispatch({ type: 'FY_FIRST_SELECTED' })
@@ -1177,7 +1187,22 @@ export default function OnboardingJourney({
               }}
               {...flyProps}
             />
-            <FirstYearLine t={t} onPick={() => dispatch({ type: 'FY_FIRST_SELECTED' })} />
+            {confirmMode ? (
+              <p className="jny-more">
+                {t('journey_fy_wrong_lead')}{' '}
+                <button type="button" className="jny-link" onClick={() => dispatch({ type: 'FY_OTHER_SELECTED' })}>
+                  {t('journey_fy_other')}
+                </button>
+                {firstYearSuggested ? null : (
+                  <>
+                    {' · '}
+                    <button type="button" className="jny-link" onClick={() => dispatch({ type: 'FY_FIRST_SELECTED' })}>
+                      {t('journey_fy_first')}
+                    </button>
+                  </>
+                )}
+              </p>
+            ) : null}
           </Question>
         )
       }
@@ -1205,7 +1230,13 @@ export default function OnboardingJourney({
               regIso
                 ? t('journey_fystart_reg_sub', { date: formatDayMonthYear(regIso) })
                 : personOwned
-                  ? t('journey_fystart_ef_sub')
+                  // Someone who has not registered yet has no registration
+                  // day to give: a sole trader's bookkeeping duty begins
+                  // with the first business event (BFL 2 kap.), said here
+                  // in plain words.
+                  ? state.settings.f_skatt === false
+                    ? t('journey_fystart_ef_sub_unregistered')
+                    : t('journey_fystart_ef_sub')
                   : t('journey_fystart_ab_sub')
             }
           >
@@ -1311,6 +1342,7 @@ export default function OnboardingJourney({
             momsAnswer={momsAnswer}
             methodAnswer={methodAnswer}
             registeredOffice={registeredOffice}
+            byraAsk={byraAsk}
             onOpen={() => router.push('/')}
             // Act two (issue #2438): the books, the bank and Skatteverket
             // continue inside the journey chrome under the dashboard layout.
@@ -1660,6 +1692,7 @@ function DoneStep({
   momsAnswer,
   methodAnswer,
   registeredOffice,
+  byraAsk,
   onOpen,
   onContinue,
 }: {
@@ -1671,6 +1704,8 @@ function DoneStep({
   methodAnswer: string | null
   /** Säte from the register (SCB Säteskommun); null hides the row. */
   registeredOffice: string | null
+  /** The byrå to ask about before the step's own action; null asks nothing. */
+  byraAsk: { companyId: string; byraName: string } | null
   onOpen: () => void
   onContinue: () => void
 }) {
@@ -1701,6 +1736,21 @@ function DoneStep({
   if (s.f_skatt === false) notes.push(t('journey_note_fskatt'))
   if (state.ticLookup?.isCeased) notes.push(t('journey_note_ceased'))
 
+  const revealDelay = notes.length > 0 ? 1400 + notes.length * 260 : 1200
+  const actions = (
+    <div className="jny-qactions">
+      {mode === 'first' ? (
+        <Button size="lg" onClick={onContinue}>
+          {t('journey_done_continue')}
+        </Button>
+      ) : (
+        <Button size="lg" onClick={onOpen}>
+          {t('journey_open_app', { appName })}
+        </Button>
+      )}
+    </div>
+  )
+
   return (
     <div className="jny-qstep">
       <h1 className="jny-qtitle">
@@ -1722,20 +1772,18 @@ function DoneStep({
           ))}
         </div>
       ) : null}
-      {mode === 'first' ? (
-        <Reveal delay={notes.length > 0 ? 1400 + notes.length * 260 : 1200}>
-          <div className="jny-qactions">
-            <Button size="lg" onClick={onContinue}>
-              {t('journey_done_continue')}
-            </Button>
-          </div>
+      {byraAsk ? (
+        // The question comes once the card has settled, in either mode, and
+        // the step's own action follows whichever answer is given.
+        <Reveal delay={revealDelay}>
+          <ByraClientQuestion companyId={byraAsk.companyId} companyName={s.company_name ?? ''} byraName={byraAsk.byraName}>
+            {actions}
+          </ByraClientQuestion>
         </Reveal>
+      ) : mode === 'first' ? (
+        <Reveal delay={revealDelay}>{actions}</Reveal>
       ) : (
-        <div className="jny-qactions">
-          <Button size="lg" onClick={onOpen}>
-            {t('journey_open_app', { appName })}
-          </Button>
-        </div>
+        actions
       )}
     </div>
   )

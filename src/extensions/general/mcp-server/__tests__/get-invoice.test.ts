@@ -204,6 +204,7 @@ describe('gnubok_get_invoice: execute', () => {
       unit: 'tim',
       unit_price: 1200,
       discount_percent: 0,
+      amount_only: false,
       line_total: 2400,
       vat_rate: 25,
       vat_amount: 600,
@@ -267,6 +268,37 @@ describe('gnubok_get_invoice: execute', () => {
     )) as Record<string, unknown>
 
     expect(result).toMatchObject({ external_invoice_number: null, is_self_billed: false })
+  })
+
+  it('returns the VAT treatment the invoice states, so a goods export draft can be edited knowingly', async () => {
+    const { supabase, enqueue, findCall } = createQueuedMockSupabase()
+    enqueue({ data: invoiceRow({ vat_treatment_override: 'export', delivery_country: 'NO' }) })
+
+    const result = (await getInvoice.execute(
+      { invoice_id: INVOICE_ID },
+      COMPANY_ID,
+      USER_ID,
+      supabase as never,
+      { type: 'api_key' } as never,
+    )) as Record<string, unknown>
+
+    expect(result).toMatchObject({ vat_treatment_override: 'export', delivery_country: 'NO' })
+    expect(String(findCall('invoices', 'select')?.[0])).toContain('vat_treatment_override, delivery_country')
+  })
+
+  it('returns null for both when the customer decides', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: invoiceRow() })
+
+    const result = (await getInvoice.execute(
+      { invoice_id: INVOICE_ID },
+      COMPANY_ID,
+      USER_ID,
+      supabase as never,
+      { type: 'api_key' } as never,
+    )) as Record<string, unknown>
+
+    expect(result).toMatchObject({ vat_treatment_override: null, delivery_country: null })
   })
 
   it('declares the self-billing fields in its output schema', () => {

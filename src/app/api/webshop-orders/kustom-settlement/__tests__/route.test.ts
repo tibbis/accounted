@@ -4,7 +4,38 @@ import { createQueuedMockSupabase } from '@/tests/helpers'
 import type { WebshopOrderUpsert } from '@/lib/webshop-orders/types'
 
 const { supabase, enqueue, reset, findCalls } = createQueuedMockSupabase()
-const serviceClient = { marker: 'service' }
+const payoutUpsert = vi.fn()
+const payoutRefresh = vi.fn()
+const payoutDelete = vi.fn()
+const refreshFilters: unknown[][] = []
+const deleteFilters: unknown[][] = []
+const serviceClient = {
+  marker: 'service',
+  from: (table: string) => {
+    if (table !== 'webshop_payouts') throw new Error(`unexpected service table ${table}`)
+    return {
+      upsert: (...args: unknown[]) => payoutUpsert(...args),
+      delete: () => {
+        payoutDelete()
+        const chain = {
+          eq: (...args: unknown[]) => (deleteFilters.push(['eq', ...args]), chain),
+          is: (...args: unknown[]) => (deleteFilters.push(['is', ...args]), chain),
+          then: (resolve: (v: unknown) => unknown) => resolve({ error: null }),
+        }
+        return chain
+      },
+      update: (patch: unknown) => {
+        payoutRefresh(patch)
+        const chain = {
+          eq: (...args: unknown[]) => (refreshFilters.push(['eq', ...args]), chain),
+          is: (...args: unknown[]) => (refreshFilters.push(['is', ...args]), chain),
+          then: (resolve: (v: unknown) => unknown) => resolve({ error: null }),
+        }
+        return chain
+      },
+    }
+  },
+}
 
 const requireAuthMock = vi.fn()
 vi.mock('@/lib/auth/require-auth', () => ({
@@ -65,6 +96,7 @@ describe('POST /api/webshop-orders/kustom-settlement', () => {
     requireAuthMock.mockResolvedValue({ user: { id: 'user-1' }, supabase })
     requireWriteMock.mockResolvedValue({ ok: true })
     upsertMock.mockResolvedValue({ inserted: 2, updated: 0, unchanged: 0, frozenFlagged: 0, crossMarked: 0, errors: 0 })
+    payoutUpsert.mockResolvedValue({ error: null })
   })
 
   it('returns 401 when unauthenticated', async () => {
@@ -133,7 +165,7 @@ describe('POST /api/webshop-orders/kustom-settlement', () => {
     ])
 
     expect(body.data).toEqual({
-      payout: {
+      payouts: [{
         reference: 'PAY123',
         merchantId: 'M100',
         payoutDate: '2026-11-19',
@@ -147,7 +179,7 @@ describe('POST /api/webshop-orders/kustom-settlement', () => {
         release: 0,
         other: 0,
         settlement: 934.37,
-      },
+      }],
       sales: 1,
       refunds: 1,
       inserted: 2,
@@ -156,8 +188,67 @@ describe('POST /api/webshop-orders/kustom-settlement', () => {
       frozen_flagged: 0,
       sales_held: 0,
       returns_held: 0,
-      returns_left_out: { count: 0, total: 0 },
+      returns_left_out: [],
+      payouts_recorded: 1,
     })
+
+    // The payout is stored once, its parts signed toward it and adding up to
+    // what Kustom paid out, so its bank row can be proposed.
+    expect(payoutUpsert).toHaveBeenCalledTimes(1)
+    const [record, options] = payoutUpsert.mock.calls[0] as [Record<string, unknown>, Record<string, unknown>]
+    expect(record).toEqual({
+      platform: 'kustom',
+      store_scope: 'M100',
+      external_id: 'kustom_M100_payout_PAY123',
+      reference: 'PAY123',
+      payout_date: '2026-11-19',
+      currency: 'SEK',
+      amount: 934.37,
+      lines: [
+        { kind: 'sale', amount: 1250 },
+        { kind: 'return', amount: -300 },
+        { kind: 'fee', amount: -12.5 },
+        { kind: 'fee_vat', amount: -3.13 },
+      ],
+      company_id: 'company-1',
+      user_id: 'user-1',
+    })
+    expect(options).toEqual({ onConflict: 'company_id,external_id', ignoreDuplicates: true })
+    // A payout no bank row has claimed takes the report's figures again.
+    expect(payoutRefresh).toHaveBeenCalledWith(expect.objectContaining({ amount: 934.37 }))
+    expect(refreshFilters).toEqual(
+      expect.arrayContaining([
+        ['eq', 'external_id', 'kustom_M100_payout_PAY123'],
+        ['is', 'transaction_id', null],
+        ['is', 'journal_entry_id', null],
+      ]),
+    )
+  })
+
+  it('withdraws the unclaimed payout a corrected report says never reached the bank', async () => {
+    enqueue({ data: [] })
+    deleteFilters.length = 0
+    const corrected = REPORT.replace(';PAY123;SEK;2026-11-19T00:00:00.000Z;M100', ';PAY123;SEK;;M100')
+    const { status, body } = await jsonOf(await POST(makeFileRequest(corrected), emptyParams))
+    expect(status).toBe(200)
+    expect(body.data.payouts_recorded).toBe(0)
+    expect(payoutUpsert).not.toHaveBeenCalled()
+    expect(payoutDelete).toHaveBeenCalledTimes(1)
+    expect(deleteFilters).toEqual(
+      expect.arrayContaining([
+        ['eq', 'external_id', 'kustom_M100_payout_PAY123'],
+        ['is', 'transaction_id', null],
+        ['is', 'journal_entry_id', null],
+      ]),
+    )
+  })
+
+  it('returns 500 when the payout could not be stored, so the user reads the file again', async () => {
+    enqueue({ data: [] })
+    payoutUpsert.mockResolvedValue({ error: { message: 'boom' } })
+    const { status, body } = await jsonOf(await POST(makeFileRequest(REPORT), emptyParams))
+    expect(status).toBe(500)
+    expect(body.error.code).toBe('KUSTOM_SETTLEMENT_IMPORT_FAILED')
   })
 
   it('holds a sale the shop feed already has, and leaves its return out, so nothing is booked twice', async () => {
@@ -166,7 +257,64 @@ describe('POST /api/webshop-orders/kustom-settlement', () => {
     expect(status).toBe(200)
     const rows = upsertMock.mock.calls[0][3] as WebshopOrderUpsert[]
     expect(rows.map((r) => [r.order_number, r.is_paid, r.status])).toEqual([['REFA', false, 'needs_review']])
-    expect(body.data).toMatchObject({ sales_held: 1, returns_left_out: { count: 1, total: 300 } })
+    expect(body.data).toMatchObject({ sales_held: 1, returns_left_out: [{ currency: 'SEK', count: 1, total: 300 }] })
+  })
+
+  it("reads a month's report: every payout's rows in one write, each payout stored, in file order", async () => {
+    enqueue({ data: [{ order_number: 'REFC' }] }) // the shop feed has the first payout's returned order
+    const month = [
+      'summary_total_sale_amount;summary_total_fee_amount;summary_total_return_amount;summary_total_settlement_amount;summary_total_tax_amount;summary_settlement_currency;summary_payout_date_start;summary_payout_date_end',
+      '1250.00;12.50;300.00;934.37;3.13;SEK;2026-10-31T23:00:00.000Z;2026-11-30T22:59:59.999Z',
+      '100.00;1.10;40.00;58.62;0.28;EUR;2026-10-31T23:00:00.000Z;2026-11-30T22:59:59.999Z',
+      REPORT,
+      'total_sale_amount;total_fee_amount;total_return_amount;total_settlement_amount;total_tax_amount;payment_reference;settlement_currency;payout_date;merchant_id',
+      '100.00;1.10;40.00;58.62;0.28;PAY200;EUR;2026-11-20T00:00:00.000Z;M200',
+      'type;capture_date;sale_date;order_id;short_order_id;capture_id;merchant_reference1;amount;posting_currency;refund_id;purchase_country;tax_rate_1;tax_amount_1',
+      'SALE;2026-11-19T10:00:00.000Z;2026-11-19T09:00:00.000Z;order-d;DDDD-1;cap-9;REFD;100.00;EUR;;SE;2500;20.00',
+      'RETURN;2026-11-19T11:00:00.000Z;2026-11-01T10:00:00.000Z;order-e;EEEE;;REFE;40.00;EUR;ref-9;SE;2500;8.00',
+    ].join('\n')
+    const { status, body } = await jsonOf(await POST(makeFileRequest(month), emptyParams))
+    expect(status).toBe(200)
+
+    expect(findCalls('webshop_orders', 'in')).toEqual([
+      ['platform', ['woocommerce', 'shopify']],
+      ['order_number', ['REFA', 'REFC', 'REFD', 'REFE']],
+    ])
+    expect(upsertMock).toHaveBeenCalledTimes(1)
+    const rows = upsertMock.mock.calls[0][3] as WebshopOrderUpsert[]
+    expect(rows.map((r) => [r.order_number, r.currency, r.total])).toEqual([
+      ['REFA', 'SEK', 1250],
+      ['REFD', 'EUR', 100],
+      ['REFE', 'EUR', -40],
+    ])
+
+    expect(body.data.payouts.map((p: { reference: string; settlement: number }) => [p.reference, p.settlement])).toEqual([
+      ['PAY123', 934.37],
+      ['PAY200', 58.62],
+    ])
+    expect(body.data).toMatchObject({
+      sales: 2,
+      refunds: 1,
+      payouts_recorded: 2,
+      returns_left_out: [{ currency: 'SEK', count: 1, total: 300 }],
+    })
+    expect(payoutUpsert.mock.calls.map(([record]) => (record as { external_id: string }).external_id)).toEqual([
+      'kustom_M100_payout_PAY123',
+      'kustom_M200_payout_PAY200',
+    ])
+  })
+
+  it("refuses a month's report a payout is missing from, and writes nothing", async () => {
+    const month = [
+      'summary_total_sale_amount;summary_total_return_amount;summary_total_settlement_amount;summary_settlement_currency',
+      '2500.00;300.00;2184.37;SEK',
+      REPORT,
+    ].join('\n')
+    const { status, body } = await jsonOf(await POST(makeFileRequest(month), emptyParams))
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('KUSTOM_SETTLEMENT_TOTALS_MISMATCH')
+    expect(upsertMock).not.toHaveBeenCalled()
+    expect(payoutUpsert).not.toHaveBeenCalled()
   })
 
   it('returns 500 and writes nothing when the shop feeds cannot be asked', async () => {

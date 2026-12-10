@@ -21,7 +21,8 @@ import {
   type TaxonomyConcept,
 } from '../taxonomy/registry'
 import { roundThousands } from '../thousand-kronor'
-import { el, escapeText, formatPercentAbs, formatSekAbs, selfClosing, type Attrs } from './xml'
+import type { PrintText } from './print-model'
+import { el, escapeText, formatPercentAbs, formatSekAbs, paragraphList, selfClosing, type Attrs } from './xml'
 
 interface ContextDef {
   id: string
@@ -57,6 +58,8 @@ export class FactWriter {
   private readonly usedUnits = new Set<string>()
   private readonly hiddenFacts: string[] = []
   private tupleCounter = 0
+  /** Continuations written so far, per concept (continuedText). */
+  private readonly continuations = new Map<string, number>()
 
   constructor(
     private readonly entryPoint: TaxonomyEntryPoint,
@@ -76,6 +79,12 @@ export class FactWriter {
 
   hasContext(id: string): boolean {
     return this.contexts.has(id)
+  }
+
+  /** The date of a declared instant context, or null. */
+  instantOf(id: string): string | null {
+    const ctx = this.contexts.get(id)
+    return ctx?.kind === 'instant' ? (ctx.instant ?? null) : null
   }
 
   private resolveContext(id: string, concept: TaxonomyConcept, name: string): void {
@@ -157,8 +166,9 @@ export class FactWriter {
     // Presentational minus is an XOR: a cost row (displayMinus) with its
     // natural sign shows "−X", but a DEVIATING cost (negative fact value,
     // sign="-", i.e. net income on a cost line) displays positive per the
-    // RR convention; conversely a deviating income row displays "−X".
-    if ((opts.displayMinus ?? false) !== shown < 0) markup = `−${markup}`
+    // RR convention; conversely a deviating income row displays "−X". A
+    // zero prints as 0 on every row, never as "−0".
+    if (shown !== 0 && (opts.displayMinus ?? false) !== shown < 0) markup = `−${markup}`
     return markup
   }
 
@@ -239,6 +249,28 @@ export class FactWriter {
     return this.nonNumeric(name, contextRef, innerXhtml, opts)
   }
 
+  /**
+   * A text fact the page model may divide between pages at its paragraphs
+   * (print-model.ts, textBlocks): the fact holds the paragraphs of its first
+   * page, an ix:continuation those of each page after it (Inline XBRL 1.1,
+   * 4.1). A continuation is named after the concept, <concept>_forts, then
+   * <concept>_forts2 and on, as Bolagsverket's K3 example 3 names those of
+   * its principles, so every id is unique in the document (4.1.2).
+   */
+  continuedText(name: string, contextRef: string, text: string): PrintText {
+    return {
+      paragraphs: paragraphList(text),
+      fact: (inner, continuedAt) =>
+        this.textHtml(name, contextRef, inner, continuedAt === null ? {} : { continuedAt }),
+      continuation: (id, inner, continuedAt) => el('ix:continuation', { id, continuedAt }, inner),
+      continuationId: () => {
+        const count = (this.continuations.get(name) ?? 0) + 1
+        this.continuations.set(name, count)
+        return `${name}_forts${count === 1 ? '' : count}`
+      },
+    }
+  }
+
   /** ISO date fact (TA §2.11 format YYYY-MM-DD, no format attribute). */
   date(
     name: string,
@@ -311,21 +343,6 @@ export class FactWriter {
       throw new Error(`Fact ${name}: hiddenBoolean() used on ${concept.dataType}`)
     }
     this.hiddenFacts.push(this.nonNumeric(name, contextRef, value ? 'true' : 'false', opts))
-  }
-
-  /** Hidden tuple + members (avskrivningsprincip notes etc.). */
-  hiddenTuple(tupleName: string, members: Array<{ name: string; context: string; value: string }>): void {
-    const tupleId = this.declareTupleId(tupleName)
-    const parts: string[] = [this.tupleDeclaration(tupleName, tupleId)]
-    members.forEach((member, index) => {
-      parts.push(
-        this.textPlain(member.name, member.context, member.value, {
-          tupleRef: tupleId,
-          order: `${index + 1}.0`,
-        }),
-      )
-    })
-    this.hiddenFacts.push(parts.join('\n'))
   }
 
   // ---- tuples --------------------------------------------------------------

@@ -6,6 +6,9 @@ import {
   createQueuedMockSupabase,
 } from '@/tests/helpers'
 
+// Route path ids are uuids: the route answers its 404 to anything else before it reads.
+const DOC_1 = '07d97135-5e40-5982-b76e-60a9095f9139'
+
 const { supabase: mockSupabase, reset } = createQueuedMockSupabase()
 
 const requireAuthMock = vi.fn()
@@ -41,7 +44,11 @@ const stagedDownload = vi.fn()
 const stagedRemove = vi.fn()
 vi.mock('@/lib/auth/api-keys', () => ({
   createServiceClientNoCookies: () => ({
-    storage: { from: () => ({ download: stagedDownload, remove: stagedRemove }) },
+    storage: {
+      from: () => ({ download: stagedDownload, remove: stagedRemove }),
+      // The real createNewVersion checks the bucket before it reads the bytes.
+      getBucket: async () => ({ data: { id: 'documents' }, error: null }),
+    },
   }),
 }))
 
@@ -56,7 +63,7 @@ function makeReq(withFile = true) {
   if (withFile) {
     form.append('file', new File(['content'], 'kvitto.pdf', { type: 'application/pdf' }))
   }
-  return new Request('http://localhost/api/documents/doc-1/versions', {
+  return new Request(`http://localhost/api/documents/${DOC_1}/versions`, {
     method: 'POST',
     body: form,
   })
@@ -83,14 +90,14 @@ describe('POST /api/documents/[id]/versions', () => {
     form.append('mime_type', 'application/pdf')
 
     const res = await POST(
-      new Request('http://localhost/api/documents/doc-1/versions', { method: 'POST', body: form }),
-      createMockRouteParams({ id: 'doc-1' }),
+      new Request(`http://localhost/api/documents/${DOC_1}/versions`, { method: 'POST', body: form }),
+      createMockRouteParams({ id: DOC_1 }),
     )
 
     expect(res.status).toBe(200)
     expect(stagedDownload).toHaveBeenCalledWith(`documents/company-1/user-1/pending/${uploadId}_kvitto.pdf`)
     const [, , docId, file] = mockCreateNewVersion.mock.calls[0]
-    expect(docId).toBe('doc-1')
+    expect(docId).toBe(DOC_1)
     expect(file).toEqual(expect.objectContaining({ name: 'kvitto.pdf', type: 'application/pdf' }))
   })
 
@@ -102,8 +109,8 @@ describe('POST /api/documents/[id]/versions', () => {
     form.append('mime_type', 'application/pdf')
 
     const res = await POST(
-      new Request('http://localhost/api/documents/doc-1/versions', { method: 'POST', body: form }),
-      createMockRouteParams({ id: 'doc-1' }),
+      new Request(`http://localhost/api/documents/${DOC_1}/versions`, { method: 'POST', body: form }),
+      createMockRouteParams({ id: DOC_1 }),
     )
     const { status, body } = await parseJsonResponse<{ error: string }>(res)
 
@@ -118,7 +125,7 @@ describe('POST /api/documents/[id]/versions', () => {
       supabase: mockSupabase,
       error: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }),
     })
-    const res = await POST(makeReq(), createMockRouteParams({ id: 'doc-1' }))
+    const res = await POST(makeReq(), createMockRouteParams({ id: DOC_1 }))
     const { status } = await parseJsonResponse(res)
     expect(status).toBe(401)
   })
@@ -131,14 +138,14 @@ describe('POST /api/documents/[id]/versions', () => {
         { status: 403 },
       ),
     })
-    const res = await POST(makeReq(), createMockRouteParams({ id: 'doc-1' }))
+    const res = await POST(makeReq(), createMockRouteParams({ id: DOC_1 }))
     const { status } = await parseJsonResponse(res)
     expect(status).toBe(403)
     expect(mockCreateNewVersion).not.toHaveBeenCalled()
   })
 
   it('returns 400 when no file is provided', async () => {
-    const res = await POST(makeReq(false), createMockRouteParams({ id: 'doc-1' }))
+    const res = await POST(makeReq(false), createMockRouteParams({ id: DOC_1 }))
     const { status, body } = await parseJsonResponse<{ error: string }>(res)
     expect(status).toBe(400)
     expect(body.error).toBe('No file provided')
@@ -146,14 +153,14 @@ describe('POST /api/documents/[id]/versions', () => {
 
   it('creates a new version on the happy path', async () => {
     mockCreateNewVersion.mockResolvedValue({ id: 'doc-2', version: 2 })
-    const res = await POST(makeReq(), createMockRouteParams({ id: 'doc-1' }))
+    const res = await POST(makeReq(), createMockRouteParams({ id: DOC_1 }))
     const { status, body } = await parseJsonResponse<{ data: { id: string; version: number } }>(res)
     expect(status).toBe(200)
     expect(body.data).toEqual({ id: 'doc-2', version: 2 })
     expect(mockCreateNewVersion).toHaveBeenCalledWith(
       mockSupabase,
       'user-1',
-      'doc-1',
+      DOC_1,
       expect.objectContaining({ name: 'kvitto.pdf', type: 'application/pdf' }),
     )
   })
@@ -165,16 +172,45 @@ describe('POST /api/documents/[id]/versions', () => {
     mockCreateNewVersion.mockRejectedValue(
       new Error('Failed to create new version: Cannot attach documents to entries in a locked/closed fiscal period'),
     )
-    const res = await POST(makeReq(), createMockRouteParams({ id: 'doc-1' }))
+    const res = await POST(makeReq(), createMockRouteParams({ id: DOC_1 }))
     const { status, body } = await parseJsonResponse<{ error: { code: string; message: string } }>(res)
     expect(status).toBe(400)
     expect(body.error.code).toBe('DOC_UPLOAD_PERIOD_LOCKED')
     expect(body.error.message).toBe(getErrorEntry('DOC_UPLOAD_PERIOD_LOCKED')!.message_sv)
   })
 
-  it('still returns 500 for a version that failed for another reason', async () => {
-    mockCreateNewVersion.mockRejectedValue(new Error('Failed to upload new version: socket closed'))
-    const res = await POST(makeReq(), createMockRouteParams({ id: 'doc-1' }))
-    expect(res.status).toBe(500)
+  // The document service refuses bytes that are not the type the file
+  // claims (validateDocumentMagicBytes, DOC_UPLOAD_INVALID_CONTENT): the
+  // person's own file, which a retry cannot fix. It answered 500, logged as a
+  // fault of ours, with the service's sentence about file_content_base64.
+  it("answers a file that is not the type it claims 400 DOC_UPLOAD_INVALID_CONTENT in the registry's words, not logged as an error", async () => {
+    const actual = await vi.importActual<typeof import('@/lib/core/documents/document-service')>('@/lib/core/documents/document-service')
+    // The real content check: makeReq sends the text "content" as a PDF.
+    mockCreateNewVersion.mockImplementationOnce(actual.createNewVersion)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await POST(makeReq(), createMockRouteParams({ id: DOC_1 }))
+      const { status, body } = await parseJsonResponse<{ error: { code: string; message: string } }>(res)
+      expect(status).toBe(400)
+      expect(body.error.code).toBe('DOC_UPLOAD_INVALID_CONTENT')
+      expect(body.error.message).toBe('Filen kunde inte läsas som en giltig PDF eller bild. Kontrollera att filen inte är skadad.')
+      expect(JSON.stringify(body)).not.toContain('file_content_base64')
+      expect(consoleError).not.toHaveBeenCalled()
+    } finally {
+      consoleError.mockRestore()
+    }
+  })
+
+  it('still returns 500 for a version that failed for another reason, logged as an error', async () => {
+    const failure = new Error('Failed to upload new version: socket closed')
+    mockCreateNewVersion.mockRejectedValue(failure)
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const res = await POST(makeReq(), createMockRouteParams({ id: DOC_1 }))
+      expect(res.status).toBe(500)
+      expect(consoleError).toHaveBeenCalledWith('[documents/versions/POST] Version creation failed:', failure)
+    } finally {
+      consoleError.mockRestore()
+    }
   })
 })

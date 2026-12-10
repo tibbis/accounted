@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  cashFlowRowPrinted,
   k3BalanceSheetSource,
   k3CashFlowFromStatement,
   k3CashFlowFromSummary,
@@ -10,7 +11,9 @@ import {
   k3EquityInput,
   k3ForvaltningsberattelseItems,
 } from '../k3-adapters'
+import { cashFlowKronor } from '../k3-cash-flow-kronor'
 import { getRegistry } from '../taxonomy/registry'
+import { makeFullCashFlowStatement } from './cash-flow-fixtures'
 
 const K3 = getRegistry('k3-ab-2021-10-31')
 
@@ -137,8 +140,26 @@ describe('equity specification', () => {
       'Omföring mellan poster i eget kapital',
       'Inbetalda insatser',
     ])
-    expect(labels()).toEqual(labels('k3'))
-    expect(labels('k3').slice(0, 4)).toEqual(['Disposition enligt stämmans beslut', 'Utdelning', 'Erhållna tillskott', 'Återbetalda tillskott'])
+    // A specification that names no label set (a version locked before them): the general labels.
+    expect(labels().slice(0, 4)).toEqual(['Disposition enligt stämmans beslut', 'Utdelning', 'Erhållna tillskott', 'Återbetalda tillskott'])
+    // A K3 year: the row headings of K3's eget kapital matrix.
+    expect(labels('k3')).toEqual([
+      'Balanseras i ny räkning',
+      'Utdelning',
+      'Erhållna aktieägartillskott',
+      'Återbetalning av aktieägartillskott',
+      'Fondemission',
+      'Uppskrivning av anläggningstillgång',
+      'Omföring mellan poster i eget kapital',
+      'Inbetalda insatser',
+    ])
+    expect(k3EquityFromSpecification({ ...spec, row_labels: 'k3' as const }, br).kinds.map((kind) => kind.label)).toEqual(labels('k3'))
+    expect(k3EquityFromSpecification({ ...spec, row_labels: 'k3' as const }, br).rowLabels).toBe('k3')
+    expect(k3EquityFromSpecification({ ...spec, row_labels: 'k3' as const }, br, 'k2')).not.toHaveProperty('rowLabels')
+    // The user's comment goes with the specification; none, or only blanks, adds nothing.
+    expect(k3EquityFromSpecification({ ...spec, comment: 'Fonden avser eget utvecklingsarbete.' }, br).comment).toBe('Fonden avser eget utvecklingsarbete.')
+    expect(k3EquityFromSpecification({ ...spec, comment: '  ' }, br)).not.toHaveProperty('comment')
+    expect(k3EquityFromSpecification(spec, br)).not.toHaveProperty('comment')
     // The same source as the PDF's table, so the two documents name a row alike.
     expect(k3EquityInput({ equity_specification: spec }, br, 'k2').kinds[0].label).toBe('Balanseras i ny räkning')
   })
@@ -211,6 +232,45 @@ describe('kassaflödesanalys', () => {
       reconciliation: { opening_cash_1xxx: 0, closing_cash_1xxx: 0, is_reconciled: true },
     }
     expect(k3CashFlowInput({ kassaflodesanalys: summary })?.source).toBe('summary')
+  })
+
+  it('prints the whole kronor the report carries, and rounds a statement that carries none', () => {
+    const statement = makeFullCashFlowStatement()
+    const kronor = cashFlowKronor(statement)
+    kronor.current = { ...kronor.current, rorelseresultat: 154_341, justeringar_ej_kassaflode: 19_999 }
+    const carried = k3CashFlowInput({ kassaflodesanalys: { statement, kronor } })
+    const byKey = Object.fromEntries((carried?.rows ?? []).map((row) => [row.key, row]))
+    expect(byKey.rorelseresultat).toMatchObject({ current: 154_341, previous: 60_000 })
+    expect(byKey.justeringar_ej_kassaflode.current).toBe(19_999)
+    // Kronor without the comparative year the statement has do not belong to it.
+    const stale = k3CashFlowInput({ kassaflodesanalys: { statement, kronor: { ...kronor, previous: null } } })
+    expect(stale?.rows.find((row) => row.key === 'rorelseresultat')).toMatchObject({ current: 154_340, previous: 60_000 })
+  })
+
+  it('places koncernbidrag in finansieringsverksamheten with their taxonomy concepts', () => {
+    const statement = makeFullCashFlowStatement()
+    const cashFlow = k3CashFlowFromStatement(statement)
+    const byKey = Object.fromEntries(cashFlow.rows.map((row) => [row.key, row]))
+    expect(byKey.erhallna_koncernbidrag).toMatchObject({
+      section: 'finansiering',
+      concept: 'ForandringKassaflodeErhallnaKoncernbidragFinansieringsverksamheten',
+      current: 40_000,
+      previous: 25_000,
+    })
+    expect(byKey.lamnade_koncernbidrag).toMatchObject({
+      section: 'finansiering',
+      concept: 'ForandringKassaflodeLamnadeKoncernbidragFinansieringsverksamheten',
+      current: -15_000,
+    })
+    expect(byKey.koncernbidrag).toBeUndefined()
+  })
+
+  it('prints a row the layout always shows, or one with an amount in either year', () => {
+    expect(cashFlowRowPrinted({ alwaysShow: true, current: 0, previous: null })).toBe(true)
+    expect(cashFlowRowPrinted({ alwaysShow: false, current: 0, previous: null })).toBe(false)
+    expect(cashFlowRowPrinted({ alwaysShow: false, current: 0, previous: 0 })).toBe(false)
+    expect(cashFlowRowPrinted({ alwaysShow: false, current: 0, previous: -5 })).toBe(true)
+    expect(cashFlowRowPrinted({ alwaysShow: false, current: 3, previous: null })).toBe(true)
   })
 })
 

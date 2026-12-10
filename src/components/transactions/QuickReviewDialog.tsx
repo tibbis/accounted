@@ -6,7 +6,7 @@ import { useAssistantReadsAvailable } from '@/contexts/CompanyContext'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { activateBasAccounts, pickNeedsActivation } from '@/lib/bookkeeping/bas-catalog-client'
 import { useBasCatalog } from '@/lib/hooks/use-bas-catalog'
-import { useRouter } from 'next/navigation'
+import Link from 'next/link'
 import { useTranslations } from 'next-intl'
 import { Badge } from '@/components/ui/badge'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
@@ -27,7 +27,7 @@ import { linkDocuments, formatFailedDocumentNames } from '@/lib/documents/link-d
 import { ChevronDownIcon } from '@/components/icons'
 import { resolveTemplateAccountsForEntity } from '@/lib/bookkeeping/proposal-lines'
 import type { ProposalLine } from '@/lib/bookkeeping/proposal-lines'
-import { accountProposal, booksSwedishInputVat, businessAccount, carriedCategory, categorizeBodyFor, inReverseChargeBox, PROPOSAL_REVERSE_CHARGE_KINDS, reverseChargeBoxDispute, reverseChargeBoxesOf, reverseChargeBoxNumber, reverseChargeKindOf, templateBehind, withAccount, withReverseChargeKind, type BookingProposal, type DisputedVat } from '@/lib/bookkeeping/proposal'
+import { accountProposal, withUnknownVat, booksSwedishInputVat, businessAccount, carriedCategory, categorizeBodyFor, inReverseChargeBox, PROPOSAL_REVERSE_CHARGE_KINDS, reverseChargeBoxDispute, reverseChargeBoxesOf, reverseChargeBoxNumber, reverseChargeKindOf, templateBehind, withAccount, withReverseChargeKind, type BookingProposal, type DisputedVat } from '@/lib/bookkeeping/proposal'
 import { booksReverseChargePurchase } from '@/lib/bookkeeping/category-mapping'
 import { DEFAULT_REVERSE_CHARGE_KIND, type ReverseChargeKind } from '@/lib/bookkeeping/vat-entries'
 import { vatCodeRuleForAccount } from '@/lib/bookkeeping/voucher-line-vat-code'
@@ -107,8 +107,13 @@ interface QuickReviewDialogProps {
    * back is the dialog's ENRICHED row (with any in-dialog SEK conversion
    * backfill): the parent must hand that one to the booking dialog so the
    * settlement leg's FX metadata carries the same rate the amounts used.
+   * A payout's lines come with its record, which their booking books too.
    */
-  onEditLines?: (lines: ProposalLine[], transaction: TransactionWithInvoice) => void
+  onEditLines?: (
+    lines: ProposalLine[],
+    transaction: TransactionWithInvoice,
+    clearingRef: { proposer: string; ref: string } | null,
+  ) => void
   /** The row's own underlag was pinned here, or taken off (null): the page keeps its rows in step. */
   onUnderlagChange?: (transactionId: string, documentId: string | null) => void
   /**
@@ -152,7 +157,6 @@ export default function QuickReviewDialog({
   const tDetach = useTranslations('tx_detach')
   const whyFor = useProposalWhy()
   const { toast } = useToast()
-  const router = useRouter()
   // A proposal the assistant's read puts in another reverse-charge box
   // (ruta 21 against ruta 22, accounted#37): the review opens on the read's
   // box, on the proposal's own cost account, with the proposal's box one
@@ -348,7 +352,7 @@ export default function QuickReviewDialog({
   const takeAssistantPick = useCallback((pick: AssistantPick, opts: { auto: boolean; fromDocument?: boolean }) => {
     setProposal((p) => {
       if (!opts.auto) setPrevious(p)
-      return accountProposal({
+      const taken = accountProposal({
         id: `assistant:${transaction?.id ?? ''}`,
         source: 'assistant',
         account: pick.account,
@@ -365,6 +369,8 @@ export default function QuickReviewDialog({
         amount: amountForLegs,
         has_underlag: opts.fromDocument || !!transaction?.document_id,
       })
+      // A pick whose moms is unknown stays the review of the underlag's moms.
+      return pick.vatUnknown ? withUnknownVat(taken) : taken
     })
   }, [amountForLegs, transaction?.id, transaction?.document_id])
 
@@ -717,7 +723,7 @@ export default function QuickReviewDialog({
 
   function handleEditLines() {
     if (!onEditLines || proposalLines.length === 0) return
-    onEditLines(proposalLines, tx)
+    onEditLines(proposalLines, tx, categorizeBodyFor(proposal).clearing_ref ?? null)
   }
 
   async function handleConfirm() {
@@ -798,11 +804,8 @@ export default function QuickReviewDialog({
             }),
             variant: 'destructive',
             action: (
-              <ToastAction
-                altText={t('doc_link_open_entry')}
-                onClick={() => router.push(`/bookkeeping/${journalEntryId}`)}
-              >
-                {t('doc_link_open_entry')}
+              <ToastAction altText={t('doc_link_open_entry')} asChild>
+                <Link href={`/bookkeeping/${journalEntryId}`}>{t('doc_link_open_entry')}</Link>
               </ToastAction>
             ),
           })
@@ -1072,8 +1075,10 @@ export default function QuickReviewDialog({
               // and neither is a clearing: the till's record says the money
               // is already booked, so a read that books it as revenue only
               // offers its pick. Nor is a learned pair opened in its own box,
-              // which was a learned booking before it opened.
-              autoApply={!isTemplateBooking && !isPersonChoice(proposal) && !docRead && !boxDispute && !inOwnBox && proposal.source !== 'clearing'}
+              // which was a learned booking before it opened, nor a learned
+              // counterpart whose moms is unknown: its review states the
+              // underlag's moms, which a pick on its own would replace.
+              autoApply={!isTemplateBooking && !isPersonChoice(proposal) && !docRead && !boxDispute && !inOwnBox && proposal.source !== 'clearing' && !proposal.vat_unknown}
               onProposal={setAiProposal}
               onTake={takeAssistantPick}
             />

@@ -51,6 +51,7 @@ import {
 } from './build-credit-note'
 import { buildCreditNoteItem } from './build-credit-note-item'
 import {
+  CREDIT_NOTE_DATE,
   creditIssueFailureCode,
   creditNoteNeedsJournalEntry,
   issueCreditNote,
@@ -60,12 +61,42 @@ import {
   type CreditNoteOriginalInvoice,
 } from './issue-credit-note'
 import { bookInvoice } from './book-service'
-import { archiveIssuedInvoicePdf, type IssuePartialFailure } from './issue-and-book-invoice'
+import { noFiscalYearRefusal } from './invoice-date-period-refusal'
+import { archiveIssuedInvoicePdf, restoreUnbookedDraft, type IssuePartialFailure } from './issue-and-book-invoice'
 import { recordManualInvoiceDelivery } from './invoice-deliveries'
 import { isCreditableInvoiceStatus } from '@/lib/bookkeeping/creditable-statuses'
+import {
+  creditsCoverInvoice,
+  hasActiveCreditNote,
+  invoiceOpenAmount,
+  issuedCreditedShare,
+  issuedCreditsCoverInvoice,
+  type CreditNoteAgainstInvoice,
+} from '@/lib/bookkeeping/invoice-open-amount'
+import {
+  asksForSameCredit,
+  createPartialCreditNoteDraft,
+  partialCreditLedgerRefusal,
+  partialCreditNoteFields,
+  partialCreditNoteItems,
+  partialCreditNoteLines,
+  partialCreditNoteNumber,
+  partialCreditOriginalRefusal,
+  planPartialCredit,
+  readEarlierCreditNotes,
+  unfinishedPartialCredit,
+  type EarlierCreditNote,
+  type PartialCreditLine,
+} from './partial-credit'
 
 /** The joined row a credit note is created and issued from. */
 const CREDIT_ROW_SELECT = '*, customer:customers(*), items:invoice_items(*)'
+
+/**
+ * The original as a credit reads it: the credit note's row, and the credit
+ * notes already against it (creditNoteRefusal reads a partial credit off them).
+ */
+const ORIGINAL_ROW_SELECT = `${CREDIT_ROW_SELECT}, credit_notes:invoices!credited_invoice_id(id, status, creation_complete, total, deduction_total)`
 
 type CreditRow = CreditNote & {
   customer?: { name?: string | null } | null
@@ -75,6 +106,9 @@ type CreditRow = CreditNote & {
 export interface CreditRefusal {
   code: string
   details?: Record<string, unknown>
+  /** The refusal's own sentences (a date no fiscal year covers names it), answered instead of the registry's. */
+  messageSv?: string
+  messageEn?: string
 }
 
 /**
@@ -84,13 +118,24 @@ export interface CreditRefusal {
 export type CreditableOriginal = Pick<Invoice, 'status' | 'total'> &
   Partial<Pick<Invoice, 'document_type' | 'credited_invoice_id' | 'invoice_number' | 'external_invoice_number'>> & {
     deduction_reclaimed_total?: number | null
+    /**
+     * The credit notes against it, when the read embeds them
+     * (`credit_notes:invoices!credited_invoice_id(status, creation_complete,
+     * total)`). A read without them sees none.
+     */
+    credit_notes?: CreditNoteAgainstInvoice[] | null
   }
 
 /**
  * Why an invoice cannot be credited, or null when it can. The one guard
- * list every door runs, MCP staging included.
+ * list every door runs, MCP staging included. A full credit (`partial`
+ * false, the default) is refused once part of the invoice is credited: the
+ * rest is credited with lines.
  */
-export function creditNoteRefusal(original: CreditableOriginal): CreditRefusal | null {
+export function creditNoteRefusal(
+  original: CreditableOriginal,
+  options: { partial?: boolean } = {},
+): CreditRefusal | null {
   if (original.document_type && original.document_type !== 'invoice') {
     return { code: 'INVOICE_CREDIT_NOT_INVOICE', details: { document_type: original.document_type } }
   }
@@ -133,6 +178,20 @@ export function creditNoteRefusal(original: CreditableOriginal): CreditRefusal |
   })) {
     return { code: 'INVOICE_CREDIT_NO_NUMBER' }
   }
+  // A credit note that does not cover the invoice is a partial credit: a
+  // second full one would credit the credited rows again (the cap trigger
+  // refuses it at insert). A full one, a draft still to issue among them, is
+  // the credit this door reuses.
+  if (
+    !options.partial &&
+    hasActiveCreditNote(original.credit_notes) &&
+    !creditsCoverInvoice(original, original.credit_notes)
+  ) {
+    return {
+      code: 'INVOICE_CREDIT_PARTIALLY_CREDITED',
+      details: { credited_amount: issuedCreditedShare(original.credit_notes) },
+    }
+  }
   return null
 }
 
@@ -140,7 +199,7 @@ export type CreditNoteDraftResult =
   | { ok: true; creditNote: CreditRow; outcome: 'created' | 'existing' | 'reopened' }
   | {
       ok: false
-      code: 'INVOICE_CREATE_INSERT_FAILED' | 'INVOICE_CREATE_ITEMS_FAILED' | 'DB_ERROR'
+      code: 'INVOICE_CREATE_INSERT_FAILED' | 'INVOICE_CREATE_ITEMS_FAILED' | 'INVOICE_CREDIT_UNDONE_BEFORE' | 'DB_ERROR'
       dbError?: { code?: string; message?: string } | null
     }
 
@@ -148,9 +207,11 @@ export type CreditNoteDraftResult =
  * The credit note of `original` as a draft, created once: an existing one is
  * returned (idempotent), a cancelled draft that was never booked is reopened
  * so its deterministic KR number is reused, and a half-written one (items
- * failed) is removed again. The caller has run creditNoteRefusal. Issuing it
- * is issueCreditNoteDraft's job: until then nothing is booked and the
- * original keeps its status.
+ * failed) is removed again. A credit note whose credit was undone
+ * (lib/invoices/uncredit-invoice.ts) is never reopened: it was issued, and
+ * it keeps its number. The caller has run creditNoteRefusal. Issuing it is
+ * issueCreditNoteDraft's job: until then nothing is booked and the original
+ * keeps its status.
  */
 export async function createCreditNoteDraft(
   supabase: SupabaseClient,
@@ -163,11 +224,14 @@ export async function createCreditNoteDraft(
   const originalRef = creditNoteOriginalReference(original) as string
   const today = todayIsoStockholm()
 
+  // The full credit note of the original is the one numbered KR-<original>:
+  // a partial credit's KR-<original>-<n> is never reused or reopened here.
   const { data: existing, error: existingError } = await supabase
     .from('invoices')
     .select(CREDIT_ROW_SELECT)
     .eq('credited_invoice_id', original.id)
     .eq('company_id', companyId)
+    .eq('invoice_number', creditNoteNumber(originalRef))
     .eq('creation_complete', true)
     .maybeSingle()
 
@@ -176,6 +240,7 @@ export async function createCreditNoteDraft(
     return { ok: false, code: 'DB_ERROR', dbError: existingError }
   }
   if (existing) {
+    if (existing.credit_undone_at) return { ok: false, code: 'INVOICE_CREDIT_UNDONE_BEFORE' }
     if (existing.status === 'cancelled' && !existing.journal_entry_id) {
       const { error: reopenError } = await supabase
         .from('invoices')
@@ -237,8 +302,10 @@ export async function createCreditNoteDraft(
         .select(CREDIT_ROW_SELECT)
         .eq('credited_invoice_id', original.id)
         .eq('company_id', companyId)
+        .eq('invoice_number', creditNoteNumber(originalRef))
         .eq('creation_complete', true)
         .maybeSingle()
+      if (raced?.credit_undone_at) return { ok: false, code: 'INVOICE_CREDIT_UNDONE_BEFORE' }
       if (raced) return { ok: true, creditNote: raced as CreditRow, outcome: 'existing' }
     }
     log.error('credit note insert failed', creditNoteError)
@@ -333,6 +400,9 @@ export type IssueCreditNoteDraftResult =
         | 'INVOICE_MARK_SENT_RACE'
         | CreditIssueFailureCode
       details?: Record<string, unknown>
+      /** INVOICE_BOOK_NO_FISCAL_PERIOD: the sentence that names the date and the year to create. */
+      messageSv?: string
+      messageEn?: string
       failures?: CreditNoteIssueFailure[]
       /** INVOICE_CREDIT_REPAIR_REQUIRED: the verifikat that posted. */
       journalEntryId?: string | null
@@ -430,18 +500,13 @@ export async function issueCreditNoteDraft(
   if (!issueResult.complete) {
     // If no immutable entry was created, restoring the draft is safe and
     // lets the user fix the period/account issue before trying again.
-    if (statusFlipped && issueResult.journalEntryRequired && !issueResult.journalEntryId) {
-      await supabase
-        .from('invoices')
-        .update({ status: 'draft' })
-        .eq('id', creditNote.id)
-        .eq('company_id', companyId)
-        .eq('status', 'sent')
-        .is('journal_entry_id', null)
-    }
+    const draftRestored =
+      statusFlipped && issueResult.journalEntryRequired && !issueResult.journalEntryId
+        ? await restoreUnbookedDraft(supabase, companyId, creditNote.id, log)
+        : false
     return {
       ok: false,
-      ...creditIssueFailureCode(issueResult),
+      ...creditIssueFailureCode(issueResult, { draftRestored }),
       failures: issueResult.failures,
       journalEntryId,
       ...(originalJournalEntryId ? { originalJournalEntryId } : {}),
@@ -508,6 +573,9 @@ export type CreditInvoiceResult =
       ok: false
       code: string
       details?: Record<string, unknown>
+      /** INVOICE_BOOK_NO_FISCAL_PERIOD: the sentence that names the date and the year to create. */
+      messageSv?: string
+      messageEn?: string
       /** A database failure behind UNKNOWN_ERROR / the insert codes. */
       error?: unknown
       /** The issue steps that failed (INVOICE_CREDIT_ISSUE_INCOMPLETE / _REPAIR_REQUIRED). */
@@ -517,9 +585,10 @@ export type CreditInvoiceResult =
     }
 
 /**
- * What the v1 and MCP doors add to a credit that went through: the one-call
- * credit issues and books the credit note and delivers nothing. The dashboard
- * sends or marks the draft itself, which records the delivery.
+ * What the v1 door adds to a credit that went through: the one-call credit
+ * issues and books the credit note and delivers nothing, and v1's send
+ * refuses a credit note. The dashboard sends or marks the draft itself,
+ * which records the delivery.
  */
 export const CREDIT_NOTE_NOT_DELIVERED = {
   code: 'CREDIT_NOTE_NOT_DELIVERED',
@@ -527,22 +596,36 @@ export const CREDIT_NOTE_NOT_DELIVERED = {
 } as const
 
 /**
+ * The same, said at the agent's approval (pending operation credit_invoice):
+ * there the agent's send emails an issued credit note
+ * (lib/invoices/credit-note-email.ts), so it names that send.
+ */
+export const CREDIT_NOTE_NOT_DELIVERED_AGENT_MESSAGE =
+  'Kreditfakturan är utfärdad och bokförd men har inte skickats till kunden. gnubok_send_invoice med kreditfakturans id mejlar den, eller skicka PDF:en själv.'
+
+/**
  * Credit `invoiceId` in one call: the refusal, the period of today when a
  * verifikat is needed, the Bokför step's dry run for a deferred original
  * that is still unbooked, the draft, its issue. A dry run answers the credit
  * note it would issue and writes nothing.
+ *
+ * Without `lines` the credit note mirrors the whole original. With `lines`
+ * it credits those rows for those quantities (partial-credit.ts): the
+ * original keeps its payment state with a lower open amount until its credit
+ * notes cover it, and the one that does moves it to 'credited'.
  */
 export async function creditInvoice(
   ctx: CreditInvoiceContext,
   invoiceId: string,
-  input: { reason?: string | null },
+  input: { reason?: string | null; lines?: readonly PartialCreditLine[] | null },
   options: { dryRun?: boolean } = {},
 ): Promise<CreditInvoiceResult> {
   const { supabase, companyId, userId, log } = ctx
+  const partialLines = input.lines && input.lines.length > 0 ? input.lines : null
 
   const { data: original, error: fetchError } = await supabase
     .from('invoices')
-    .select(CREDIT_ROW_SELECT)
+    .select(ORIGINAL_ROW_SELECT)
     .eq('id', invoiceId)
     .eq('company_id', companyId)
     .maybeSingle()
@@ -551,10 +634,15 @@ export async function creditInvoice(
   const originalRow = original as Invoice & {
     items?: InvoiceItem[] | null
     deduction_reclaimed_total?: number | null
+    credit_notes?: CreditNoteAgainstInvoice[] | null
   }
 
-  const refusal = creditNoteRefusal(originalRow)
-  if (refusal) return { ok: false, ...refusal }
+  const refusal = creditNoteRefusal(originalRow, { partial: !!partialLines })
+  // A partial credit whose issue stopped is finished by its retry, even when
+  // a payment reached the original in between (partially_paid): checked
+  // below, once the credit notes are read.
+  const mayFinish = !!partialLines && refusal?.code === 'INVOICE_CREDIT_NOT_SENT' && originalRow.status === 'partially_paid'
+  if (refusal && !mayFinish) return { ok: false, ...refusal }
 
   const { data: settings, error: settingsError } = await supabase
     .from('company_settings')
@@ -573,10 +661,49 @@ export async function creditInvoice(
   // on its own date, by the Bokför step.
   const booksOriginalFirst = creditBooksOriginalFirst(companySettings, originalRow)
 
+  const today = todayIsoStockholm()
+  let earlier: EarlierCreditNote[] = []
+  if (partialLines) {
+    try {
+      earlier = await readEarlierCreditNotes(supabase, companyId, originalRow.id)
+    } catch (error) {
+      return { ok: false, code: 'UNKNOWN_ERROR', error }
+    }
+    // A retry of a partial credit that stopped finishes that credit note,
+    // never a second one; any other partial credit waits for it.
+    const unfinished = unfinishedPartialCredit(originalRow, earlier, { journalEntryRequired })
+    if (unfinished) {
+      if (!asksForSameCredit(unfinished, partialLines)) {
+        return {
+          ok: false,
+          code: 'INVOICE_CREDIT_PARTIAL_UNFINISHED',
+          details: {
+            credit_note_id: unfinished.id,
+            credit_note_number: unfinished.invoice_number ?? null,
+            lines: partialCreditNoteLines(unfinished),
+          },
+        }
+      }
+      return finishPartialCredit(ctx, originalRow.id, unfinished, companySettings, today, journalEntryRequired, !!options.dryRun)
+    }
+    if (refusal) return { ok: false, ...refusal }
+  }
+
+  // What this first version credits only in full (partial-credit.ts).
+  if (partialLines) {
+    const partialRefusal = partialCreditOriginalRefusal(originalRow, { journalEntryRequired })
+    if (partialRefusal) return { ok: false, ...partialRefusal }
+    try {
+      const ledgerRefusal = await partialCreditLedgerRefusal(supabase, companyId, originalRow, { booksOriginalFirst })
+      if (ledgerRefusal) return { ok: false, ...ledgerRefusal }
+    } catch (error) {
+      return { ok: false, code: 'UNKNOWN_ERROR', error }
+    }
+  }
+
   // Fail closed before anything is written: the credit note is dated today
   // in Stockholm and its verifikat needs an open period for that date. A
   // missing period refuses too: the entry builder would book nothing.
-  const today = todayIsoStockholm()
   if (journalEntryRequired) {
     const periodRefusal = await creditPeriodRefusal(supabase, companyId, today)
     if (periodRefusal) return { ok: false, ...periodRefusal }
@@ -599,6 +726,18 @@ export async function creditInvoice(
   }
 
   const originalRef = creditNoteOriginalReference(originalRow) as string
+  if (partialLines) {
+    const partial = await creditPartOfInvoice(ctx, originalRow, partialLines, earlier, input.reason, {
+      dryRun: !!options.dryRun,
+      today,
+      journalEntryRequired,
+      accountingMethod,
+      booksOriginalFirst,
+      originalEntryPreview,
+    })
+    if (!partial.ok || partial.dryRun) return partial
+    return issueCreated(ctx, originalRow.id, partial.creditNote, companySettings, today, journalEntryRequired)
+  }
   if (options.dryRun) {
     const {
       deduction_personnummer_encrypted: _encrypted,
@@ -636,7 +775,146 @@ export async function creditInvoice(
       ...(draft.dbError ? { details: { pg_code: draft.dbError.code }, error: draft.dbError } : {}),
     }
   }
-  const creditNote = draft.creditNote
+  return issueCreated(ctx, originalRow.id, draft.creditNote, companySettings, today, journalEntryRequired)
+}
+
+/**
+ * The partial credit of `originalRow`: the rows planned against the credit
+ * notes it already has, then the dry run's answer or the draft written and
+ * read back for its issue.
+ */
+async function creditPartOfInvoice(
+  ctx: CreditInvoiceContext,
+  originalRow: Invoice & { items?: InvoiceItem[] | null },
+  lines: readonly PartialCreditLine[],
+  earlier: readonly EarlierCreditNote[],
+  reason: string | null | undefined,
+  context: {
+    dryRun: boolean
+    today: string
+    journalEntryRequired: boolean
+    accountingMethod: AccountingMethod
+    booksOriginalFirst: boolean
+    originalEntryPreview: unknown
+  },
+): Promise<
+  | Extract<CreditInvoiceResult, { ok: false }>
+  | Extract<CreditInvoiceResult, { dryRun: true }>
+  | { ok: true; dryRun?: false; creditNote: CreditRow }
+> {
+  const { supabase, companyId, userId, log } = ctx
+  const plan = planPartialCredit(originalRow, lines, earlier)
+  if (!plan.ok) return { ok: false, code: plan.code, details: plan.details }
+
+  const originalRef = creditNoteOriginalReference(originalRow) as string
+  if (context.dryRun) {
+    const {
+      deduction_personnummer_encrypted: _encrypted,
+      ...fields
+    } = partialCreditNoteFields(originalRow, plan, { originalReference: originalRef, reason, today: context.today })
+    const creditNotesAfter = [...earlier, { status: 'sent', creation_complete: true, total: fields.total }]
+    return {
+      ok: true,
+      dryRun: true,
+      preview: {
+        id: '(allocated on commit)',
+        invoice_number: partialCreditNoteNumber(originalRef, earlier.length + 1),
+        status: 'sent',
+        document_type: 'invoice',
+        ...fields,
+        items: partialCreditNoteItems('', plan).map(({ invoice_id: _invoiceId, ...row }) => row),
+        would_create_journal_entry: context.journalEntryRequired,
+        ...(context.booksOriginalFirst
+          ? { would_book_original_first: true, original_journal_entry: context.originalEntryPreview }
+          : {}),
+        accounting_method: context.accountingMethod,
+        original_invoice_number: originalRef,
+        // The original after this credit: 'credited' once its credit notes
+        // cover it, otherwise its payment state with this open amount.
+        original_credited_in_full: issuedCreditsCoverInvoice(originalRow, creditNotesAfter),
+        original_open_amount: Math.max(
+          0,
+          invoiceOpenAmount(
+            { total: Number(originalRow.total), deduction_total: originalRow.deduction_total },
+            Number(originalRow.paid_amount ?? 0),
+            creditNotesAfter,
+          ),
+        ),
+      },
+    }
+  }
+
+  const draft = await createPartialCreditNoteDraft(supabase, companyId, userId, originalRow, plan, earlier.length, { reason }, log)
+  if (!draft.ok) {
+    return {
+      ok: false,
+      code: draft.code,
+      ...(draft.details ? { details: draft.details } : {}),
+      ...(draft.dbError ? { details: { pg_code: draft.dbError.code }, error: draft.dbError } : {}),
+    }
+  }
+  const { data: creditNote, error: readError } = await supabase
+    .from('invoices')
+    .select(CREDIT_ROW_SELECT)
+    .eq('id', draft.creditNoteId)
+    .eq('company_id', companyId)
+    .eq('creation_complete', true)
+    .single()
+  if (readError || !creditNote) return { ok: false, code: 'INVOICE_CREATE_ITEMS_FAILED', error: readError ?? undefined }
+  return { ok: true, creditNote: creditNote as CreditRow }
+}
+
+/**
+ * The retry of a partial credit that stopped: the same credit note issued
+ * again, each step done once (issueCreditNoteDraft: a draft is issued, a sent
+ * one has its verifikat found and linked, then the original settled). A dry
+ * run says which credit note it finishes.
+ */
+async function finishPartialCredit(
+  ctx: CreditInvoiceContext,
+  originalId: string,
+  unfinished: EarlierCreditNote,
+  companySettings: CompanySettings,
+  today: string,
+  journalEntryRequired: boolean,
+  dryRun: boolean,
+): Promise<CreditInvoiceResult> {
+  const { data: creditNote, error } = await ctx.supabase
+    .from('invoices')
+    .select(CREDIT_ROW_SELECT)
+    .eq('id', unfinished.id)
+    .eq('company_id', ctx.companyId)
+    .maybeSingle()
+  if (error || !creditNote) {
+    return { ok: false, code: 'UNKNOWN_ERROR', error: error ?? { message: 'Unfinished credit note not found' } }
+  }
+  const row = creditNote as CreditRow
+  if (dryRun) {
+    return {
+      ok: true,
+      dryRun: true,
+      preview: {
+        finishes_credit_note_id: row.id,
+        invoice_number: row.invoice_number,
+        status: row.status,
+        total: row.total,
+        would_create_journal_entry: journalEntryRequired && !row.journal_entry_id,
+      },
+    }
+  }
+  return issueCreated(ctx, originalId, row, companySettings, today, journalEntryRequired)
+}
+
+/** The issue of a credit note this call created or found, and the answer of creditInvoice. */
+async function issueCreated(
+  ctx: CreditInvoiceContext,
+  originalId: string,
+  creditNote: CreditRow,
+  companySettings: CompanySettings,
+  today: string,
+  journalEntryRequired: boolean,
+): Promise<CreditInvoiceResult> {
+  const { supabase, companyId, userId, log } = ctx
 
   // An existing draft from an earlier day books on its own date: check it.
   if (journalEntryRequired && creditNote.status === 'draft' && creditNote.invoice_date !== today) {
@@ -658,12 +936,13 @@ export async function creditInvoice(
       ok: false,
       code: issued.code,
       ...(issued.details ? { details: issued.details } : {}),
+      ...(issued.messageSv && issued.messageEn ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
       ...(issued.failures ? { failures: issued.failures } : {}),
       ...(issued.code === 'INVOICE_CREDIT_REPAIR_REQUIRED' && issued.journalEntryId
         ? {
             postedIds: {
               credit_note_id: creditNote.id,
-              original_invoice_id: originalRow.id,
+              original_invoice_id: originalId,
               journal_entry_id: issued.journalEntryId,
               ...(issued.originalJournalEntryId
                 ? { original_journal_entry_id: issued.originalJournalEntryId }
@@ -676,7 +955,7 @@ export async function creditInvoice(
               // not: that verifikat stands, and a retry posts only the credit.
               postedIds: {
                 credit_note_id: creditNote.id,
-                original_invoice_id: originalRow.id,
+                original_invoice_id: originalId,
                 original_journal_entry_id: issued.originalJournalEntryId,
               },
             }
@@ -693,14 +972,24 @@ export async function creditInvoice(
   }
 }
 
-/** INVOICE_CREDIT_PERIOD_LOCKED when `date` cannot take the reversing verifikat. */
+/**
+ * Why `date` cannot take the reversing verifikat, or null. No fiscal year
+ * covers it: INVOICE_BOOK_NO_FISCAL_PERIOD, the refusal every issue door
+ * answers for that date, naming it and the year to create (a credit note is
+ * dated the day it is made, so another date is no way on). A locked or
+ * closed period, or the company lock date: INVOICE_CREDIT_PERIOD_LOCKED.
+ */
 async function creditPeriodRefusal(
   supabase: SupabaseClient,
   companyId: string,
   date: string,
 ): Promise<CreditRefusal | null> {
   const verdict = await checkPeriodLock(supabase, companyId, date)
-  if (!verdict.locked && verdict.reason !== 'no_fiscal_period') return null
+  if (verdict.reason === 'no_fiscal_period') {
+    const { errorCode, details, messageSv, messageEn } = noFiscalYearRefusal(date, CREDIT_NOTE_DATE)
+    return { code: errorCode, details, messageSv, messageEn }
+  }
+  if (!verdict.locked) return null
   return {
     code: 'INVOICE_CREDIT_PERIOD_LOCKED',
     details: {

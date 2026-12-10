@@ -15,7 +15,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // Whether a credit note is active: mocked so it takes no slot in the Supabase
 // mock; the read is pinned by lib/invoices/__tests__/active-credit-note.test.ts.
 const { mockHasActiveCreditNote } = vi.hoisted(() => ({ mockHasActiveCreditNote: vi.fn(async (..._args: unknown[]) => false) }))
-vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceHasActiveCreditNote: mockHasActiveCreditNote }))
+vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceCreditedInFull: mockHasActiveCreditNote }))
 import { createTableMockSupabase } from '@/tests/helpers'
 import { formatAmount } from '@/lib/utils'
 
@@ -55,10 +55,13 @@ function sentInvoice(overrides: Record<string, unknown> = {}) {
     vat_treatment: 'standard_25',
     paid_amount: 0,
     remaining_amount: 12500,
-    customer: { name: 'Testkund AB', email: 'ekonomi@example.com' },
+    customer: { name: 'Testkund AB', email: 'ekonomi@example.com', address_line1: 'Storgatan 1', postal_code: '111 22', city: 'Stockholm', country: 'SE' },
     ...overrides,
   }
 }
+
+// A faktura names its seller (ML 17 kap 24 § p.5, crm#2080).
+const SELLER = { company_name: 'Test AB', address_line1: 'Testgatan 1', postal_code: '111 22', city: 'Stockholm' }
 
 const ITEM = {
   id: 'item-1',
@@ -75,12 +78,12 @@ const ITEM = {
   revenue_account: null,
 }
 
-function setup(settings: Record<string, unknown>, invoice: Record<string, unknown>) {
+function setup(settings: Record<string, unknown>, invoice: Record<string, unknown>, items: unknown[] = [ITEM]) {
   const mock = createTableMockSupabase({
     invoices: { data: invoice },
-    invoice_items: { data: [ITEM] },
+    invoice_items: { data: items },
     company_settings: {
-      data: { entity_type: 'enskild_firma', bookkeeping_locked_through: null, ...settings },
+      data: { entity_type: 'enskild_firma', bookkeeping_locked_through: null, ...SELLER, ...settings },
     },
     fiscal_periods: { data: { id: 'fp-1', is_closed: false, locked_at: null } },
     pending_operations: { data: { id: 'op-1' } },
@@ -227,6 +230,57 @@ describe('gnubok_mark_invoice_as_paid: the preview shows the entry the method bo
     expect(entry.lines.map((l) => l.account_number)).toEqual(['1930', '1510'])
     // The 1510 clearing needs no invoice rows.
     expect(findCalls('invoice_items', 'select')).toHaveLength(0)
+  })
+})
+
+/**
+ * An agent's payment landed in a series the approver did not
+ * expect, which showed only once it was posted. The preview names the series
+ * the engine numbers the payment in: the company's per-type setting, read
+ * through resolveDefaultSeriesForSource, as createDraftEntry does.
+ */
+describe('gnubok_mark_invoice_as_paid: the preview names the verifikationsserie', () => {
+  const SERIES = { default_voucher_series_per_source_type: { invoice_paid: 'C', invoice_cash_payment: 'K' } }
+  const stagePaid = async (mock: ReturnType<typeof setup>) =>
+    (await markPaid.execute(
+      { invoice_id: INVOICE_ID, payment_date: '2026-09-15' },
+      'company-1', 'user-1', mock.supabase as never, { type: 'api_key' } as never,
+    )) as { preview: Record<string, unknown>; next?: { description: string } }
+
+  it('faktureringsmetoden: the series the company gives a payment, to the agent and on the approval card', async () => {
+    const mock = setup({ accounting_method: 'accrual', ...SERIES }, sentInvoice({ journal_entry_id: 'je-issue' }))
+    const result = await stagePaid(mock)
+
+    expect(result.preview.journal_entry_preview).toMatchObject({ voucher_series: 'C' })
+    expect(result.next?.description).toContain('as a verifikat in series C')
+    expect(stagedInsert(mock.findCall).preview_data.journal_entry_preview).toMatchObject({ voucher_series: 'C' })
+  })
+
+  it('kontantmetoden: the series of a cash payment, its own source type', async () => {
+    const result = await stagePaid(setup({ accounting_method: 'cash', ...SERIES }, sentInvoice()))
+    expect(result.preview.source_type).toBe('invoice_cash_payment')
+    expect(result.preview.journal_entry_preview).toMatchObject({ voucher_series: 'K' })
+    expect(result.next?.description).toContain('series K')
+  })
+
+  it('a company without a per-type setting: A, as the engine falls back', async () => {
+    const result = await stagePaid(
+      setup({ accounting_method: 'accrual', default_voucher_series_per_source_type: null }, sentInvoice({ journal_entry_id: 'je-issue' })),
+    )
+    expect(result.preview.journal_entry_preview).toMatchObject({ voucher_series: 'A' })
+  })
+
+  it('states no series when the setting cannot be read', async () => {
+    const mock = setup({ accounting_method: 'accrual' }, sentInvoice({ journal_entry_id: 'je-issue' }))
+    mock.setTable('company_settings', (chain) =>
+      chain.some((c) => c.method === 'select' && String(c.args[0]).includes('default_voucher_series_per_source_type'))
+        ? { data: null, error: { message: 'read failed' } }
+        : { data: { entity_type: 'enskild_firma', accounting_method: 'accrual', ...SELLER } },
+    )
+    const result = await stagePaid(mock)
+
+    expect(result.preview.journal_entry_preview).not.toHaveProperty('voucher_series')
+    expect(result.next?.description).not.toContain('series')
   })
 })
 
@@ -392,7 +446,7 @@ describe('gnubok_mark_invoice_as_sent with paid_at_issue_account (crm#1281)', ()
     expect(result.preview.period_status).toBeDefined()
   })
 
-  it.each(['1510', '3001', '19', 'abcd'])('refuses %s as the payment account before anything is read', async (account) => {
+  it.each(['19', 'abcd'])('refuses %s, no account number, before anything is read', async (account) => {
     const { supabase, findCall } = setup({ accounting_method: 'accrual' }, draft())
 
     await expect(
@@ -403,6 +457,44 @@ describe('gnubok_mark_invoice_as_sent with paid_at_issue_account (crm#1281)', ()
     ).rejects.toMatchObject({ code: 'VALIDATION_ERROR' })
     expect(findCall('invoices', 'select')).toBeUndefined()
     expect(findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+
+  // crm#2324: 19xx, 1686, or an account a webshop store books a payment
+  // method to; refused at staging by the rule the approval applies.
+  it.each(['1510', '3001', '1518'])('refuses %s, outside the rule, before the invoice is read', async (account) => {
+    const { supabase, setTable, findCall } = setup({ accounting_method: 'accrual' }, draft())
+    setTable('webshop_store_settings', { data: [{ payment_method_account_map: { klarna: { mode: 'book', account: '1517' } } }] })
+
+    const error = (await markSent
+      .execute(
+        { invoice_id: INVOICE_ID, paid_at_issue_account: account },
+        'company-1', 'user-1', supabase as never, { type: 'api_key' } as never,
+      )
+      .catch((err: unknown) => err)) as { code?: string; message?: string } | undefined
+
+    expect(error).toMatchObject({ code: 'INVOICE_PAID_AT_ISSUE_ACCOUNT_NOT_ALLOWED' })
+    expect(error?.message).toContain('1517')
+    expect(findCall('invoices', 'select')).toBeUndefined()
+    expect(findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+
+  it('stages it paid to the account a store books Klarna to: that account debited, no 1510', async () => {
+    const { supabase, setTable, findCall } = setup({ accounting_method: 'accrual', defer_invoice_booking: false }, draft())
+    setTable('webshop_store_settings', { data: [{ payment_method_account_map: { klarna: { mode: 'book', account: '1517' } } }] })
+
+    const result = (await markSent.execute(
+      { invoice_id: INVOICE_ID, paid_at_issue_account: '1517' },
+      'company-1', 'user-1', supabase as never, { type: 'api_key' } as never,
+    )) as { staged: boolean; preview: Record<string, unknown> }
+
+    expect(result.staged).toBe(true)
+    const staged = stagedInsert(findCall) as { title: string; params: Record<string, unknown>; preview_data: Record<string, unknown> }
+    expect(staged.params).toEqual({ invoice_id: INVOICE_ID, paid_at_issue: { account_number: '1517' } })
+    const entry = result.preview.journal_entry_preview as { lines: PreviewLine[]; total_debit: number; total_credit: number }
+    const byAccount = Object.fromEntries(entry.lines.map((l) => [l.account_number, l]))
+    expect(byAccount['1517']).toMatchObject({ debit_amount: 12500, credit_amount: 0 })
+    expect(byAccount['1510']).toBeUndefined()
+    expect(entry.total_debit).toBe(entry.total_credit)
   })
 
   it.each([
@@ -425,6 +517,77 @@ describe('gnubok_mark_invoice_as_sent with paid_at_issue_account (crm#1281)', ()
     expect(error?.message).toContain(reason)
     expect(error?.remediation?.tool).toBe('gnubok_mark_invoice_as_sent')
     expect(findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+})
+
+// crm#2080: the seller's and the buyer's name and address (ML 17 kap 24 §
+// p.5-6), refused at staging by the verdict the approval's issuable gives.
+describe('gnubok_mark_invoice_as_sent / gnubok_send_invoice: names and addresses', () => {
+  const nameOnly = { name: 'Testkund AB', email: 'ekonomi@example.com', address_line1: null, postal_code: null, city: null, country: 'SE' }
+  const run = (tool: typeof markSent, supabase: unknown) =>
+    tool.execute({ invoice_id: INVOICE_ID }, 'company-1', 'user-1', supabase as never, { type: 'api_key' } as never)
+
+  it('refuses a company without an address and stages nothing', async () => {
+    for (const tool of [markSent, sendInvoice]) {
+      const { supabase, findCall } = setup({ accounting_method: 'accrual', address_line1: null, postal_code: null, city: null }, sentInvoice({ status: 'draft', invoice_number: null }))
+      await expect(run(tool, supabase)).rejects.toMatchObject({ code: 'INVOICE_SEND_SELLER_ADDRESS_MISSING' })
+      expect(findCall('pending_operations', 'insert')).toBeUndefined()
+    }
+  })
+
+  it('refuses a buyer without an address over 4 000 kr and stages nothing', async () => {
+    for (const tool of [markSent, sendInvoice]) {
+      const { supabase, findCall } = setup({ accounting_method: 'accrual' }, sentInvoice({ status: 'draft', invoice_number: null, customer: nameOnly }))
+      await expect(run(tool, supabase)).rejects.toMatchObject({ code: 'INVOICE_SEND_BUYER_ADDRESS_MISSING' })
+      expect(findCall('pending_operations', 'insert')).toBeUndefined()
+    }
+  })
+
+  it('stages a förenklad faktura without the buyer address with the note', async () => {
+    for (const tool of [markSent, sendInvoice]) {
+      const { supabase, findCall } = setup(
+        { accounting_method: 'accrual' },
+        sentInvoice({ status: 'draft', invoice_number: null, total: 1250, total_sek: 1250, customer: nameOnly }),
+      )
+      await run(tool, supabase)
+      expect(String(stagedInsert(findCall).preview_data.compliance_warning)).toContain('BUYER_ADDRESS_MISSING')
+    }
+  })
+
+  it('stages a förenklad faktura without the company address with the note', async () => {
+    for (const tool of [markSent, sendInvoice]) {
+      const { supabase, findCall } = setup(
+        { accounting_method: 'accrual', address_line1: null, postal_code: null, city: null },
+        sentInvoice({ status: 'draft', invoice_number: null, total: 1250, total_sek: 1250 }),
+      )
+      await run(tool, supabase)
+      expect(String(stagedInsert(findCall).preview_data.compliance_warning)).toContain('SELLER_ADDRESS_MISSING')
+    }
+  })
+
+  it('stages a sale to a private person without either address, with no note', async () => {
+    const privatePerson = { ...nameOnly, customer_type: 'individual' }
+    for (const tool of [markSent, sendInvoice]) {
+      const { supabase, findCall } = setup(
+        { accounting_method: 'accrual', address_line1: null, postal_code: null, city: null },
+        sentInvoice({ status: 'draft', invoice_number: null, customer: privatePerson }),
+      )
+      await run(tool, supabase)
+      expect(stagedInsert(findCall).preview_data.compliance_warning).toBeUndefined()
+    }
+  })
+
+  it('refuses construction work for a private person without the address, from the lines', async () => {
+    const privatePerson = { ...nameOnly, customer_type: 'individual' }
+    for (const tool of [markSent, sendInvoice]) {
+      const { supabase, findCall } = setup(
+        { accounting_method: 'accrual' },
+        sentInvoice({ status: 'draft', invoice_number: null, customer: privatePerson }),
+        [{ ...ITEM, deduction_type: 'rot' }],
+      )
+      await expect(run(tool, supabase)).rejects.toMatchObject({ code: 'INVOICE_SEND_BUYER_ADDRESS_MISSING' })
+      expect(findCall('pending_operations', 'insert')).toBeUndefined()
+    }
   })
 })
 

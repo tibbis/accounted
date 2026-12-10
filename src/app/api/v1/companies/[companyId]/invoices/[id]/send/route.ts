@@ -55,9 +55,11 @@ import { ok } from '@/lib/api/v1/response'
 import { dryRunPreview } from '@/lib/api/v1/dry-run'
 import { registerEndpoint, dataEnvelope } from '@/lib/api/v1/registry'
 import { withApiV1 } from '@/lib/api/v1/with-api-v1'
-import { v1ErrorResponse, v1ErrorResponseFromCode, v1ValidationError } from '@/lib/api/v1/errors'
+import { v1ErrorResponse, v1ErrorResponseFromCode, v1InvoicerRouteRefusal, v1ValidationError } from '@/lib/api/v1/errors'
+import { roleAllowsApiInput } from '@/lib/auth/invoicer-role'
 import { renderInvoicePdfBuffer } from '@/lib/invoices/render-invoice-pdf'
 import { snapshotInvoicePayee } from '@/lib/invoices/invoice-payee'
+import { invoicePartiesVerdict, simplifiedInvoiceWarning } from '@/lib/invoices/invoice-parties'
 import { applyPaymentLinkToInvoice } from '@/lib/extensions/payment-links'
 import { getEmailService } from '@/lib/email/service'
 import { invoiceSenderDomainMessages, takeInvoiceSender } from '@/lib/email/invoice-sender'
@@ -102,13 +104,12 @@ import {
 import { invoiceRequiresPaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
 import { emitInvoiceSent } from '@/lib/invoices/invoice-sent-event'
 import { guardSandbox } from '@/lib/sandbox/guard'
-import { requireCapability } from '@/lib/entitlements/has-capability'
-import { CAPABILITY } from '@/lib/entitlements/keys'
 import { INVOICE_FULL_COLUMNS, INVOICE_ITEM_FULL_COLUMNS } from '@/lib/api/v1/invoice-columns'
 import { InvoiceEmailOverrideShape } from '@/lib/api/schemas'
 import { invoiceLacksCustomer } from '@/lib/invoices/invoice-customer'
 import type { CompanySettings, Customer, Invoice, InvoiceItem } from '@/types'
 import { linkBasisColumns } from '@/lib/links/stamp'
+import { freeEmailLimitRefusal } from '@/lib/usage/free-email'
 
 const InvoiceSendBody = z.object({
   additional_cc: z.array(z.string().trim().pipe(z.email().max(254)))
@@ -164,9 +165,10 @@ registerEndpoint({
     'Idempotency-Key is mandatory.',
     'Email service must be configured: without RESEND_API_KEY + RESEND_FROM_EMAIL (or an SMTP relay via EMAIL_PROVIDER=smtp) the endpoint returns 503 INVOICE_SEND_EMAIL_NOT_CONFIGURED.',
     'Customer must have an email address. 400 INVOICE_SEND_NO_CUSTOMER_EMAIL otherwise.',
+    'A faktura states the seller\'s and the buyer\'s name and address (ML 17 kap 24 §): 400 INVOICE_SEND_SELLER_ADDRESS_MISSING or INVOICE_SEND_BUYER_ADDRESS_MISSING before a number is allocated, on the same rule as :mark-sent. A förenklad faktura (at most 4 000 kr including VAT, or any amount from a seller outside the VAT register; never where the buyer in another EU country pays the VAT) may leave them out and is sent with warning SELLER_ADDRESS_MISSING or BUYER_ADDRESS_MISSING, but it must still identify the seller (name, organisationsnummer or VAT number), or it is refused with INVOICE_SEND_SELLER_ADDRESS_MISSING. An invoice to a private person needs neither unless it is construction work (a ROT or grön teknik line), and neither does a domestic sale without VAT from a VAT-registered company (an exempt supply, ML 17 kap 12 §).',
     'An invoice without a customer (customer_id null, e.g. its customer was deleted) is refused with 409 INVOICE_CUSTOMER_MISSING before anything changes. Set customer_id on the draft or delete it.',
     'A cancelled invoice is rejected (400 INVOICE_SEND_CANCELLED): its F-series number is preserved for compliance but the document is not a valid faktura.',
-    'The journal entry is posted before the email leaves: a refusal (400 MANDATORY_DIMENSION_MISSING or DIMENSION_VALIDATION_FAILED, a locked period, ...) returns the engine\'s error, the invoice stays in `draft` and no email is sent. Fix the tag or the period and send again.',
+    'The journal entry is posted before the email leaves: a refusal (400 MANDATORY_DIMENSION_MISSING or DIMENSION_VALIDATION_FAILED, a locked period, ...) returns the engine\'s error, the invoice stays in `draft` and no email is sent. No fiscal year covering the invoice date is 400 INVOICE_BOOK_NO_FISCAL_PERIOD (details.invoiceDate): create the fiscal year (POST /fiscal-periods) or change the invoice date. Fix the cause and send again with a new Idempotency-Key (a 4xx is cached under the old one).',
     'Email failure with nothing booked (kontantmetoden, deferred booking, proforma) returns 502 INVOICE_SEND_PROVIDER_FAILED with the invoice back in `draft`; the F-series number stays consumed (same orphan window as :mark-sent). Email failure after the journal entry posted returns 502 INVOICE_SEND_ISSUED_NOT_DELIVERED: the invoice stays issued (`sent`, booked, PDF archived) and must be delivered another way; do not call :send again.',
     'After the email succeeds, archive-link/event failures become warnings on the response.',
     'additional_cc and additional_bcc require the API key user to be an owner or admin of the company.',
@@ -222,6 +224,19 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       }
     }
 
+    // Archived documents mailed with the invoice: what the dashboard does at
+    // POST /api/invoices/[id]/attachments, a route the invoicing role does
+    // not reach (lib/auth/invoicer-role.ts INVOICER_API_INPUT_ROUTES).
+    // Refused before anything is read, dry run included.
+    if (
+      rawBody !== null &&
+      typeof rawBody === 'object' &&
+      !Array.isArray(rawBody) &&
+      !roleAllowsApiInput(ctx.companyRole, 'invoices.send', rawBody as Record<string, unknown>)
+    ) {
+      return v1InvoicerRouteRefusal(ctx.log, ctx.requestId)
+    }
+
     const idParse = z.string().uuid().safeParse(id)
     if (!idParse.success) {
       return v1ErrorResponseFromCode('VALIDATION_ERROR', ctx.log, {
@@ -243,8 +258,11 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     const blocked = await guardSandbox(ctx.supabase, ctx.companyId!)
     if (blocked) return blocked
 
-    const capBlocked = await requireCapability(ctx.supabase, ctx.companyId!, CAPABILITY.email_send)
-    if (capBlocked) return capBlocked
+    // Every plan emails: without email_send, up to the month's free emails (lib/usage/free-email.ts).
+    const emailLimit = await freeEmailLimitRefusal(ctx.companyId!)
+    if (emailLimit) {
+      return await v1ErrorResponseFromCode(emailLimit.code, ctx.log, { requestId: ctx.requestId, details: emailLimit.details, messageSv: emailLimit.messageSv })
+    }
 
     // Step 1: email service configured?
     const emailService = await getEmailService()
@@ -469,6 +487,8 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     if (isFreshAllocation) {
       try {
         await renderInvoicePdfBuffer({
+          supabase: ctx.supabase,
+          companyId: ctx.companyId!,
           invoice: { ...(typed as Invoice), invoice_number: 'F-PREVIEW' },
           customer,
           items,
@@ -622,6 +642,8 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     try {
       pdfBuffer = (
         await renderInvoicePdfBuffer({
+          supabase: ctx.supabase,
+          companyId: ctx.companyId!,
           invoice: renderableInvoice,
           customer,
           items,
@@ -666,9 +688,12 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       if (isBookkeepingError(issued.bookingError)) {
         return v1ErrorResponse(issued.bookingError, ctx.log, { requestId: ctx.requestId })
       }
+      // An invoice date without an open fiscal year: INVOICE_BOOK_NO_FISCAL_PERIOD
+      // (details.invoiceDate) or, in a closed year, PERIOD_LOCKED.
       return v1ErrorResponseFromCode(issued.errorCode, ctx.log, {
         requestId: ctx.requestId,
-        ...(issued.reason ? { details: { reason: issued.reason } } : {}),
+        ...(issued.details ? { details: issued.details } : issued.reason ? { details: { reason: issued.reason } } : {}),
+        ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
       })
     }
     const journalEntryId = issued.journalEntryId
@@ -681,6 +706,10 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
             : failure.step.toUpperCase(),
       message: failure.reason,
     }))
+    // A förenklad faktura issued without the seller's or the buyer's name or
+    // address (crm#2080).
+    const partiesWarning = simplifiedInvoiceWarning(invoicePartiesVerdict(typed, typed.customer, settings))
+    if (partiesWarning) warnings.push({ code: partiesWarning.code, message: partiesWarning.message_sv })
 
     // The email did not go out after the invoice was issued. With nothing
     // booked, nothing irreversible happened: the draft is restored and the

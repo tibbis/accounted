@@ -14,7 +14,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import { createLogger } from '@/lib/logger'
 import { detectBookingDuplicate } from '@/lib/transactions/booking-duplicate-detection'
-import { bankNetMismatch, bulkBookTransactions, type BulkBookInput } from '../bulk-book'
+import { bankNetMismatch, bulkBookTransactions, foreignBankNetRefusal, type BulkBookInput } from '../bulk-book'
 
 const covered = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/bookkeeping/ledger-coverage', () => ({ ledgerCoverage: covered }))
@@ -123,6 +123,50 @@ describe('bankNetMismatch: the RPC bank net', () => {
       { account_number: '6570', debit_amount: '12.34', credit_amount: '0' },
     ]
     expect(bankNetMismatch([{ ledger: '1930', amount: -12.34 }], lines)).toBeNull()
+  })
+})
+
+describe('foreignBankNetRefusal: a link of rows in another currency', () => {
+  const usdLine = (account: string, debit: number, credit: number, usd: number) => ({
+    account_number: account,
+    debit_amount: debit,
+    credit_amount: credit,
+    currency: 'USD',
+    amount_in_currency: usd,
+  })
+  const day = [usdLine('1932', 73.5, 0, 7), usdLine('3105', 0, 73.5, 7)]
+
+  it('passes rows that sum to the line in USD', () => {
+    expect(
+      foreignBankNetRefusal(
+        [
+          { id: 'a', ledger: '1932', amount: 4.25 },
+          { id: 'b', ledger: '1932', amount: 2.75 },
+        ],
+        day,
+        'USD',
+      ),
+    ).toBeNull()
+  })
+
+  it('refuses a row with more decimals than its link slice holds, as the RPC does, though the sum matches', () => {
+    // allocated_amount is numeric(15,2): 1.234, 2.344 and 3.422 would be
+    // stored as 1.23, 2.34 and 3.42, 6.99 against the line's 7.
+    const refusal = foreignBankNetRefusal(
+      [
+        { id: 'a', ledger: '1932', amount: 1.234 },
+        { id: 'b', ledger: '1932', amount: 2.344 },
+        { id: 'c', ledger: '1932', amount: 3.422 },
+      ],
+      day,
+      'USD',
+    )
+    expect(refusal).toMatchObject({
+      ok: false,
+      code: 'BULK_BOOK_TX_AMOUNT_DECIMALS',
+      details: { tx_id: 'a', amount: 1.234, currency: 'USD', link_existing: true },
+    })
+    expect(messageOf(refusal)).toContain('fler än två decimaler')
   })
 })
 
@@ -483,5 +527,65 @@ describe('bulk booking dry run (what staging runs)', () => {
 
       expect(outcome).toMatchObject({ ok: false, code: 'BANK_ROW_IGNORED', details: { tx_id: TX_OUT } })
     }
+  })
+})
+
+describe('bulk booking from a booking template', () => {
+  const TPL = '44444444-4444-4444-8444-444444444444'
+  const templateRow = (lines: Array<Record<string, unknown>>, extra: Record<string, unknown> = {}) => ({
+    id: TPL,
+    name: 'Bankavgift',
+    lines,
+    is_active: true,
+    is_system: false,
+    company_id: 'company-1',
+    team_id: null,
+    ...extra,
+  })
+  const labelled: Array<Record<string, unknown>> = [
+    { account: '6570', label: 'Bankavgift', side: 'debit', type: 'business', ratio: 1 },
+    { account: '1930', label: 'Bank', side: 'credit', type: 'settlement', ratio: 1 },
+  ]
+  const body: Partial<BulkBookInput> = { template_id: TPL, mode: 'sum_per_account', entry_description: 'Bankavgift' }
+  // The chart check that stops the dry run once the lines are computed.
+  const chartWithInactive6570 = {
+    data: [
+      { account_number: '1930', is_active: true },
+      { account_number: '6570', is_active: false },
+    ],
+    error: null,
+  }
+
+  it('refuses a per-line template: it has no shares to split the rows by', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: [transferOut], error: null })
+    enqueue({ data: [], error: null }) // posted verifikat booked from the row: none
+    enqueue({ data: templateRow(labelled, { amount_mode: 'per_line' }), error: null })
+
+    expect(await run(supabase, body)).toEqual({ ok: false, code: 'BULK_BOOK_TEMPLATE_PER_LINE' })
+  })
+
+  it('reads no account names when every line has its own text', async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: [transferOut], error: null })
+    enqueue({ data: [], error: null })
+    enqueue({ data: templateRow(labelled, { amount_mode: 'ratio' }), error: null })
+    enqueue(chartWithInactive6570)
+
+    expect(await run(supabase, body)).toMatchObject({ ok: false, code: 'BULK_BOOK_INVALID_ACCOUNT' })
+    expect(findCalls('chart_of_accounts', 'select')).toEqual([['account_number, is_active']])
+  })
+
+  it('reads the chart names of the lines saved without text, and only those', async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: [transferOut], error: null })
+    enqueue({ data: [], error: null })
+    enqueue({ data: templateRow([{ ...labelled[0], label: '' }, labelled[1]]), error: null })
+    enqueue({ data: [{ account_number: '6570', account_name: 'Bankkostnader' }], error: null }) // names
+    enqueue(chartWithInactive6570)
+
+    expect(await run(supabase, body)).toMatchObject({ ok: false, code: 'BULK_BOOK_INVALID_ACCOUNT' })
+    expect(findCalls('chart_of_accounts', 'select')).toEqual([['account_number, account_name'], ['account_number, is_active']])
+    expect(findCalls('chart_of_accounts', 'in')[0]).toEqual(['account_number', ['6570']])
   })
 })

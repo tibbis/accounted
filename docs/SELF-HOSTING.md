@@ -49,8 +49,8 @@ npm install -g supabase
 # Link to your project
 supabase link --project-ref <your-project-ref>
 
-# Push all migrations
-supabase db push
+# Push all migrations (--include-all: see "Updating" below)
+supabase db push --include-all
 ```
 
 **Option B: SQL Editor:**
@@ -247,6 +247,25 @@ Good to know:
 - A service account is not a login. If a customer also needs to sign in, invite them as a member (see above).
 - Every request and response shape is in the OpenAPI document at `$BASE/api/v1/openapi.json`.
 
+## Byrå Accounts
+
+A byrå account is a team of kind `byra` with the byrå's capability grants on it. The operator sets it up: the app refuses a byrå team from a user session. The owner signs up first, then the operator runs one call, in the Supabase SQL editor:
+
+```sql
+select * from public.create_byra_account('owner@example.com', 'Byrå AB');
+```
+
+or over the Data API with the service role key:
+
+```bash
+curl -sS -X POST "$NEXT_PUBLIC_SUPABASE_URL/rest/v1/rpc/create_byra_account" \
+  -H "apikey: $SUPABASE_SERVICE_ROLE_KEY" -H "Authorization: Bearer $SUPABASE_SERVICE_ROLE_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"p_owner_email":"owner@example.com","p_name":"Byrå AB"}'
+```
+
+In one transaction it creates the team, makes the person its owner and gives the team the grants in `BYRA_ACCOUNT_CAPABILITIES` (`src/lib/entitlements/keys.ts`) with no end date. It answers `byra_team_id`, `owner_user_id` and `created`; `created` is false when the person already owns a byrå team, which is returned unchanged. The person's own company stays where it is; client companies come into the byrå from its client list.
+
 ## Scheduled Jobs
 
 The cron sidecar runs the schedule in [`docker/crontab.self-hosted`](../docker/crontab.self-hosted). That file is generated from the `crons` array in `vercel.json` (the single source of truth, shared with the hosted service) by `npm run crontabs:generate`, and a test fails CI if it drifts, so this guide does not repeat the table: open the file for the exact jobs and times. They fall into these groups:
@@ -411,17 +430,19 @@ GNUBOK_CONNECTOR_KEY=gnubok_ck_...            # issued by Accounted, shown once
 # GNUBOK_CONNECT_URL=https://connect.accounted.se   # default: the connector service
 ```
 
-The cron sidecar calls `/api/connector/sync/cron` hourly (it is listed in `docker/crontab.self-hosted` only): the instance reports its active company count, the hosted service answers with the key's status and scopes, and the instance writes `capability_grants` rows with `source = 'connector'` that expire after **72 hours** (or three days past the paid period, whichever is sooner). Those rows are the offline cache: a hosted outage shorter than that changes nothing, a revoked or lapsed key freezes the connector capabilities within days, and nothing in the instance phones home for permission to run the bookkeeping. An instance without a key answers `not_configured` and stays unaffected. To run the sync once by hand after pasting the key:
+The key is tied to the instance's address on its first sync, so set `NEXT_PUBLIC_APP_URL` to the instance's public https address before you add the key. A sync from `http://` or `localhost` (the Docker default) does not tie it, and bank and Skatteverket connections, which return to that address after BankID, wait until it is set. Lost the key? Write to support@accounted.se.
+
+The cron sidecar calls `/api/connector/sync/cron` hourly (it is listed in `docker/crontab.self-hosted` only): the instance reports its active company count, the hosted service answers with the key's status and scopes, and the instance writes `capability_grants` rows with `source = 'connector'` that expire after **72 hours** (or three days past the paid period, whichever is sooner). Those rows are the offline cache: a hosted outage shorter than that changes nothing, a revoked or lapsed key freezes the connector capabilities within days, and nothing in the instance phones home for permission to run the bookkeeping. An instance without a key answers `not_configured` and stays unaffected. To run the sync once right after pasting the key and restarting, click **Synka nu** under Connector in the settings, or:
 
 ```bash
 curl -sf -H "Authorization: Bearer $CRON_SECRET" http://localhost:3000/api/connector/sync/cron
 ```
 
-The **bank** and **Skatteverket** connector proxies are live on the connector service (`connect.accounted.se/api/connect/bank/*` and `/api/connect/skv/*`): with `bank_sync` / `skatteverket` in your key's scopes, the instance connects a bank through Arcim's PSD2 credentials and files VAT/AGI + syncs skattekonto through Arcim's registered Skatteverket client, while all tokens (the bank session id, the SKV BankID tokens) stay encrypted in the instance's own database. Company lookup and migration are not carried by the connector. The instance-side client wiring is merged for both upstreams: in connector mode (key set, no own credentials for that upstream) bank sync and Skatteverket carry traffic through the hosted proxy. Keys are issued manually on request (support@accounted.se), with scopes only for upstreams that carry traffic today: bank sync and Skatteverket. On the instance, Skatteverket still needs `SKATTEVERKET_ENABLED=true` and `SKATTEVERKET_TOKEN_ENCRYPTION_KEY` (the tokens are stored there, so the encryption key is the operator's).
+The **bank** and **Skatteverket** connector proxies are live on the connector service (`connect.accounted.se/api/connect/bank/*` and `/api/connect/skv/*`): with `bank_sync` / `skatteverket` in your key's scopes, the instance connects a bank through Arcim's PSD2 credentials and files VAT/AGI + syncs skattekonto through Arcim's registered Skatteverket client, while all tokens (the bank session id, the SKV BankID tokens) stay encrypted in the instance's own database. Company lookup and migration are not carried by the connector. The instance-side client wiring is merged for both upstreams: in connector mode (key set, no own credentials for that upstream) bank sync and Skatteverket carry traffic through the hosted proxy. Every key carries bank sync and Skatteverket. On the instance, Skatteverket still needs `SKATTEVERKET_ENABLED=true` and `SKATTEVERKET_TOKEN_ENCRYPTION_KEY` (the tokens are stored there, so the encryption key is the operator's).
 
 **Peppol** through the connector works the same way once your key carries the `peppol` scope: leave every `QVALIA_*` variable and `PEPPOL_TRANSPORT_PROVIDER` unset, and the instance sends and receives e-invoices through Arcim's contracted access point (`connect.accounted.se/api/connect/peppol/*`). The hosted side enforces one receiving registration per company (`peppol_connections_per_company` on the key), a shared cap on registrations at the access point, and ownership: an instance can only poll status, fetch evidence and receive documents for registrations and submissions made through its own key. Delivery status arrives by polling (`/api/peppol/outbound/status/cron`), not by webhook. Which participant identifiers (organisation numbers, GLNs) a key may register and send as is recorded on the key when Arcim issues it; the licensee's own organisation number is always allowed, anything else is refused with `CONNECTOR_PEPPOL_PARTICIPANT_NOT_ALLOWED`. Setting `QVALIA_API_KEY` or `QVALIA_PARTNER_REG_NO` switches Peppol out of connector mode onto your own access-point account. Brokered Peppol registers your companies under Arcim's access point, so the `peppol` scope is issued on request.
 
-**Bank payments** (Betala via banken: paying supplier invoices from the company's bank account with BankID) run only through the connector, for hosted and self-hosted alike: the payment initiation provider's credentials and client certificate live in Connect and nowhere else, so there is no own-credentials form. Your key needs the `payments` scope; every company the key entitles to bank sync sees the feature. `OPENPAYMENTS_COMPANY_IDS` narrows it to a pilot (comma-separated company ids: only those) or opens it to everyone (`*`). Each paying company also completes the provider's company verification once (a BankID-signed form reached from Inställningar, Betalningar) before its first payment. A self-hosted key's `payments` scope comes with a monthly payment cap and the list of companies it may pay as, both set by Accounted when the key is issued and enforced by the connector service (a payment over the cap or for another company is refused before it reaches the bank); the instance's own monthly allowance applies on top. Bankgiro lookups (the payee name and OCR check) are not offered through a self-hosted key.
+**Bank payments** (Betala via banken: paying supplier invoices from the company's bank account with BankID) run only through the connector, for hosted and self-hosted alike: the payment initiation provider's credentials and client certificate live in Connect and nowhere else, so there is no own-credentials form. Your key needs the `payments` scope; every company the key entitles to bank sync sees the feature. `OPENPAYMENTS_COMPANY_IDS` narrows it to a pilot (comma-separated company ids: only those) or opens it to everyone (`*`). Payments abroad (a supplier invoice in another currency, paid from the SEK account under the provider's exchange quote, one payment per BankID, at banks that offer it, up to 150 000 kr) are off unless `OPENPAYMENTS_CROSS_BORDER_COMPANY_IDS` names the company or is `*`. Each paying company also completes the provider's company verification once (a BankID-signed form reached from Inställningar, Betalningar) before its first payment. A self-hosted key's `payments` scope comes with a monthly payment cap and the list of companies it may pay as, both set by Accounted when the key is issued and enforced by the connector service (a payment over the cap or for another company is refused before it reaches the bank); the instance's own monthly allowance applies on top. Bankgiro lookups (the payee name and OCR check) are not offered through a self-hosted key.
 
 **Reminders, debt collection and invoice delivery** run through a provider a company activates itself, and the provider integration lives only in the connector service: there is no own-credentials form. Two optional key scopes carry it, `collections` (reminders, collection cases, the provider's payouts) and `delivery` (sending an invoice by post, digital mailbox or e-invoice). They are not issued to self-hosted keys yet; until they are, the feature stays hidden on a self-host. Installation flags (`COLLECTIONS_ENABLED`, `COLLECTIONS_PILOT_COMPANIES`, see `.env.example`) only ever stop new work: duties toward a case already handed over keep running.
 
@@ -511,8 +532,10 @@ current image is all it needs.
 If a new release includes database migrations, apply them before restarting:
 
 ```bash
-supabase db push
+supabase db push --include-all
 ```
+
+Keep `--include-all`. Migrations are numbered when they are written and merged when they are ready, so a release can bring a migration whose version is older than one your database already has. Without the flag the CLI then applies nothing and stops with "Found local migration files to be inserted before the last migration on remote database", and the app runs against a schema missing every migration behind it. Production applies migrations the same way. Add `--dry-run` first to see the list.
 
 Check the [release notes](https://github.com/erp-mafia/accounted/releases) for migration instructions.
 

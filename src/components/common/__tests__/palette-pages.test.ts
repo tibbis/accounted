@@ -74,7 +74,7 @@ describe('palettePages: the shell tree is the page list', () => {
   it('lists Byrå only for a byrå team member', () => {
     expect(pagesFor().some((p) => p.group === nav.v3_byra)).toBe(false)
     const byra = pagesFor({}, { isByraMember: true }).filter((p) => p.group === nav.v3_byra)
-    expect(byra.map((p) => p.href)).toEqual(['/byra', '/clients', '/byra/automations', '/byra/kpi'])
+    expect(byra.map((p) => p.href)).toEqual(['/byra', '/clients', '/byra/tasks', '/byra/automations', '/byra/kpi'])
   })
 
   it('without a company offers only what opens without one', () => {
@@ -305,7 +305,7 @@ describe('the palette finds the inbox, the review page and absence by the words 
 describe('paletteStartPages', () => {
   it('shows one row per area, where its rail button lands, with the area as the hint', () => {
     const start = paletteStartPages(pagesFor())
-    expect(start.map((p) => p.href).slice(0, 4)).toEqual(['/', '/transactions', '/invoices', '/supplier-invoices'])
+    expect(start.map((p) => p.href).slice(0, 4)).toEqual(['/', '/transactions', '/invoices', '/purchases'])
     expect(start.find((p) => p.href === '/transactions')?.hint).toBe(nav.v3_money)
     expect(new Set(start.map((p) => p.group)).size).toBe(start.length)
   })

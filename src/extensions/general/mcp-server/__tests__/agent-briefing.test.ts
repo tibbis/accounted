@@ -14,7 +14,15 @@ import {
 import { workflowSkills } from '../skills'
 import { isDefaultCatalogTool } from '../tool-reach'
 import { ALL_SCOPES, DEFAULT_OAUTH_SCOPES, TOOL_SCOPE_MAP } from '@/lib/auth/scope-catalog'
-import { createPagedMockSupabase, manyRows } from '@/tests/helpers'
+import { companyMembersChain, createPagedMockSupabase, manyRows } from '@/tests/helpers'
+import { createServiceClientNoCookies } from '@/lib/auth/api-keys'
+import { NOT_STRUCTURED_MIME_FILTER, STRUCTURED_MIME_TYPES } from '@/lib/documents/read/types'
+
+// The aktiebok's fåmansföretag reading has its own tests (profile-knowledge); here every register is empty.
+vi.mock('@/lib/bolaget/capital/famans', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bolaget/capital/famans')>()),
+  aktiebokSuggestsFamansforetag: vi.fn(async () => false),
+}))
 
 vi.mock('@/lib/supabase/server', () => ({
   createClient: vi.fn(),
@@ -28,6 +36,15 @@ vi.mock('@/lib/suggestions/list', () => ({
 vi.mock('@/lib/questions/list', () => ({
   listOpenQuestionsForBriefing: vi.fn().mockResolvedValue([]),
   listQuestions: vi.fn(),
+}))
+
+// The regelverk read is its own module's (lib/company/accounting-framework.ts);
+// here only its place in the company block.
+vi.mock('@/lib/company/accounting-framework', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/company/accounting-framework')>()),
+  currentRegelverk: vi.fn(async (_s: unknown, _c: string, entityType: string | null | undefined) =>
+    entityType === 'aktiebolag' ? 'K2' : entityType === 'enskild_firma' ? 'K1' : null,
+  ),
 }))
 
 vi.mock('@/lib/grants/review', () => ({
@@ -85,6 +102,8 @@ function mockSupabase(opts: {
   accountingMethod?: string | null
   // company_settings.company_name: the name edited in Inställningar.
   settingsCompanyName?: string | null
+  // The company's answer to the agent's questions (lib/questions/consent.ts). undefined → not on the row.
+  agentQuestions?: { allowed: boolean; decided_at: string | null }
   // Dimension registry (dimensions PR3). Default: empty → block omitted.
   dimensionRows?: Array<{ id: string; sie_dim_no: number; name: string }>
   dimensionValueRows?: Array<{ dimension_id: string; code: string; name: string }>
@@ -101,6 +120,10 @@ function mockSupabase(opts: {
   }>
   // company_inboxes.local_part of the active inbox (crm#1174). undefined → no row.
   inboxLocalPart?: string
+  /** The company's active agreements; set, the Arkiv digest's tables answer (unset, they stay unexpected). */
+  arkivAgreements?: Array<{ id: string; title: string }>
+  /** The company's admitted document_attachments rows; the mock honours the MIME filter Arkiv lists with. */
+  arkivDocuments?: Array<{ mime_type: string | null }>
   errors?: { profile?: string; memory?: string; atoms?: string; dimensionValues?: string }
 }) {
   const profile = opts.profile === undefined ? null : opts.profile
@@ -200,12 +223,20 @@ function mockSupabase(opts: {
                 data:
                   opts.accountingMethod === undefined &&
                   opts.dimensionsEnabled === undefined &&
-                  opts.settingsCompanyName === undefined
+                  opts.settingsCompanyName === undefined &&
+                  opts.agentQuestions === undefined
                     ? null
                     : {
                         accounting_method: opts.accountingMethod ?? null,
                         dimensions_enabled: opts.dimensionsEnabled ?? false,
                         company_name: opts.settingsCompanyName ?? null,
+                        ...(opts.agentQuestions
+                          ? {
+                              agent_questions_allowed: opts.agentQuestions.allowed,
+                              agent_questions_decided_at: opts.agentQuestions.decided_at,
+                              agent_questions_decided_by: opts.agentQuestions.decided_at ? 'user-1' : null,
+                            }
+                          : {}),
                       },
                 error: null,
               }),
@@ -231,6 +262,10 @@ function mockSupabase(opts: {
       if (table === 'skatteverket_tokens') {
         return chainResolving(opts.skvTokenRows ?? [])
       }
+      if (table === 'company_members') {
+        // Every token owner is still a member of the company.
+        return companyMembersChain((opts.skvTokenRows ?? []).map((row) => row.user_id))
+      }
       if (table === 'bank_connections') {
         const chain: Record<string, unknown> = {}
         for (const method of ['select', 'eq', 'not', 'order', 'limit']) chain[method] = vi.fn(() => chain)
@@ -248,6 +283,25 @@ function mockSupabase(opts: {
         })
         return chain
       }
+      if ((opts.arkivAgreements || opts.arkivDocuments) && ['document_attachments', 'agreements', 'company_facts'].includes(table)) {
+        let notStructured = false
+        const chain: Record<string, unknown> = {}
+        for (const m of ['select', 'eq', 'is', 'neq', 'order', 'limit']) chain[m] = vi.fn(() => chain)
+        chain.or = vi.fn((filter: string) => {
+          if (filter === NOT_STRUCTURED_MIME_FILTER) notStructured = true
+          return chain
+        })
+        chain.then = (resolve: (v: unknown) => void) => {
+          const rows =
+            table === 'agreements'
+              ? (opts.arkivAgreements ?? [])
+              : table === 'document_attachments'
+                ? (opts.arkivDocuments ?? []).filter((d) => !notStructured || !(STRUCTURED_MIME_TYPES as readonly string[]).includes(d.mime_type ?? ''))
+                : []
+          return resolve({ data: rows, count: rows.length, error: null })
+        }
+        return chain
+      }
       throw new Error(`Unexpected table in test mock: ${table}`)
     }),
   }
@@ -256,6 +310,47 @@ function mockSupabase(opts: {
 describe('gnubok_get_agent_briefing tool', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  describe('arkiv anchors', () => {
+    const AGREEMENT = { id: '0a9e0000-0000-4000-8000-000000000001', title: 'Hyresavtal lokal' }
+    const anchorsOf = async () => {
+      const tool = tools.find((t) => t.name === 'gnubok_get_agent_briefing')!
+      const result = (await tool.execute({}, 'company-1', 'user-1', mockSupabase({ profile: null, arkivAgreements: [AGREEMENT] }) as never, { type: 'api_key' })) as {
+        arkiv?: { agreements: number; anchors: Array<{ record_ref: string }> }
+      }
+      return result.arkiv
+    }
+    // Stubbed, so the value the run started with comes back after each test.
+    afterEach(() => {
+      vi.unstubAllEnvs()
+    })
+
+    it('hands a company without the brain no ref that gnubok_get_record refuses there', async () => {
+      vi.stubEnv('ARKIV_BRAIN_COMPANY_IDS', '')
+      const arkiv = await anchorsOf()
+      expect(arkiv?.agreements).toBe(1)
+      expect(arkiv?.anchors).toEqual([])
+      // What the anchor used to hand out: the record tool refuses it without the brain.
+      const getRecord = tools.find((t) => t.name === 'gnubok_get_record')!
+      await expect(getRecord.execute({ record_ref: `agreement:${AGREEMENT.id}` }, 'company-1', 'user-1', {} as never, { type: 'api_key' }))
+        .rejects.toMatchObject({ code: 'ARKIV_NOT_ENABLED' })
+    })
+
+    it('counts as documents only what gnubok_list_records lists, never the archived bank responses', async () => {
+      // A company whose archive holds only bank data files: gnubok_list_records returns none of them, so a
+      // briefing that counted them sent the agent looking for documents that no Arkiv tool shows.
+      const tool = tools.find((t) => t.name === 'gnubok_get_agent_briefing')!
+      const supabase = mockSupabase({ profile: null, arkivDocuments: [{ mime_type: 'application/json' }, { mime_type: 'application/json' }, { mime_type: 'application/pdf' }, { mime_type: null }] })
+      const result = (await tool.execute({}, 'company-1', 'user-1', supabase as never, { type: 'api_key' })) as { arkiv?: { documents: number } }
+      expect(result.arkiv?.documents).toBe(2)
+    })
+
+    it('hands a company with the brain its subject and its active agreements', async () => {
+      vi.stubEnv('ARKIV_BRAIN_COMPANY_IDS', 'company-1')
+      const arkiv = await anchorsOf()
+      expect(arkiv?.anchors.map((a) => a.record_ref)).toEqual(['company:company-1', `agreement:${AGREEMENT.id}`])
+    })
   })
 
   it('is registered with readOnly + idempotent annotations', () => {
@@ -338,6 +433,57 @@ describe('gnubok_get_agent_briefing tool', () => {
       org_number: '556677-8899',
       entity_type: 'aktiebolag',
       accounting_method: 'cash',
+      accounting_framework: 'K2',
+    })
+  })
+
+  it("says the company's regelverk, null when it cannot be read", async () => {
+    const tool = tools.find((t) => t.name === 'gnubok_get_agent_briefing')!
+    const { currentRegelverk } = await import('@/lib/company/accounting-framework')
+    vi.mocked(currentRegelverk).mockRejectedValueOnce(new Error('fiscal_periods read failed'))
+    const supabase = mockSupabase({ profile: null, company: { name: 'Acme AB', org_number: null, entity_type: 'aktiebolag' } })
+    const result = (await tool.execute({}, 'company-1', 'user-1', supabase as never, { type: 'api_key' })) as {
+      company: { accounting_framework: string | null }
+    }
+    expect(result.company.accounting_framework).toBeNull()
+    const schema = tool.outputSchema as { properties: { company: { properties: Record<string, unknown> } } }
+    expect(schema.properties.company.properties.accounting_framework).toBeDefined()
+  })
+
+  describe("the company's answer to the agent's questions (company.agent_questions)", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs()
+    })
+
+    type WithAnswer = { company: { agent_questions?: { allowed: boolean; decided_at: string | null } } }
+    const brief = async (opts: Parameters<typeof mockSupabase>[0]) => {
+      const tool = tools.find((t) => t.name === 'gnubok_get_agent_briefing')!
+      return (await tool.execute({}, 'company-1', 'user-1', mockSupabase(opts) as never, { type: 'api_key' })) as WithAnswer
+    }
+
+    it('reports a yes with when it was given, where the question list is switched on', async () => {
+      vi.stubEnv('COMPANY_QUESTIONS_COMPANY_IDS', 'company-1')
+      const result = await brief({ profile: null, agentQuestions: { allowed: true, decided_at: '2026-12-04T09:00:00.000Z' } })
+      expect(result.company.agent_questions).toEqual({ allowed: true, decided_at: '2026-12-04T09:00:00.000Z' })
+    })
+
+    it('reports no, with no date, for a company that has not answered', async () => {
+      vi.stubEnv('COMPANY_QUESTIONS_COMPANY_IDS', 'company-1')
+      const result = await brief({ profile: null, agentQuestions: { allowed: false, decided_at: null } })
+      expect(result.company.agent_questions).toEqual({ allowed: false, decided_at: null })
+    })
+
+    it('leaves the key out where the question list is switched off, whatever the row says', async () => {
+      vi.stubEnv('COMPANY_QUESTIONS_COMPANY_IDS', '')
+      const result = await brief({ profile: null, agentQuestions: { allowed: true, decided_at: '2026-12-04T09:00:00.000Z' } })
+      expect(result.company).not.toHaveProperty('agent_questions')
+    })
+
+    it('keeps the key out of the outputSchema and out of required: the tools/list budget holds', () => {
+      const tool = tools.find((t) => t.name === 'gnubok_get_agent_briefing')!
+      const schema = tool.outputSchema as { required: string[]; properties: { company: { properties: Record<string, unknown>; required: string[] } } }
+      expect(schema.properties.company.properties).not.toHaveProperty('agent_questions')
+      expect(schema.properties.company.required).not.toContain('agent_questions')
     })
   })
 
@@ -483,6 +629,9 @@ describe('gnubok_get_agent_briefing tool', () => {
       "A note about one purchase or verifikat (who took part, what a receipt was for) goes on that verifikat with gnubok_set_voucher_note or in the booking's description, not here."
     expect(result.where_to_find[0]).toMatch(/^memory: /)
     expect(result.where_to_find[0]).toContain(purchaseNotePlace)
+    // Where a person sees these facts in the app, and that arkiv.facts is another list.
+    expect(result.where_to_find[0]).toContain('/wiki?view=memory')
+    expect(result.where_to_find[0]).toContain('arkiv.facts')
     expect(tools.find((t) => t.name === 'gnubok_remember_fact')!.description).toContain(purchaseNotePlace)
     expect(result.memory_truncated).toBeUndefined()
   })
@@ -807,6 +956,26 @@ describe('capabilities digest', () => {
     }
   }
 
+  // In the Bolaget rollout unless a test says otherwise, so each digest
+  // below shows only what its test is about.
+  beforeEach(() => {
+    vi.stubEnv('BOLAGET_COMPANY_IDS', COMPANY)
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  it('names Avtal och åtaganden under year-end when the rollout does not name the company', async () => {
+    vi.stubEnv('BOLAGET_COMPANY_IDS', '')
+    const supabase = withCapabilityReads({ entityType: 'aktiebolag', paysSalaries: null, grants: ALL_GRANTS })
+    const result = (await tool().execute({}, COMPANY, 'user-1', supabase as never, { type: 'api_key' })) as {
+      capabilities?: unknown
+    }
+    expect(result.capabilities).toEqual([
+      { id: 'year-end', status: 'active', reasons: [], parts: [{ id: 'commitments', status: 'off', reasons: ['switched_on_per_company'] }] },
+    ])
+  })
+
   it('lists only the modules that are not active, as id, status and reasons', async () => {
     const supabase = withCapabilityReads({
       entityType: 'enskild_firma',
@@ -1078,18 +1247,25 @@ describe('grants (Profiles and Suggestions, step 4)', () => {
 describe('skatteverket_connection health block', () => {
   const tool = () => tools.find((t) => t.name === 'gnubok_get_agent_briefing')!
   const originalEnabled = process.env.SKATTEVERKET_ENABLED
+  // The filing readiness reads on the service role whichever client the tool
+  // gets (skv-connection-health.ts), as on MCP: it reads the same rows here.
+  const withServiceReads = <T>(supabase: T): T => {
+    vi.mocked(createServiceClientNoCookies).mockReturnValue(supabase as never)
+    return supabase
+  }
 
   beforeEach(() => {
     process.env.SKATTEVERKET_ENABLED = 'true'
   })
 
   afterEach(() => {
+    vi.mocked(createServiceClientNoCookies).mockReset()
     if (originalEnabled === undefined) delete process.env.SKATTEVERKET_ENABLED
     else process.env.SKATTEVERKET_ENABLED = originalEnabled
   })
 
   it('omits the block entirely for a company that never connected', async () => {
-    const supabase = mockSupabase({ profile: null, skvTokenRows: [] })
+    const supabase = withServiceReads(mockSupabase({ profile: null, skvTokenRows: [] }))
     const result = (await tool().execute(
       {},
       'company-1',
@@ -1102,10 +1278,10 @@ describe('skatteverket_connection health block', () => {
 
   it('omits the block when the skatteverket extension is disabled, even with a token row', async () => {
     process.env.SKATTEVERKET_ENABLED = 'false'
-    const supabase = mockSupabase({
+    const supabase = withServiceReads(mockSupabase({
       profile: null,
       skvTokenRows: [{ user_id: 'user-1', status: 'active', created_at: '2026-08-25T09:12:00Z' }],
-    })
+    }))
     const result = (await tool().execute(
       {},
       'company-1',
@@ -1118,7 +1294,7 @@ describe('skatteverket_connection health block', () => {
 
   it('reports an active personal session with its connect time (the ~65 min fuse)', async () => {
     const connectedAt = new Date(Date.now() - 5 * 60_000).toISOString()
-    const supabase = mockSupabase({
+    const supabase = withServiceReads(mockSupabase({
       profile: null,
       skvTokenRows: [{
         user_id: 'user-1',
@@ -1128,7 +1304,7 @@ describe('skatteverket_connection health block', () => {
         refresh_count: 0,
         refresh_token: 'ciphertext',
       }],
-    })
+    }))
     const result = (await tool().execute(
       {},
       'company-1',
@@ -1157,7 +1333,7 @@ describe('skatteverket_connection health block', () => {
     // ago. The status line stays the company's truth, and `filing` says what
     // gnubok_vat_declaration_validate/_submit will answer this caller.
     const memberConnectedAt = new Date(Date.now() - 3 * 60_000).toISOString()
-    const supabase = mockSupabase({
+    const supabase = withServiceReads(mockSupabase({
       profile: null,
       userFullName: 'Anna Admin',
       skvTokenRows: [
@@ -1178,7 +1354,7 @@ describe('skatteverket_connection health block', () => {
           refresh_token: 'ciphertext',
         },
       ],
-    })
+    }))
     const result = (await tool().execute({}, 'company-1', 'user-1', supabase as never, { type: 'api_key' })) as {
       skatteverket_connection?: {
         status: string
@@ -1196,12 +1372,12 @@ describe('skatteverket_connection health block', () => {
   })
 
   it('reports needs_reconsent with the directive message so the agent warns the user up front', async () => {
-    const supabase = mockSupabase({
+    const supabase = withServiceReads(mockSupabase({
       profile: null,
       skvTokenRows: [
         { user_id: 'user-1', status: 'needs_reconsent', created_at: '2026-08-25T08:00:00Z' },
       ],
-    })
+    }))
     const result = (await tool().execute(
       {},
       'company-1',

@@ -3,7 +3,7 @@
 import { useState, useEffect, useRef } from 'react'
 import { useAccounts } from '@/lib/reference-data/hooks'
 import { useParams, useRouter, useSearchParams } from 'next/navigation'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -20,7 +20,9 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import {
+  ArrowPathIcon,
   ArrowUturnLeftIcon,
+  ArrowsRightLeftIcon,
   BuildingLibraryIcon,
   CalendarDaysIcon,
   CheckCircleIcon,
@@ -43,13 +45,20 @@ import { supplierInvoiceStatusDisplay } from '@/lib/supplier-invoices/status-dis
 import type { StatusChip } from '@/lib/status-display'
 const PaymentFileDialog = dynamic(() => import('@/components/supplier-invoices/PaymentFileDialog'), { ssr: false })
 const PayViaBankDialog = dynamic(() => import('@/components/payments/PayViaBankDialog'), { ssr: false })
+// "Bifoga underlag": the inbox picker, loaded when it is first used.
+const InboxDocumentPicker = dynamic(() => import('@/components/bookkeeping/InboxDocumentPicker'), { ssr: false })
 import { fetchPaymentsAvailability } from '@/components/payments/payments-client'
 import { SupplierPayeeAlertLine } from '@/components/payments/SupplierPayeeAlertLine'
+import { fetchInvoicePayee } from '@/components/payments/payee-change-client'
+import { todayIsoStockholm } from '@/lib/dates/iso'
+import { readBankHeldPaymentSentences } from '@/components/payments/BankHeldPaymentNotes'
 import { AccountChip } from '@/components/ui/account-chip'
 import { CategoryPopover } from '@/components/transactions/CategoryPopover'
 import TemplatePicker from '@/components/transactions/TemplatePicker'
 import { DocumentViewButton } from '@/components/bookkeeping/DocumentViewButton'
+import JournalEntryAttachments from '@/components/bookkeeping/JournalEntryAttachments'
 import { AccrualLineInfo, useInvoiceAccrualSchedules } from '@/components/bookkeeping/AccrualLineInfo'
+import { SupplierInvoiceBookingLines, bookingLinesVersion } from '@/components/supplier-invoices/BookingLines'
 import { useCompanySettings } from '@/components/settings/useSettings'
 import useSWR from 'swr'
 import { StageSteps } from '@/components/supplier-invoices/StageSteps'
@@ -76,11 +85,18 @@ import {
 } from '@/lib/supplier-invoices/lifecycle'
 import { DetailPager } from '@/components/common/DetailPager'
 import { SupplierPaymentDialog } from '@/components/supplier-invoices/SupplierPaymentDialog'
+import { supplierInvoiceBankAppQr } from '@/lib/payments/bank-app-qr'
 import { PaymentReferenceDialog } from '@/components/supplier-invoices/PaymentReferenceDialog'
+import { SupplierInvoiceNoteDialog } from '@/components/supplier-invoices/SupplierInvoiceNoteDialog'
+import { ChangeSupplierDialog } from '@/components/supplier-invoices/ChangeSupplierDialog'
+import { supplierChangeRowRefusal } from '@/lib/supplier-invoices/change-supplier-rules'
+import { DueDateDialog } from '@/components/supplier-invoices/DueDateDialog'
 import { SupplierInvoiceAttestPanel, useSupplierInvoiceAttest } from '@/components/supplier-invoices/SupplierInvoiceAttestPanel'
+import { useAttestPolicyOn } from '@/components/supplier-invoices/use-attest-policy-on'
 import { listContextKey } from '@/lib/navigation/list-context'
 import { useCompanyOptional } from '@/contexts/CompanyContext'
 import type { SupplierInvoice, SupplierInvoiceItem, SupplierInvoicePayment } from '@/types'
+import type { AvailableInboxDoc } from '@/lib/documents/inbox-available'
 import { DetailPageSkeleton } from '@/components/common/DetailPageSkeleton'
 import { AttnLine } from '@/components/ui/attn-line'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
@@ -187,9 +203,39 @@ function SupplierInvoiceDocument({ documentId, openLabel }: { documentId: string
   )
 }
 
+/**
+ * Every underlag on the invoice's registration verifikat, the invoice's own
+ * file among them, in the verifikat page's list: a paper invoice photographed
+ * page by page arrives as several documents, and the pages after the first
+ * are linked to the verifikat. "Välj från inkorgen" and "Lägg till underlag"
+ * link through the same doors as on the verifikat page, and a link only adds:
+ * a document on a verifikat stays (arkivering, BFL 7 kap). The parent keys
+ * it by the verifikat, so the pager's next invoice starts from its own count.
+ */
+function RegistrationUnderlag({ journalEntryId }: { journalEntryId: string }) {
+  const t = useTranslations('supplier_invoice_detail')
+  const [count, setCount] = useState(0)
+  return (
+    <DetailSection
+      kicker={t('underlag_title')}
+      aside={
+        count > 0 ? (
+          <span className="text-xs tabular-nums text-muted-foreground">{t('underlag_count', { count })}</span>
+        ) : undefined
+      }
+    >
+      <JournalEntryAttachments journalEntryId={journalEntryId} onCountChange={setCount} variant="section" />
+    </DetailSection>
+  )
+}
+
 export default function SupplierInvoiceDetailPage() {
   const { canWrite } = useCanWrite()
   const { settings: companySettings } = useCompanySettings()
+  // Attest is a step only with the company's attest policy on
+  // (companyAttestsSupplierInvoices); without one a registered invoice is
+  // ready to pay as it stands.
+  const attestPolicyOn = useAttestPolicyOn()
   // The invoice's place on the flow (UI v2 PR 6), derived server-side.
   const routeParams = useParams()
   const invoiceIdParam = typeof routeParams.id === 'string' ? routeParams.id : ''
@@ -205,11 +251,19 @@ export default function SupplierInvoiceDetailPage() {
   // Where the attest stands under the company's attest policy: who attested,
   // who is left, and whether this user may attest at all.
   const { data: attestState, mutate: mutateAttest } = useSupplierInvoiceAttest(invoiceIdParam || null)
+  // What holds the invoice's payments for its bank details, the view the
+  // attention line reads: the bank-app code waits for the same decision.
+  const { data: payeeView, error: payeeViewError, mutate: mutatePayeeView } = useSWR(
+    invoiceIdParam ? `/api/supplier-invoices/${invoiceIdParam}/payee` : null,
+    () => fetchInvoicePayee(invoiceIdParam),
+  )
   const params = useParams()
   const router = useRouter()
   const company = useCompanyOptional()?.company ?? null
   const { toast } = useToast()
   const t = useTranslations('supplier_invoice_detail')
+  const locale = useLocale()
+  const tBankHeld = useTranslations('bank_held_payment')
   const tAttest = useTranslations('supplier_invoice_attest')
   const tCommon = useTranslations('common')
   // The list page's "Betald {date}" label, so the header reads like the row.
@@ -236,12 +290,18 @@ export default function SupplierInvoiceDetailPage() {
   // shows the spinner while the others only disable. A single boolean put
   // identical pending feedback (none) on every button at once.
   const [processingAction, setProcessingAction] = useState<
-    'approve' | 'book' | 'bank_entered' | 'auto_debit' | 'credit' | 'uncredit' | 'unlink_voucher' | 'delete' | null
+    'approve' | 'book' | 'bank_entered' | 'auto_debit' | 'attach_underlag' | 'credit' | 'uncredit' | 'unlink_voucher' | 'delete' | null
   >(null)
   const isProcessing = processingAction !== null
+  // "Bifoga underlag": the inbox picker, mounted when first opened.
+  const [underlagPickerUsed, setUnderlagPickerUsed] = useState(false)
+  const [isUnderlagPickerOpen, setIsUnderlagPickerOpen] = useState(false)
   const [isFileDialogOpen, setIsFileDialogOpen] = useState(false)
   const [isBankDialogOpen, setIsBankDialogOpen] = useState(false)
   const [isOcrDialogOpen, setIsOcrDialogOpen] = useState(false)
+  const [isNoteDialogOpen, setIsNoteDialogOpen] = useState(false)
+  const [isChangeSupplierOpen, setIsChangeSupplierOpen] = useState(false)
+  const [isDueDateDialogOpen, setIsDueDateDialogOpen] = useState(false)
   // Betala via banken is offered where bank payments are switched on for the
   // company (GET /api/payments/availability), beside the payment file.
   const [bankPaymentsAvailable, setBankPaymentsAvailable] = useState(false)
@@ -268,6 +328,14 @@ export default function SupplierInvoiceDetailPage() {
   // invoice A's row and payment-form defaults under invoice B's URL. Only the
   // newest request may write state.
   const fetchSeqRef = useRef(0)
+
+  // The invoice the page shows now. handleCredit reads the bank's payments
+  // before its confirm opens, and a pager step during that read must not open
+  // the confirm, which names no invoice, over a different one.
+  const shownInvoiceIdRef = useRef(String(params.id))
+  useEffect(() => {
+    shownInvoiceIdRef.current = String(params.id)
+  }, [params.id])
 
   // Resolves to the invoice it committed, or null when it committed none (an
   // error, or a newer fetch owns the page), so a caller can act on fresh data.
@@ -401,6 +469,31 @@ export default function SupplierInvoiceDetailPage() {
     }
   }
 
+  // "Bifoga underlag" (an invoice registered or moved in without its file):
+  // the PDF picked in the inbox becomes the invoice's underlag through the
+  // same update as its dates and reference; the server's rules decide
+  // (lib/supplier-invoices/attach-underlag.ts), and the invoice's anchoring
+  // puts it on the verifikat once payment or Bokför posts one.
+  async function handleAttachUnderlag(doc: AvailableInboxDoc) {
+    setProcessingAction('attach_underlag')
+    try {
+      const res = await fetch(`/api/supplier-invoices/${params.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ document_id: doc.document_id }),
+      })
+      const result = await res.json()
+      if (!res.ok) {
+        toast({ title: t('attach_underlag_failed_title'), description: getErrorMessage(result, { context: 'supplier_invoice' }), variant: 'destructive' })
+      }
+      await fetchInvoice()
+    } catch (err) {
+      toast({ title: t('attach_underlag_failed_title'), description: getErrorMessage(err, { context: 'supplier_invoice' }), variant: 'destructive' })
+    } finally {
+      setProcessingAction(null)
+    }
+  }
+
   // #967: deferred booking: create the registration verifikat afterwards.
   // A posting action confirms up front with the outcome (as Bokför on a
   // customer invoice does), naming the date the server books it on. The date
@@ -446,9 +539,29 @@ export default function SupplierInvoiceDetailPage() {
     // accounted#58: a deferring company's unbooked invoice is booked first,
     // on its own date, then reversed by the credit.
     const booksFirst = !!invoice && supplierCreditBooksOriginalFirst(companySettings, invoice)
+    // A payment the bank holds for the invoice (Betala via banken), said
+    // before the confirm: a signed one still goes out, so the credit is
+    // refused until it is cancelled; an unsigned one is cancelled at the bank.
+    // The read waits up to 2 s: the menu shows it working, and a step to
+    // another invoice meanwhile drops this credit instead of confirming it
+    // over that invoice.
+    const creditFor = String(params.id)
+    let bankPaymentNotes: string[] = []
+    setProcessingAction('credit')
+    try {
+      bankPaymentNotes = invoiceIdParam
+        ? await readBankHeldPaymentSentences([invoiceIdParam], 'other', locale, tBankHeld('check_failed'))
+        : []
+    } finally {
+      setProcessingAction(null)
+    }
+    if (shownInvoiceIdRef.current !== creditFor) return
     const ok = await confirmAction({
       title: t('credit_confirm_title'),
-      description: t(booksFirst ? 'credit_confirm_description_books_first' : 'credit_confirm_description'),
+      description: [
+        t(booksFirst ? 'credit_confirm_description_books_first' : 'credit_confirm_description'),
+        ...bankPaymentNotes,
+      ].join('\n\n'),
       confirmLabel: t('credit_confirm_label'),
       variant: 'warning',
     })
@@ -605,7 +718,7 @@ export default function SupplierInvoiceDetailPage() {
   }, [creditOnArrival, invoice, params.id, canWrite, router, handleCredit])
 
   if (isLoading) {
-    return <DetailPageSkeleton cards={3} />
+    return <DetailPageSkeleton layout="document" />
   }
 
   // A pager step that failed leaves the previous invoice in state: never show
@@ -632,6 +745,11 @@ export default function SupplierInvoiceDetailPage() {
   // The OCR can be added or corrected until the invoice is paid: a payee
   // under hard OCR control refuses a payment without it.
   const ocrEditable = canWrite && isUnsettledSupplierInvoiceStatus(invoice.status) && !invoice.is_credit_note
+  // The due date moves on the statuses the header rule takes
+  // (lib/supplier-invoices/update-header.ts): registered, approved, overdue.
+  const dueDateEditable = canWrite && isUnsettledSupplierInvoiceStatus(invoice.status)
+  // The free note: the same header rule, so it is written while the invoice is unsettled.
+  const notesEditable = canWrite && isUnsettledSupplierInvoiceStatus(invoice.status)
   async function changeLineAccount(itemId: string, account: string) {
     try {
       const res = await fetch(`/api/supplier-invoices/${params.id}/items/${itemId}`, {
@@ -683,9 +801,8 @@ export default function SupplierInvoiceDetailPage() {
   // One status element, the same as the list row and the supplier page
   // (lib/supplier-invoices/status-display.ts): approved and paid render as
   // muted text, everything that deviates gets a chip.
-  const statusDisplay = supplierInvoiceStatusDisplay(invoice.status, {
-    attests: companyAttestsSupplierInvoices(companySettings?.accounting_method),
-  })
+  const attests = companyAttestsSupplierInvoices(companySettings?.accounting_method, attestPolicyOn)
+  const statusDisplay = supplierInvoiceStatusDisplay(invoice.status, { attests })
   const status: { label: string; exception: boolean; variant?: StatusChip } =
     invoice.status === 'paid' && invoice.paid_at
       ? { label: tList('status_paid_date', { date: formatDate(invoice.paid_at) }), exception: false }
@@ -704,14 +821,15 @@ export default function SupplierInvoiceDetailPage() {
   // Attest keys off approved_at, not the status: the overdue cron flips
   // unbooked invoices to 'overdue' just by aging, and gating on 'registered'
   // alone left them with no way through attest (#1206).
-  // Kontantmetod companies never attest: the debt is not booked before payment.
-  // The same rule keeps them out of the Att göra attest count (crm#1156).
-  // With the attest policy governing the invoice, only the people it lets
-  // attest see the button (the server refuses everyone else anyway).
+  // Only a company with an attest step is asked to attest
+  // (companyAttestsSupplierInvoices: faktureringsmetoden with the attest
+  // policy on). The same rule keeps the rest out of the Att göra attest count
+  // (crm#1156). With the attest policy governing the invoice, only the people
+  // it lets attest see the button (the server refuses everyone else anyway).
   const canApprove =
     canApproveSupplierInvoice(invoice) &&
     !invoice.is_credit_note &&
-    companyAttestsSupplierInvoices(companySettings?.accounting_method) &&
+    attests &&
     (!attestState?.required || attestState.viewer.may_approve)
   // A viewer the policy names attests too (crm#1569); everyone else with
   // read access sees the button locked, as before.
@@ -738,29 +856,44 @@ export default function SupplierInvoiceDetailPage() {
     }
   }
   // Markera som betald (and with it Befintlig verifikation): past attest, or
-  // registered where the company has no attest step (kontantmetoden), as
-  // Lägg i betalfil below already allowed (crm#1141).
-  const canMarkPaid = canMarkSupplierInvoicePaid(invoice, companySettings?.accounting_method)
+  // registered where the company has no attest step (kontantmetoden, or no
+  // attest policy on), as Lägg i betalfil below (crm#1141).
+  const canMarkPaid = canMarkSupplierInvoicePaid(invoice, companySettings?.accounting_method, attestPolicyOn)
   // After attest the next step is the betalfil to the bank, so that is the
   // header's one primary while the invoice is attested and in no open file.
   // Markera betald stays for the person who paid by hand, as a secondary.
-  // Kontantmetod companies have no attest step (canApprove above): their
-  // registered invoice is ready to pay as it stands, as on the list.
+  // A company without an attest step (canApprove above) has its registered
+  // invoice ready to pay as it stands, as on the list.
   const canAddToFile =
     !invoice.is_credit_note &&
     !invoice.auto_debit &&
     ['registered', 'approved', 'overdue'].includes(invoice.status) &&
-    (!!invoice.approved_at || !companyAttestsSupplierInvoices(companySettings?.accounting_method)) &&
+    (!!invoice.approved_at || !attests) &&
     !lifecycle?.batch &&
     !lifecycle?.payment_order
   // With bank payments on, Betala via banken comes first and the betalfil
   // second (same order as the list's bulk bar).
   const canPayViaBank = canAddToFile && bankPaymentsAvailable
+  // "Visa QR-kod för bankappen" in the payment dialogs: the invoice paid with
+  // a code scanned in the person's own bank app, the way to the bank that
+  // needs no bank connection. Only once the lifecycle, the bank-details hold
+  // and the attest hold are read (a failed read offers no code) and nothing
+  // else pays the invoice (no payment file, no bank payment).
+  const waitsForAttest = (invoice as SupplierInvoice & { waits_for_attest?: boolean | null }).waits_for_attest
+  const bankAppQr =
+    lifecycle != null && !lifecycle.batch && !lifecycle.payment_order && payeeView && !payeeViewError &&
+    typeof waitsForAttest === 'boolean'
+      ? supplierInvoiceBankAppQr(invoice, invoice.supplier, {
+          payeeHold: payeeView.hold,
+          waitsForAttest,
+          today: todayIsoStockholm(),
+        })
+      : null
   // "Inlagd i banken" (#2220) sits on the same rows as Markera som betald:
   // it is the step right before it. Viewers see the bock only when it is set.
   const showBankEntered =
     !invoice.auto_debit &&
-    canMarkSupplierInvoiceBankEntered(invoice, companySettings?.accounting_method) &&
+    canMarkSupplierInvoiceBankEntered(invoice, companySettings?.accounting_method, attestPolicyOn) &&
     (canWrite || !!invoice.bank_entered_at)
   // "Dras automatiskt" (crm#1463): changeable while the invoice is unsettled
   // and no payment file or bank payment covers it; shown when set.
@@ -771,12 +904,16 @@ export default function SupplierInvoiceDetailPage() {
     !lifecycle?.batch &&
     !lifecycle?.payment_order
   // Kreditera on the statuses the shared rule names (creditable-statuses.ts);
-  // a kontantmetod company has no attest step, so its registered invoice is
-  // creditable as it stands, as it is payable (payableSupplierInvoiceStatuses).
+  // a company without an attest step has its registered invoice creditable
+  // as it stands, as it is payable (payableSupplierInvoiceStatuses).
   const canCredit =
     isCreditableSupplierInvoiceStatus(invoice.status) ||
-    (invoice.status === 'registered' && !companyAttestsSupplierInvoices(companySettings?.accounting_method))
+    (invoice.status === 'registered' && !attests)
   const canUncredit = invoice.status === 'credited' && !invoice.is_credit_note
+  // A credited invoice's underlag can be registered again, on the right
+  // supplier: the registration form, filled from the inbox item it came from.
+  const registerAgainItemId =
+    (invoice as SupplierInvoice & { register_again_inbox_item_id?: string | null }).register_again_inbox_item_id ?? null
   // Delete is allowed while nothing would be orphaned: no booking, no
   // payments (server re-checks). 'approved'/'overdue' are included because
   // the overdue cron flips unbooked invoices there and a registered-only gate
@@ -786,9 +923,13 @@ export default function SupplierInvoiceDetailPage() {
     !invoice.is_credit_note &&
     !invoice.registration_journal_entry_id &&
     payments.length === 0
+  // Byt leverantör: the row's own rules (change-supplier-rules.ts), and no
+  // payment file or bank payment open. The server reads the rest.
+  const canChangeSupplier =
+    supplierChangeRowRefusal(invoice) === null && payments.length === 0 && !lifecycle?.batch && !lifecycle?.payment_order
   // Secondary actions collapse into one overflow menu (convention 9: one
   // obvious next step in the header, the alternatives behind a caret).
-  const hasMenu = canCredit || canDelete
+  const hasMenu = canCredit || canDelete || canChangeSupplier
   // The ways to pay collapse into one split button (convention 9) whose face
   // is the last-used mode; each mode keeps its own gate above. Attest gates
   // payment, so while attest is pending the button steps back to outline and
@@ -809,6 +950,15 @@ export default function SupplierInvoiceDetailPage() {
   ].map((option) => ({ ...option, disabled: isProcessing || !canWrite, disabledTitle: payDisabledTitle }))
   const payVariant = canApprove || hasOpenBankPaymentOrder(openPayment) ? 'outline' : 'default'
   const singlePayOption = payOptions.length === 1 ? payOptions[0] : null
+  // No underlag and no verifikat to hold one (kontantmetoden before payment,
+  // a deferred booking, an invoice moved in without its file): "Bifoga
+  // underlag" picks it in the inbox. A booked invoice adds pages through its
+  // verifikat's underlag list above; a self-billing invoice has the app's own.
+  const canAttachUnderlag =
+    !invoice.document_id &&
+    !invoice.registration_journal_entry_id &&
+    !invoice.is_self_billed &&
+    isUnsettledSupplierInvoiceStatus(invoice.status)
   // #967: registered-without-booking (deferred booking). Ekonomi books the
   // registration verifikat from here.
   const canBookAfterwards =
@@ -857,7 +1007,11 @@ export default function SupplierInvoiceDetailPage() {
         mask
         help={
           <HelpPopover>
-            {companyAttestsSupplierInvoices(companySettings?.accounting_method) ? t('help_body') : t('help_body_cash')}
+            {attests
+              ? t('help_body')
+              : companySettings?.accounting_method === 'cash'
+                ? t('help_body_cash')
+                : t('help_body_no_attest')}
           </HelpPopover>
         }
         status={statusChips}
@@ -937,6 +1091,14 @@ export default function SupplierInvoiceDetailPage() {
               {t('uncredit_button')}
             </Button>
           )}
+          {registerAgainItemId && canWrite && (
+            <Button size="toolbar" variant="outline" asChild>
+              <Link href={`/supplier-invoices/new?inbox_item_id=${registerAgainItemId}`}>
+                <ArrowPathIcon className="h-4 w-4" />
+                {t('register_again_button')}
+              </Link>
+            </Button>
+          )}
 
           {hasMenu && (
             <DropdownMenu>
@@ -956,6 +1118,12 @@ export default function SupplierInvoiceDetailPage() {
               <DropdownMenuContent align="end" className="min-w-[240px]">
                 {/* On a phone the bar's other actions are listed here first. */}
                 <PageHeaderOverflowItems />
+                {canChangeSupplier && (
+                  <DropdownMenuItem onSelect={() => setIsChangeSupplierOpen(true)} disabled={isProcessing || !canWrite}>
+                    <ArrowsRightLeftIcon className="h-4 w-4" />
+                    {t('change_supplier_button')}
+                  </DropdownMenuItem>
+                )}
                 {canCredit && (
                   <DropdownMenuItem onSelect={() => void handleCredit()} disabled={isProcessing || !canWrite}>
                     <DocumentTextIcon className="h-4 w-4" />
@@ -964,7 +1132,7 @@ export default function SupplierInvoiceDetailPage() {
                 )}
                 {canDelete && (
                   <>
-                    {canCredit && <DropdownMenuSeparator />}
+                    {(canCredit || canChangeSupplier) && <DropdownMenuSeparator />}
                     <DropdownMenuItem
                       onSelect={() => void handleDelete()}
                       disabled={isProcessing || !canWrite}
@@ -989,7 +1157,7 @@ export default function SupplierInvoiceDetailPage() {
 
       {lifecycle && (
         <StageSteps
-          stages={stagesFor(companySettings?.accounting_method)}
+          stages={stagesFor(companySettings?.accounting_method, attestPolicyOn)}
           current={lifecycle.stage}
           dateOf={stageDate}
         />
@@ -1003,8 +1171,15 @@ export default function SupplierInvoiceDetailPage() {
           }}
         />
       )}
-      {/* Bank details the invoice states that hold its payment back. */}
-      {!invoice.is_credit_note && <SupplierPayeeAlertLine supplierInvoiceId={invoice.id} />}
+      {/* Bank details the invoice states that hold its payment back, read
+          again for the new card after Byt leverantör. */}
+      {!invoice.is_credit_note && (
+        <SupplierPayeeAlertLine
+          key={invoice.supplier_id}
+          supplierInvoiceId={invoice.id}
+          onDecided={() => void mutatePayeeView()}
+        />
+      )}
 
       {/* The invoice head is one line of facts. The number is the title, the
           dates that moved are on the strip, so only the supplier and the
@@ -1025,6 +1200,16 @@ export default function SupplierInvoiceDetailPage() {
         </span>
         <span>
           {t('due_date_label')} <span className="tabular-nums text-foreground">{formatDate(invoice.due_date)}</span>
+          {dueDateEditable && (
+            <button
+              type="button"
+              onClick={() => setIsDueDateDialogOpen(true)}
+              aria-label={t('due_date_dialog_title')}
+              className="ml-1.5 text-muted-foreground underline-offset-2 hover:underline"
+            >
+              {t('due_date_edit')}
+            </button>
+          )}
         </span>
         <span>
           {t('arrival_number_label')} <span className="tabular-nums text-foreground">#{invoice.arrival_number}</span>
@@ -1074,6 +1259,16 @@ export default function SupplierInvoiceDetailPage() {
           {/* The supplier's own document, shown as the file itself. */}
           {invoice.document_id && (
             <SupplierInvoiceDocument documentId={invoice.document_id} openLabel={t('view_document')} />
+          )}
+
+          {/* All of the invoice's underlag, the pages after the first among
+              them. Before the invoice is booked there is no verifikat to hold
+              them, and the invoice's own file above is what the page shows. */}
+          {invoice.registration_journal_entry_id && (
+            <RegistrationUnderlag
+              key={invoice.registration_journal_entry_id}
+              journalEntryId={invoice.registration_journal_entry_id}
+            />
           )}
 
           {/* Invoice lines: the list-page table idiom straight on the panel, with
@@ -1168,9 +1363,32 @@ export default function SupplierInvoiceDetailPage() {
             </div>
           </DetailSection>
 
-          {invoice.notes && (
-            <DetailSection kicker={t('notes_title')}>
-              <p className="py-2 text-sm text-muted-foreground whitespace-pre-wrap">{invoice.notes}</p>
+          {(invoice.notes || notesEditable) && (
+            <DetailSection
+              kicker={t('notes_title')}
+              aside={
+                invoice.notes && notesEditable ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsNoteDialogOpen(true)}
+                    className="text-xs text-muted-foreground underline-offset-2 hover:underline"
+                  >
+                    {t('notes_edit')}
+                  </button>
+                ) : undefined
+              }
+            >
+              {invoice.notes ? (
+                <p className="py-2 text-sm text-muted-foreground whitespace-pre-wrap" data-ph-mask>{invoice.notes}</p>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setIsNoteDialogOpen(true)}
+                  className="py-2 text-sm text-foreground underline-offset-2 hover:underline"
+                >
+                  {t('notes_add')}
+                </button>
+              )}
             </DetailSection>
           )}
         </div>
@@ -1194,6 +1412,7 @@ export default function SupplierInvoiceDetailPage() {
                 <Link href="/payments" className="hover:underline underline-offset-4">
                   {t(paymentOrderWaitsFor(lifecycle.payment_order) ? 'bank_payment_created_unsigned' : 'bank_payment_created', {
                     date: formatDate(lifecycle.payment_order.created_at),
+                    payDate: formatDate(lifecycle.payment_order.requested_execution_date),
                   })}
                 </Link>
               </DefRow>
@@ -1306,6 +1525,12 @@ export default function SupplierInvoiceDetailPage() {
                 <span className="text-muted-foreground">{t('no_registration_voucher')}</span>
               )}
             </DefRow>
+            {/* The kontering, for every invoice: as posted (the registration
+                verifikat, or under kontantmetoden the payment's), what Bokför
+                above will post (its own dry run), or why nothing books now. */}
+            <div className="pb-2 pt-1">
+              <SupplierInvoiceBookingLines supplierInvoiceId={invoice.id} version={bookingLinesVersion(invoice)} />
+            </div>
             {invoice.payment_journal_entry_id && (
               <DefRow label={t('payment_voucher')}>
                 <Link href={`/bookkeeping/${invoice.payment_journal_entry_id}`} className="hover:underline">
@@ -1316,6 +1541,27 @@ export default function SupplierInvoiceDetailPage() {
             {invoice.document_id && (
               <DefRow label={t('document_title')}>
                 <span className="text-muted-foreground">{t('document_attached')}</span>
+              </DefRow>
+            )}
+            {canAttachUnderlag && (
+              <DefRow label={t('document_title')}>
+                <span className="flex flex-wrap items-center gap-3">
+                  <span className="text-muted-foreground">{t('document_missing')}</span>
+                  {canWrite && (
+                    <Button
+                      variant="outline"
+                      className="-my-1"
+                      onClick={() => {
+                        setUnderlagPickerUsed(true)
+                        setIsUnderlagPickerOpen(true)
+                      }}
+                      disabled={isProcessing}
+                      loading={processingAction === 'attach_underlag'}
+                    >
+                      {t('attach_underlag')}
+                    </Button>
+                  )}
+                </span>
               </DefRow>
             )}
           </DetailSection>
@@ -1330,10 +1576,18 @@ export default function SupplierInvoiceDetailPage() {
           }}
           invoiceIds={[invoice.id]}
           invoiceLabelById={new Map([[invoice.id, title]])}
+          bankAppQr={bankAppQr}
           onDone={() => {
             setIsBankDialogOpen(false)
             void mutateLifecycle()
           }}
+        />
+      )}
+      {underlagPickerUsed && (
+        <InboxDocumentPicker
+          open={isUnderlagPickerOpen}
+          onClose={() => setIsUnderlagPickerOpen(false)}
+          onSelect={(doc) => void handleAttachUnderlag(doc)}
         />
       )}
       {isFileDialogOpen && (
@@ -1350,6 +1604,25 @@ export default function SupplierInvoiceDetailPage() {
           }}
         />
       )}
+      {isChangeSupplierOpen && invoice.supplier_id && (
+        <ChangeSupplierDialog
+          invoiceId={invoice.id}
+          currentSupplierId={invoice.supplier_id}
+          booked={!!invoice.registration_journal_entry_id}
+          onOpenChange={(open) => {
+            if (!open) setIsChangeSupplierOpen(false)
+          }}
+          onChanged={() => {
+            // Read again only while the changed invoice is still the one shown.
+            // The new card can hold the payment (or release it): the bank-app
+            // code reads the hold, so it is read again too.
+            if (shownInvoiceIdRef.current === invoice.id) {
+              void fetchInvoice()
+              void mutatePayeeView()
+            }
+          }}
+        />
+      )}
       {isOcrDialogOpen && (
         <PaymentReferenceDialog
           invoiceId={invoice.id}
@@ -1360,6 +1633,26 @@ export default function SupplierInvoiceDetailPage() {
           onSaved={() => void fetchInvoice()}
         />
       )}
+      {isNoteDialogOpen && (
+        <SupplierInvoiceNoteDialog
+          invoiceId={invoice.id}
+          current={invoice.notes ?? null}
+          onOpenChange={(open) => {
+            if (!open) setIsNoteDialogOpen(false)
+          }}
+          onSaved={() => void fetchInvoice()}
+        />
+      )}
+      {isDueDateDialogOpen && (
+        <DueDateDialog
+          invoice={invoice}
+          paymentOrder={lifecycle?.payment_order ?? null}
+          onOpenChange={(open) => {
+            if (!open) setIsDueDateDialogOpen(false)
+          }}
+          onSaved={() => void Promise.all([fetchInvoice(), mutateLifecycle()])}
+        />
+      )}
       <DestructiveConfirmDialog {...confirmDialogProps} />
       {accrualSchedules.replanDialog}
 
@@ -1368,6 +1661,7 @@ export default function SupplierInvoiceDetailPage() {
         open={isPayDialogOpen}
         onOpenChange={setIsPayDialogOpen}
         defaultPaymentAccount={companySettings?.last_supplier_payment_account}
+        bankAppQr={bankAppQr}
         onPaid={async () => {
           await fetchInvoice()
         }}

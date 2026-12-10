@@ -59,7 +59,12 @@ export function sanitizeFileName(name: string): string {
  * Storage key layout for the `documents` bucket.
  *
  * NEW (company-scoped, written since 20260726092000):
- *   documents/{companyId}/{userId}/{timestamp}_{filename}
+ *   documents/{companyId}/{userId}/{uuid}_{filename}
+ *
+ * {uuid} is made for the one upload (a signed upload's is its upload id), so
+ * no two uploads share a key. Keys written before it carry the upload's
+ * millisecond in its place ({timestamp}_{filename}); they are read as they
+ * stand, and nothing renames them.
  *
  * LEGACY (uploader-scoped, written before that migration):
  *   documents/{userId}/{timestamp}_{filename}
@@ -76,21 +81,22 @@ export function sanitizeFileName(name: string): string {
  * finds its company-scoped copy, is storage-key.ts: read, sign and remove a
  * row's object through it, never through the stored pointer alone.
  */
-export { documentStoragePathCandidates, downloadDocumentObject, isDocumentKeyOfCompany, signDocumentObject } from '@/lib/core/documents/storage-key'
+export { documentStoragePathCandidates, downloadDocumentObject } from '@/lib/core/documents/storage-key'
 export const DOCUMENTS_BUCKET = 'documents'
 const DOCUMENTS_PATH_ROOT = 'documents'
 export const SIGNED_DOCUMENT_UPLOAD_TTL_MS = 2 * 60 * 60 * 1000
 export const PENDING_DOCUMENT_UPLOAD_RETENTION_MS = 24 * 60 * 60 * 1000
 const PENDING_DOCUMENT_UPLOAD_CLEANUP_LIMIT = 100
 
-/** Build a company-scoped storage key for a new upload. */
-export function buildDocumentStoragePath(
-  companyId: string,
-  userId: string,
-  fileName: string,
-  timestamp: number = Date.now()
-): string {
-  return `${DOCUMENTS_PATH_ROOT}/${companyId}/${userId}/${timestamp}_${sanitizeFileName(fileName)}`
+/**
+ * Build a company-scoped storage key for a new upload: a key of its own,
+ * from a UUID made here. Never from the clock: the upload's millisecond gave
+ * two files of one name taken in at the same instant (two deliveries of one
+ * mail, each with the same attachment) one key, and Storage refused the
+ * second.
+ */
+export function buildDocumentStoragePath(companyId: string, userId: string, fileName: string): string {
+  return `${DOCUMENTS_PATH_ROOT}/${companyId}/${userId}/${crypto.randomUUID()}_${sanitizeFileName(fileName)}`
 }
 
 /**
@@ -140,7 +146,7 @@ export const MAX_DOCUMENT_SIZE = 10 * 1024 * 1024 // 10 MB
 // The upload allowlist and the declared-type reading live in one pure module
 // that the browser drop zones import too (crm#268); re-exported here so
 // server callers keep importing them from the document service.
-export { ALLOWED_DOCUMENT_TYPES, OFFICE_DOCUMENT_TYPES, declaredDocumentType } from '@/lib/documents/upload-types'
+export { ALLOWED_DOCUMENT_TYPES, declaredDocumentType } from '@/lib/documents/upload-types'
 
 /**
  * Validate file size and MIME type before upload.
@@ -936,6 +942,14 @@ export async function uploadDocument(
      */
     idempotency_key?: string
     /**
+     * The document's type when the caller already knows it
+     * (document_attachments.doc_type): a copy of a typed document. The
+     * classifier never types a booked document unprompted, so a copy archived
+     * straight onto a verifikat without it stays untyped. Omit it to leave
+     * the type to the classifier.
+     */
+    doc_type?: string
+    /**
      * Content dedupe for intake channels: before storing, look for a
      * current-version document in the same company with the same SHA-256 and
      * return it (marked `deduplicated`) instead of archiving a copy. Opt-in,
@@ -967,7 +981,7 @@ export async function uploadDocument(
   // Reject corrupt uploads at the boundary: see validateDocumentMagicBytes.
   if (file.type) {
     const magicError = validateDocumentMagicBytes(file.buffer, file.type, { allowImageTypeMismatch: true })
-    if (magicError) throw new Error(magicError)
+    if (magicError) throw Object.assign(new Error(magicError), { code: 'DOC_UPLOAD_INVALID_CONTENT' })
   }
   // Stored and stamped type is the validated one, never the raw client type.
   const storedMimeType = resolveStoredMimeType(file.buffer, file.type)
@@ -1007,12 +1021,10 @@ export async function uploadDocument(
 
   // Company-scoped storage key: the tenant id must be IN the key so the
   // storage RLS policy can revoke access when a membership is removed.
-  // Idempotent calls use a unique object key per attempt. Their deterministic
-  // document row, not Storage, arbitrates the race; the losing object is then
-  // removed with the service role before this function returns.
-  const storagePath = reservedDocumentId
-    ? buildReservedDocumentStoragePath(companyId, userId, crypto.randomUUID(), file.name)
-    : buildDocumentStoragePath(companyId, userId, file.name)
+  // Every call takes a key of its own. For an idempotent call the
+  // deterministic document row, not Storage, arbitrates the race; the losing
+  // object is then removed with the service role before this function returns.
+  const storagePath = buildDocumentStoragePath(companyId, userId, file.name)
 
   // Upload to Supabase Storage
   const { error: uploadError } = await supabase.storage
@@ -1049,6 +1061,7 @@ export async function uploadDocument(
       // payload, so an unlinked one writes exactly what it wrote before.
       link_basis: metadata.journal_entry_id && metadata.linkBasis ? metadata.linkBasis.link_basis : undefined,
       link_evidence: metadata.journal_entry_id && metadata.linkBasis ? metadata.linkBasis.link_evidence : undefined,
+      doc_type: metadata.doc_type ?? undefined,
     })
     .select()
     .single()
@@ -1141,7 +1154,7 @@ export async function createNewVersion(
 
   if (file.type) {
     const magicError = validateDocumentMagicBytes(file.buffer, file.type, { allowImageTypeMismatch: true })
-    if (magicError) throw new Error(magicError)
+    if (magicError) throw Object.assign(new Error(magicError), { code: 'DOC_UPLOAD_INVALID_CONTENT' })
   }
   const storedMimeType = resolveStoredMimeType(file.buffer, file.type)
 

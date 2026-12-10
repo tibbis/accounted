@@ -76,6 +76,14 @@ export interface FlowState {
   context: AccountContext | null
   method: ConnectMethod
   personalNumber: string
+  /**
+   * The person signing is not the one signed in (a consultant beside the
+   * company's VD): their personnummer is typed even when one is on file. A
+   * consent is created with one PSU-ID and the bank wants that same number on
+   * every later call to it, so choosing this after a start begins again with
+   * a new consent.
+   */
+  otherSigner: boolean
   /** Nordea Corporate Netbank's logon id, typed under the personnummer at Nordea only; '' for Nordea Business. Never stored. */
   psuAuthoriserId: string
   replaceConnectionId: string | null
@@ -137,6 +145,8 @@ export interface OpenFlowOptions {
   bank?: FlowBank | null
   /** The connection the new one takes over from (switch, renewal). */
   replaceConnectionId?: string | null
+  /** The account type the replaced connection read under (connection-kind.ts replacedAccountContext); the person may still change it. */
+  context?: AccountContext | null
   /** The connection to resume at its BankID (second signatory, or a return from the bank's page). */
   connectionId?: string | null
   /** A return from the bank's own page: ok polls at once, error shows the bank's code with Försök igen. */
@@ -154,9 +164,10 @@ export function openFlow(mode: FlowMode, options: OpenFlowOptions = {}): FlowSta
     bankDetails: null,
     bankDetailsFailedBic: null,
     affiliate: null,
-    context: null,
+    context: options.context ?? null,
     method: returned ? 'redirect' : 'qr',
     personalNumber: '',
+    otherSigner: false,
     psuAuthoriserId: '',
     replaceConnectionId: options.replaceConnectionId ?? null,
     connectionId: options.connectionId ?? null,
@@ -206,6 +217,8 @@ export type FlowAction =
   | { type: 'to_bankid' }
   | { type: 'method_set'; method: ConnectMethod }
   | { type: 'personal_number_set'; value: string }
+  /** Someone else signs: the personnummer field opens, and after a start the flow goes back to a new BankID start. */
+  | { type: 'other_signer' }
   | { type: 'psu_authoriser_id_set'; value: string }
   | { type: 'start' }
   | { type: 'started'; result: CreateConnectionResult }
@@ -230,6 +243,11 @@ export type FlowAction =
   | { type: 'verification_opened'; url: string; expiresAt: string; state: VerificationState }
   | { type: 'verification_polled'; verification: VerificationView }
   | { type: 'payments_done' }
+
+/** The account type the consent is asked under, as the bank step shows it and the start sends it: the person's choice or the replaced connection's, else Företagskonto. */
+export function flowAccountContext(state: Pick<FlowState, 'context'>): AccountContext {
+  return state.context ?? 'corporate'
+}
 
 /** Whether the bank is still working on the consent: the poll keeps asking. */
 export function pollingActive(state: FlowState): boolean {
@@ -267,12 +285,25 @@ export function officeChoiceMissing(state: Pick<FlowState, 'bank' | 'bankDetails
 /**
  * Whether closing the flow removes its connection: a half-made one (a BankID
  * that was closed over, an unsaved selection) goes so no row lingers. A live
- * connection stays, and so does one resumed for the second signatory (it
- * belongs to the first); one the person came back to from the bank's page is
- * their own and goes.
+ * connection stays, also while its first sync still runs (`confirmed`: the
+ * server has made the row active), and so does one resumed for the second
+ * signatory (it belongs to the first); one the person came back to from the
+ * bank's page is their own and goes.
  */
-export function removesConnectionOnClose(state: Pick<FlowState, 'connectionId' | 'connection' | 'mode' | 'returned'>): boolean {
-  return Boolean(state.connectionId) && !state.connection && (state.mode !== 'resume' || state.returned !== null)
+export function removesConnectionOnClose(state: Pick<FlowState, 'connectionId' | 'connection' | 'mode' | 'returned' | 'confirmed'>): boolean {
+  return Boolean(state.connectionId) && !state.connection && !state.confirmed && (state.mode !== 'resume' || state.returned !== null)
+}
+
+/**
+ * Whether the BankID step asks if someone other than the person on file
+ * signs. Never on a resumed connection: a second signatory is signing the
+ * first one's consent, which starting over would leave behind (and the next
+ * start would sweep), and a return from the bank's page no longer knows which
+ * connection a switch or a renewal replaces. There the person closes and
+ * starts again, and is asked before that start.
+ */
+export function offersOtherSigner(state: Pick<FlowState, 'mode' | 'otherSigner'>, signerKnown: boolean): boolean {
+  return signerKnown && !state.otherSigner && state.mode !== 'resume'
 }
 
 /**
@@ -290,9 +321,12 @@ export type CloseOutcome = 'confirm' | 'remove' | 'close'
  * What a request to close does where the flow stands: ask first (a BankID is
  * running, a selection is unsaved), close at once and remove the half-made
  * connection behind the close (the bank has refused: there is nothing to
- * interrupt, and the row must not linger), or just close.
+ * interrupt, and the row must not linger), or just close. Once the consent
+ * is confirmed the connection is live and nothing is left to abort: it just
+ * closes, and the connection stays.
  */
-export function closeOutcome(state: Pick<FlowState, 'step' | 'pollState' | 'connectionId' | 'connection' | 'mode' | 'returned'>): CloseOutcome {
+export function closeOutcome(state: Pick<FlowState, 'step' | 'pollState' | 'connectionId' | 'connection' | 'mode' | 'returned' | 'confirmed'>): CloseOutcome {
+  if (state.confirmed) return 'close'
   if (dismissPolicy(state.step, consentRefused(state)) === 'confirm') return 'confirm'
   return removesConnectionOnClose(state) ? 'remove' : 'close'
 }
@@ -362,6 +396,7 @@ function mergeChallenge(state: FlowState, poll: ConnectionPoll): ConnectionAttem
 function startOver(state: FlowState): FlowState {
   const kept = {
     personalNumber: state.personalNumber,
+    otherSigner: state.otherSigner,
     psuAuthoriserId: state.psuAuthoriserId,
     paymentsOffered: state.paymentsOffered,
     verification: state.verification,
@@ -422,10 +457,15 @@ export function flowReducer(state: FlowState, action: FlowAction): FlowState {
 
     case 'bank_details_loaded': {
       if (!state.bank || action.details.bic !== state.bank.bic) return state
-      // A locked bank named after its sparbank (a renewal) finds itself among the affiliates.
+      // A locked bank named after its sparbank (a renewal) finds itself among
+      // the affiliates. The bank itself stays on its own row: the provider
+      // lists Swedbank among its own affiliates too, and that entry confines
+      // the consent to Swedbank's own accounts, where a sparbank customer is
+      // refused (PSU_ACCOUNT_MISSING). The own row sends no affiliate, and the
+      // bank looks in whichever of its banks holds the person's accounts.
       const bankName = state.bank.name
-      const affiliate = state.affiliate ?? action.details.affiliates.find((a) => sameName(a.name, bankName)) ?? null
-      return { ...state, bankDetails: action.details, affiliate }
+      const named = sameName(bankName, action.details.name) ? null : action.details.affiliates.find((a) => sameName(a.name, bankName))
+      return { ...state, bankDetails: action.details, affiliate: state.affiliate ?? named ?? null }
     }
 
     case 'bank_details_failed':
@@ -448,6 +488,11 @@ export function flowReducer(state: FlowState, action: FlowAction): FlowState {
 
     case 'personal_number_set':
       return { ...state, personalNumber: action.value }
+
+    case 'other_signer': {
+      const next = { ...state, otherSigner: true }
+      return state.attempt === null && state.connectionId === null ? next : startOver(next)
+    }
 
     case 'psu_authoriser_id_set':
       return { ...state, psuAuthoriserId: action.value }
@@ -495,8 +540,12 @@ export function flowReducer(state: FlowState, action: FlowAction): FlowState {
         return { ...base, failure: { code: poll.failure_code, text: poll.failure_text } }
       }
       if (poll.state === 'valid') {
-        if (state.secondConsent) {
-          // Svea's second round is through: the chosen accounts are confirmed and the first sync runs next.
+        // Svea's second round is through: the chosen accounts are confirmed
+        // and the first sync runs next. The server's word that the row is
+        // already live counts too: Svea's second consent signs on the bank's
+        // own page, so the person comes back into a resumed flow that never
+        // saw the first round, and there is no account left to choose.
+        if (state.secondConsent || poll.status === 'active') {
           return { ...base, failure: null, confirmed: true }
         }
         const accounts = poll.accounts ?? []

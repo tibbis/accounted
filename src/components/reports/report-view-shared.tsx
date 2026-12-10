@@ -4,7 +4,8 @@
 // own chunk, loaded only when FocusedReport opens that report; anything two or
 // more views share lives here instead of in a common barrel.
 
-import React from 'react'
+import React, { useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import { DocumentTextIcon, ExclamationTriangleIcon } from '@/components/icons'
 import { Input } from '@/components/ui/input'
@@ -12,7 +13,11 @@ import { Label } from '@/components/ui/label'
 import { Skeleton, LateReveal } from '@/components/ui/skeleton'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { AccountNumber } from '@/components/ui/account-number'
-import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
+import {
+  REPORT_FILTER_SLOT_ID,
+  ReportExportMenu,
+  type ReportExportItem,
+} from '@/components/reports/ReportExportMenu'
 import { accountDrilldownClick, type AccountDrilldown } from '@/components/reports/drilldown-click'
 import { cn, formatAmount } from '@/lib/utils'
 import { LIST_BLEED_CLASS } from '@/components/ui/dry-table'
@@ -60,9 +65,60 @@ export function reportQuery(
   if (range?.toDate) params.set('to_date', range.toDate)
   if (dimensionFilter) {
     params.set('dim_no', dimensionFilter.dimNo)
-    params.set('dim_code', dimensionFilter.code)
+    for (const code of dimensionFilter.codes) params.append('dim_code', code)
   }
   return params.toString()
+}
+
+/**
+ * The end of the focused report page's picker row (REPORT_FILTER_SLOT_ID),
+ * resolved after mount; null where the view renders without that row. A view
+ * calls it before its loading state, so the slot is known by the time its
+ * figures arrive and nothing renders in place first and moves after.
+ */
+export function useReportFilterSlot(): HTMLElement | null {
+  const [slot, setSlot] = useState<HTMLElement | null>(null)
+  useEffect(() => {
+    setSlot(document.getElementById(REPORT_FILTER_SLOT_ID))
+  }, [])
+  return slot
+}
+
+/** A fact about the report at the right end of the picker row: one muted 12px line. */
+export const REPORT_FILTER_FACT_CLASS = 'ml-auto text-xs text-muted-foreground tabular-nums'
+
+/**
+ * A fact about the whole report (the latest posted vouchers) and its
+ * Exportera. On the focused report page the fact sits at the right end of the
+ * picker row and Exportera in the top bar, so neither starts a row of its own;
+ * on paper, where the pickers are hidden, the fact prints above the report.
+ * Without the picker row the two share one row above the report.
+ */
+export function ReportFactAndExport({
+  filterSlot,
+  fact,
+  exportItems,
+}: {
+  /** The view's useReportFilterSlot(). */
+  filterSlot: HTMLElement | null
+  fact: string | null
+  exportItems: ReportExportItem[]
+}) {
+  if (!filterSlot) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        {fact && <p className="text-sm text-muted-foreground">{fact}</p>}
+        <ReportExportMenu items={exportItems} />
+      </div>
+    )
+  }
+  return (
+    <>
+      {fact && createPortal(<p className={REPORT_FILTER_FACT_CLASS}>{fact}</p>, filterSlot)}
+      {fact && <p className="hidden text-sm text-muted-foreground print:block">{fact}</p>}
+      <ReportExportMenu items={exportItems} />
+    </>
+  )
 }
 
 export function ReportSectionTable({
@@ -113,14 +169,15 @@ export function ReportSectionTable({
                   <td className={cell}>
                     {drilldown ? <Link href={drilldown.href(row.account_number)} className="block">{row.account_name}</Link> : row.account_name}
                   </td>
-                  <td className={cn(cell, 'w-32 text-right tabular-nums whitespace-nowrap')}>{fmt(row.amount, negate)}</td>
+                  {/* translate="no": a translated page would keep a figure's old value once React updates it. */}
+                  <td translate="no" className={cn(cell, 'w-32 text-right tabular-nums whitespace-nowrap')}>{fmt(row.amount, negate)}</td>
                 </tr>
               ))}
               {/* A one-account group gets no Summa row: it would repeat the line. */}
               {section.rows.length > 1 && (
                 <tr>
                   <td colSpan={2} className={cn(cell, 'text-right text-muted-foreground')}>Summa</td>
-                  <td className={cn(cell, 'text-right font-medium text-strong tabular-nums whitespace-nowrap')}>
+                  <td translate="no" className={cn(cell, 'text-right font-medium text-strong tabular-nums whitespace-nowrap')}>
                     {fmt(section.subtotal, negate)} kr
                   </td>
                 </tr>
@@ -133,6 +190,7 @@ export function ReportSectionTable({
             <tr>
               <td colSpan={2} className="px-2 pb-2 pt-5 align-baseline text-[13px] font-medium text-strong">{footer.label}</td>
               <td
+                translate="no"
                 className={cn(
                   'px-2 pb-2 pt-5 text-right align-baseline text-strong tabular-nums whitespace-nowrap',
                   footer.headline ? 'font-display text-3xl' : 'text-[13px] font-medium',

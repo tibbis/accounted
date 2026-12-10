@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest'
-import { bankDetailsSettled, closeOutcome, consentRefused, displayBankName, flowReducer, officeChoiceMissing, openFlow, pollingActive, redirectInFlight, removesConnectionOnClose, signingApproach, stepAfterActivation, type FlowState } from '../connect-flow-reducer'
+import { bankDetailsSettled, closeOutcome, consentRefused, displayBankName, flowAccountContext, flowReducer, officeChoiceMissing, offersOtherSigner, openFlow, pollingActive, redirectInFlight, removesConnectionOnClose, signingApproach, stepAfterActivation, type FlowState } from '../connect-flow-reducer'
+import { replacedAccountContext } from '../connection-kind'
 import type { BankIdChallenge, ConnectionAttempt, ConnectionPoll, ConnectionView, OpenPaymentsBankDetails, PolledAccount } from '../open-payments-client'
 import { selectionBlocker } from '../account-selection'
 
 const SWEDBANK = { bic: 'SWEDSESS', name: 'Swedbank' }
-const SPARBANK = { id: '08999', name: 'Sparbanken Nord' }
-const DETAILS: OpenPaymentsBankDetails = { bic: 'SWEDSESS', name: 'Swedbank', decoupled: true, redirect: false, affiliates: [SPARBANK], transaction_history_max_days: 88, extended_transaction_history_max_days: 760 }
+const SPARBANK = { id: '08111', name: 'Sparbanken Nord' }
+// The provider lists Swedbank itself among the banks behind its BIC (08999), beside the sparbanker.
+const SWEDBANK_AFFILIATE = { id: '08999', name: 'Swedbank' }
+const DETAILS: OpenPaymentsBankDetails = { bic: 'SWEDSESS', name: 'Swedbank', decoupled: true, redirect: false, affiliates: [SPARBANK, SWEDBANK_AFFILIATE], transaction_history_max_days: 88, extended_transaction_history_max_days: 760 }
 const REDIRECT_BANK = { bic: 'REDIRSES', name: 'Redirect Bank', decoupled: false, redirect: true }
 const REDIRECT_CHALLENGE: BankIdChallenge = { approach: 'redirect', autostartToken: null, qrData: null, qrImage: null, redirectUrl: 'https://bank.example/sign' }
 
@@ -82,6 +85,20 @@ describe('openFlow', () => {
     expect(flowReducer(resolved, { type: 'bank_resolved', bic: 'OTHER' }).bank).toEqual(SWEDBANK)
   })
 
+  it('a sole trader\'s switch from a connection on the private agreement asks the bank under that agreement', () => {
+    // The Enable Banking row read the owner's private agreement (psu_type
+    // 'personal'). The switch used to start on Företagskonto, and the bank
+    // answered PSU_ACCOUNT_MISSING on every try while the old row kept reading.
+    const switching = openFlow('switch', { bank: SWEDBANK, replaceConnectionId: 'old', context: replacedAccountContext({ psu_type: 'personal' }, true) })
+    expect(switching.context).toBe('private')
+    expect(flowAccountContext(switching)).toBe('private')
+    // The person can still pick the company agreement in the bank step.
+    expect(flowAccountContext(flowReducer(switching, { type: 'context_set', context: 'corporate' }))).toBe('corporate')
+    // Nothing carried: Företagskonto, as for a new connection.
+    expect(flowAccountContext(openFlow('switch', { bank: SWEDBANK, replaceConnectionId: 'old' }))).toBe('corporate')
+    expect(flowAccountContext(openFlow('new'))).toBe('corporate')
+  })
+
   it('a resume opens at the BankID step of the named connection and polls at once', () => {
     const resumed = openFlow('resume', { connectionId: 'c-9' })
     expect(resumed.step).toBe('bankid')
@@ -128,6 +145,20 @@ describe('the sparbank picker', () => {
     )
     expect(renewing.affiliate).toEqual(SPARBANK)
     expect(displayBankName(renewing)).toBe('Sparbanken Nord')
+  })
+
+  it("leaves Swedbank on its own row, not on the provider's Swedbank among the affiliates, which reaches no sparbank", () => {
+    const picked = run(openFlow('new'), { type: 'bank_picked', bank: SWEDBANK }, { type: 'bank_details_loaded', details: DETAILS })
+    expect(picked.affiliate).toBeNull()
+    // The row stays choosable: someone with accounts in Swedbank and a sparbank picks it.
+    expect(flowReducer(picked, { type: 'affiliate_picked', affiliate: SWEDBANK_AFFILIATE }).affiliate).toEqual(SWEDBANK_AFFILIATE)
+    // A renewal or a switch of a connection named Swedbank: the server keeps that connection's own choice.
+    const renewing = run(
+      openFlow('renew', { bank: { bic: '', name: 'Swedbank' }, replaceConnectionId: 'old' }),
+      { type: 'bank_resolved', bic: 'SWEDSESS' },
+      { type: 'bank_details_loaded', details: DETAILS },
+    )
+    expect(renewing.affiliate).toBeNull()
   })
 })
 
@@ -222,6 +253,34 @@ describe('a bank that signs on its own page', () => {
     expect(pollingActive(pending)).toBe(true)
     const valid = flowReducer(pending, { type: 'polled', poll: poll({ state: 'valid', method: 'redirect', accounts: [account()] }) })
     expect(valid.step).toBe('accounts')
+  })
+
+  it("Svea: a return from the bank's page after the second consent runs the first sync instead of asking for the accounts again", () => {
+    // The browser left for Svea's page to sign the consent naming the chosen
+    // accounts, so the flow that comes back never saw the first round. The
+    // server has already saved the selection and made the row live.
+    const back = openFlow('resume', { connectionId: 'c-1', returned: { result: 'ok', code: null } })
+    expect(back.secondConsent).toBe(false)
+    const valid = flowReducer(back, { type: 'polled', poll: poll({ state: 'valid', method: 'redirect', status: 'active' }) })
+    expect(valid.confirmed).toBe(true)
+    expect(valid.step).toBe('bankid')
+    expect(pollingActive(valid)).toBe(false)
+    // While the first sync runs the row is already live: closing neither
+    // asks to abort nor removes it.
+    expect(removesConnectionOnClose(valid)).toBe(false)
+    expect(closeOutcome(valid)).toBe('close')
+    const live = flowReducer(valid, { type: 'activated', connection: view({ bank_name: 'Svea Bank', bic: 'SVEASESS' }), sync: { imported: 12 }, syncPending: false })
+    expect(live.step).toBe('done')
+    expect(live.connection?.bank_name).toBe('Svea Bank')
+    // A live connection is never removed by closing the flow.
+    expect(removesConnectionOnClose(live)).toBe(false)
+  })
+
+  it("Svea: a second consent refused on the bank's page still closes at once and removes the half-made row", () => {
+    const back = openFlow('resume', { connectionId: 'c-1', returned: { result: 'error', code: 'SIGNING_UNSUCCESSFUL' } })
+    const refused = flowReducer(back, { type: 'polled', poll: poll({ state: 'failed', method: 'redirect', failure_code: 'SIGNING_UNSUCCESSFUL' }) })
+    expect(refused.confirmed).toBe(false)
+    expect(closeOutcome(refused)).toBe('remove')
   })
 
   it('a redirect return whose consent lists no account still ends the wait at the accounts step, which says so (crm#1445)', () => {
@@ -436,6 +495,53 @@ describe('a consent poll that gave up', () => {
   })
 })
 
+describe('someone other than the person on file signs', () => {
+  const atBankId = run(openFlow('new'), { type: 'bank_picked', bank: SWEDBANK }, { type: 'context_set', context: 'corporate' }, { type: 'to_bankid' })
+
+  it('is off when the flow opens', () => {
+    expect(openFlow('new').otherSigner).toBe(false)
+  })
+
+  it('before the start only opens the personnummer field: nothing else changes', () => {
+    const other = flowReducer(atBankId, { type: 'other_signer' })
+    expect(other).toEqual({ ...atBankId, otherSigner: true })
+  })
+
+  it('after a refused BankID starts over for a new consent, keeping the bank, and stays through a later Börja om', () => {
+    const refused = run(atBankId, { type: 'start' }, { type: 'started', result: { connection_id: 'c-1', attempt: attempt({ state: 'failed', failure_code: 'AUTHENTICATION_FAILED' }) } })
+    expect(consentRefused(refused)).toBe(true)
+    const other = flowReducer(refused, { type: 'other_signer' })
+    expect(other.otherSigner).toBe(true)
+    expect(other.step).toBe('bankid')
+    expect(other.bank).toEqual(SWEDBANK)
+    expect(other.context).toBe('corporate')
+    expect(other.connectionId).toBeNull()
+    expect(other.attempt).toBeNull()
+    expect(other.pollState).toBeNull()
+    expect(other.failure).toBeNull()
+    expect(consentRefused(other)).toBe(false)
+    const again = run(other, { type: 'personal_number_set', value: '199001011234' }, { type: 'start' }, { type: 'started', result: { connection_id: 'c-2', attempt: attempt() } })
+    const over = run(again, { type: 'poll_gave_up', reason: 'refused', text: 'x' }, { type: 'start_over' })
+    expect(over.otherSigner).toBe(true)
+    expect(over.personalNumber).toBe('199001011234')
+  })
+
+  it('is offered to a person with a number on file, until the field is open', () => {
+    expect(offersOtherSigner(atBankId, true)).toBe(true)
+    expect(offersOtherSigner(atBankId, false)).toBe(false)
+    expect(offersOtherSigner(flowReducer(atBankId, { type: 'other_signer' }), true)).toBe(false)
+    expect(offersOtherSigner(openFlow('switch', { bank: SWEDBANK, replaceConnectionId: 'old' }), true)).toBe(true)
+    expect(offersOtherSigner(openFlow('renew', { bank: SWEDBANK, replaceConnectionId: 'old' }), true)).toBe(true)
+  })
+
+  it('is never offered on a resumed connection: starting over would leave the first signatory\'s consent behind', () => {
+    const second = flowReducer(openFlow('resume', { connectionId: 'c-1' }), { type: 'polled', poll: poll({ state: 'failed' }) })
+    expect(consentRefused(second)).toBe(true)
+    expect(offersOtherSigner(second, true)).toBe(false)
+    expect(offersOtherSigner(openFlow('resume', { connectionId: 'c-1', returned: { result: 'error', code: 'SCA_FAILED' } }), true)).toBe(false)
+  })
+})
+
 describe('closing the flow over a running BankID', () => {
   const started = run(openFlow('new'), { type: 'bank_picked', bank: SWEDBANK }, { type: 'context_set', context: 'corporate' }, { type: 'to_bankid' }, { type: 'start' }, {
     type: 'started',
@@ -623,6 +729,8 @@ describe('the accounts step', () => {
     expect(confirmed.step).toBe('bankid')
     expect(confirmed.confirmed).toBe(true)
     expect(pollingActive(confirmed)).toBe(false)
+    // The row is live from here: closing during the first sync keeps it.
+    expect(closeOutcome(confirmed)).toBe('close')
     const connection = view({ bank_name: 'Svea Bank', bic: 'SVEASESS', consent_expires: null })
     const live = flowReducer(confirmed, { type: 'activated', connection, sync: { imported: 3 }, syncPending: false })
     expect(live.step).toBe('done')

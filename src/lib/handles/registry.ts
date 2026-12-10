@@ -57,7 +57,7 @@ export const HANDLE_RESOURCES = [
   { type: 'customer', prefix: 'cus', label: 'customer', segments: ['customers'], fields: ['customer'] },
   { type: 'supplier', prefix: 'sup', label: 'supplier', segments: ['suppliers'], fields: ['supplier'] },
   { type: 'transaction', prefix: 'txn', label: 'bank transaction', segments: ['transactions'], fields: ['transaction'] },
-  { type: 'document', prefix: 'doc', label: 'document', segments: ['documents', 'underlag'], fields: ['document'] },
+  { type: 'document', prefix: 'doc', label: 'document', segments: ['documents', 'underlag', 'attachments'], fields: ['document'] },
   { type: 'pending_operation', prefix: 'pop', label: 'pending operation', segments: ['pending-operations'], fields: ['pending_operation'] },
   { type: 'fiscal_period', prefix: 'fp', label: 'fiscal period', segments: ['fiscal-periods'], fields: ['fiscal_period', 'period'] },
   { type: 'accrual_schedule', prefix: 'acs', label: 'accrual schedule', segments: ['accrual-schedules'], fields: ['accrual_schedule'] },
@@ -91,6 +91,8 @@ export const HANDLE_RESOURCES = [
   // migration), the subject of its ledger.history_import business event.
   // Types no v1 path or field yet: the import routes keep their plain UUIDs.
   { type: 'sie_import', prefix: 'sie', label: 'SIE import', segments: [], fields: [] },
+  // A självfaktura prepared without a number (#4105), until it is issued.
+  { type: 'self_billing_draft', prefix: 'sbd', label: 'self-billing draft', segments: ['self-billing-drafts'], fields: ['self_billing_draft'] },
 ] as const satisfies readonly HandleResource[]
 
 export type HandleType = (typeof HANDLE_RESOURCES)[number]['type']

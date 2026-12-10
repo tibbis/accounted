@@ -10,6 +10,7 @@ import { FormSubmitRow } from '@/components/common/FormSubmitRow'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { AttnLine } from '@/components/ui/attn-line'
 import { useToast } from '@/components/ui/use-toast'
@@ -42,6 +43,12 @@ import {
 import { addressHasState } from '@/lib/invoices/postal-address'
 import type { CreateCustomerInput } from '@/types'
 import { CONSUMER_INVOICE_MAX_DAYS } from '@/lib/invoices/consumer-credit'
+import { useSendOrderWays } from '@/components/invoices/send-order/use-send-order'
+import { useNoMailDomains } from '@/components/invoices/use-no-mail-domains'
+import { DIGITAL_MAILBOX_PROVIDER_NAMES } from '@/lib/digital-mailboxes/sending-status'
+import { hasOrderToChoose, parseSendWay, type SendOrderWay } from '@/lib/invoices/send-order'
+import { CUSTOMER_PEPPOL_ID_MESSAGES, parseCustomerPeppolId } from '@/lib/invoices/peppol-identifiers'
+import { canHoldServicesSuppliedAbroad } from '@/lib/vat/services-supplied-abroad'
 
 /**
  * What the register may fill on a Swedish company's org number. No VAT
@@ -50,6 +57,9 @@ import { CONSUMER_INVOICE_MAX_DAYS } from '@/lib/invoices/consumer-credit'
  * uppgifter" on the customer page, with provenance).
  */
 const REGISTRY_FIELDS: readonly RegistryFormField[] = ['name', 'email', 'phone', 'address_line1', 'address_line2', 'postal_code', 'city']
+
+/** Skickas som: the select's value for "follow the company's order", stored as null. */
+const FOLLOW_COMPANY_ORDER = 'company'
 
 interface CustomerFormProps {
   onSubmit: (data: CreateCustomerInput) => Promise<void>
@@ -68,7 +78,11 @@ export default function CustomerForm({
   const { canWrite } = useCanWrite()
   const { toast } = useToast()
   const t = useTranslations('form_customer')
+  const tWays = useTranslations('invoice_send_order')
   const locale = useLocale() === 'en' ? 'en' : 'sv'
+  // Skickas som lists the ways this company can use, the same answer the
+  // invoice editor and the send order list read.
+  const sendWays = useSendOrderWays()
   const countryOptions = useMemo(() => getCountryOptions(locale), [locale])
   const [isValidatingVat, setIsValidatingVat] = useState(false)
   const [vatValidationResult, setVatValidationResult] = useState<{
@@ -117,6 +131,9 @@ export default function CustomerForm({
       .max(365, t('payment_terms_invalid')),
     invoice_reference: z.string().max(200, t('invoice_reference_too_long')).optional(),
     invoice_marking: z.string().max(200, t('invoice_marking_too_long')).optional(),
+    invoice_send_way: z.string().optional(),
+    peppol_id: z.string().optional(),
+    services_supplied_abroad: z.boolean().optional(),
     notes: z.string().optional(),
   }).superRefine((customer, ctx) => {
     // Konsumentkreditlagen (2026:1011): an invoice to a private person is
@@ -177,6 +194,16 @@ export default function CustomerForm({
         message: t('invoice_email_too_many', { count: MAX_INVOICE_EMAIL_COPY_RECIPIENTS }),
       })
     }
+    // The API's own parser, so the form refuses what the save would.
+    const peppolId = customer.peppol_id?.trim()
+    const parsedPeppolId = peppolId ? parseCustomerPeppolId(peppolId) : null
+    if (parsedPeppolId && !parsedPeppolId.ok) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['peppol_id'],
+        message: CUSTOMER_PEPPOL_ID_MESSAGES[parsedPeppolId.issue][locale],
+      })
+    }
   }), [t, locale])
 
   type FormData = z.infer<typeof schema>
@@ -214,9 +241,20 @@ export default function CustomerForm({
       default_payment_terms: initialData?.default_payment_terms ?? 30,
       invoice_reference: initialData?.invoice_reference ?? '',
       invoice_marking: initialData?.invoice_marking ?? '',
+      invoice_send_way: initialData?.invoice_send_way ?? FOLLOW_COMPANY_ORDER,
+      peppol_id: initialData?.peppol_id ?? '',
+      services_supplied_abroad: initialData?.services_supplied_abroad === true,
       notes: initialData?.notes || '',
     },
   })
+
+  // The email as last left (and as stored): a domain that takes no mail is
+  // said under the field, a warning only (useNoMailDomains). Another
+  // customer handed to the same form starts again from its stored address.
+  const storedEmail = initialData?.email ?? ''
+  const [leftEmail, setLeftEmail] = useState({ stored: storedEmail, value: storedEmail })
+  if (leftEmail.stored !== storedEmail) setLeftEmail({ stored: storedEmail, value: storedEmail })
+  const noMailDomains = useNoMailDomains([leftEmail.stored === storedEmail ? leftEmail.value : storedEmail])
 
   const customerType = watch('customer_type')
   const vatNumber = watch('vat_number')
@@ -264,6 +302,22 @@ export default function CustomerForm({
   // fresh personnummer replaces it); say so, because the placeholder on its own
   // reads like a rendering fault.
   const personalNumberUnreadable = watch('personal_number') === UNDECRYPTABLE_PERSONAL_NUMBER_MASK
+  // Skickas som: shown when the company has ways to choose between, or the
+  // card already holds one. A stored way the company can no longer use stays
+  // listed, so the field never looks unset while it holds something.
+  const savedSendWay = parseSendWay(initialData?.invoice_send_way)
+  const sendWayOptions: SendOrderWay[] = [...(sendWays ?? [])]
+  if (savedSendWay && !sendWayOptions.includes(savedSendWay)) sendWayOptions.push(savedSendWay)
+  const showSendWay = savedSendWay !== null || (sendWays !== null && hasOrderToChoose(sendWays))
+  const sendWayName = (way: SendOrderWay) =>
+    way === 'peppol' ? tWays('way_peppol') : way === 'email' ? tWays('way_email') : DIGITAL_MAILBOX_PROVIDER_NAMES[way]
+  // Peppol-ID: asked for when the company sends e-fakturor and the customer
+  // is a business, and always shown while the card holds one.
+  const showPeppolId =
+    Boolean(initialData?.peppol_id) || (sendWays?.includes('peppol') === true && customerType !== 'individual')
+  // Tjänster utomlands (ML 6 kap. 58-59 §§): asked only of a private person
+  // living outside the EU, the one card that can carry it.
+  const showServicesAbroad = canHoldServicesSuppliedAbroad(customerType, countryValue)
 
   const handleValidateVat = async () => {
     if (!vatNumber) return
@@ -346,6 +400,14 @@ export default function CustomerForm({
       // Blank is none; on an edit, null clears a stored value.
       invoice_reference: data.invoice_reference?.trim() || null,
       invoice_marking: data.invoice_marking?.trim() || null,
+      // Follow the company's order is null; on an edit, null clears a stored way.
+      invoice_send_way: parseSendWay(data.invoice_send_way),
+      // Blank is none (e-fakturor go to the org number); on an edit, null clears a stored ID.
+      peppol_id: data.peppol_id?.trim() || null,
+      // Hidden unless the card can carry it: a choice left ticked on a type
+      // or country that cannot is not sent as one.
+      services_supplied_abroad:
+        canHoldServicesSuppliedAbroad(data.customer_type, data.country) && data.services_supplied_abroad === true,
       // Asked for only in a country that has states; a value left over from
       // one is cleared, like the org number below. Blank is none.
       address_state: addressHasState(data.country) ? data.address_state?.trim() ?? '' : '',
@@ -517,11 +579,16 @@ export default function CustomerForm({
               id="email"
               type="email"
               placeholder={t('email_placeholder')}
-              {...register('email')}
+              {...register('email', { onBlur: (event) => setLeftEmail({ stored: storedEmail, value: event.target.value }) })}
             />
-            {errors.email && (
+            {errors.email ? (
               <p className="text-sm text-destructive">{errors.email.message}</p>
-            )}
+            ) : noMailDomains.length > 0 ? (
+              // data-ph-mask: the domain is the customer's.
+              <p className="text-xs text-attn" data-ph-mask="">
+                {t('email_domain_no_mail', { domain: noMailDomains[0] })}
+              </p>
+            ) : null}
           </div>
           <div className="space-y-2">
             <Label htmlFor="phone" optional>{t('phone_label')}</Label>
@@ -649,6 +716,25 @@ export default function CustomerForm({
             </div>
           </div>
         )}
+        {showServicesAbroad && (
+          <div className="space-y-2">
+            <Controller
+              name="services_supplied_abroad"
+              control={control}
+              render={({ field }) => (
+                <label className="flex items-start gap-2 text-sm">
+                  <Checkbox
+                    className="mt-0.5"
+                    checked={field.value === true}
+                    onCheckedChange={(value) => field.onChange(value === true)}
+                  />
+                  <span>{t('services_abroad_label')}</span>
+                </label>
+              )}
+            />
+            <p className="text-xs text-muted-foreground">{t('services_abroad_hint')}</p>
+          </div>
+        )}
       </div>
 
       {/* Payment terms */}
@@ -718,6 +804,49 @@ export default function CustomerForm({
         />
         <p className="text-xs text-muted-foreground">{t('language_hint')}</p>
       </div>
+
+      {/* Skickas som: the way the invoice editor picks first for this customer */}
+      {showSendWay && (
+        <div className="space-y-2">
+          <Label>{t('send_way_label')}</Label>
+          <Controller
+            name="invoice_send_way"
+            control={control}
+            render={({ field }) => (
+              <Select value={field.value || FOLLOW_COMPANY_ORDER} onValueChange={(v) => { if (v) field.onChange(v) }}>
+                <SelectTrigger>
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={FOLLOW_COMPANY_ORDER}>{t('send_way_company')}</SelectItem>
+                  {sendWayOptions.map((way) => (
+                    <SelectItem key={way} value={way}>{sendWayName(way)}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            )}
+          />
+          <p className="text-xs text-muted-foreground">{t('send_way_hint')}</p>
+        </div>
+      )}
+
+      {/* Peppol-ID: where e-fakturor to this customer go instead of the org number */}
+      {showPeppolId && (
+        <div className="space-y-2">
+          <Label htmlFor="peppol_id" optional>{t('peppol_id_label')}</Label>
+          <Input
+            id="peppol_id"
+            autoComplete="off"
+            spellCheck={false}
+            {...register('peppol_id')}
+          />
+          {errors.peppol_id ? (
+            <p className="text-sm text-destructive">{errors.peppol_id.message}</p>
+          ) : (
+            <p className="text-xs text-muted-foreground">{t('peppol_id_hint')}</p>
+          )}
+        </div>
+      )}
 
       {/* Notes */}
       <div className="space-y-2">

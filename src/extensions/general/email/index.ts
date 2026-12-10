@@ -6,6 +6,7 @@ import { registerEmailService } from '@/lib/email/service'
 import { registerSenderDomainChecker } from '@/lib/email/sender-domain-check'
 import { createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { createLogger } from '@/lib/logger'
+import { toError } from '@/lib/errors/to-error'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import { hasCapability, requireCapability } from '@/lib/entitlements/has-capability'
 import { isSandboxCompany } from '@/lib/sandbox/guard'
@@ -187,6 +188,7 @@ export const emailExtension: Extension = {
           const row = await getSendingDomain(ctx.supabase, ctx.companyId)
           return NextResponse.json({ data: row })
         } catch (err) {
+          ctx.log.error('sending domain read failed', toError(err))
           return NextResponse.json(
             { error: err instanceof Error ? err.message : 'Failed to load sending domain' },
             { status: 500 },

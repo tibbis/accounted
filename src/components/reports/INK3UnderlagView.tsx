@@ -27,7 +27,7 @@ import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
 import { formatWholeKronor } from '@/components/reports/DeclarationRutaRow'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
-import { ink3Sections, ink3SignMark } from '@/lib/reports/ink3/presentation'
+import { ink3IsPercent, ink3Sections, ink3SignMark } from '@/lib/reports/ink3/presentation'
 import type {
   Ink3Field,
   Ink3FieldValue,
@@ -378,6 +378,7 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
       </Section>
 
       <Section title={t('section_income')}>
+        <p className="mb-3 text-xs leading-5 text-muted-foreground">{t('income_rows_note')}</p>
         <Table>
           <TableHeader>
             <TableRow>
@@ -457,7 +458,7 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
                   {sections.sufProperty.map((field) => (
                     <TableRow key={field.code}>
                       <TableCell className="px-0 py-2">
-                        {field.datatyp === 'Numeriskt_N' ? t('suf_area_percent') : t('suf_area_sqm')}
+                        {ink3IsPercent(field) ? t('suf_area_percent') : t('suf_area_sqm')}
                       </TableCell>
                       <TableCell className="w-24 px-0 py-2 text-right font-mono text-xs text-muted-foreground">{field.code}</TableCell>
                       <TableCell className="px-0 py-2 text-right">{valueCell(field)}</TableCell>

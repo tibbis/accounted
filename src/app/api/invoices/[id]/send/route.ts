@@ -35,6 +35,8 @@ import {
 } from '@/lib/invoices/invoice-deliveries'
 import { loadInvoiceEmailAttachments } from '@/lib/invoices/invoice-attachments'
 import { withRouteContext } from '@/lib/api/with-route-context'
+import { getActor } from '@/lib/bookkeeping/actor-context'
+import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { SendInvoiceSchema } from '@/lib/api/schemas'
 import { parseCustomIssuanceLines } from '@/lib/invoices/issuance-custom-lines'
 import {
@@ -49,8 +51,6 @@ import { invoiceRequiresPaymentAccount } from '@/lib/cash-accounts/invoice-payme
 import { invoiceLacksCustomer } from '@/lib/invoices/invoice-customer'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { guardSandbox } from '@/lib/sandbox/guard'
-import { requireCapability } from '@/lib/entitlements/has-capability'
-import { CAPABILITY } from '@/lib/entitlements/keys'
 import type {
   AccountingMethod,
   CompanySettings,
@@ -61,6 +61,7 @@ import type {
 } from '@/types'
 import { scheduleCollectionForwardDrain } from '@/lib/collections/forward-hook'
 import { linkBasisColumns } from '@/lib/links/stamp'
+import { freeEmailLimitResponse } from '@/lib/usage/free-email-response'
 
 export const POST = withRouteContext(
   'invoice.send',
@@ -89,8 +90,9 @@ export const POST = withRouteContext(
     const blocked = await guardSandbox(supabase, companyId)
     if (blocked) return blocked
 
-    const capBlocked = await requireCapability(supabase, companyId, CAPABILITY.email_send)
-    if (capBlocked) return capBlocked
+    // Every plan emails: without email_send, up to the month's free emails (lib/usage/free-email.ts).
+    const emailLimit = await freeEmailLimitResponse(companyId, opLog, requestId)
+    if (emailLimit) return emailLimit
 
     const emailService = await getEmailService()
     if (!emailService.isConfigured()) {
@@ -315,6 +317,8 @@ export const POST = withRouteContext(
     if (isFreshAllocation) {
       try {
         await renderInvoicePdfBuffer({
+          supabase,
+          companyId,
           invoice: { ...(invoice as Invoice), invoice_number: 'F-PREVIEW' },
           customer,
           items,
@@ -389,6 +393,8 @@ export const POST = withRouteContext(
     // the customer receives a PDF stamped "UTKAST".
     const renderableInvoice = { ...(invoice as Invoice), status: 'sent' as const }
     const { buffer: pdfBuffer } = await renderInvoicePdfBuffer({
+      supabase,
+      companyId,
       invoice: renderableInvoice,
       customer,
       items,
@@ -477,17 +483,18 @@ export const POST = withRouteContext(
       issuedJournalEntryId = issueResult.journalEntryId
 
       if (!issueResult.complete) {
-        if (issueResult.journalEntryRequired && !issueResult.journalEntryId) {
-          await supabase
-            .from('invoices')
-            .update({ status: 'draft' })
-            .eq('id', id)
-            .eq('company_id', companyId)
-            .eq('status', 'sent')
-            .is('journal_entry_id', null)
-        }
-        const failure = creditIssueFailureCode(issueResult)
-        return errorResponseFromCode(failure.code, opLog, { requestId, details: failure.details })
+        const draftRestored =
+          issueResult.journalEntryRequired && !issueResult.journalEntryId
+            ? await restoreUnbookedDraft(supabase, companyId!, id, opLog)
+            : false
+        // A credit-note date no fiscal year covers names the date and the
+        // year to create (invoice-date-period-refusal.ts), once the draft is back.
+        const failure = creditIssueFailureCode(issueResult, { draftRestored })
+        return errorResponseFromCode(failure.code, opLog, {
+          requestId,
+          details: failure.details,
+          ...(failure.messageSv ? { messageSv: failure.messageSv, messageEn: failure.messageEn } : {}),
+        })
       }
     }
 
@@ -500,15 +507,23 @@ export const POST = withRouteContext(
     // compare-and-set inside is the single-winner lock: a concurrent send
     // stops here too instead of emailing the customer a second time.
     if (!isCreditNote) {
-      const issued = await markInvoiceSentAndBook({
-        supabase,
-        companyId: companyId!,
-        userId: user.id,
-        invoice: invoice as IssuableInvoice,
-        settings: company as CompanySettings,
-        log: opLog,
-        customLines,
-      })
+      const issue = () =>
+        markInvoiceSentAndBook({
+          supabase,
+          companyId: companyId!,
+          userId: user.id,
+          invoice: invoice as IssuableInvoice,
+          settings: company as CompanySettings,
+          log: opLog,
+          customLines,
+        })
+      // Sent from the list without the booking's review (review_shown:
+      // false): a booking review rule's match is refused, not stamped.
+      const actor = getActor()
+      const issued =
+        bodyResult.data.review_shown === false && actor
+          ? await runWithActor({ ...actor, withoutReview: true }, issue)
+          : await issue()
       if (!issued.ok) {
         if (issued.errorCode === 'INVOICE_MARK_SENT_RACE') {
           return errorResponseFromCode('INVOICE_ALREADY_SENT', opLog, {
@@ -521,9 +536,12 @@ export const POST = withRouteContext(
           // dimension it requires, or the archived value).
           return errorResponse(issued.bookingError, opLog, { requestId })
         }
+        // An invoice date without an open fiscal year names the date and
+        // what to do (invoiceDatePeriodRefusal).
         return errorResponseFromCode(issued.errorCode, opLog, {
           requestId,
-          ...(issued.reason ? { details: { reason: issued.reason } } : {}),
+          ...(issued.details ? { details: issued.details } : issued.reason ? { details: { reason: issued.reason } } : {}),
+          ...(issued.messageSv ? { messageSv: issued.messageSv, messageEn: issued.messageEn } : {}),
         })
       }
       issuedJournalEntryId = issued.journalEntryId

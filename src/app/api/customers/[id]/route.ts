@@ -50,7 +50,7 @@ export const GET = withRouteContext(
         // ore_rounding: the card prints the amount the invoice list prints
         // (lib/bookkeeping/invoice-rounding.ts getDisplayTotal).
         .select(
-          'id, invoice_number, external_invoice_number, invoice_date, due_date, status, total, currency, ore_rounding, remaining_amount, paid_at, document_type, credited_invoice_id, is_self_billed, quote_status, valid_until',
+          'id, invoice_number, external_invoice_number, invoice_date, due_date, status, total, currency, ore_rounding, remaining_amount, paid_at, document_type, credited_invoice_id, credit_undone_at, is_self_billed, quote_status, valid_until',
         )
         .eq('customer_id', id)
         .eq('company_id', companyId)
@@ -120,7 +120,10 @@ export const DELETE = withRouteContext(
 
     if (error) {
       if (error.code === '23503') {
-        return errorResponseFromCode('CUSTOMER_HAS_INVOICES', opLog, { requestId })
+        // A buyer named on an EU sale after the check above holds the
+        // customer through its own foreign key: that is no invoice.
+        const euSaleBuyer = `${error.message ?? ''} ${error.details ?? ''}`.includes('journal_entry_eu_buyers')
+        return errorResponseFromCode(euSaleBuyer ? 'CUSTOMER_IS_EU_SALE_BUYER' : 'CUSTOMER_HAS_INVOICES', opLog, { requestId })
       }
       opLog.error('customer delete failed', error)
       return errorResponseFromCode('CUSTOMER_DELETE_FAILED', opLog, {

@@ -16,13 +16,15 @@
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { AccountingFramework, AccountingMethod, CompanyRole, EntityType, JournalEntrySourceType, MomsPeriod } from '@/types'
+import type { AccountingFramework, AccountingMethod, CompanyRole, EntityType, JournalEntrySourceType, MomsPeriod, WebshopStoreSettings } from '@/types'
 import { createLogger } from '@/lib/logger'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { providerBalanceLedger } from '@/lib/cash-accounts/provider-balance-read'
 import { getBranding } from '@/lib/branding/service'
 import { flagEnabled, isSelfHosted } from '@/lib/env/public-flags'
-import { STANDARD_VOUCHER_SERIES_MAP, resolveDefaultSeriesForSource, voucherSeriesLabel, type VoucherSeriesMap } from '@/lib/bookkeeping/voucher-series-resolver'
+import { STANDARD_VOUCHER_SERIES_MAP, isVoucherSeriesLetter, resolveDefaultSeriesForSource, voucherSeriesLabel, type VoucherSeriesMap } from '@/lib/bookkeeping/voucher-series-resolver'
 import { cashAccountSeriesOverride } from '@/lib/bookkeeping/cash-account-voucher-series'
+import { readReceiptVoucherSeries } from '@/lib/bookkeeping/receipt-voucher-series'
 import { CASH_PARTIAL_FIRST_DESCRIPTION } from '@/lib/bookkeeping/invoice-lines'
 import { readCollectionsEnv } from '@/lib/collections/flags'
 import { customerLossEnabled } from '@/lib/env/customer-loss-switch'
@@ -155,6 +157,12 @@ export interface SystemdokumentationFacts {
   accounts: SystemdokumentationAccount[]
   sequences: { voucher_series: string; last_number: number }[]
   cashAccounts: { name: string | null; ledger_account: string; voucher_series: string | null; source: string | null; enabled: boolean }[]
+  /** The series for vouchers whose underlag is a receipt (company_settings.receipt_voucher_series); absent or null when blank. */
+  receiptSeries?: string | null
+  /** The account the Stripe balance books on: 1686 unless the company chose another (lib/cash-accounts/provider-balance.ts). */
+  stripeBalanceLedger: string
+  /** The webshop stores' settings; absent: no store has any. */
+  webshopStores?: Pick<WebshopStoreSettings, 'platform' | 'store_scope' | 'payment_method_account_map'>[]
   members: { user_id: string; role: CompanyRole; joined_at: string }[]
   apiKeys: SystemdokumentationApiKeyRow[]
   dimensions: { name: string }[]
@@ -212,6 +220,7 @@ export const SOURCE_TYPE_LABELS_SV: Readonly<Record<JournalEntrySourceType, stri
   accrual: 'Periodisering',
   webshop_order: 'Webbutiksorder',
   pos_daily_sales: 'Dagskassa från kassasystem',
+  spend_item: 'Kortköp eller utlägg från utgiftsplattform',
   stripe_payout: 'Stripe-utbetalning',
   collection_settlement: 'Utbetalning från inkassobolaget',
   expense_claim: 'Utlägg',
@@ -269,7 +278,7 @@ export function buildSystemdokumentation(facts: SystemdokumentationFacts): Syste
     { key: 'loner', label: 'Löner', description: 'Lönekörningar, lönespecifikationer och arbetsgivardeklaration (AGI)', kontering: 'Debet 7xxx och 7510, kredit 2710, 2731 och 1930; semesterlöneskuld 2920 och 2940', active: paysSalaries },
     { key: 'anlaggningar', label: 'Anläggningstillgångar', description: 'Anläggningsregister med årliga avskrivningar', kontering: 'Debet 78xx, kredit ackumulerade avskrivningar (t.ex. 1219, 1229)', active: true },
     { key: 'periodiseringar', label: 'Periodiseringar', description: 'Periodiseringsscheman vars delposter bokförs på förfallodagen', kontering: 'Debet/kredit 17xx respektive 29xx', active: true },
-    { key: 'stripe', label: 'Kortbetalningar (Stripe)', description: 'Stripe-saldot som eget konto: betalningar, återbetalningar, utbetalningar och Stripes avgifter hämtas dagligen till transaktionsinkorgen och bokförs när användaren godkänner dem. Avgiftsraderna bokförs antingen var för sig eller kopplas till en samlad verifikation för Stripes månadsfaktura, aldrig båda; betallänkar på kundfakturor', kontering: 'Betalning: debet 1686, kredit 30xx och 26xx, eller 1510 mot kundfaktura. Avgifter: debet 6570 för kortavgift, övriga Stripe-tjänster med omvänd skattskyldighet (2645/2614), kredit 1686. Utbetalning: debet 1930, kredit 1686', active: c.stripe },
+    { key: 'stripe', label: 'Kortbetalningar (Stripe)', description: 'Stripe-saldot som eget konto: betalningar, återbetalningar, utbetalningar och Stripes avgifter hämtas dagligen till transaktionsinkorgen och bokförs när användaren godkänner dem. Avgiftsraderna bokförs antingen var för sig eller kopplas till en samlad verifikation för Stripes månadsfaktura, aldrig båda; betallänkar på kundfakturor', kontering: `Betalning: debet ${facts.stripeBalanceLedger}, kredit 30xx och 26xx, eller 1510 mot kundfaktura. Avgifter: debet 6570 för kortavgift, övriga Stripe-tjänster med omvänd skattskyldighet (2645/2614), kredit ${facts.stripeBalanceLedger}. Utbetalning: debet 1930, kredit ${facts.stripeBalanceLedger}`, active: c.stripe },
     { key: 'webbutik', label: 'Webbutiker (Shopify, WooCommerce, Zettle)', description: 'Order och återbetalningar hämtas som underlag och bokförs när användaren godkänner dem', kontering: 'Vid bokföring av ordern', active: c.shopify || c.woocommerce || c.zettle },
     { key: 'moms', label: 'Momsredovisning', description: 'Momsdeklaration per period från bokförda belopp, redovisning av momsskulden', kontering: 'Debet 26xx, kredit 2650 (eller omvänt)', active: s?.vat_registered === true },
     { key: 'dimensioner', label: 'Dimensioner', description: facts.dimensions.length ? `Konteringsrader märks med ${facts.dimensions.map((d) => d.name).join(', ')}; påverkar inte huvudbokföringens saldon` : 'Kostnadsställen och projekt på konteringsrader; påverkar inte huvudbokföringens saldon', kontering: 'Ingen egen kontering', active: s?.dimensions_enabled === true },
@@ -297,6 +306,26 @@ export function buildSystemdokumentation(facts: SystemdokumentationFacts): Syste
       const series = cashAccountSeriesOverride(a)
       return series ? [{ account_name: a.name ?? a.ledger_account, ledger_account: a.ledger_account, series, series_label: seriesLabel(series, labels) }] : []
     })
+
+  // BFNAR 2013:2 p. 9.2-9.15: every series in use is described, the
+  // receipts series with what goes there.
+  const receipts = facts.receiptSeries
+    ? { series: facts.receiptSeries, series_label: seriesLabel(facts.receiptSeries, labels) }
+    : null
+  // Every series a store names for a payment method, stores and methods in a
+  // fixed order: a configured series is documented before it is used.
+  const webshopOverrides = [...(facts.webshopStores ?? [])]
+    .sort((a, b) => a.store_scope.localeCompare(b.store_scope) || a.platform.localeCompare(b.platform))
+    .flatMap((store) =>
+      Object.entries(store.payment_method_account_map ?? {})
+        .sort(([a], [b]) => a.localeCompare(b))
+        .flatMap(([method, policy]) =>
+          // The series a booked method names (resolvePaymentAccount reads it the same way).
+          policy?.mode === 'book' && isVoucherSeriesLetter(policy.voucher_series)
+            ? [{ store: store.store_scope, payment_method: method, series: policy.voucher_series, series_label: seriesLabel(policy.voucher_series, labels) }]
+            : [],
+        ),
+    )
 
   const sequences = [...facts.sequences]
     .sort((a, b) => a.voucher_series.localeCompare(b.voucher_series))
@@ -427,6 +456,8 @@ export function buildSystemdokumentation(facts: SystemdokumentationFacts): Syste
     verifikationsserier: {
       per_source_type: perSourceType,
       cash_account_overrides: cashOverrides,
+      receipts,
+      webshop_overrides: webshopOverrides,
       sequences,
       ordning: [...VOUCHER_SERIES_RULES.ordning],
       undantag: [...VOUCHER_SERIES_RULES.undantag],
@@ -534,7 +565,7 @@ export async function loadSystemdokumentationFacts(
     required<SystemdokumentationFacts['cashAccounts'][number]>('bankkonton', supabase.from('cash_accounts').select('name, ledger_account, voucher_series, source, enabled').eq('company_id', companyId)),
     required<{ user_id: string; role: CompanyRole; joined_at: string }>('medlemmar', supabase.from('company_members').select('user_id, role, joined_at').eq('company_id', companyId)),
     optional<{ name: string }>(companyId, 'dimensions', supabase.from('dimensions').select('name').eq('company_id', companyId).eq('is_active', true).order('sie_dim_no')),
-    optional<{ id: string }>(companyId, 'stripe_connections', supabase.from('stripe_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1)),
+    optional<{ id: string; stripe_account_id?: string | null }>(companyId, 'stripe_connections', supabase.from('stripe_connections').select('id, stripe_account_id').eq('company_id', companyId).eq('status', 'active').order('connected_at', { ascending: true }).limit(1)),
     optional<{ id: string }>(companyId, 'peppol_registrations', supabase.from('peppol_registrations').select('id').eq('company_id', companyId).is('deregistered_at', null).limit(1)),
     optional<{ id: string }>(companyId, 'skatteverket_company_connections', supabase.from('skatteverket_company_connections').select('id').eq('company_id', companyId).in('status', ['partial', 'verified']).limit(1)),
     optional<{ id: string }>(companyId, 'shopify_connections', supabase.from('shopify_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1)),
@@ -545,6 +576,23 @@ export async function loadSystemdokumentationFacts(
     optional<{ id: string }>(companyId, 'whatsapp_phone_links', supabase.from('whatsapp_phone_links').select('id').eq('default_company_id', companyId).is('revoked_at', null).limit(1)),
     optional<{ id: string }>(companyId, 'whatsapp_phone_links', supabase.from('whatsapp_phone_links').select('id').eq('last_company_id', companyId).is('revoked_at', null).limit(1)),
   ])
+
+  // Where the Stripe balance books: a behandlingsregel the document states,
+  // so it follows the company's choice of account. Read like the bank accounts:
+  // the company's first Stripe account's, else the balance that names none.
+  const stripeBalanceLedger =
+    (await providerBalanceLedger(supabase, companyId, 'stripe', stripe[0]?.stripe_account_id ?? null))
+    ?? (await providerBalanceLedger(supabase, companyId, 'stripe'))
+    ?? ''
+  // The receipts series, read on its own so a database without the column
+  // yet still documents everything else.
+  const receiptSeries = await readReceiptVoucherSeries(supabase, companyId)
+  // The stores' payment-method settings: a series a store names is a
+  // configured series, so a failed read fails the document.
+  const webshopStores = await required<Pick<WebshopStoreSettings, 'platform' | 'store_scope' | 'payment_method_account_map'>>(
+    'webbutiker',
+    supabase.from('webshop_store_settings').select('platform, store_scope, payment_method_account_map').eq('company_id', companyId),
+  )
 
   // The live collections connection, if any. A failed read is reported and
   // left out, like the other side tables.
@@ -620,6 +668,9 @@ export async function loadSystemdokumentationFacts(
     accounts,
     sequences,
     cashAccounts,
+    receiptSeries: receiptSeries ?? null,
+    stripeBalanceLedger,
+    webshopStores,
     members,
     apiKeys,
     dimensions,

@@ -75,18 +75,23 @@ export interface FeedConnectorSpec<C extends FeedConnectionRow, S extends FeedSy
    */
   backfillCursor?: (day: string) => string
   /**
-   * The ledger account(s) the connector's money settles on (1686 for every
-   * feed today). A hand-entered voucher on one of them says the books already
+   * The ledger account(s) the connector's money settles on: 1686 for the
+   * shops, the connection's Stripe balance accounts for Stripe (the company
+   * may choose them, and each Stripe account has its own, so they are read per
+   * connection). A hand-entered voucher on one of them says the books already
    * hold that day, and a backfill starts after it (crm#1386).
    */
-  settlementAccounts: readonly string[]
+  settlementAccounts:
+    | readonly string[]
+    | ((supabase: SupabaseClient, companyId: string, connection: C) => Promise<readonly string[]>)
   /** 404 copy when the company has no active connection (Swedish). */
   notConnectedMessage: string
   /** Columns safe to hand to the browser: never the encrypted credentials. */
   statusColumns: string
   /**
    * The column naming the store a connection reaches, for a connector that
-   * may hold several (WooCommerce). Absent: one connection per company.
+   * may hold several (Shopify, WooCommerce; Stripe's account). Absent: one
+   * connection per company.
    */
   storeColumn?: string
   isConfigured: () => boolean
@@ -133,11 +138,26 @@ async function featureGate(
 }
 
 /**
+ * A connection the provider revoked under the person (the app deleted in the
+ * store, a secret rotated): it had connected, and the sync wrote why on it.
+ * It stays listed until the store is connected again or the person removes
+ * it, so a store that stopped syncing never just disappears beside one that
+ * still syncs. A connection the person removed carries no reason: the
+ * disconnect clears it.
+ */
+function revokedWithReason(row: { status: string }): boolean {
+  const r = row as { status: string; connected_at?: unknown; error_message?: unknown }
+  return r.status === 'revoked' && !!r.connected_at && typeof r.error_message === 'string' && r.error_message.trim() !== ''
+}
+
+/**
  * The connections a company holds now, from its connect attempts (newest
  * first): per store, every active row, or else the newest attempt unless it
- * was revoked. An older attempt on the same store is history: a store that
- * failed to connect several times and then connected is one connection, not
- * one plus a pile of errors (crm#2056). Original order is kept.
+ * was revoked, or revoked by the provider with its reason (revokedWithReason).
+ * An older attempt on the same store is history: a store that failed to
+ * connect several times and then connected is one connection, not one plus a
+ * pile of errors (crm#2056). An attempt that names no store is history once
+ * a connection newer than it is active. Original order is kept.
  */
 export function currentConnections<R extends { status: string }>(
   rows: readonly R[],
@@ -150,11 +170,19 @@ export function currentConnections<R extends { status: string }>(
     if (attempts) attempts.push(row)
     else byStore.set(key, [row])
   }
+  const newestActive = rows.findIndex((r) => r.status === 'active')
   const kept = new Set<R>()
-  for (const attempts of byStore.values()) {
+  for (const [store, attempts] of byStore) {
     const active = attempts.filter((r) => r.status === 'active')
-    if (active.length > 0) active.forEach((r) => kept.add(r))
-    else if (attempts[0].status !== 'revoked') kept.add(attempts[0])
+    if (active.length > 0) {
+      active.forEach((r) => kept.add(r))
+      continue
+    }
+    const newest = attempts[0]
+    // An attempt that names no store (a Stripe attempt the provider never
+    // answered) made before a connection that came after it is history too.
+    const overtaken = store === null && newestActive !== -1 && rows.indexOf(newest) > newestActive
+    if (!overtaken && (newest.status !== 'revoked' || revokedWithReason(newest))) kept.add(newest)
   }
   return rows.filter((r) => kept.has(r))
 }
@@ -170,9 +198,13 @@ export function lastDisconnected<R extends { connected_at?: string | null }>(row
 }
 
 /**
- * GET /status for a connector with one connection per company: the active
- * row, or else the most recent attempt so the panel can show its pending or
- * error state, or else a disconnected connection (lastDisconnected).
+ * GET /status. With one connection per company: the active row, or else the
+ * most recent attempt so the panel can show its pending or error state, or
+ * else a disconnected connection (lastDisconnected). With a storeColumn (a
+ * company may connect several stores): `connections` lists each store's
+ * current connection, or the last disconnected one when none is left, and
+ * `connection` is its first active entry, else its first, for callers of the
+ * single-store shape.
  */
 export function feedStatusRoute<C extends FeedConnectionRow, S extends FeedSyncSummary>(
   spec: FeedConnectorSpec<C, S>,
@@ -181,15 +213,25 @@ export function feedStatusRoute<C extends FeedConnectionRow, S extends FeedSyncS
     method: 'GET',
     path: '/status',
     handler: async (_request: Request, ctx: ExtensionContext) => {
+      const { storeColumn } = spec
       const { data: rows } = await ctx.supabase
         .from(spec.table)
         .select(spec.statusColumns)
         .eq('company_id', ctx.companyId)
         .order('created_at', { ascending: false })
-        .limit(10)
-      const list = (rows ?? []) as unknown as Array<{ status: string; connected_at?: string | null }>
-      const connection = currentConnections(list)[0] ?? lastDisconnected(list)
-      return NextResponse.json({ configured: spec.isConfigured(), connection })
+        .limit(storeColumn ? 25 : 10)
+      const list = (rows ?? []) as unknown as Array<
+        Record<string, unknown> & { status: string; connected_at?: string | null }
+      >
+      if (!storeColumn) {
+        const connection = currentConnections(list)[0] ?? lastDisconnected(list)
+        return NextResponse.json({ configured: spec.isConfigured(), connection })
+      }
+      const current = currentConnections(list, (row) => row[storeColumn])
+      const fallback = lastDisconnected(list)
+      const connections = current.length > 0 ? current : fallback ? [fallback] : []
+      const connection = connections.find((c) => c.status === 'active') ?? connections[0] ?? null
+      return NextResponse.json({ configured: spec.isConfigured(), connection, connections })
     },
   }
 }
@@ -357,7 +399,10 @@ export async function runFeedBackfill<C extends FeedConnectionRow, S extends Fee
   let bookedThrough: string | null = null
   if (input.includeBooked !== true) {
     try {
-      bookedThrough = await ledgerCoveredThrough(serviceClient, companyId, spec.settlementAccounts, requestedDay)
+      const settlementAccounts = typeof spec.settlementAccounts === 'function'
+        ? await spec.settlementAccounts(serviceClient, companyId, connection)
+        : spec.settlementAccounts
+      bookedThrough = await ledgerCoveredThrough(serviceClient, companyId, settlementAccounts, requestedDay)
     } catch (error) {
       log.error(`[${spec.extensionId}] Could not read the books before a backfill`, {
         message: error instanceof Error ? error.message : String(error),
@@ -509,6 +554,8 @@ export function feedTransactionSyncRoute<C extends FeedConnectionRow, S extends 
  * DELETE /disconnect: best-effort revoke at the provider, then drop our copy
  * of the credentials outright (nothing reads them after revoke, and a
  * reconnect inserts a fresh row). The row itself stays as the audit trail.
+ * Its failure text goes too: a row the person removed is not listed again
+ * (currentConnections), also one the provider had revoked before.
  */
 export function feedDisconnectRoute<C extends FeedConnectionRow, S extends FeedSyncSummary>(
   spec: FeedConnectorSpec<C, S>,
@@ -556,7 +603,7 @@ export function feedDisconnectRoute<C extends FeedConnectionRow, S extends FeedS
       const cleared = Object.fromEntries(spec.disconnect.clearColumns.map((column) => [column, null]))
       const { error: updateError } = await ctx.supabase
         .from(spec.table)
-        .update({ status: 'revoked', ...cleared, disconnected_at: new Date().toISOString() })
+        .update({ status: 'revoked', ...cleared, error_message: null, disconnected_at: new Date().toISOString() })
         .eq('id', connection.id)
         .eq('company_id', ctx.companyId)
       if (updateError) {

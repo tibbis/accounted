@@ -6,6 +6,8 @@ import {
   toSweepSummary,
   type SieSweepSummary,
 } from '@/lib/reconciliation/unattended-sweep'
+import { PENDING_WINDOW_MS, isBankSweepPending } from '@/lib/bookkeeping/sie-bank-sweep-pending'
+import { moveBankAccountsToBooksLedgers } from '@/lib/bank-sync/ledger-from-books'
 import type { SIEJob } from './sie-job-contract'
 import { runsSIEJobs } from './sie-jobs'
 
@@ -30,6 +32,11 @@ import { runsSIEJobs } from './sie-jobs'
  * reference hit within 90 days) the row is linked; the 0.75 to 0.89 band
  * (auto_date_range, auto_fuzzy) is persisted as a suggestion the user confirms.
  * The link is a write on the transaction side only, never on a journal entry.
+ * Before it, a connected bank account the imported books keep on another
+ * ledger account than the one it got is moved there when that is sure
+ * (lib/bank-sync/ledger-from-books.ts): the sweep runs per account on its own
+ * ledger account and would find none of the verifikat otherwise. After such a
+ * move the sweep covers the whole history, not only this import's year.
  *
  * WHEN. After complete_sie_import_job, never before: while a batch holds its
  * period, guard_sie_held_bank_pointer refuses a bank link to it, so this
@@ -43,9 +50,6 @@ import { runsSIEJobs } from './sie-jobs'
  */
 
 const log = createLogger('sie-post-import-sweep')
-
-/** How far back the cron looks for a completed import with no finished receipt. */
-const PENDING_WINDOW_MS = 24 * 60 * 60 * 1000
 
 /** Claims claim_sie_import_bank_sweep grants one import (20260921230500). */
 export const SIE_BANK_SWEEP_MAX_ATTEMPTS = 5
@@ -136,13 +140,11 @@ export async function sweepBankRowsAfterSIEImport(
       if (!count) {
         receipt = emptyReceipt('no_unlinked_bank_rows', year)
       } else {
-        const result = await runUnattendedReconciliationSweep(
-          supabase,
-          job.company_id,
-          job.execution_actor_id ?? job.user_id,
-          { dateFrom: year.start, dateTo: year.end },
-        )
-        receipt = toSweepSummary(result, { dateFrom: year.start, dateTo: year.end })
+        const actor = job.execution_actor_id ?? job.user_id
+        const moves = await moveBankAccountsToBooksLedgers(supabase, { companyId: job.company_id, userId: actor })
+        const window = moves.length > 0 ? {} : { dateFrom: year.start, dateTo: year.end }
+        const result = await runUnattendedReconciliationSweep(supabase, job.company_id, actor, window)
+        receipt = toSweepSummary(result, window)
       }
     }
 
@@ -252,7 +254,7 @@ export async function runPendingSIEBankSweeps(
       .limit(200)
     if (error) throw new Error(error.message)
     const pending = ((data ?? []) as Array<SIEBankSweepJob & { bank_sweep: { state?: string } | null }>)
-      .filter((row) => !row.bank_sweep || row.bank_sweep.state === 'running')
+      .filter((row) => isBankSweepPending(row.bank_sweep))
       .slice(0, options.limit ?? 10)
     for (const row of pending) {
       if (Date.now() > deadline || !runsSIEJobs()) break

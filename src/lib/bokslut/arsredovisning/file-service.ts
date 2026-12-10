@@ -9,7 +9,7 @@
  *     overlaid). K3 documents render with the K3 template.
  *   - iXBRL (XHTML): the inline XBRL document of the version's entry point
  *     (K2 AB risbs, or K3 AB risbs while the K3 document is switched on),
- *     live or from a version.
+ *     the live draft's from the canonical model too, or from a version.
  *   - validate: layer-1 pre-flight (the local mirror of Bolagsverket's
  *     kontrollera rules) plus a generation dry run, so a document that cannot
  *     be generated is an issue, not an error.
@@ -22,12 +22,13 @@
  *
  * Nothing here sends anything to Bolagsverket.
  */
+import { z } from 'zod'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import type { ReportFile } from '@/lib/reports/filing-report-service'
 import { withSIEPeriodRead } from '@/lib/import/sie-period-read'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
-import { buildIxbrlInput } from '@/lib/bokslut/ixbrl/build-input'
 import { generateIxbrlDocument } from '@/lib/bokslut/ixbrl/document/generate'
+import { K3_IXBRL_DISABLED_MESSAGE } from '@/lib/bokslut/ixbrl/taxonomy/entry-points'
 import { runPreflightChecks, type PreflightIssue } from '@/lib/bokslut/ixbrl/validate/rules'
 import type { IxbrlArsredovisningInput } from '@/lib/bokslut/ixbrl/types'
 import { buildCanonicalAnnualReport } from './model'
@@ -49,6 +50,21 @@ export interface ArsredovisningFileQuery {
   /** iXBRL only: proposed dividend in whole SEK for the resultatdisposition (live draft only). */
   proposed_dividend?: number
 }
+
+/** An empty value is no value, as the dashboard routes have always read `?version=` and `?utdelning=`. */
+const absentWhenEmpty = (value: unknown) => (value === '' ? undefined : value)
+
+/**
+ * The query of the dashboard file routes (…/pdf, /ixbrl, /ixbrl/validate):
+ * `version` and `utdelning`, held to the rules the v1 doors hold version_id
+ * and proposed_dividend to. A version that is no uuid, or a dividend that is
+ * no number or below zero, answers 400 there; here it answered 500, built a
+ * document with a negative dividend, or was dropped without a word.
+ */
+export const ArsredovisningFileUrlQuerySchema = z.object({
+  version: z.preprocess(absentWhenEmpty, z.string().uuid().optional()),
+  utdelning: z.preprocess(absentWhenEmpty, z.coerce.number().min(0).optional()),
+})
 
 export interface ArsredovisningFile extends ReportFile {
   /** The version the file was rendered from, when one was asked for. */
@@ -224,16 +240,29 @@ export async function getArsredovisningPdfFile(
   }
 }
 
+/**
+ * The iXBRL input of a frozen version, as it was stored, or of the live
+ * draft. The live draft's is the canonical model's (model.ts), the input a
+ * version locked now would freeze: built from the report after the steps
+ * that need the size class (the kassaflödesanalys a mindre K3 företag leaves
+ * out, the K3 disclosure matrix), which an input built from the bare report
+ * skips. The model builds none for a K3 year whose K3 document is not
+ * switched on; the refusal says why, as it did before.
+ */
 async function loadIxbrlInput(
   ctx: OperationContext,
   query: ArsredovisningFileQuery,
 ): Promise<IxbrlArsredovisningInput | null> {
+  if (query.version_id) {
+    return getVersionIxbrlInput(ctx.supabase, ctx.companyId, query.fiscal_period_id, query.version_id)
+  }
   const dividend = query.proposed_dividend
-  return query.version_id
-    ? getVersionIxbrlInput(ctx.supabase, ctx.companyId, query.fiscal_period_id, query.version_id)
-    : buildIxbrlInput(ctx.supabase, ctx.companyId, query.fiscal_period_id, {
-        proposedDividend: dividend !== undefined && Number.isFinite(dividend) ? dividend : undefined,
-      })
+  const model = await buildCanonicalAnnualReport(ctx.supabase, ctx.companyId, query.fiscal_period_id, {
+    stage: 'draft',
+    proposedDividend: dividend !== undefined && Number.isFinite(dividend) ? dividend : undefined,
+  })
+  if (!model.ixbrl) throw new Error(K3_IXBRL_DISABLED_MESSAGE)
+  return model.ixbrl
 }
 
 export async function getArsredovisningIxbrlFile(

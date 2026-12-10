@@ -8,7 +8,7 @@
  * The route relays getCompanyEntitlements (the one definition of "paid"), so
  * these run the real resolver over mocked rows rather than mocking it.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { parseJsonResponse } from '@/tests/helpers'
 
 type TableResult = { data: unknown; error?: unknown }
@@ -63,18 +63,22 @@ vi.mock('@/lib/supabase/server', () => ({
 // due to be charged: a trial cancelled in the portal stays 'trialing' in our
 // row until it lapses without a charge.
 const subscriptionsRetrieve = vi.fn()
+// A byrå's client is sold the byrå price, read from Stripe.
+const pricesRetrieve = vi.fn()
 vi.mock('@/lib/stripe/client', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/stripe/client')>()),
-  getStripe: () => ({ subscriptions: { retrieve: subscriptionsRetrieve } }),
+  getStripe: () => ({ subscriptions: { retrieve: subscriptionsRetrieve }, prices: { retrieve: pricesRetrieve } }),
 }))
 
 import { GET } from '../status/route'
+import { resetByraPriceCache } from '@/lib/byra-billing/price'
 
 interface StatusBody {
   isPaying: boolean
   trialEndsAt: string | null
   isDemo: boolean
   teamAgreement?: { teamName: string }
+  byraRequest?: { teamName: string; testEndsAt: string | null; chargeFrom: string | null }
   entitlementState: string
   coverage: { kind: string; coveredUntil: string | null } | null
 }
@@ -93,6 +97,7 @@ function authAs(byTable: Record<string, TableResult>) {
 beforeEach(() => {
   vi.clearAllMocks()
   serviceByTable = {}
+  resetByraPriceCache()
 })
 
 describe('GET /api/billing/status', () => {
@@ -329,6 +334,14 @@ describe('GET /api/billing/status renewal date', () => {
 
 // WL-10 billing honesty: a non-paying company under a byrå team with an
 // active team-scoped manual grant gets the additive teamAgreement field.
+// Byrå billing (lib/byra-billing) is on only where its price is set.
+function byraBillingOn() {
+  vi.stubEnv('STRIPE_SECRET_KEY', 'sk_test_x')
+  vi.stubEnv('STRIPE_PRICE_MONTHLY', 'price_m')
+  vi.stubEnv('STRIPE_PRICE_BYRA_COMPANY', 'price_byra')
+}
+afterEach(() => vi.unstubAllEnvs())
+
 describe('GET /api/billing/status team agreement', () => {
   it('returns teamAgreement for a byrå-covered non-paying company', async () => {
     authAs({
@@ -344,6 +357,63 @@ describe('GET /api/billing/status team agreement', () => {
     const { status, body } = await parseJsonResponse<StatusBody>(await GET())
     expect(status).toBe(200)
     expect(body.isPaying).toBe(false)
+    expect(body.teamAgreement).toEqual({ teamName: 'Siffran AB' })
+  })
+
+  it("offers the plan to a client its byrå asked to pay itself, with the byrå's test end", async () => {
+    byraBillingOn()
+    authAs({
+      company_subscriptions: { data: null },
+      capability_grants: { data: TRIAL_LAPSED },
+    })
+    serviceByTable = {
+      byra_company_payers: {
+        data: { company_id: '11111111-1111-4111-8111-111111111111', team_id: 'team-1', payer: 'company', chosen_by: null, chosen_at: '2026-12-01T00:00:00Z', requested_at: '2026-12-01T00:00:00Z' },
+      },
+      companies: { data: { team_id: 'team-1' } },
+      teams: { data: { name: 'Siffran AB', kind: 'byra' } },
+      capability_grants: { data: [{ capability_key: 'ai', expires_at: '2099-01-01T00:00:00.000Z' }] },
+    }
+
+    const { status, body } = await parseJsonResponse<StatusBody>(await GET())
+    expect(status).toBe(200)
+    expect(body.byraRequest).toEqual({ teamName: 'Siffran AB', testEndsAt: '2099-01-01T00:00:00.000Z', chargeFrom: '2099-01-01T00:00:00.000Z' })
+    expect(body.teamAgreement).toBeUndefined()
+  })
+
+  it('reads no ask where byrå billing is off: the agreement shows as before', async () => {
+    authAs({
+      company_subscriptions: { data: null },
+      capability_grants: { data: TRIAL_LAPSED },
+    })
+    serviceByTable = {
+      byra_company_payers: { data: { company_id: '11111111-1111-4111-8111-111111111111', team_id: 'team-1', payer: 'company', chosen_at: '2026-12-01T00:00:00Z' } },
+      companies: { data: { team_id: 'team-1' } },
+      teams: { data: { name: 'Siffran AB', kind: 'byra' } },
+      capability_grants: { data: [{ capability_key: 'ai', expires_at: '2099-01-01T00:00:00.000Z' }] },
+    }
+
+    const { body } = await parseJsonResponse<StatusBody>(await GET())
+    expect(body.byraRequest).toBeUndefined()
+    expect(body.teamAgreement).toEqual({ teamName: 'Siffran AB' })
+  })
+
+  it('shows the company as before when the ask cannot be read', async () => {
+    byraBillingOn()
+    authAs({
+      company_subscriptions: { data: null },
+      capability_grants: { data: TRIAL_LAPSED },
+    })
+    serviceByTable = {
+      byra_company_payers: { data: null, error: { message: 'relation does not exist' } },
+      companies: { data: { team_id: 'team-1' } },
+      teams: { data: { name: 'Siffran AB', kind: 'byra' } },
+      capability_grants: { data: [{ expires_at: null }] },
+    }
+
+    const { status, body } = await parseJsonResponse<StatusBody>(await GET())
+    expect(status).toBe(200)
+    expect(body.byraRequest).toBeUndefined()
     expect(body.teamAgreement).toEqual({ teamName: 'Siffran AB' })
   })
 
@@ -600,5 +670,89 @@ describe('GET /api/billing/status subscription amount', () => {
 
     expect('subscriptionAmountExVat' in (body as object)).toBe(false)
     expect(subscriptionsRetrieve).not.toHaveBeenCalled()
+  })
+})
+
+// A byrå's client is sold the byrå price for one company (lib/byra-billing/client-price.ts).
+describe('GET /api/billing/status byrå client price', () => {
+  type PriceBody = StatusBody & { byraClientPrice?: { plan: string; amountExVat: number } }
+  const BYRA_PRICE = {
+    id: 'price_byra',
+    currency: 'sek',
+    billing_scheme: 'per_unit',
+    unit_amount: 19900,
+    recurring: { interval: 'month', usage_type: 'licensed' },
+    tiers_mode: null,
+  }
+  function byraClientOnTrial(kind = 'byra') {
+    authAs({ company_subscriptions: { data: null }, capability_grants: { data: TRIAL_LIVE } })
+    serviceByTable = {
+      companies: { data: { team_id: 'team-1' } },
+      teams: { data: { name: 'Siffran AB', kind } },
+      capability_grants: { data: [] },
+    }
+  }
+
+  it("returns the byrå price and its plan for a byrå's client", async () => {
+    byraBillingOn()
+    pricesRetrieve.mockResolvedValue(BYRA_PRICE)
+    byraClientOnTrial()
+
+    const { status, body } = await parseJsonResponse<PriceBody>(await GET())
+
+    expect(status).toBe(200)
+    expect(body.byraClientPrice).toEqual({ plan: 'monthly', amountExVat: 199 })
+    expect(pricesRetrieve).toHaveBeenCalledWith('price_byra', { expand: ['tiers'] })
+  })
+
+  it('omits it for a company outside a byrå, and where byrå billing is off', async () => {
+    byraBillingOn()
+    pricesRetrieve.mockResolvedValue(BYRA_PRICE)
+    byraClientOnTrial('personal')
+    expect('byraClientPrice' in ((await parseJsonResponse<PriceBody>(await GET())).body as object)).toBe(false)
+
+    vi.unstubAllEnvs()
+    byraClientOnTrial()
+    expect('byraClientPrice' in ((await parseJsonResponse<PriceBody>(await GET())).body as object)).toBe(false)
+    expect(pricesRetrieve).not.toHaveBeenCalled()
+  })
+
+  it("says the price is unknown, and still shows the page, when Stripe cannot give it: checkout refuses, so nothing is offered at a list price", async () => {
+    byraBillingOn()
+    pricesRetrieve.mockRejectedValue(new Error('stripe unavailable'))
+    byraClientOnTrial()
+
+    const { status, body } = await parseJsonResponse<StatusBody & { byraClientPrice?: unknown }>(await GET())
+
+    expect(status).toBe(200)
+    expect(body.byraClientPrice).toBe('unknown')
+  })
+
+  it('says the price is unknown when it cannot be read whether the company is a byrå client', async () => {
+    byraBillingOn()
+    authAs({ company_subscriptions: { data: null }, capability_grants: { data: TRIAL_LIVE } })
+    serviceByTable = { companies: { data: null, error: { message: 'timeout' } } }
+
+    const { status, body } = await parseJsonResponse<StatusBody & { byraClientPrice?: unknown }>(await GET())
+
+    expect(status).toBe(200)
+    expect(body.byraClientPrice).toBe('unknown')
+  })
+
+  it('never asks for a paying company: its card shows what its own subscription costs', async () => {
+    byraBillingOn()
+    pricesRetrieve.mockResolvedValue(BYRA_PRICE)
+    subscriptionsRetrieve.mockResolvedValue({ status: 'active', items: { data: [{ price: { currency: 'sek', unit_amount: 24900 } }] } })
+    authAs({
+      company_subscriptions: { data: { status: 'active', plan: 'monthly', current_period_end: '2099-01-01T00:00:00Z', stripe_subscription_id: 'sub_1' } },
+      capability_grants: { data: null },
+    })
+    serviceByTable = { companies: { data: { team_id: 'team-1' } }, teams: { data: { name: 'Siffran AB', kind: 'byra' } } }
+
+    const { body } = await parseJsonResponse<PriceBody>(await GET())
+
+    expect(body.isPaying).toBe(true)
+    expect('byraClientPrice' in (body as object)).toBe(false)
+    expect(pricesRetrieve).not.toHaveBeenCalled()
   })
 })

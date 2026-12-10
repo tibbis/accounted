@@ -3,6 +3,7 @@ import { UNDECRYPTABLE_PERSONAL_NUMBER_MASK } from '@/lib/customers/mask-persona
 import { DIGITAL_MAILBOX_PROVIDERS, type DigitalMailboxProviderId } from '@/lib/digital-mailboxes/types'
 import { isLegalPersonOrgNumber, normalizeOrgNumber } from '@/lib/invariants/org-number'
 import { EMAIL_PATTERN } from '@/lib/invoices/email-recipients'
+import { defaultChannelByOrder, type SendOrderWay } from '@/lib/invoices/send-order'
 import type { InvoiceDocumentType } from '@/types'
 
 /**
@@ -36,12 +37,12 @@ export function isMailboxChannel(channel: EditorChannel): channel is MailboxChan
 export type EmailBlockReason =
   | 'not_emailable' // följesedel: never emailed, only marked sent
   | 'sandbox' // email sending is off in the sandbox
-  | 'no_email_plan' // the plan lacks the email_send capability
+  | 'free_emails_sent' // no email_send, and the month's free emails are sent (lib/usage/free-email.ts)
   | 'no_customer_email' // the picked customer has no usable address
 
 export interface ChannelContext {
   documentType: InvoiceDocumentType
-  /** The email_send capability (plan). */
+  /** Email can go now: every plan, without email_send while the month's free emails last (useEmailSending). */
   canEmail: boolean
   isSandbox: boolean
   /** Null while no customer is picked: email stays the expected channel. */
@@ -125,7 +126,7 @@ export type ChannelBlockReason = EmailBlockReason | PeppolBlockReason
 export const CHANNEL_BLOCK_KEYS: Record<ChannelBlockReason, string> = {
   not_emailable: 'email_block_not_emailable',
   sandbox: 'email_block_sandbox',
-  no_email_plan: 'email_block_no_email_plan',
+  free_emails_sent: 'email_block_free_emails_sent',
   no_customer_email: 'email_block_no_customer_email',
   peppol_send_limit: 'peppol_block_send_limit',
   peppol_no_participant: 'peppol_block_no_participant',
@@ -155,8 +156,9 @@ export interface PeppolChannelInput {
 }
 
 /**
- * The buyer's Peppol id is 0007 plus the organisationsnummer, so the
- * customer must be a Swedish business whose number is a legal person's. The
+ * The buyer's organisationsnummer is in every e-faktura and is its Peppol
+ * id (0007) unless the card holds one of its own (customers.peppol_id), so
+ * the customer must be a Swedish business whose number is a legal person's. The
  * generator refuses anything else (lib/invoices/peppol-bis-billing.ts:
  * BUYER_TYPE_UNSUPPORTED, BUYER_ORG_NUMBER_INVALID,
  * BUYER_PARTICIPANT_IDENTIFIER_UNSUPPORTED).
@@ -203,7 +205,7 @@ export interface ChannelOption {
 export function emailBlockReason(ctx: ChannelContext): EmailBlockReason | null {
   if (ctx.documentType === 'delivery_note') return 'not_emailable'
   if (ctx.isSandbox) return 'sandbox'
-  if (!ctx.canEmail) return 'no_email_plan'
+  if (!ctx.canEmail) return 'free_emails_sent'
   if (!ctx.customerSelected) return null
   const email = ctx.customerEmail?.trim()
   if (!email || !EMAIL_PATTERN.test(email)) return 'no_customer_email'
@@ -235,17 +237,23 @@ export function resolveDefaultChannel(ctx: ChannelContext): EditorChannel {
 
 /**
  * The channel the primary acts on: the user's own pick while it is still
- * available (a customer switch can take email away), else the default.
+ * available (a customer switch can take email away), else the default. With
+ * a saved send order (company_settings.invoice_send_order) the default is
+ * the first way in it that is listed and choosable, else the default below;
+ * without one it is resolveDefaultChannel, unchanged.
  */
 export function resolveEffectiveChannel(
   choice: EditorChannel | null,
   ctx: ChannelContext,
+  sendOrder?: readonly SendOrderWay[] | null,
 ): EditorChannel {
+  const options = resolveChannelOptions(ctx)
   if (choice) {
-    const option = resolveChannelOptions(ctx).find((o) => o.channel === choice)
+    const option = options.find((o) => o.channel === choice)
     if (option?.available) return choice
   }
-  return resolveDefaultChannel(ctx)
+  const fallback = resolveDefaultChannel(ctx)
+  return sendOrder ? defaultChannelByOrder(options, sendOrder, fallback) : fallback
 }
 
 /**

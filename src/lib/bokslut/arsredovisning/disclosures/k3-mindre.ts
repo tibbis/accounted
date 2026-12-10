@@ -6,9 +6,19 @@
  * Entries that apply to större företag too carry both sizes; the större-only
  * entries (ÅRL 5 kap. 25-48 §§, K3 3.12-3.13, 8.4-8.5, 2.2, ...) are P4's
  * list, added in index.ts with `sizes: ['larger']`.
+ *
+ * `concept` is the concept the iXBRL document tags the printed text with:
+ * the most detailed one the K3 taxonomy has for it (Tillämpningsanvisning
+ * iXBRL §2.3.2). For a principle or a note it is the concept of the K3
+ * element list (rev 2026-08-31, sheet Noter) whose documentation and
+ * references name the same disclosure as the entry's sources; an entry
+ * without one prints untagged.
  */
 import type { ContractRevenueMethod } from '@/lib/bokslut/pagaende-arbeten/calculator'
 import { CONTRACT_REVENUE_METHOD_NAMES, contractRevenueMethodInText } from '@/lib/bokslut/pagaende-arbeten/methods'
+import { appliedReliefRules } from '@/lib/bokslut/k3-transition/transition'
+import type { K3TransitionForYear } from '@/lib/bokslut/k3-transition/transition-service'
+import { k3TransitionIssue } from '../eligibility'
 import type { DisclosureContext, DisclosureRequirement } from './types'
 
 const K3 = ['k3'] as const
@@ -16,6 +26,40 @@ const ALL_SIZES = ['smaller', 'larger'] as const
 
 const text = (answer: { text?: string | null }) => answer.text?.trim() || null
 const has = (ctx: DisclosureContext, kind: string) => ctx.facts.equityKinds.includes(kind as never)
+
+/**
+ * The first K3 year after K2 with its transition to K3 booked on it, as the
+ * year's scope check judges it (eligibility.ts, k3TransitionIssue): the facts
+ * its note states.
+ */
+function committedTransition(ctx: DisclosureContext): K3TransitionForYear | null {
+  const transition = ctx.facts.transition
+  return ctx.firstYear === 'after_k2' && transition && !k3TransitionIssue(transition) ? transition : null
+}
+
+const NEW_COMPANY_FIRST_YEAR_NOTE =
+  'Detta är företagets första årsredovisning och första gången Bokföringsnämndens allmänna råd BFNAR 2012:1 Årsredovisning och koncernredovisning (K3) tillämpas. Inga lättnadsregler enligt punkterna 35.21-35.30 har tillämpats och inga redovisningsprinciper har ändrats vid övergången, eftersom det inte finns någon tidigare finansiell rapport.'
+
+/**
+ * The note of the first K3 year after K2, from the transition's facts: K3
+ * 35.31 (the first application and the relief rules applied), 35.33 (the
+ * principles changed, as stated) and the comparatives, which a mindre
+ * företag on this route does not restate (35.7 andra stycket, ÅRL 3 kap.
+ * 5 § fjärde stycket), with the lack of comparability that law asks for.
+ */
+function firstYearAfterK2Note(
+  transition: Pick<K3TransitionForYear, 'relief_rules' | 'deferred_tax_relief' | 'changed_principles'>,
+): string {
+  const relief = appliedReliefRules(transition)
+  return [
+    'Detta är första gången företaget tillämpar Bokföringsnämndens allmänna råd BFNAR 2012:1 Årsredovisning och koncernredovisning (K3). Föregående årsredovisning upprättades enligt Bokföringsnämndens allmänna råd BFNAR 2016:10 Årsredovisning i mindre företag (K2).',
+    `Redovisningsprinciper som har ändrats vid övergången till K3:\n${transition.changed_principles.trim()}`,
+    relief.length > 0
+      ? `Följande lättnadsregler har tillämpats vid övergången:\n${relief.join('\n')}`
+      : 'Inga lättnadsregler enligt punkterna 35.21-35.30 har tillämpats vid övergången.',
+    'Jämförelsetalen för föregående räkenskapsår har inte räknats om utan bygger på de redovisningsprinciper som tillämpades enligt K2. De är därför inte jämförbara med räkenskapsårets belopp i de poster som påverkas av de ändrade redovisningsprinciperna.',
+  ].join('\n\n')
+}
 
 export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
   // ── Förvaltningsberättelse ─────────────────────────────────────────────
@@ -196,15 +240,16 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     sizes: ALL_SIZES,
     placement: 'management_report',
     producer: 'generated',
-    existing: 'Specifikationen av förändringar i eget kapital ur bokföringen (equity-specification.ts)',
+    // The specification of changes in equity comes from the books
+    // (equity-specification.ts) and shows each kind of change apart (K3
+    // 6.3 a-e). A verifikat against an equity account that does not tell
+    // its kind leaves it missing until the person classifies the verifikat
+    // in the K3 editor's equity section (answeredInK3Editor): something to
+    // answer, not something Accounted does not support.
     applicability: () => 'applies',
-    unsupported: {
-      code: 'AR-K3-EQUITY-UNCLASSIFIED',
-      message:
-        'Ett eller flera verifikat ändrar eget kapital mot konton som inte visar vad förändringen är. Ange för varje verifikat om det är en rättelse av fel, en ändrad redovisningsprincip, en transaktion med ägarna eller något annat (K3 6.3).',
-      when: (ctx) => ctx.facts.equityUnclassified.length > 0,
-    },
-    missingMessage: 'Specifikationen av förändringar i eget kapital saknas.',
+    satisfiedByFacts: (ctx) => ctx.facts.equityUnclassified.length === 0,
+    missingMessage:
+      'Ett eller flera verifikat ändrar eget kapital mot konton som inte visar vad förändringen är. Ange för varje verifikat om det är en rättelse av fel, en ändrad redovisningsprincip, en transaktion med ägarna eller något annat (K3 6.3).',
   },
   {
     id: 'fb.resultatdisposition',
@@ -238,6 +283,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'pr.intakter_uppdrag',
     code: 'AR-K3-PRINCIPLES-CONTRACTS',
     title: 'Pågående uppdrag',
+    concept: 'RedovisningsprinciperIntakterTjansteEntreprenaduppdrag',
     sources: ['K3 23.29 b', 'K3 23.31'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -277,6 +323,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'pr.varulager',
     code: 'AR-K3-PRINCIPLES-INVENTORY',
     title: 'Varulager',
+    concept: 'RedovisningsprinciperVarulager',
     sources: ['ÅRL 4 kap. 9 §', 'K3 13', 'K3 13.14', 'K3 8.3 andra stycket'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -311,6 +358,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'pr.utveckling',
     code: 'AR-K3-PRINCIPLES-DEVELOPMENT',
     title: 'Internt upparbetade immateriella tillgångar',
+    concept: 'RedovisningsprinciperAktiveringInterntUpparbetadeImmateriellaAnlaggningstillgangar',
     sources: ['K3 18.7', 'K3 18.28 kommentar', 'ÅRL 4 kap. 2 §'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -348,6 +396,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'pr.goodwill',
     code: 'AR-K3-PRINCIPLES-GOODWILL',
     title: 'Goodwill',
+    concept: 'RedovisningsprinciperAvskrivningImmateriellaAnlaggningstillgangar',
     sources: ['ÅRL 5 kap. 9 §', 'K3 18.20'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -362,6 +411,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'pr.bidrag',
     code: 'AR-K3-PRINCIPLES-GRANTS',
     title: 'Offentliga bidrag',
+    concept: 'RedovisningsprinciperOffentligaBidrag',
     sources: ['K3 24.5', 'K3 24.8'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -377,6 +427,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'pr.valuta',
     code: 'AR-K3-PRINCIPLES-FX',
     title: 'Fordringar och skulder i utländsk valuta',
+    concept: 'RedovisningsprinciperOmrakningRedovisningsvaluta',
     sources: ['K3 8.3A', 'K3 30.3', 'K3 30.7'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -399,7 +450,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     sizes: ALL_SIZES,
     placement: 'principles',
     producer: 'generated',
-    existing: 'Not 1 (linjär avskrivning) och noten Materiella anläggningstillgångar (nyttjandeperioder ur anläggningsregistret)',
+    existing: 'Not 1 (linjär avskrivning) och noten Avskrivningar (nyttjandeperioder per balansräkningspost ur anläggningsregistret)',
     applicability: () => 'applies',
     missingMessage: 'Avskrivningsmetod och nyttjandeperioder saknas.',
   },
@@ -422,22 +473,53 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'not.avvikelser',
     code: 'AR-K3-NOTE-DEPARTURES',
     title: 'Avvikelser från redovisningsprinciper',
-    sources: ['ÅRL 2 kap. 3 § tredje stycket', 'ÅRL 2 kap. 4 § andra stycket', 'ÅRL 5 kap. 5 §'],
+    concept: 'RedovisningsprinciperAvvikelserGrundlaggandePrinciper',
+    // ÅRL 2 kap. 3 § has two stycken; the second is the deviation from
+    // allmänna råd or rekommendationer (riksdagen's consolidated text; K3
+    // chapter 3 quotes it as "andra stycket").
+    sources: ['ÅRL 2 kap. 3 § andra stycket', 'ÅRL 2 kap. 4 § andra stycket', 'ÅRL 5 kap. 5 §', 'K3 1.4', 'K3 1.6'],
     frameworks: K3,
     sizes: ALL_SIZES,
     placement: 'note',
     producer: 'typed',
     question:
-      'Har företaget avvikit från en grundläggande redovisningsprincip (ÅRL 2 kap. 4 §) eller från en bestämmelse för att ge en rättvisande bild?',
-    textLabel: 'Ange skälen för avvikelsen och en bedömning av effekten på ställning och resultat.',
+      'Har företaget avvikit från en grundläggande redovisningsprincip (ÅRL 2 kap. 4 §), till exempel genom kvittning, eller från ett allmänt råd eller en rekommendation (ÅRL 2 kap. 3 § andra stycket)?',
+    // ÅRL 5 kap. 5 §: the reasons for the deviation and an assessment of its
+    // effect on ställning and resultat, and when the deviation is netting,
+    // the gross amounts netted against each other.
+    textLabel:
+      'Ange skälen för avvikelsen och en bedömning av effekten på företagets ställning och resultat. Består avvikelsen i kvittning, ange även de bruttobelopp som har kvittats mot varandra.',
+    // A deviation from a grundläggande princip (ÅRL 2 kap. 4 § andra stycket)
+    // is this note, tagged with the ÅRL 5 kap. 5 § concept of the K3 element
+    // list (rev 2026-08-31, sheet Noter). One from allmänna råd or
+    // rekommendationer (ÅRL 2 kap. 3 § andra stycket) has no place in this
+    // document: K3 punkt 1.4 says the allmänna råd are applied in full, and
+    // punkt 1.6 that a report that does not apply them in full may not say it
+    // is prepared under K3, which Accounted's K3 document always says (the
+    // banner and note 1). An answer stored before the choices existed names
+    // none and is asked again.
+    choices: [
+      { value: 'grundlaggande_princip', label: 'Från en grundläggande redovisningsprincip (ÅRL 2 kap. 4 §)', text: null },
+      { value: 'allmant_rad', label: 'Från ett allmänt råd eller en rekommendation (ÅRL 2 kap. 3 § andra stycket)', text: '' },
+    ],
     applicability: () => 'ask',
+    // Stops the document, as the going-concern answer does. The block follows
+    // the answer: changed to the other deviation or to none, it is gone.
+    unsupported: {
+      code: 'AR-K3-NOTE-DEPARTURES-UNSUPPORTED',
+      message:
+        'En årsredovisning som avviker från K3:s allmänna råd får inte ange att den är upprättad enligt K3 (K3 punkt 1.4 och 1.6), och Accounteds K3-dokument anger alltid det. Upprätta årsredovisningen med redovisningskonsult eller revisor och lämna utkastet som PDF eller SIE-exporten av bokföringen som underlag. Har svaret getts av misstag, ändra det under K3-upplysningar och spara.',
+      when: (_ctx, answer) => answer.applies === true && answer.choice === 'allmant_rad',
+    },
     render: (_ctx, answer) => text(answer),
-    missingMessage: 'Ange om företaget har avvikit från en grundläggande redovisningsprincip (ÅRL 5 kap. 5 §).',
+    missingMessage:
+      'Ange om företaget har avvikit från en grundläggande redovisningsprincip (ÅRL 2 kap. 4 §) eller från ett allmänt råd eller en rekommendation (ÅRL 2 kap. 3 § andra stycket). Vid en avvikelse från en grundläggande redovisningsprincip ska noten ange skälen, en bedömning av effekten på ställning och resultat och, om avvikelsen består i kvittning, de bruttobelopp som har kvittats (ÅRL 5 kap. 5 §).',
   },
   {
     id: 'not.principbyte',
     code: 'AR-K3-NOTE-POLICY-CHANGE',
     title: 'Byte av redovisningsprincip',
+    concept: 'RedovisningsprinciperByteRedovisningsprincip',
     sources: ['K3 10.6', 'K3 10.7', 'ÅRL 3 kap. 5 §', 'ÅRL 5 kap. 7 §'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -446,7 +528,16 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     question: 'Har företaget bytt redovisningsprincip under året?',
     textLabel:
       'Beskriv bytet, justeringsbeloppen för varje påverkad post (eller varför de inte kan beräknas), varför den nya principen ger mer tillförlitlig och relevant information vid ett frivilligt byte, och den bristande jämförbarheten om jämförelsetalen inte räknats om.',
-    applicability: (ctx) => (has(ctx, 'andrad_redovisningsprincip') ? 'applies' : 'ask'),
+    // The first K3 year after K2 changes its principles under kapitel 35,
+    // not kapitel 10: K3 35.1 "Detta kapitel ska endast tillämpas första
+    // gången en finansiell rapport upprättas enligt detta allmänna råd", and
+    // only a company that applies K3 again after another framework "ska
+    // tillämpa reglerna om byte av redovisningsprincip (se kapitel 10)"
+    // (kommentar). Its changed principles are the 35.33 note
+    // (not.forsta_k3_aret), and its transition verifikat is the year's
+    // andrad_redovisningsprincip (K3_TRANSITION_KIND).
+    applicability: (ctx) =>
+      ctx.firstYear === 'after_k2' ? 'not_applicable' : has(ctx, 'andrad_redovisningsprincip') ? 'applies' : 'ask',
     hint: (ctx) =>
       has(ctx, 'andrad_redovisningsprincip')
         ? 'Eget kapital har justerats för en ändrad redovisningsprincip under året.'
@@ -458,6 +549,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'not.rattelse',
     code: 'AR-K3-NOTE-ERROR-CORRECTION',
     title: 'Rättelse av fel',
+    concept: 'NotRattelseFel',
     sources: ['K3 10.12 tredje stycket', 'K3 10.14'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -491,6 +583,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'not.exceptionella_poster',
     code: 'AR-K3-NOTE-EXCEPTIONAL',
     title: 'Exceptionella intäkter och kostnader',
+    concept: 'NotExceptionellaIntakterKostnader',
     sources: ['ÅRL 5 kap. 19 §'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -507,6 +600,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'not.arrangemang',
     code: 'AR-K3-NOTE-OFF-BALANCE',
     title: 'Ekonomiska arrangemang som inte redovisas i balansräkningen',
+    concept: 'NotEkonomiskaArrangemangInteRedovisasBalansrakningen',
     sources: ['ÅRL 5 kap. 17 §'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -607,6 +701,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'not.uppskrivningsfond',
     code: 'AR-K3-NOTE-REVALUATION-RESERVE',
     title: 'Uppskrivningsfond',
+    concept: 'NotUppskrivningsfond',
     sources: ['ÅRL 5 kap. 11 §', 'K3 6.3 kommentar'],
     frameworks: K3,
     sizes: ALL_SIZES,
@@ -642,6 +737,7 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     id: 'not.narstaende_publikt',
     code: 'AR-K3-NOTE-RELATED-PARTIES',
     title: 'Transaktioner med närstående',
+    concept: 'NotTransaktionerNarstaende',
     sources: ['ÅRL 5 kap. 23 § andra stycket', 'ÅRL 5 kap. 24 §'],
     frameworks: K3,
     sizes: ['smaller'],
@@ -724,23 +820,60 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     missingMessage: 'Uppgiften om moderföretag är inte bekräftad.',
   },
   {
-    // A new company's first financial report is its first K3 year (K3
-    // 35.3): nothing to restate, no relief rule applied, no principle
-    // changed, so the note is generated. A first K3 year after K2 is
-    // blocked in eligibility.ts (AR-K3-FIRST-YEAR-UNSUPPORTED) and an
-    // unknown history there too (AR-K3-FIRST-YEAR-UNKNOWN).
+    // The first year the company applies K3 (K3 35.3: "En
+    // förstagångstillämpare är ett företag som första gången tillämpar detta
+    // allmänna råd vid upprättandet av en finansiell rapport"), generated:
+    //   - a new company's first financial report: nothing to restate, no
+    //     relief rule applied, no principle changed;
+    //   - the first K3 year after K2: what the transition to K3 committed on
+    //     the year records (facts.transition, kept in the bokslut's Kontroll
+    //     step). K3 35.31: "En förstagångstillämpare ska lämna upplysning om
+    //     att det är första gången detta allmänna råd tillämpas. Upplysning
+    //     ska även lämnas om vilka lättnadsregler enligt punkterna
+    //     35.21-35.30 som har tillämpats." 35.33: "En förstagångstillämpare
+    //     ska i not upplysa om vilka redovisningsprinciper som har ändrats.":
+    //     the person's text, without which the note is missing. The
+    //     transition date is the year's first day because a mindre företag
+    //     on this route does not restate the comparatives (35.7 andra
+    //     stycket), which ÅRL 3 kap. 5 § fjärde stycket allows "under
+    //     förutsättning att upplysningar om den bristande jämförbarheten
+    //     lämnas i noterna": the note says so. 35.30 is not among the rules a
+    //     transition records (k3_transitions.relief_rules): on this route the
+    //     ingångsbalansräkning is already at "ingången av räkenskapsåret",
+    //     where 35.30 moves a restatement, so there are no items left
+    //     unrestated to name.
+    // A first K3 year after K2 without its transition committed is blocked
+    // in eligibility.ts (AR-K3-TRANSITION-MISSING), and an unknown history
+    // there too (AR-K3-FIRST-YEAR-UNKNOWN): the note has nothing to state.
+    // The concept's taxonomy references are ÅRL 3 kap. 5 § andra stycket and
+    // K3 35.31-35.33.
     id: 'not.forsta_k3_aret',
     code: 'AR-K3-NOTE-FIRST-YEAR',
     title: 'Första gången K3 tillämpas',
-    sources: ['K3 35.3', 'K3 35.31', 'K3 35.33', 'BFNAR 2012:4 punkt 3'],
+    concept: 'RedovisningsprinciperUpplysningForstaTillampningK3',
+    sources: [
+      'K3 35.3',
+      'K3 35.7 andra stycket',
+      'K3 35.31',
+      'K3 35.33',
+      'ÅRL 3 kap. 5 § fjärde stycket',
+      'BFNAR 2012:4 punkt 3',
+    ],
     frameworks: K3,
     sizes: ALL_SIZES,
     placement: 'note',
     producer: 'generated',
-    applicability: (ctx) => (ctx.firstYear === 'new_company' ? 'applies' : 'not_applicable'),
-    render: () =>
-      'Detta är företagets första årsredovisning och första gången Bokföringsnämndens allmänna råd BFNAR 2012:1 Årsredovisning och koncernredovisning (K3) tillämpas. Inga lättnadsregler enligt punkterna 35.21-35.30 har tillämpats och inga redovisningsprinciper har ändrats vid övergången, eftersom det inte finns någon tidigare finansiell rapport.',
-    missingMessage: 'Upplysningen om att K3 tillämpas för första gången saknas (K3 35.31).',
+    applicability: (ctx) =>
+      ctx.firstYear === 'new_company' || committedTransition(ctx) ? 'applies' : 'not_applicable',
+    satisfiedByFacts: (ctx) => ctx.firstYear !== 'after_k2' || Boolean(committedTransition(ctx)?.changed_principles.trim()),
+    render: (ctx) => {
+      const transition = committedTransition(ctx)
+      return transition ? firstYearAfterK2Note(transition) : NEW_COMPANY_FIRST_YEAR_NOTE
+    },
+    // Only the first K3 year after K2 can miss it: the principles changed
+    // at the transition are not stated.
+    missingMessage:
+      'Noten om första gången K3 tillämpas ska ange vilka redovisningsprinciper som har ändrats vid övergången till K3 (K3 punkt 35.33). Beskriv dem i bokslutet, steg Kontroll, under Upplysningar om övergången och klicka på Spara upplysningarna.',
   },
   {
     id: 'not.mtf_prospekt',

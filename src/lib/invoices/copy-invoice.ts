@@ -25,6 +25,7 @@ export interface InvoiceCopyItem {
   unit: string
   unit_price: number
   discount_percent: number
+  amount_only: boolean
   vat_rate: number
   article_id: null
   revenue_account: string | null
@@ -60,13 +61,19 @@ export interface InvoiceCopyInitial {
   items: InvoiceCopyItem[]
 }
 
+/**
+ * A räntefaktura is never copied: its lines charge interest that was charged
+ * once already, and a copy would lose the treatment that keeps them out of
+ * the sales accounts.
+ */
 export function canCopyInvoice(
-  invoice: Pick<Invoice, 'status' | 'document_type' | 'credited_invoice_id' | 'is_self_billed' | 'total'>,
+  invoice: Pick<Invoice, 'status' | 'document_type' | 'credited_invoice_id' | 'is_self_billed' | 'total' | 'is_late_interest_invoice'>,
 ): boolean {
   return (
     invoice.document_type === 'invoice' &&
     !isCreditNoteDocument(invoice) &&
     !invoice.is_self_billed &&
+    invoice.is_late_interest_invoice !== true &&
     COPYABLE_STATUSES.has(invoice.status)
   )
 }
@@ -100,6 +107,8 @@ export function buildInvoiceCopyInitial(source: InvoiceCopySource): InvoiceCopyI
         unit_price: item.unit_price,
         // Agreed price reduction is reusable commercial content, like the price.
         discount_percent: item.discount_percent ?? 0,
+        // How the row prints (description and amount only) is part of it too.
+        amount_only: item.amount_only === true,
         vat_rate: item.vat_rate ?? 25,
         // A copied line keeps the frozen description and price, but is not
         // linked to a possibly changed or archived article preset.

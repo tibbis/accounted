@@ -32,6 +32,17 @@ export interface LegalFormProfile {
   identity: {
     /** Whether the company's org number is the owner's personnummer. */
     orgId: 'personnummer' | 'organisationsnummer'
+    /**
+     * The company-law act the form is registered under, whose year-end
+     * duties the deadline list reminds of: 'ABL' (aktiebolagslagen,
+     * 2005:551), 'EFL' (lagen (2018:672) om ekonomiska föreningar, which a
+     * bostadsrättsförening also is, BRL 1 kap. 1 §), null for a form under
+     * neither. Under EFL that is the ordinarie föreningsstämma (EFL 6 kap.
+     * 9 §; BRL 9 kap. 14 §), the årsredovisning to Bolagsverket (ÅRL 8 kap.
+     * 3 § 2 and 6 §) and an inkomstdeklaration whatever the income (SFL 30
+     * kap. 4 § 1), also where the product does not prepare it.
+     */
+    companyLaw: 'ABL' | 'EFL' | null
   }
   fiscalYear: {
     /** BFL 3 kap 1 §: a fysisk person is bound to the calendar year. */
@@ -53,6 +64,15 @@ export interface LegalFormProfile {
      * skattekonto_account, read through lib/skatteverket/skattekonto-account.ts.
      */
     skattekontoAccounts: readonly string[]
+    /**
+     * Whether the company may keep its skattekonto outside the books
+     * (company_settings.skattekonto_in_books = false): an enskild firma shares
+     * the owner's skattekonto, which also carries the owner's private taxes,
+     * and may book only its own payments to and from Skatteverket instead.
+     * Read through lib/company/skattekonto-in-books.ts. Absent: the
+     * skattekonto always runs in the books.
+     */
+    skattekontoMayStayOutsideBooks?: boolean
   }
   equity: {
     /** Account the year's net result is closed to. */

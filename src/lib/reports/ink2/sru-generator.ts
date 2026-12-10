@@ -1,6 +1,8 @@
 import { sruAmount as formatAmount, sruDate as formatDate, sruTime as formatTime } from '@/lib/reports/sru/format'
 import { buildInfoSru, sruBlankettType, sruFile, sruText } from '@/lib/reports/sru/envelope'
 import { toRedovisare12 } from '@/lib/invariants/org-number'
+import { truncateToWholeKronor } from '@/lib/money'
+import { ink2NonNegativeCodes, resolveInk2FieldTable, type Ink2Blankett, type Ink2FieldTable } from './field-table'
 import type {
   INK2Declaration,
   INK2RSRUCode,
@@ -33,6 +35,11 @@ import {
  */
 function generateBlanketterSru(declaration: INK2Declaration, now: Date, orgNumber12: string): string {
   const lines: string[] = []
+  const { table } = resolveInk2FieldTable(declaration.fiscalYear.end)
+  const uppgift = (blankett: Ink2Blankett, code: string, value: string) => {
+    assertFieldInEdition(table, blankett, code)
+    lines.push(`#UPPGIFT ${code} ${value}`)
+  }
 
   const fiscalYearEnd = declaration.fiscalYear.end
   const companyName = sruText(declaration.companyInfo.companyName)
@@ -49,23 +56,23 @@ function generateBlanketterSru(declaration: INK2Declaration, now: Date, orgNumbe
   lines.push(`#NAMN ${companyName}`)
 
   // Fiscal year dates
-  lines.push(`#UPPGIFT 7011 ${declaration.ink2['7011']}`)
-  lines.push(`#UPPGIFT 7012 ${declaration.ink2['7012']}`)
+  uppgift('INK2', '7011', declaration.ink2['7011'])
+  uppgift('INK2', '7012', declaration.ink2['7012'])
 
   // Överskott/underskott
   if (declaration.ink2['7104'] > 0) {
-    lines.push(`#UPPGIFT 7104 ${formatAmount(declaration.ink2['7104'])}`)
+    uppgift('INK2', '7104', formatAmount(declaration.ink2['7104']))
   }
   if (declaration.ink2['7114'] > 0) {
-    lines.push(`#UPPGIFT 7114 ${formatAmount(declaration.ink2['7114'])}`)
+    uppgift('INK2', '7114', formatAmount(declaration.ink2['7114']))
   }
   // Underlag för särskild löneskatt på pensionskostnader (1.4) and a
   // negative underlag (1.5).
   if (declaration.ink2['7132'] > 0) {
-    lines.push(`#UPPGIFT 7132 ${formatAmount(declaration.ink2['7132'])}`)
+    uppgift('INK2', '7132', formatAmount(declaration.ink2['7132']))
   }
   if (declaration.ink2['7133'] > 0) {
-    lines.push(`#UPPGIFT 7133 ${formatAmount(declaration.ink2['7133'])}`)
+    uppgift('INK2', '7133', formatAmount(declaration.ink2['7133']))
   }
 
   lines.push('#BLANKETTSLUT')
@@ -76,8 +83,8 @@ function generateBlanketterSru(declaration: INK2Declaration, now: Date, orgNumbe
   lines.push(`#NAMN ${companyName}`)
 
   // Fiscal year dates
-  lines.push(`#UPPGIFT 7011 ${declaration.ink2['7011']}`)
-  lines.push(`#UPPGIFT 7012 ${declaration.ink2['7012']}`)
+  uppgift('INK2R', '7011', declaration.ink2['7011'])
+  uppgift('INK2R', '7012', declaration.ink2['7012'])
 
   // All INK2R fields in canonical Skatteverket order: emit non-zero values only
   const ink2rCodes: INK2RSRUCode[] = [
@@ -88,7 +95,7 @@ function generateBlanketterSru(declaration: INK2Declaration, now: Date, orgNumbe
   for (const code of ink2rCodes) {
     const value = declaration.ink2r[code]
     if (value !== 0) {
-      lines.push(`#UPPGIFT ${code} ${formatAmount(value)}`)
+      uppgift('INK2R', code, formatAmount(value))
     }
   }
 
@@ -100,8 +107,8 @@ function generateBlanketterSru(declaration: INK2Declaration, now: Date, orgNumbe
   lines.push(`#NAMN ${companyName}`)
 
   // Fiscal year dates
-  lines.push(`#UPPGIFT 7011 ${declaration.ink2s['7011']}`)
-  lines.push(`#UPPGIFT 7012 ${declaration.ink2s['7012']}`)
+  uppgift('INK2S', '7011', declaration.ink2s['7011'])
+  uppgift('INK2S', '7012', declaration.ink2s['7012'])
 
   // INK2S numeric fields: emit non-zero values only
   const ink2sNumericFields: (keyof INK2SRutor)[] = [
@@ -117,15 +124,20 @@ function generateBlanketterSru(declaration: INK2Declaration, now: Date, orgNumbe
     '7666',
     '7765',
     '7763',
+    '7671',
+    '7672',
     '7670',
     '7770',
   ]
   for (const code of ink2sNumericFields) {
     const value = declaration.ink2s[code]
     if (typeof value === 'number' && value !== 0) {
-      lines.push(`#UPPGIFT ${code} ${formatAmount(value)}`)
+      uppgift('INK2S', code, formatAmount(value))
     }
   }
+
+  // Upplysningar om årsredovisningen (Str_X): one box of each pair, none when not known.
+  for (const code of upplysningarBoxes(declaration)) uppgift('INK2S', code, 'X')
 
   lines.push('#BLANKETTSLUT')
 
@@ -133,6 +145,17 @@ function generateBlanketterSru(declaration: INK2Declaration, now: Date, orgNumbe
   lines.push('#FIL_SLUT')
 
   return sruFile(lines)
+}
+
+/**
+ * Every code written must be a field of the blankett in the edition of its
+ * period (INK2 gained 1581 and lost 1582 in 2026P4): writing another is a
+ * bug, never a filing.
+ */
+function assertFieldInEdition(table: Ink2FieldTable, blankett: Ink2Blankett, code: string): void {
+  if (!table.byBlankett[blankett].has(code)) {
+    throw new Error(`SRU code ${code} is not a field of ${blankett} in the ${table.beskattningsperiod} edition`)
+  }
 }
 
 /**
@@ -148,6 +171,36 @@ export class Ink2SruBlockedError extends Error {
 }
 
 /**
+ * The Numeriskt_B fields the declaration would file below zero, as Swedish
+ * sentences. The engine keeps every one of them at 0 or above (sign twins,
+ * exclusive pairs, a blocker for 3.22); this is the last line, so a new
+ * field or a new path can never put a refused block in the file.
+ */
+export function negativeNumerisktBFields(declaration: INK2Declaration): string[] {
+  // Numeriskt_B is "Heltal: 0 - 999999999999" (Vardeforrad); a negative value
+  // is a nivå 2-fel: "enstaka blankettblock tas inte emot" (Teknisk
+  // information om filöverföring). Which codes are Numeriskt_B comes from the
+  // edition of the blankett's period.
+  const { table } = resolveInk2FieldTable(declaration.fiscalYear.end)
+  const found: string[] = []
+  const blocks = [
+    ['INK2', declaration.ink2],
+    ['INK2R', declaration.ink2r],
+    ['INK2S', declaration.ink2s],
+  ] as const
+  for (const [form, fields] of blocks) {
+    for (const [code, value] of Object.entries(fields)) {
+      if (typeof value === 'number' && ink2NonNegativeCodes(table, form).has(code) && truncateToWholeKronor(value) < 0) {
+        found.push(
+          `Fält ${code} på ${form} är ${truncateToWholeKronor(value)} kr, men fältet kan inte vara negativt i SRU-filen. Skatteverket tar då inte emot blanketten, så filen skapas inte.`,
+        )
+      }
+    }
+  }
+  return found
+}
+
+/**
  * Generate complete SRU submission (INFO.SRU + BLANKETTER.SRU)
  */
 export function generateSRUSubmission(declaration: INK2Declaration): SRUSubmission {
@@ -155,6 +208,10 @@ export function generateSRUSubmission(declaration: INK2Declaration): SRUSubmissi
   // the company's. Every SRU door builds here, so this refuses them all.
   if (declaration.sruBlockers.length > 0) {
     throw new Ink2SruBlockedError(declaration.sruBlockers)
+  }
+  const negative = negativeNumerisktBFields(declaration)
+  if (negative.length > 0) {
+    throw new Ink2SruBlockedError(negative)
   }
   const now = new Date()
   const info = declaration.companyInfo
@@ -184,4 +241,13 @@ export function getZipFilename(declaration: INK2Declaration): string {
   const year = declaration.fiscalYear.start.substring(0, 4)
   const orgNumber = declaration.companyInfo.orgNumber?.replace(/-/g, '') || 'unknown'
   return `INK2_SRU_${orgNumber}_${year}.zip`
+}
+
+/** The ticked boxes of the upplysningar om årsredovisningen: 8040 or 8041, 8044 or 8045. */
+export function upplysningarBoxes(declaration: INK2Declaration): string[] {
+  const { uppdragstagare, revision } = declaration.arsredovisningUpplysningar
+  const boxes: string[] = []
+  if (uppdragstagare !== null) boxes.push(uppdragstagare ? '8040' : '8041')
+  if (revision !== null) boxes.push(revision ? '8044' : '8045')
+  return boxes
 }

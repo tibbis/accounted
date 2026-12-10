@@ -3,6 +3,7 @@ import {
   buildFinancialFixedAssetsNote,
   buildTangibleImpairmentNote,
   grossMovementsByPost,
+  grossOpeningsByPost,
   hasBothWriteDownMovements,
   tangibleImpairmentBalance,
   withoutInternalMovements,
@@ -43,8 +44,8 @@ describe('buildFinancialFixedAssetsNote', () => {
     expect(plain(note?.body)).toContain('Andelar i koncernföretag\n  Ingående anskaffningsvärde: 100 000 kr')
     expect(plain(note?.body)).toContain('  Tillkommande: 50 000 kr')
     expect(plain(note?.body)).toContain('  Utgående anskaffningsvärde: 150 000 kr')
-    expect(plain(note?.body)).toContain('  Årets nedskrivningar: -10 000 kr')
-    expect(plain(note?.body)).toContain('  Utgående nedskrivningar: -30 000 kr')
+    expect(plain(note?.body)).toContain('  Årets nedskrivningar: \u221210 000 kr')
+    expect(plain(note?.body)).toContain('  Utgående nedskrivningar: \u221230 000 kr')
     expect(plain(note?.body)).toContain('  Utgående redovisat värde: 120 000 kr')
     expect(plain(note?.body)).toContain('Andra långfristiga värdepappersinnehav\n  Ingående anskaffningsvärde: 5 000 kr')
     expect(plain(note?.body)).not.toContain('Företagskonto')
@@ -71,7 +72,7 @@ describe('impairments of intangible and tangible fixed assets', () => {
     const note = buildTangibleImpairmentNote(rows, 5)
     expect(note?.title).toBe('Nedskrivningar av anläggningstillgångar')
     expect(plain(note?.body)).toContain('Ackumulerade nedskrivningar på inventarier och verktyg')
-    expect(plain(note?.body)).toContain('  Årets nedskrivningar: -5 000 kr')
+    expect(plain(note?.body)).toContain('  Årets nedskrivningar: \u22125 000 kr')
     expect(plain(note?.body)).not.toContain('avskrivningar på inventarier')
   })
 
@@ -89,7 +90,7 @@ describe('impairments of intangible and tangible fixed assets', () => {
 
     const note = buildTangibleImpairmentNote(rows, 5, booked(3000))
     expect(plain(note?.body)).toContain('utanför anläggningsregistret')
-    expect(plain(note?.body)).toContain('  Årets nedskrivningar: -2 000 kr')
+    expect(plain(note?.body)).toContain('  Årets nedskrivningar: \u22122 000 kr')
     expect(tangibleImpairmentBalance(rows, booked(3000))).toBe(-2000)
   })
 
@@ -229,6 +230,39 @@ describe('grossMovementsByPost', () => {
     })
     const combined = [row('1229', 'Ackumulerade av- och nedskrivningar på inventarier', -30_000, 0, 12_000)]
     expect(grossMovementsByPost(combined, postOf, none).get('Inventarier')).toEqual({ cost: 0, depreciation: null })
+  })
+})
+
+describe('grossOpeningsByPost', () => {
+  const postOf = (account: string) => (account >= '1100' && account < '1200' ? 'ByggnaderMark' : account >= '1200' && account < '1300' ? 'Inventarier' : null)
+  const none = { accumulated: new Set<string>(), writeDown: new Set<string>() }
+
+  it('splits a post\'s balances at the start of the year as grossMovementsByPost splits its movements, with the write-down accounts on their own', () => {
+    const rows = [
+      row('1110', 'Byggnader', 1_000_000, 80_000, 30_000),
+      row('1119', 'Ackumulerade avskrivningar på byggnader', -200_000, 5_000, 45_000),
+      row('1118', 'Ackumulerade nedskrivningar på byggnader', -50_000, 0, 10_000),
+      row('1930', 'Företagskonto', 100_000, 500, 0),
+    ]
+    expect(grossOpeningsByPost(rows, postOf, none)).toEqual(
+      new Map([['ByggnaderMark', { cost: 1_000_000, depreciation: 200_000, impairment: 50_000, contra: 250_000 }]]),
+    )
+  })
+
+  it('reads the register\'s accounts as grossMovementsByPost does, and gives only the sum of an account that holds both', () => {
+    const rows = [
+      row('1220', 'Inventarier', 60_000, 8_000, 0),
+      row('1225', 'Värdeminskning inventarier', -12_000, 0, 15_000),
+      row('1226', 'Värdejustering inventarier', -4_000, 0, 0),
+    ]
+    expect(grossOpeningsByPost(rows, postOf, { accumulated: new Set(['1225']), writeDown: new Set(['1226']) }).get('Inventarier')).toEqual({
+      cost: 60_000,
+      depreciation: 12_000,
+      impairment: 4_000,
+      contra: 16_000,
+    })
+    const combined = [row('1220', 'Inventarier', 60_000, 0, 0), row('1229', 'Ackumulerade av- och nedskrivningar på inventarier', -30_000, 0, 12_000)]
+    expect(grossOpeningsByPost(combined, postOf, none).get('Inventarier')).toEqual({ cost: 60_000, depreciation: null, impairment: null, contra: 30_000 })
   })
 })
 

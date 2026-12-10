@@ -17,6 +17,11 @@ vi.mock('@/lib/documents/inbox-bank-match', async (importOriginal) => ({
 const pairingsMock = vi.fn()
 vi.mock('@/lib/operations/inbox-pairings', () => ({ readInboxPairings: (...args: unknown[]) => pairingsMock(...args) }))
 vi.mock('@/lib/bookkeeping/settlement-account', () => ({ resolveSettlementAccount: vi.fn(async () => '2890') }))
+const accrualLimitMock = vi.fn()
+vi.mock('@/lib/bokslut/accruals/materiality', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bokslut/accruals/materiality')>()),
+  accrualLimitForDate: (...args: unknown[]) => accrualLimitMock(...args),
+}))
 const capabilitiesMock = vi.fn()
 vi.mock('@/lib/modules/capabilities', () => ({ loadCompanyCapabilities: (...args: unknown[]) => capabilitiesMock(...args) }))
 const matchSupplierMock = vi.fn()
@@ -116,6 +121,21 @@ describe('readOneClickInput', () => {
     for (const table of ['invoice_inbox_items', 'transactions', 'company_settings']) {
       expect(findCalls(table, 'eq')).toContainEqual(['company_id', 'company-1'])
     }
+  })
+
+  it('reads the accrual limit of the invoice\'s year only for a reading that states a service period', async () => {
+    accrualLimitMock.mockResolvedValue(7000)
+    enqueueMany([{ data: ITEM }, { data: TX }, { data: { vat_registered: true, accounting_method: 'accrual', entity_type: 'aktiebolag' } }])
+    const plain = await read()
+    expect(plain.ok && plain.input).not.toHaveProperty('accrualLimitSek')
+    expect(accrualLimitMock).not.toHaveBeenCalled()
+
+    reset()
+    const stated = { ...ITEM, extracted_data: { ...READING, invoice: { ...READING.invoice, servicePeriodStart: '2026-10-01', servicePeriodEnd: '2027-09-30' } } }
+    enqueueMany([{ data: stated }, { data: TX }, { data: { vat_registered: true, accounting_method: 'accrual', entity_type: 'aktiebolag' } }])
+    const result = await read()
+    expect(result.ok && result.input.accrualLimitSek).toBe(7000)
+    expect(accrualLimitMock).toHaveBeenCalledWith(expect.anything(), 'company-1', READING.invoice.invoiceDate, 'aktiebolag')
   })
 
   it('reads the row an item is linked to, and refuses one booked since', async () => {
@@ -228,7 +248,22 @@ describe('readOneClickInput: the payment reference on the supplier\'s other invo
     enqueueMany([{ data: UNPAID }, { data: SETTINGS }, { data: CARD }])
     const result = await read()
     expect(result.ok && result.input.referenceToAcknowledge).toBe(true)
-    expect(duplicateLookupMock).toHaveBeenCalledWith(supabase, 'company-1', { supplierId: 'sup-1', number: 'F-1002', reference: '1234567897' })
+    expect(duplicateLookupMock).toHaveBeenCalledWith(supabase, 'company-1', {
+      supplierId: 'sup-1',
+      number: 'F-1002',
+      reference: '1234567897',
+      invoiceDate: '2026-10-13',
+      total: 150,
+      currency: 'SEK',
+    })
+  })
+
+  it('opens the editor for the same document again on a reference the supplier always uses', async () => {
+    // Two or more share the reference, and one has the reading's date and total: a twin.
+    duplicateLookupMock.mockResolvedValue({ number: null, reference: { invoice: twin, count: 3, twin, needs_acknowledgement: true } })
+    enqueueMany([{ data: UNPAID }, { data: SETTINGS }, { data: CARD }])
+    const result = await read()
+    expect(result.ok && result.input.referenceToAcknowledge).toBe(true)
   })
 
   it('has nothing to acknowledge when no other invoice carries it, or two or more do', async () => {

@@ -7,14 +7,18 @@ import {
   INITIAL_ARCIM_DOCUMENT_IMPORT_STATE,
   PROVIDER_DOCUMENT_SCOPES_REQUIRED,
   PROVIDER_DOCUMENT_SCOPES_UNAVAILABLE,
+  PROVIDER_IMPORT_DOCUMENTS_RUNNING_ON_SERVER,
   ArcimDocumentImportRequestError,
   arcimDocumentImportReducer,
   arcimDocumentReconnectPlan,
+  discoverArcimDocuments,
   documentImportProgress,
   documentImportRunNote,
   documentOAuthProblemFromReason,
   documentReconnectRefused,
+  fetchKeptDocumentImport,
   fetchResumableDocumentImport,
+  finishedDocumentImport,
   parseArcimDocumentResumeMarker,
   mergeArcimDocumentImportResults,
   requestArcimDocumentImport,
@@ -27,8 +31,10 @@ import {
 } from '../arcim-document-import-flow'
 import {
   foldDocumentImportSlice,
+  MAX_FAILED_SAMPLES,
   type DocumentImportRunStatus,
 } from '@/extensions/general/arcim-migration/lib/document-import-run'
+import { guardStore } from '@/lib/company/tab-guard'
 
 function result(
   overrides: Partial<ArcimDocumentImportResult> = {},
@@ -44,6 +50,7 @@ function result(
     lockedPeriods: [],
     dryRun: true,
     unmatchedSamples: [],
+    failedSamples: [],
     total: 7,
     partial: false,
     nextCursor: null,
@@ -93,7 +100,7 @@ describe('document follow-up state', () => {
     expect(
       arcimDocumentImportReducer(INITIAL_ARCIM_DOCUMENT_IMPORT_STATE, {
         type: 'discovery-started',
-        provider: 'visma',
+        provider: 'briox',
         migrationSucceeded: true,
       }),
     ).toEqual(INITIAL_ARCIM_DOCUMENT_IMPORT_STATE)
@@ -118,7 +125,8 @@ describe('document follow-up state', () => {
     expect(resolveArcimDocumentFollowUpProvider('fortnox', 'bokio')).toBe('fortnox')
     expect(resolveArcimDocumentFollowUpProvider(undefined, 'fortnox')).toBe('fortnox')
     expect(resolveArcimDocumentFollowUpProvider('bokio', 'fortnox')).toBe('bokio')
-    expect(resolveArcimDocumentFollowUpProvider('visma', 'fortnox')).toBeNull()
+    expect(resolveArcimDocumentFollowUpProvider('briox', 'fortnox')).toBeNull()
+    expect(resolveArcimDocumentFollowUpProvider('visma', 'fortnox')).toBe('visma')
   })
 
   it('keeps a dry-run failure in a retryable document state, separate from migration success', () => {
@@ -313,6 +321,24 @@ describe('document import endpoint request', () => {
     )
   })
 
+  it('keeps the well-formed failed files of an answer, and none from a server older than them', async () => {
+    const named = { uploadId: 'f-1', kind: 'voucher', label: 'A12', date: '2021-03-01', journalEntryId: 'je-1' }
+    const answer = (failedSamples: unknown) => vi.fn().mockResolvedValue(
+      jsonResponse({ success: true, result: { ...result({ failed: 2 }), failedSamples } }),
+    )
+
+    const kept = await requestArcimDocumentImport('consent-1', false, answer([named, { ...named, kind: 'other' }]))
+    expect(kept.failedSamples).toEqual([named])
+
+    const { failedSamples: _failedSamples, ...older } = result({ failed: 2 })
+    const fromOlder = await requestArcimDocumentImport(
+      'consent-1',
+      false,
+      vi.fn().mockResolvedValue(jsonResponse({ success: true, result: older })),
+    )
+    expect(fromOlder.failedSamples).toEqual([])
+  })
+
   it('rejects a success payload without unmatched samples', async () => {
     const invalid = result()
     const { unmatchedSamples: _unmatchedSamples, ...withoutSamples } = invalid
@@ -504,6 +530,22 @@ describe('resumable import (one server slice per call)', () => {
     expect(merged.unmatchedSamples).toHaveLength(2)
   })
 
+  it('names the failed files of every slice, up to the cap', () => {
+    const failedFile = (i: number) => ({
+      uploadId: `f-${i}`, kind: 'voucher' as const, label: `A${i}`, date: '2026-01-01', journalEntryId: `je-${i}`,
+    })
+    const merged = mergeArcimDocumentImportResults(
+      result({ failed: 1, failedSamples: [failedFile(1)] }),
+      result({ failed: MAX_FAILED_SAMPLES, failedSamples: Array.from({ length: MAX_FAILED_SAMPLES }, (_, i) => failedFile(i + 2)) }),
+    )
+
+    expect(merged.failed).toBe(MAX_FAILED_SAMPLES + 1)
+    expect(merged.failedSamples).toHaveLength(MAX_FAILED_SAMPLES)
+    expect(merged.failedSamples?.[0]).toEqual(failedFile(1))
+    // A server older than the names sends none.
+    expect(mergeArcimDocumentImportResults(result({ failedSamples: undefined }), result({ failedSamples: undefined })).failedSamples).toEqual([])
+  })
+
   it('sums customer-invoice PDF counters across slices', () => {
     const merged = mergeArcimDocumentImportResults(
       result({ customerInvoicePdfs: { scanned: 2, linked: 1, invoiceOnly: 0, skipped: 1, locked: 0, failed: 2, refused: 2 } }),
@@ -583,6 +625,26 @@ describe('resumable import (one server slice per call)', () => {
     await expect(requestArcimDocumentImport('consent-1', true, fetcher)).resolves.toMatchObject({
       unreachableSources: [
         { source: 'supplier_invoice_files', scope: 'connectfile', reason: 'permission', providerMessage: 'Saknar behörighet.' },
+      ],
+    })
+  })
+
+  it('reads the voucher files a connection without Arkiv and Koppla fil held back, and no unknown source', async () => {
+    const fetcher = vi.fn().mockResolvedValue(
+      jsonResponse({
+        success: true,
+        result: {
+          ...result(),
+          unreachableSources: [
+            { source: 'voucher_files', scope: 'connectfile', reason: 'permission', providerMessage: 'Har inte behörighet för scope.' },
+            { source: 'inbox_files', scope: 'archive', reason: 'permission', providerMessage: null },
+          ],
+        },
+      }),
+    )
+    await expect(requestArcimDocumentImport('consent-1', true, fetcher)).resolves.toMatchObject({
+      unreachableSources: [
+        { source: 'voucher_files', scope: 'connectfile', reason: 'permission', providerMessage: 'Har inte behörighet för scope.' },
       ],
     })
   })
@@ -699,6 +761,34 @@ describe('resumable import (one server slice per call)', () => {
     ).rejects.toMatchObject({ status: 403, problem: { reconnectRequired: true } })
     expect(fetcher).toHaveBeenCalledTimes(1)
     expect(wait).not.toHaveBeenCalled()
+  })
+
+  it('stops at once when the active company was switched, keeping the slices before it for the retry', async () => {
+    const fetcher = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse({ success: true, result: result({ dryRun: false, scanned: 20, total: 30, partial: true, nextCursor: 'file-20' }) }),
+      )
+      .mockImplementation(async () => jsonResponse({ error: { code: 'ACTIVE_COMPANY_CHANGED' } }, 409))
+    const wait = vi.fn().mockResolvedValue(undefined)
+    const onProgress = vi.fn()
+    const verifyActiveCompany = vi.fn()
+    guardStore.verifyActiveCompany = verifyActiveCompany
+
+    try {
+      await expect(
+        runArcimDocumentImportToCompletion('consent-1', { fetcher, wait, onProgress, retryDelaysMs: [1, 2] }),
+      ).rejects.toMatchObject({ status: 409, problem: { code: 'ACTIVE_COMPANY_CHANGED', reconnectRequired: false } })
+    } finally {
+      guardStore.verifyActiveCompany = null
+    }
+    expect(fetcher).toHaveBeenCalledTimes(2)
+    expect(wait).not.toHaveBeenCalled()
+    // What "Försök igen" continues from: after the last slice that answered.
+    expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ scanned: 20, nextCursor: 'file-20' }))
+    // The tab guard checks the server and raises its dialog: the route's
+    // answer names this tab's company, so its header would not.
+    expect(verifyActiveCompany).toHaveBeenCalledTimes(1)
   })
 
   it('never retries a connection the provider refused, and offers the reconnect (B11)', async () => {
@@ -860,8 +950,34 @@ describe('the latest run under its connection (crm#1410)', () => {
       locked: 5,
       lockedYears: '2020/2021',
       failed: 0,
-      unreachable: false,
+      // A summary stored before the names were kept names none.
+      failedSamples: [],
+      unreachable: [],
     })
+  })
+
+  it('names the files that could not be fetched, as the run kept them', () => {
+    const failedSamples = [
+      { uploadId: 'f-1', kind: 'voucher' as const, label: 'A12', date: '2021-03-01', journalEntryId: 'je-1' },
+      { uploadId: 'f-2', kind: 'customer_invoice' as const, label: '1001', date: '', journalEntryId: null },
+      // A copy the provider will not hand out keeps saying so, for the page to say to keep it from there.
+      { uploadId: 'ci:f-3', kind: 'customer_invoice' as const, label: '1042', date: '', journalEntryId: null, refused: true as const },
+    ]
+
+    expect(documentImportRunNote({ ...run, failed: 3, failedSamples })).toMatchObject({ failed: 3, failedSamples })
+  })
+
+  it('names each source the provider held back once, whatever scopes it refused', () => {
+    const held = {
+      ...run,
+      unreachableSources: [
+        { source: 'voucher_files' as const, scope: 'connectfile' as const, reason: 'permission' as const, providerMessage: null },
+        { source: 'customer_invoice_files' as const, scope: 'invoice' as const, reason: 'error' as const, providerMessage: null },
+        { source: 'customer_invoice_files' as const, scope: 'archive' as const, reason: 'error' as const, providerMessage: null },
+      ],
+    }
+
+    expect(documentImportRunNote(held)).toMatchObject({ unreachable: ['voucher_files', 'customer_invoice_files'] })
   })
 
   it('tells a run that stopped from one still moving (crm#1409)', () => {
@@ -884,6 +1000,15 @@ describe('the latest run under its connection (crm#1410)', () => {
     expect(documentImportRunNote(silent)).toMatchObject({ kind: 'stopped' })
     // A run still moving is running, whoever drives it.
     expect(documentImportRunNote({ ...silent, stalled: false, continuesOnServer: true })).toMatchObject({ kind: 'running' })
+  })
+
+  it('says a run the server started after a register job is under way before it counted anything', () => {
+    const queued = { ...run, complete: false, scanned: 0, total: 0, linked: 0, skipped: 0, unmatched: 0, locked: 0, nextCursor: null, driver: 'server' as const }
+
+    expect(documentImportRunNote(queued)).toEqual({ kind: 'queued', date: '2026-10-22T09:20:11Z' })
+    expect(documentImportRunNote({ ...queued, stalled: true, continuesOnServer: true })).toMatchObject({ kind: 'queued' })
+    // One the server gave up on says so, like any other.
+    expect(documentImportRunNote({ ...queued, stalled: true, continuesOnServer: false })).toMatchObject({ kind: 'stopped' })
   })
 
   it('says a run the provider refused waits for a reconnect, before calling it stopped (B11)', () => {
@@ -978,6 +1103,7 @@ describe('a run the server kept, after a reload (crm#1581)', () => {
     const slice = {
       ...result({ dryRun: false, scanned: 7000, linked: 7000, unmatched: 0, total: 17219, partial: true, nextCursor: 'file-09740' }),
       unmatchedSamples: [],
+      failedSamples: [],
       unreachableSources: [],
     }
 
@@ -1036,5 +1162,395 @@ describe('a run the server kept, after a reload (crm#1581)', () => {
     await expect(fetchResumableDocumentImport('consent-1', down)).resolves.toBeNull()
     await expect(fetchResumableDocumentImport('consent-1', offline)).resolves.toBeNull()
     await expect(fetchResumableDocumentImport('consent-1', older)).resolves.toBeNull()
+  })
+})
+
+describe('a slice answer this tab never got', () => {
+  // Every file already came in on an earlier run, so a new run finds each one
+  // on its verifikat. The tab is a phone that loses the answer of a slice
+  // (about 45 s) when its screen goes off; the server ran and kept that slice.
+  const earlier: DocumentImportRunStatus = {
+    provider: 'fortnox',
+    startedAt: '2026-11-30T09:12:00Z',
+    updatedAt: '2026-11-30T09:37:00Z',
+    complete: true,
+    total: 640,
+    scanned: 640,
+    linked: 637,
+    skipped: 0,
+    unmatched: 3,
+    failed: 0,
+    locked: 0,
+    lockedPeriods: [],
+    unmatchedSamples: [],
+    unreachableSources: [],
+    nextCursor: null,
+    stalled: false,
+  }
+  const rerun = (overrides: Partial<DocumentImportRunStatus>): DocumentImportRunStatus => ({
+    ...earlier,
+    startedAt: '2026-12-01T18:50:30Z',
+    updatedAt: '2026-12-01T18:50:30Z',
+    complete: false,
+    scanned: 92,
+    linked: 0,
+    skipped: 92,
+    unmatched: 0,
+    nextCursor: 'file-092',
+    ...overrides,
+  })
+  const consents = [{ id: 'consent-1', provider: 'fortnox', createdAt: '2026-11-30T08:50:00Z' }]
+  const latestCompletedSieImport = { imported_at: '2026-11-30T09:01:00Z', created_at: '2026-11-30T09:00:00Z' }
+
+  /**
+   * The status route and the import route. Each import call takes the next
+   * step: `kept` is the run the server keeps once it ran that slice, and a
+   * step without an `answer` is a slice whose answer the tab lost. `refuse`
+   * answers with the route's refusal instead; `statusDown` fails every
+   * status read from that step on.
+   */
+  function server(
+    keptAtStart: DocumentImportRunStatus | null,
+    steps: {
+      kept?: DocumentImportRunStatus
+      answer?: ArcimDocumentImportResult
+      refuse?: string
+      statusDown?: boolean
+    }[],
+  ) {
+    let kept = keptAtStart
+    let statusDown = false
+    return vi.fn(async (url: string | URL | Request, _init?: RequestInit) => {
+      if (url === ARCIM_MIGRATION_STATUS_ENDPOINT) {
+        return statusDown
+          ? jsonResponse({ error: 'boom' }, 500)
+          : jsonResponse({ consents, latestCompletedSieImport, latestDocumentImport: kept })
+      }
+      const step = steps.shift()
+      if (!step) throw new Error('the server ran out of slices')
+      if (step.kept) kept = step.kept
+      if (step.statusDown) statusDown = true
+      if (step.refuse) return jsonResponse({ error: { code: step.refuse } }, 409)
+      if (!step.answer) throw new TypeError('Failed to fetch')
+      return jsonResponse({ success: true, result: step.answer })
+    })
+  }
+
+  const importBodies = (fetcher: ReturnType<typeof server>) =>
+    fetcher.mock.calls
+      .filter(([url]) => url === ARCIM_DOCUMENT_IMPORT_ENDPOINT)
+      .map(([, init]) => JSON.parse(init?.body as string))
+
+  const run = (fetcher: ReturnType<typeof server>, onProgress = vi.fn()) =>
+    runArcimDocumentImportToCompletion('consent-1', {
+      fetcher,
+      onProgress,
+      wait: vi.fn().mockResolvedValue(undefined),
+      retryDelaysMs: [1, 2, 3],
+      keptRun: () => fetchKeptDocumentImport('consent-1', fetcher),
+    })
+
+  it('continues the run the server kept from a lost first slice, counting what the server did, instead of starting over', async () => {
+    const fetcher = server(earlier, [
+      { kept: rerun({}) },
+      {
+        kept: rerun({ complete: true, scanned: 640, skipped: 637, unmatched: 3, nextCursor: null }),
+        answer: result({ dryRun: false, scanned: 548, linked: 0, skipped: 545, unmatched: 3, total: 640, run: '2026-12-01T18:50:30Z' }),
+      },
+    ])
+    const onProgress = vi.fn()
+
+    const final = await run(fetcher, onProgress)
+
+    // The retry carries the server's point and run id: no second run from the top.
+    expect(importBodies(fetcher)).toEqual([
+      { consentId: 'consent-1', dryRun: false },
+      { consentId: 'consent-1', dryRun: false, cursor: 'file-092', run: '2026-12-01T18:50:30Z' },
+    ])
+    // The panel counts the slice the server ran, not "0 of 640".
+    expect(onProgress).toHaveBeenCalledWith(expect.objectContaining({ scanned: 92, skipped: 92, total: 640 }))
+    expect(final).toMatchObject({ scanned: 640, linked: 0, skipped: 637, unmatched: 3, total: 640, partial: false })
+  })
+
+  it('ends with the totals of the run the server finished while the tab was away, without another slice', async () => {
+    const fetcher = server(earlier, [
+      {
+        kept: rerun({}),
+        answer: result({
+          dryRun: false, scanned: 92, linked: 0, skipped: 92, unmatched: 0, total: 640, partial: true,
+          nextCursor: 'file-092', run: '2026-12-01T18:50:30Z',
+        }),
+      },
+      // Lost; the server's continuation then carried the silent run to the end.
+      { kept: rerun({ complete: true, scanned: 640, skipped: 637, unmatched: 3, nextCursor: null, driver: 'server' }) },
+    ])
+
+    const final = await run(fetcher)
+
+    expect(importBodies(fetcher)).toHaveLength(2)
+    expect(final).toMatchObject({ scanned: 640, linked: 0, skipped: 637, unmatched: 3, total: 640, partial: false, nextCursor: null })
+  })
+
+  it('never takes a run kept before this import began for its own: the retry starts from the top as before', async () => {
+    // The request never reached the server: what it keeps is the earlier run.
+    const fetcher = server(earlier, [
+      {},
+      { answer: result({ dryRun: false, scanned: 640, linked: 0, skipped: 637, unmatched: 3, total: 640 }) },
+    ])
+
+    const final = await run(fetcher)
+
+    expect(importBodies(fetcher)).toEqual([
+      { consentId: 'consent-1', dryRun: false },
+      { consentId: 'consent-1', dryRun: false },
+    ])
+    expect(final).toMatchObject({ scanned: 640, linked: 0, skipped: 637, partial: false })
+  })
+
+  it('never takes the tab back to a point the server kept behind it', async () => {
+    const own = '2026-12-01T18:50:30Z'
+    const fetcher = server(null, [
+      {
+        kept: rerun({ scanned: 30, skipped: 30, nextCursor: 'file-030' }),
+        answer: result({ dryRun: false, scanned: 30, linked: 0, skipped: 30, unmatched: 0, total: 640, partial: true, nextCursor: 'file-030', run: own }),
+      },
+      // Answered, but the server could not store it: its point stays at file-030.
+      { answer: result({ dryRun: false, scanned: 30, linked: 0, skipped: 30, unmatched: 0, total: 640, partial: true, nextCursor: 'file-060', run: own }) },
+      {},
+      { answer: result({ dryRun: false, scanned: 580, linked: 0, skipped: 577, unmatched: 3, total: 640, run: own }) },
+    ])
+
+    const final = await run(fetcher)
+
+    expect(importBodies(fetcher).map((body) => body.cursor)).toEqual([undefined, 'file-030', 'file-060', 'file-060'])
+    expect(final).toMatchObject({ scanned: 640, skipped: 637, unmatched: 3, partial: false })
+  })
+
+  it('never ends with a finished run the start read may have missed: the status says "no run" when it cannot read one', async () => {
+    // The start read saw no run (the route answers so when its read fails);
+    // the first slice never reached the server; the next read sees the earlier run.
+    const fetcher = server(null, [
+      { kept: earlier },
+      { answer: result({ dryRun: false, scanned: 640, linked: 4, skipped: 633, unmatched: 3, total: 640 }) },
+    ])
+
+    const final = await run(fetcher)
+
+    expect(importBodies(fetcher)).toEqual([
+      { consentId: 'consent-1', dryRun: false },
+      { consentId: 'consent-1', dryRun: false },
+    ])
+    expect(final).toMatchObject({ scanned: 640, linked: 4, skipped: 633, partial: false })
+  })
+
+  it('retries as before when the run the server keeps cannot be read', async () => {
+    const own = '2026-12-01T18:50:30Z'
+    const fetcher = server(null, [
+      {
+        kept: rerun({ scanned: 30, skipped: 30, nextCursor: 'file-030' }),
+        answer: result({ dryRun: false, scanned: 30, linked: 0, skipped: 30, unmatched: 0, total: 640, partial: true, nextCursor: 'file-030', run: own }),
+      },
+      { kept: rerun({ scanned: 60, skipped: 60, nextCursor: 'file-060' }), statusDown: true },
+      { answer: result({ dryRun: false, scanned: 610, linked: 0, skipped: 607, unmatched: 3, total: 640, run: own }) },
+    ])
+
+    const final = await run(fetcher)
+
+    expect(importBodies(fetcher).map((body) => body.cursor)).toEqual([undefined, 'file-030', 'file-030'])
+    expect(final).toMatchObject({ scanned: 640, skipped: 637, partial: false })
+  })
+
+  it('continues the kept run, and stops on the refusal when the server holds that run', async () => {
+    const fetcher = server(earlier, [
+      { kept: rerun({}) },
+      // The tab was away past the stall mark: the server's continuation holds the run.
+      { kept: rerun({ scanned: 400, skipped: 400, nextCursor: 'file-400', driver: 'server' }), refuse: PROVIDER_IMPORT_DOCUMENTS_RUNNING_ON_SERVER },
+    ])
+    const onProgress = vi.fn()
+
+    await expect(run(fetcher, onProgress)).rejects.toMatchObject({
+      status: 409,
+      problem: { code: PROVIDER_IMPORT_DOCUMENTS_RUNNING_ON_SERVER },
+    })
+    expect(importBodies(fetcher)[1]).toEqual({ consentId: 'consent-1', dryRun: false, cursor: 'file-092', run: '2026-12-01T18:50:30Z' })
+    expect(onProgress).toHaveBeenLastCalledWith(expect.objectContaining({ scanned: 92, total: 640 }))
+  })
+})
+
+describe('the offer after a run the server finished on this connection', () => {
+  // Every file came in on an earlier run; the latest run found each one in
+  // place, and the server's continuation carried it to the end.
+  const finished: DocumentImportRunStatus = {
+    provider: 'fortnox',
+    startedAt: '2026-12-01T18:50:30Z',
+    updatedAt: '2026-12-01T19:07:30Z',
+    complete: true,
+    total: 640,
+    scanned: 640,
+    linked: 0,
+    skipped: 637,
+    unmatched: 3,
+    failed: 0,
+    locked: 0,
+    lockedPeriods: [],
+    unmatchedSamples: [],
+    unreachableSources: [],
+    nextCursor: null,
+    driver: 'server',
+    consentId: 'consent-1',
+    stalled: false,
+  }
+  // Connected and migrated before the run.
+  const consents = [{ id: 'consent-1', provider: 'fortnox', createdAt: '2026-11-30T08:50:00Z' }]
+  const latestCompletedSieImport = { imported_at: '2026-11-30T09:01:00Z', created_at: '2026-11-30T09:00:00Z' }
+  const kept = (run: Partial<DocumentImportRunStatus> | null = {}) => ({
+    run: run === null ? null : { ...finished, ...run },
+    provider: 'fortnox',
+    notBefore: [consents[0].createdAt, latestCompletedSieImport.imported_at],
+  })
+
+  /** The status route, and the dry run that looks at the source: every file is still there. */
+  function server(
+    statusBody: unknown = { consents, latestCompletedSieImport, latestDocumentImport: finished },
+    statusCode = 200,
+  ) {
+    return vi.fn(async (url: string | URL | Request, _init?: RequestInit) =>
+      url === ARCIM_MIGRATION_STATUS_ENDPOINT
+        ? jsonResponse(statusBody, statusCode)
+        : jsonResponse({
+            success: true,
+            result: result({ dryRun: true, scanned: 640, linked: 637, unmatched: 3, total: 640 }),
+          }),
+    )
+  }
+
+  /** "Hämta underlag": the look at the source, as the panel's state after it. */
+  const look = async (fetcher: typeof fetch) =>
+    arcimDocumentImportReducer(
+      arcimDocumentImportReducer(INITIAL_ARCIM_DOCUMENT_IMPORT_STATE, {
+        type: 'discovery-started',
+        provider: 'fortnox',
+        migrationSucceeded: true,
+      }),
+      await discoverArcimDocuments('consent-1', fetcher),
+    )
+
+  it('leads with the run: when it finished and how many are on their verifikat, instead of offering every file again', async () => {
+    const fetcher = server()
+
+    const offered = await look(fetcher)
+
+    expect(offered).toMatchObject({
+      phase: 'offered',
+      found: 640,
+      finished: {
+        kind: 'complete',
+        date: '2026-12-01T19:07:30Z',
+        present: 637,
+        total: 640,
+        unmatched: 3,
+        locked: 0,
+        failed: 0,
+        unreachable: [],
+      },
+    })
+    // The look is a dry run beside the status read: nothing is fetched until asked.
+    const importBodies = fetcher.mock.calls
+      .filter(([url]) => url === ARCIM_DOCUMENT_IMPORT_ENDPOINT)
+      .map(([, init]) => JSON.parse(init?.body as string))
+    expect(importBodies).toEqual([{ consentId: 'consent-1', dryRun: true }])
+  })
+
+  it('leads with a finished run that placed no file too: what it left out says why fetching again would not help', () => {
+    expect(finishedDocumentImport(kept({ skipped: 0, unmatched: 640 }), 'consent-1')).toMatchObject({
+      present: 0,
+      total: 640,
+      unmatched: 640,
+    })
+  })
+
+  it("takes a run recorded before runs named their connection as this connection's", () => {
+    const { consentId: _named, ...unnamed } = finished
+
+    expect(finishedDocumentImport({ ...kept(), run: unnamed }, 'consent-1')).toMatchObject({ present: 637, total: 640 })
+  })
+
+  it('offers the files as before when no finished run of this connection holds them', () => {
+    // Stopped part-way: fetching continues it.
+    expect(
+      finishedDocumentImport(kept({ complete: false, scanned: 92, skipped: 92, nextCursor: 'file-092', stalled: true }), 'consent-1'),
+    ).toBeNull()
+    // Finished over an empty list: it says nothing about the files there now.
+    expect(
+      finishedDocumentImport(kept({ total: 0, scanned: 0, skipped: 0, unmatched: 0 }), 'consent-1'),
+    ).toBeNull()
+    // Another provider's, or another connection's.
+    expect(finishedDocumentImport(kept({ provider: 'bokio' }), 'consent-1')).toBeNull()
+    expect(finishedDocumentImport(kept({ consentId: 'consent-2' }), 'consent-1')).toBeNull()
+    // No run recorded, or the server could not say.
+    expect(finishedDocumentImport(kept(null), 'consent-1')).toBeNull()
+    expect(finishedDocumentImport(null, 'consent-1')).toBeNull()
+  })
+
+  it('offers the files as before after a ledger import or a connection made since the run', async () => {
+    // A migration run again since may have replaced the verifikat the files went on.
+    const ledgerSince = server({
+      consents,
+      latestCompletedSieImport: { imported_at: '2026-12-02T10:00:00Z', created_at: '2026-12-02T09:59:00Z' },
+      latestDocumentImport: finished,
+    })
+    expect(await look(ledgerSince)).toMatchObject({ phase: 'offered', found: 640, finished: null })
+    // Connected since: another database may sit behind the connection.
+    expect(
+      finishedDocumentImport({ ...kept({ consentId: undefined }), notBefore: ['2026-12-02T10:00:00Z', null] }, 'consent-1'),
+    ).toBeNull()
+  })
+
+  it('offers the files as before when the server cannot say where the run stands', async () => {
+    expect(await look(server({ error: 'boom' }, 500))).toMatchObject({ phase: 'offered', found: 640, finished: null })
+
+    const offline = vi.fn(async (url: string | URL | Request, _init?: RequestInit) => {
+      if (url === ARCIM_MIGRATION_STATUS_ENDPOINT) throw new TypeError('Failed to fetch')
+      return jsonResponse({ success: true, result: result({ dryRun: true, scanned: 640, total: 640 }) })
+    })
+    expect(await look(offline)).toMatchObject({ phase: 'offered', found: 640, finished: null })
+  })
+
+  it('fails the look as before when the dry run is refused, whatever the server keeps', async () => {
+    const refused = vi.fn(async (url: string | URL | Request, _init?: RequestInit) =>
+      url === ARCIM_MIGRATION_STATUS_ENDPOINT
+        ? jsonResponse({ consents, latestCompletedSieImport, latestDocumentImport: finished })
+        : jsonResponse({ error: { code: PROVIDER_DOCUMENT_SCOPES_REQUIRED } }, 403),
+    )
+
+    await expect(discoverArcimDocuments('consent-1', refused)).rejects.toMatchObject({
+      problem: { code: PROVIDER_DOCUMENT_SCOPES_REQUIRED, reconnectRequired: true },
+    })
+  })
+
+  it('drops the run once the panel moves on: a new look, or an import that finished', async () => {
+    const offered = await look(server())
+
+    const lookingAgain = arcimDocumentImportReducer(offered, {
+      type: 'discovery-started',
+      provider: 'fortnox',
+      migrationSucceeded: true,
+    })
+    expect(lookingAgain.finished).toBeUndefined()
+
+    const importing = arcimDocumentImportReducer(offered, { type: 'import-started' })
+    const done = arcimDocumentImportReducer(importing, {
+      type: 'import-succeeded',
+      result: result({ dryRun: false, scanned: 640, linked: 0, skipped: 637, unmatched: 3, total: 640 }),
+    })
+    expect(done).toMatchObject({ phase: 'complete', result: { skipped: 637 } })
+    expect(done.finished).toBeUndefined()
+
+    // A reconnect from a note on the offer comes back to it, run and all.
+    const back = arcimDocumentImportReducer(arcimDocumentImportReducer(offered, { type: 'reconnect-started' }), {
+      type: 'reconnect-cancelled',
+      phase: 'offered',
+    })
+    expect(back.finished).toEqual(offered.finished)
   })
 })

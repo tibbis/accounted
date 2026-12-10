@@ -134,6 +134,10 @@ export function createFeedTools(deps: { readOnly: McpToolAnnotations; writeOpenW
               properties: {
                 connection_id: { type: 'string' },
                 provider: { type: 'string', enum: [...FEED_PROVIDERS] },
+                store: {
+                  type: ['string', 'null'],
+                  description: 'What a connection reaches, so several of one provider can be told apart: the shop domain (Shopify), the store URL (WooCommerce), the Stripe account id (Stripe); null for Zettle.',
+                },
                 status: { type: 'string' },
                 connected_at: { type: ['string', 'null'] },
                 last_synced_at: { type: ['string', 'null'] },
@@ -187,6 +191,7 @@ export function createFeedTools(deps: { readOnly: McpToolAnnotations; writeOpenW
             connections.push({
               connection_id: row.id,
               provider,
+              store: spec.storeColumn ? (row[spec.storeColumn] ?? null) : null,
               status: row.status,
               connected_at: row.connected_at ?? null,
               last_synced_at: row[spec.cursorColumn] ?? null,
@@ -251,7 +256,7 @@ export function createFeedTools(deps: { readOnly: McpToolAnnotations; writeOpenW
         const verb = paused ? 'Started fetching' : 'Fetched'
         const instructions =
           result.from === null
-            ? `Nothing older was fetched: the books already hold everything through ${result.bookedThrough} (an imported ledger, or a manual voucher on 1686). Pass include_booked=true only if those vouchers do not hold this money; otherwise booking these rows would book it twice.`
+            ? `Nothing older was fetched: the books already hold everything through ${result.bookedThrough} (an imported ledger, or a manual voucher on the account the feed settles on). Pass include_booked=true only if those vouchers do not hold this money; otherwise booking these rows would book it twice.`
             : [
                 result.bookedThrough
                   ? `${verb} from the day after ${result.bookedThrough}: the books already hold the days up to it, so they were skipped. Rows land ${lands}. Pass include_booked=true only if those vouchers do not hold this money.`

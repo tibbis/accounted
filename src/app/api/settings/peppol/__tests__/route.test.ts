@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { NextResponse } from 'next/server'
 import { createMockRequest, createMockRouteParams, createQueuedMockSupabase } from '@/tests/helpers'
 import { PeppolTransportError, registerPeppolTransport, type PeppolTransport } from '@/lib/invoices/peppol-transport'
+import { getErrorEntry } from '@/lib/errors/structured-errors'
 
 const { supabase: mockSupabase, enqueue, reset } = createQueuedMockSupabase()
 const service = createQueuedMockSupabase()
@@ -31,7 +32,7 @@ const enabledAccess = {
   created_at: '2026-08-21T16:00:00.000Z', updated_at: '2026-08-21T16:00:00.000Z',
 }
 const companySettings = { org_number: '559538-6219', company_name: 'Arcim Technology AB', vat_number: 'SE559538621901', city: 'Stockholm', country: 'SE' }
-const personnummerSettings = { org_number: '800101-1234', company_name: 'Firma', vat_number: null, city: null, country: 'SE' }
+const personnummerSettings = { org_number: '800101-1231', company_name: 'Firma', vat_number: null, city: null, country: 'SE' }
 
 const registeredRow = {
   id: 'reg-1',
@@ -142,6 +143,8 @@ describe('/api/settings/peppol', () => {
     expect(response.status).toBe(200)
     expect(body.data.receiving_supported).toBe(true)
     expect(body.data.participant).toEqual({ ok: true, code: null })
+    expect(body.data.receiving_participant).toEqual({ ok: true, code: null })
+    expect(body.data.sender_gln).toEqual({ applicable: false, value: null })
     expect(body.data.access).toMatchObject({ status: 'enabled', send_enabled: true, receive_enabled: true, sent_count: 3, remaining_sends: 47 })
     expect(body.data.registration).toMatchObject({
       status: 'registered', participant_identifier: '5595386219', last_error_code: null, stale_pending: false, can_retry: false,
@@ -162,9 +165,23 @@ describe('/api/settings/peppol', () => {
     enqueue({ data: enabledAccess, error: null })
     service.enqueue({ data: null, error: null, count: 0 })
     const body = await (await get()).json()
-    expect(body.data.participant).toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
+    expect(body.data.participant).toEqual({ ok: false, code: 'PEPPOL_SENDER_GLN_REQUIRED' })
+    expect(body.data.receiving_participant).toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
+    expect(body.data.sender_gln).toEqual({ applicable: true, value: null })
     expect(body.data.registration).toMatchObject({ status: 'failed', last_error_code: 'CONNECTOR_UPSTREAM_ERROR', can_retry: true })
     expect(JSON.stringify(body)).not.toContain('Something went wrong')
+  })
+
+  it('GET lets a sole trader with its own GLN send, offers it the GLN field and never receiving', async () => {
+    unregister = registerPeppolTransport(makeTransport())
+    enqueue({ data: null, error: null })                                 // no registration
+    enqueue({ data: { ...personnummerSettings, org_number: '800101-1231', entity_type: 'enskild_firma', peppol_gln: '7300010000001' }, error: null })
+    enqueue({ data: enabledAccess, error: null })
+    service.enqueue({ data: null, error: null, count: 0 })
+    const body = await (await get()).json()
+    expect(body.data.participant).toEqual({ ok: true, code: null })
+    expect(body.data.receiving_participant).toEqual({ ok: false, code: 'PEPPOL_REGISTRATION_PERSONAL_NUMBER' })
+    expect(body.data.sender_gln).toEqual({ applicable: true, value: '7300010000001' })
   })
 
   it.each([
@@ -220,7 +237,7 @@ describe('/api/settings/peppol', () => {
     expect((await response.json()).error.code).toBe('PEPPOL_SANDBOX_NOT_ALLOWED')
   })
 
-  it('POST refuses receiving without an access grant, and without the receiving flag', async () => {
+  it('POST refuses receiving without Peppol access', async () => {
     const transport = makeTransport()
     unregister = registerPeppolTransport(transport)
     enqueue({ data: { is_sandbox: false }, error: null })
@@ -228,14 +245,27 @@ describe('/api/settings/peppol', () => {
     const locked = await post()
     expect(locked.status).toBe(403)
     expect((await locked.json()).error.code).toBe('PEPPOL_ACCESS_REQUIRED')
-
-    reset(); service.reset()
-    enqueue({ data: { is_sandbox: false }, error: null })
-    service.enqueue({ data: { ...enabledAccess, receive_enabled: false }, error: null })
-    const sendOnly = await post()
-    expect(sendOnly.status).toBe(403)
-    expect((await sendOnly.json()).error.code).toBe('PEPPOL_RECEIVING_NOT_ENABLED')
     expect(transport.registerRecipient).not.toHaveBeenCalled()
+  })
+
+  it('POST lets a send-only company choose receiving itself: records the choice, then publishes', async () => {
+    const transport = makeTransport()
+    unregister = registerPeppolTransport(transport)
+    enqueue({ data: { is_sandbox: false }, error: null })
+    service.enqueue({ data: { ...enabledAccess, receive_enabled: false }, error: null }) // send-only access
+    enqueue({ data: companySettings, error: null })                     // company settings
+    service.enqueue({ data: [{ company_id: 'company-1' }], error: null }) // record the receiving choice
+    service.enqueue({ data: [], error: null })                          // existing registrations
+    service.enqueue({ data: { id: 'reg-1' }, error: null })             // insert pending
+    service.enqueue({ data: registeredRow, error: null })               // finalize
+
+    const response = await post()
+    expect(response.status).toBe(201)
+    expect(transport.registerRecipient).toHaveBeenCalledTimes(1)
+    const choice = service.calls.find((c) => c.table === 'peppol_access' && c.method === 'update')
+    expect(choice?.args[0]).toEqual({ receive_enabled: true })
+    expect(service.calls.filter((c) => c.table === 'peppol_access' && c.method === 'eq').map((c) => c.args))
+      .toEqual(expect.arrayContaining([['company_id', 'company-1'], ['status', 'enabled']]))
   })
 
   it('POST registers the company and returns the minimized registration', async () => {
@@ -275,7 +305,11 @@ describe('/api/settings/peppol', () => {
     const body = await response.json()
     expect(body.error.code).toBe('PEPPOL_REGISTRATION_REJECTED')
     expect(body.error.details).toEqual({ reason: 'registered by another key', code: 'CONNECTOR_PEPPOL_PARTICIPANT_TAKEN' })
-    expect(body.error.message).toMatch(/avvisades/)
+    // The toast says what was refused, as the status line under the switch
+    // does (the row keeps CONNECTOR_PEPPOL_PARTICIPANT_TAKEN), not only that
+    // the registration was refused.
+    expect(body.error.message).toBe(getErrorEntry('CONNECTOR_PEPPOL_PARTICIPANT_TAKEN')!.message_sv)
+    expect(body.error.message_en).toBe(getErrorEntry('CONNECTOR_PEPPOL_PARTICIPANT_TAKEN')!.message_en)
   })
 
   it('POST maps a transient hosted failure to PEPPOL_REGISTRATION_FAILED (502)', async () => {
@@ -303,10 +337,15 @@ describe('/api/settings/peppol', () => {
     expect(ok.status).toBe(200)
     expect((await ok.json()).data.registration.status).toBe('deregistered')
     expect(transport.unregisterRecipient).toHaveBeenCalledWith({ scheme: '0007', identifier: '5595386219' })
+    // The company switched receiving off: the choice is kept, so a plan that comes back does not republish.
+    const choice = service.calls.find((c) => c.table === 'peppol_access' && c.method === 'update')
+    expect(choice?.args[0]).toEqual({ receive_enabled: false })
 
+    service.reset()
     service.enqueue({ data: [], error: null })
     const missing = await del()
     expect(missing.status).toBe(404)
+    expect(service.calls.some((c) => c.table === 'peppol_access' && c.method === 'update')).toBe(false)
   })
 
   it('DELETE closes the row when the hosted side does not hold the identifier, and maps other failures by retryability', async () => {

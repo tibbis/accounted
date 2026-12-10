@@ -2,7 +2,7 @@
 
 # Core endpoints
 
-Connectivity, the calling key's own grant, company discovery, which modules a company can use (capabilities), its packages with their status and the staged switch (packages), async-operation polling, company settings, and service accounts (an integration's own principal, with a human sponsor). Every session starts with GET /companies to resolve the companyId that all other URLs need.
+Connectivity, the calling key's own grant, company discovery, a company in the public register by organisationsnummer (company-lookup), which modules a company can use (capabilities), its packages with their status and the staged switch (packages), async-operation polling, company settings, and service accounts (an integration's own principal, with a human sponsor). Every session starts with GET /companies to resolve the companyId that all other URLs need.
 
 Conventions (auth, envelope, pagination, dry-run, idempotency, standard errors)
 are in SKILL.md and are not repeated per endpoint.
@@ -23,7 +23,7 @@ Returns the grant of the key that makes the request: `mode` (`live` or `test`), 
 - With `company_access` `all_memberships`, companies the user joins later become reachable too; an `allowlist` key never reaches a company outside its list, including one it creates with POST /companies.
 - A non-owner membership in a company whose multi-user plan has lapsed is refused on every call (403 with reason `multi_user_frozen`); this response does not show that state.
 - Archived companies are not listed, the same as GET /api/v1/companies.
-- A service account's key reaches only the account's company, and every write it makes is recorded under the account's name. When the sponsor stops being an owner or admin, the key is refused with 403 SERVICE_ACCOUNT_SUSPENDED, here too.
+- A service account's key reaches only the account's company, and every write it makes is recorded under the account's name. When the sponsor stops being an owner or admin, or the company is archived, the key is refused with 403 SERVICE_ACCOUNT_SUSPENDED, here too. Restoring the sponsor's role lifts only the first.
 - While the person responsible for the agent has paused it, every key of the agent is refused with 403 AGENT_PAUSED, here too. Tell the user; only that person can resume it, under Settings.
 
 Response `200`:
@@ -41,7 +41,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -112,7 +112,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -218,7 +218,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -257,7 +257,7 @@ Example response `200`:
 **Which building blocks this company can use, and why not.**
 `scope:companies:read · risk:low · idempotent`
 
-Lists every module (the OpenAPI tags) for the company with a status, the reasons behind it and a resolution sentence, like Stripe account capabilities. Statuses: active (usable now); needs_plan (the paid plan does not include it: upgrade, or on a self-hosted instance add a connector key); off (turned off for this company); unsupported (not offered for this company: its country, or its legal form, such as payroll for an enskild firma that has not said it pays salaries). Reasons, the deciding one first: unsupported_country, unsupported_legal_form, needs_plan, disabled_by_company, dependency_unavailable (a module it needs is unsupported or off; it then takes that status). Kernels (platform, ledger) are always active. profile names the company profile (sole-trader, limited-company-no-employees, limited-company-with-employees, retail, association, or standard, every package on): the starting point for which packages the app menu and the MCP tool list show. A module in a package the profile leaves off is hidden there but keeps its status and still answers when called. A company without a stored profile has standard (source implicit). This is a read-only report: nothing here changes a profile or a module.
+Lists every module (the OpenAPI tags) for the company with a status, the reasons behind it and a resolution sentence, like Stripe account capabilities. Statuses: active (usable now); needs_plan (the paid plan does not include it: upgrade, or on a self-hosted instance add a connector key); off (turned off for this company); unsupported (not offered for this company: its country, or its legal form, such as payroll for an enskild firma that has not said it pays salaries). Reasons, the deciding one first: unsupported_country, unsupported_legal_form, needs_plan, disabled_by_company, dependency_unavailable (a module it needs is unsupported or off; it then takes that status). Kernels (platform, ledger) are always active. parts lists a part of a module that is switched on company by company (Avtal och åtaganden in year-end: agreements, securities and group links): active for a company the rollout names; for any other its status is off, with the reason switched_on_per_company and a resolution, while the module itself stays active. profile names the company profile (sole-trader, limited-company-no-employees, limited-company-with-employees, retail, association, or standard, every package on): the starting point for which packages the app menu and the MCP tool list show. A module in a package the profile leaves off is hidden there but keeps its status and still answers when called. A company without a stored profile has standard (source implicit). This is a read-only report: nothing here changes a profile or a module.
 
 **Use when:** At the start of an integration or agent session, before calling endpoints of an optional module (bank feed, payroll, Skatteverket filing, collections, the AI agent), or to explain to a user why something is unavailable.
 **Do not use for:** Turning a module on or off, or changing the profile: nothing here writes. API key scopes are a separate axis (GET /api/v1/api-key); a module can be active while the key lacks the scope for its endpoints.
@@ -278,14 +278,14 @@ Response `200`:
     jurisdiction: string,
     ledger_currency: string,
     profile: { id: "sole-trader" | "limited-company-no-employees" | "limited-company-with-employees" | "retail" | "association" | "standard", version: number, name: string, name_sv: string, source: "stored" | "implicit" },
-    modules: { id: string, kind: "kernel" | "block", name: string, name_sv: string, summary: string, depends_on: string[], status: "active" | "off" | "needs_plan" | "unsupported", reasons: ("unsupported_country" | "unsupported_legal_form" | "needs_plan" | "disabled_by_company" | "dependency_unavailable")[], resolution: string | null }[]
+    modules: { id: string, kind: "kernel" | "block", name: string, name_sv: string, summary: string, depends_on: string[], status: "active" | "off" | "needs_plan" | "unsupported", reasons: ("unsupported_country" | "unsupported_legal_form" | "needs_plan" | "disabled_by_company" | "dependency_unavailable")[], resolution: string | null, parts: { id: "commitments", name: string, name_sv: string, status: "active" | "off", reasons: "switched_on_per_company"[], resolution: string | null }[] }[]
   },
   meta: {
     request_id: string,
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -317,7 +317,33 @@ Example response `200`:
         ],
         "status": "active",
         "reasons": [],
-        "resolution": null
+        "resolution": null,
+        "parts": []
+      },
+      {
+        "id": "year-end",
+        "kind": "block",
+        "name": "Year-end and annual report",
+        "name_sv": "Bokslut och årsredovisning",
+        "summary": "The bokslut workspace (accruals, reserves, tax provision, readiness) and the årsredovisning, ...",
+        "depends_on": [
+          "assets"
+        ],
+        "status": "active",
+        "reasons": [],
+        "resolution": null,
+        "parts": [
+          {
+            "id": "commitments",
+            "name": "Agreements and commitments",
+            "name_sv": "Avtal och åtaganden",
+            "status": "off",
+            "reasons": [
+              "switched_on_per_company"
+            ],
+            "resolution": "Agreements and commitments is switched on company by company and is not on for this company: write to support@accounted.se to have it switched on."
+          }
+        ]
       },
       {
         "id": "bank-feed",
@@ -332,7 +358,8 @@ Example response `200`:
         "reasons": [
           "needs_plan"
         ],
-        "resolution": "Upgrade the plan to use Bank feed."
+        "resolution": "Upgrade the plan to use Bank feed.",
+        "parts": []
       },
       {
         "id": "payroll",
@@ -345,12 +372,107 @@ Example response `200`:
         "reasons": [
           "unsupported_legal_form"
         ],
-        "resolution": "Payroll is on for every legal person; an enskild firma turns it on by setting pays_salaries in the company tax profile."
+        "resolution": "Payroll is on for every legal person; an enskild firma turns it on by setting pays_salaries in the company tax profile.",
+        "parts": []
       }
     ]
   },
   "meta": {
     "request_id": "req_...",
+    "api_version": "2026-05-12"
+  }
+}
+```
+
+---
+
+### `POST /api/v1/companies/{companyId}/company-lookup`
+
+**Look up a Swedish company in the public register by organisationsnummer.**
+`scope:companies:read · risk:low · idempotent`
+
+Asks the public company register for the company behind an organisationsnummer: its registered name, address, legal form, F-skatt and VAT registration, fiscal year, registration date and SNI codes, and whether it has ceased. status found answers the company; not_found means the register knows no such number; unavailable means the register gave no usable answer (reason). The same register answer accounted_lookup_company gives over MCP. A read sent as POST, so the number (a sole trader's is a personnummer) stays out of the URL, which request logs and error telemetry copy; keep it out of your own logs too.
+
+**Use when:** Before creating a customer or supplier from an organisationsnummer, or to check a counterparty's name, address, F-skatt or VAT registration.
+**Do not use for:** The company's own settings (GET /settings), Bankgirot's name for a giro number (GET /payments/creditor-lookup), or searching the register by name.
+
+**Pitfalls:**
+- Every lookup the register is asked spends from a shared monthly budget, with a daily cap per API key that counts its MCP lookups too: past either the answer is unavailable, reason rate_limited (the daily cap resets the next day, the monthly budget at its next cycle). Keep the answer instead of asking again.
+- Send no Idempotency-Key: this is a read, and with a key the answer, an unavailable one too, is replayed for 24 hours.
+- A viewer's key, a key with read-only access to the company and a test key are refused (403), as on every POST; over MCP accounted_lookup_company serves them.
+- A newly registered company can take days to appear: not_found is the register's answer today, not proof the number is wrong.
+- vat_registered false also covers a register that says nothing: confirm VAT with the company before invoicing without it.
+- A sole trader's number is the owner's personnummer, and the register answers the owner's name: treat the answer as personal data.
+
+| Parameter | In | Type | Required | Notes |
+|---|---|---|---|---|
+| `companyId` | path | `string` | yes |  |
+
+Request body:
+```ts
+{ org_number: string }
+```
+
+Example request:
+```json
+{
+  "org_number": "556677-8899"
+}
+```
+
+Response `200`:
+```ts
+{
+  data: {
+    status: "found" | "not_found" | "unavailable",
+    company: { name: string, org_number: string, legal_entity_type: string | null, is_ceased: boolean, address: { street: string | null, postal_code: string | null, city: string | null } | null, f_skatt: boolean, vat_registered: boolean, fiscal_year: { start_month_day: string | null, end_month_day: string | null } | null, registration_date: string | null, sni_codes: { code: string, name: string }[] } | null,
+    reason: "not_configured" | "rate_limited" | "timeout" | "registry_error" | null
+  },
+  meta: {
+    request_id: string,
+    api_version: string,
+    next_cursor?: string | null,
+    audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
+    partial_expansions?: string[],
+    coverage?: Record<string, unknown>
+  }
+}
+```
+
+Example response `200`:
+```json
+{
+  "data": {
+    "status": "found",
+    "company": {
+      "name": "Exempelbolaget AB",
+      "org_number": "5566778899",
+      "legal_entity_type": "AB",
+      "is_ceased": false,
+      "address": {
+        "street": "Storgatan 1",
+        "postal_code": "111 22",
+        "city": "Stockholm"
+      },
+      "f_skatt": true,
+      "vat_registered": true,
+      "fiscal_year": {
+        "start_month_day": "01-01",
+        "end_month_day": "12-31"
+      },
+      "registration_date": "2018-03-01",
+      "sni_codes": [
+        {
+          "code": "62010",
+          "name": "Dataprogrammering"
+        }
+      ]
+    },
+    "reason": null
+  },
+  "meta": {
+    "request_id": "req_…",
     "api_version": "2026-05-12"
   }
 }
@@ -388,7 +510,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -477,7 +599,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -544,7 +666,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -573,18 +695,22 @@ Example response `200`:
 
 ### `POST /api/v1/companies/{companyId}/peppol/access-request`
 
-**Ask the operators to switch on Peppol for the company (sending, optionally receiving).**
+**Order Peppol for the company (sending, and receiving when chosen); needs a paid plan and, unless Peppol is part of it, the add-on.**
 `scope:companies:write · risk:medium · idempotent · dry-run`
 
-Peppol is locked per company until the operators grant it (every transmission is billed per document and every receiving id uses a contracted slot). This records the request and notifies the operators by e-mail; they enable it with a sending cap and, when wants_receiving is true, a receiving slot. Idempotent: a second request keeps the first. Dry-runnable.
+Peppol is an add-on to the paid plans, except for a company whose Peppol is part of its plan (it had Peppol before the add-on existed). For a company on a paid plan (or a trial with a card on file) whose Peppol is part of the plan, or whose add-on is open, this switches Peppol on at once: sending, capped per calendar month, and receiving when wants_receiving is true. Otherwise the request is kept and the answer says what is still needed: addon_required=true orders the add-on (Accounted support opens it, then Peppol switches on by itself within minutes), plan_required=true means a paid plan is needed too (the person who asked is mailed where to choose one). Idempotent: a second request keeps the first. Dry-runnable.
 
 **Use when:** GET /invoices/{id}/peppol or GET /peppol/registration reports PEPPOL_ACCESS_REQUIRED and the user wants Peppol.
 **Do not use for:** Registering the participant id once access is granted (POST /peppol/registration).
 
 **Pitfalls:**
-- A company that already has access answers 409 PEPPOL_ACCESS_ALREADY_ENABLED; ask support for a higher cap or a receiving slot instead.
-- A company that cannot be a Peppol participant answers 422 with the code GET /peppol/registration reports in participant.code (PEPPOL_REGISTRATION_PERSONAL_NUMBER for a sole trader identified by personnummer); nothing is recorded.
-- Nothing is enabled immediately: poll GET /peppol/registration for access.status=enabled.
+- A company that already has access answers 409 PEPPOL_ACCESS_ALREADY_ENABLED; receiving is switched on with POST /peppol/registration, a higher cap through support.
+- A company whose Peppol the operators switched off answers 403 PEPPOL_ACCESS_DISABLED: getting it back goes through support.
+- wants_receiving=true is for owners and admins (it publishes the company in the Peppol directory): a member key gets 403 FORBIDDEN.
+- A company that cannot send answers 422 with the code GET /peppol/registration reports in participant.code (PEPPOL_SENDER_GLN_REQUIRED for a sole trader without its own GLN: the user sends it to support, which adds it once it has checked that it is the firm's); nothing is recorded.
+- wants_receiving=true for a company that cannot register to receive (a sole trader) answers 422 PEPPOL_REGISTRATION_PERSONAL_NUMBER; ask without it to switch on sending.
+- plan_required=true means nothing was switched on: tell the user Peppol needs a paid plan (Inställningar > Abonnemang); it switches on by itself once they pay.
+- addon_required=true means nothing was switched on yet: tell the user Peppol is an add-on (price from GET /peppol/registration, addon) and that it switches on once support has opened it. Do not ask again: the order stands.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -610,14 +736,16 @@ Response `200`:
 {
   data: {
     access: { status: "none" | "requested" | "enabled" | "disabled", send_enabled: boolean, receive_enabled?: boolean, max_sends: number | null, sent_count: number, remaining_sends: number | null },
-    created: boolean
+    created: boolean,
+    plan_required: boolean,
+    addon_required: boolean
   },
   meta: {
     request_id: string,
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -629,14 +757,16 @@ Example response `200`:
 {
   "data": {
     "access": {
-      "status": "requested",
-      "send_enabled": false,
-      "receive_enabled": false,
-      "max_sends": null,
+      "status": "enabled",
+      "send_enabled": true,
+      "receive_enabled": true,
+      "max_sends": 10,
       "sent_count": 0,
-      "remaining_sends": null
+      "remaining_sends": 10
     },
-    "created": true
+    "created": true,
+    "plan_required": false,
+    "addon_required": false
   },
   "meta": {
     "request_id": "req_…",
@@ -652,14 +782,16 @@ Example response `200`:
 **Read the company's Peppol receiving status: access grant, eligibility and registration.**
 `scope:companies:read · risk:low · idempotent`
 
-Whether this environment has an access point and whether it supports receiving, the company's Peppol access grant (sending cap, receiving slot), whether the company can be registered at all (a 10-digit organisation number that is not a personnummer, a company name), and the registration of its participant id (0007 + org number) with its status and last error.
+Whether this environment has an access point and whether it supports receiving, the company's Peppol access (sending cap, whether receiving is chosen), whether it needs a paid plan first (plan_required), whether it needs the Peppol add-on opened first (addon_required) and what the add-on costs (addon), whether the company can use Peppol at all (participant: a 10-digit organisation number that is not a personnummer, or for a sole trader its own GLN, and a company name), whether it can also register to receive (receiving_participant: a legal person only), and the registration of its participant id (0007 + org number) with its status and last error.
 
 **Use when:** Before POST /peppol/registration, or to explain why the company does not receive e-invoices.
 **Do not use for:** Sending (GET /invoices/{id}/peppol checks an invoice) or reading received e-invoices (they arrive in the invoice inbox).
 
 **Pitfalls:**
-- participant.ok=false with PEPPOL_REGISTRATION_PERSONAL_NUMBER means a sole trader identified by personnummer: it cannot be published in the Peppol directory.
+- participant.ok=false with PEPPOL_SENDER_GLN_REQUIRED means a sole trader (its org number is the owner's personnummer) without its own GLN: it sends e-invoices with the GLN as Peppol id, which Accounted support adds (peppol_gln, read-only in GET /settings) once it has checked that the GLN is the firm's. receiving_participant.ok=false with PEPPOL_REGISTRATION_PERSONAL_NUMBER means it cannot register to receive: that would publish the personnummer in the Peppol directory.
 - registration.can_retry says whether registering again can help; a permanent verdict (e.g. CONNECTOR_PEPPOL_PARTICIPANT_TAKEN) needs support.
+- plan_required=true: the company has no Peppol yet and no paid plan. Peppol is switched on by itself within minutes of the company choosing a plan (or adding a card to its trial), once the add-on is open where it is needed.
+- addon_required=true: the company has no Peppol yet and Peppol is not part of its plan: it is an add-on (addon.monthly_ore a month, addon.sends_included_per_month sends included, then addon.send_price_ore each). Asking for access (POST /peppol/access-request) orders it; Accounted support opens the add-on and Peppol switches on by itself within minutes after that.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -672,7 +804,11 @@ Response `200`:
     transport: { available: boolean, provider: string | null, reason: string | null },
     receiving_supported: boolean,
     access: { status: "none" | "requested" | "enabled" | "disabled", send_enabled: boolean, receive_enabled?: boolean, max_sends: number | null, sent_count: number, remaining_sends: number | null },
+    plan_required: boolean,
+    addon_required: boolean,
+    addon: { monthly_ore: number, sends_included_per_month: number, send_price_ore: number },
     participant: { ok: boolean, code: string | null },
+    receiving_participant: { ok: boolean, code: string | null },
     registration: { registration_id: string, provider: string, participant_scheme: string, participant_identifier: string, status: "pending" | "registered" | "failed" | "deregistered", registered_at: string | null, deregistered_at: string | null, last_error_code: string | null, stale_pending: boolean, can_retry: boolean, updated_at: string } | null
   },
   meta: {
@@ -680,7 +816,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -701,11 +837,22 @@ Example response `200`:
       "status": "enabled",
       "send_enabled": true,
       "receive_enabled": true,
-      "max_sends": 50,
+      "max_sends": 10,
       "sent_count": 3,
-      "remaining_sends": 47
+      "remaining_sends": 7
+    },
+    "plan_required": false,
+    "addon_required": false,
+    "addon": {
+      "monthly_ore": 4900,
+      "sends_included_per_month": 10,
+      "send_price_ore": 200
     },
     "participant": {
+      "ok": true,
+      "code": null
+    },
+    "receiving_participant": {
       "ok": true,
       "code": null
     },
@@ -737,13 +884,13 @@ Example response `200`:
 **Register the company as a Peppol participant so it can receive e-invoices.**
 `scope:companies:write · risk:high · idempotent · dry-run`
 
-Publishes the company's participant id (scheme 0007 + organisation number) with a business card (name, country, city, VAT number) at the access point, for BIS Billing 3 invoices and credit notes. Received e-invoices then arrive in the invoice inbox. Needs the operators' receiving grant. A pending attempt older than five minutes is retired and retried. Owner/admin only. The dry run checks everything as reads and contacts no network.
+Publishes the company's participant id (scheme 0007 + organisation number) with a business card (name, country, city, VAT number) at the access point, for BIS Billing 3 invoices and credit notes. Received e-invoices then arrive in the invoice inbox. Needs Peppol access; receiving is the company's own choice and this records it. A pending attempt older than five minutes is retired and retried. Owner/admin only. The dry run checks everything as reads and contacts no network.
 
-**Use when:** The company wants suppliers to send it e-invoices over Peppol and GET /peppol/registration shows receive_enabled.
+**Use when:** The company wants suppliers to send it e-invoices over Peppol and GET /peppol/registration shows access.status=enabled.
 **Do not use for:** Sending e-invoices (that needs no registration of the buyer side here) or asking for access (POST /peppol/access-request).
 
 **Pitfalls:**
-- Without the grant: 403 PEPPOL_ACCESS_REQUIRED; with sending but no receiving slot: 403 PEPPOL_RECEIVING_NOT_ENABLED.
+- Without Peppol access: 403 PEPPOL_ACCESS_REQUIRED (POST /peppol/access-request first).
 - A personnummer-based sole trader answers 422 PEPPOL_REGISTRATION_PERSONAL_NUMBER: it would publish personal data in the directory.
 - 502 PEPPOL_REGISTRATION_FAILED is operational and retryable; 422 PEPPOL_REGISTRATION_REJECTED is a verdict on the identifier (details.code says which), do not retry it.
 - 409 PEPPOL_REGISTRATION_CAP_REACHED: every contracted receiving slot is taken; sending still works.
@@ -766,7 +913,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -812,7 +959,7 @@ Returns every service account of the company, live ones first, then the revoked 
 
 **Pitfalls:**
 - Needs a person's key with service_accounts:manage, held by an owner or admin of the company. A service account's own key is refused (403 SERVICE_ACCOUNT_KEY_NOT_PERMITTED).
-- status suspended means the sponsor is no longer an owner or admin: the account's keys answer 403 SERVICE_ACCOUNT_SUSPENDED until the role is restored.
+- status suspended means the sponsor is no longer an owner or admin, or the company is archived: the account's keys answer 403 SERVICE_ACCOUNT_SUSPENDED until that changes. Restoring the sponsor's role lifts only the first.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -829,7 +976,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -874,7 +1021,7 @@ Creates a service account in the company: a non-human principal for an integrati
 **Do not use for:** Giving a person access (invite them to the company instead). Changing the sponsor or the name: revoke the account and create a new one.
 
 **Pitfalls:**
-- A service account can never do more than its sponsor: when the sponsor stops being an owner or admin, every key of the account is refused (403 SERVICE_ACCOUNT_SUSPENDED) until the role is restored.
+- A service account can never do more than its sponsor: when the sponsor stops being an owner or admin, every key of the account is refused (403 SERVICE_ACCOUNT_SUSPENDED) until the role is restored. While the company is archived its keys are refused with the same code, whatever the sponsor's role.
 - Names are unique among the company's live accounts (409 SERVICE_ACCOUNT_NAME_TAKEN); a revoked account frees its name.
 - At most 25 live service accounts per company (409 SERVICE_ACCOUNT_LIMIT).
 - Not available with a test key (403 TEST_KEY_WRITE_BLOCKED): there is no dry-run.
@@ -915,7 +1062,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -985,7 +1132,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1046,7 +1193,7 @@ Creates a gnubok_sk_ key that acts as the service account: it reaches only the a
 - Each requested scope must be held by the calling key (403 SERVICE_ACCOUNT_SCOPE_NOT_HELD, details.not_held lists the rest).
 - A staging write scope together with pending_operations:approve needs acknowledge_sod: true (409 API_KEY_SOD_CONFLICT otherwise).
 - At most 5 live keys per account (409 SERVICE_ACCOUNT_KEY_LIMIT). A revoked account takes no new key (409 SERVICE_ACCOUNT_REVOKED); a suspended one neither (403 SERVICE_ACCOUNT_SUSPENDED).
-- When the sponsor stops being an owner or admin, the key is refused at every call with 403 SERVICE_ACCOUNT_SUSPENDED until the role is restored.
+- When the sponsor stops being an owner or admin, the key is refused at every call with 403 SERVICE_ACCOUNT_SUSPENDED until the role is restored. While the company is archived it is refused with the same code, whatever the role.
 
 | Parameter | In | Type | Required | Notes |
 |---|---|---|---|---|
@@ -1057,7 +1204,7 @@ Request body:
 ```ts
 {
   name?: string,
-  scopes: ("transactions:read" | "transactions:write" | "customers:read" | "customers:write" | "articles:read" | "articles:write" | "invoices:read" | "invoices:draft" | "invoices:write" | "suppliers:read" | "suppliers:register" | "suppliers:write" | "reports:read" | "dimensions:read" | "bookkeeping:write" | "payroll:read" | "payroll:write" | "companies:read" | "companies:write" | "events:read" | "webhooks:manage" | "operations:read" | "documents:read" | "documents:write" | "compliance:read" | "skatteverket:write" | "agent:read" | "agent:write" | "pending_operations:read" | "pending_operations:approve" | "reconciliation:read" | "reconciliation:write" | "reconciliation:signoff" | "forecast:write")[],
+  scopes: ("transactions:read" | "transactions:bank_invite" | "transactions:write" | "customers:read" | "customers:write" | "articles:read" | "articles:write" | "invoices:read" | "invoices:draft" | "invoices:write" | "suppliers:read" | "suppliers:register" | "suppliers:write" | "reports:read" | "dimensions:read" | "bookkeeping:write" | "payroll:read" | "payroll:write" | "companies:read" | "companies:write" | "events:read" | "webhooks:manage" | "operations:read" | "documents:read" | "documents:write" | "compliance:read" | "skatteverket:write" | "agent:read" | "agent:write" | "pending_operations:read" | "pending_operations:approve" | "reconciliation:read" | "reconciliation:write" | "reconciliation:signoff" | "forecast:write" | "tasks:write")[],
   mode?: "live" | "test",
   read_only?: boolean,
   acknowledge_sod?: boolean
@@ -1096,7 +1243,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1171,7 +1318,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1243,7 +1390,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1300,7 +1447,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -1342,6 +1491,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -1353,6 +1503,7 @@ Response `200`:
     periodisk_sammanstallning_filing_method: string | null,
     accounting_method: string | null,
     bookkeeping_locked_through: string | null,
+    preliminary_tax_first_due_date: string | null,
     ore_rounding: boolean | null,
     invoice_show_ocr: boolean | null,
     invoice_ocr_length_digit: boolean | null,
@@ -1362,6 +1513,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -1375,6 +1527,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -1390,6 +1543,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,
@@ -1404,6 +1558,7 @@ Response `200`:
     auto_lock_period_days: number | null,
     next_self_billing_number: number | null,
     invoice_payment_accounts?: unknown,
+    invoice_send_order?: unknown,
     invoice_email_texts?: unknown,
     invoice_email_cc_addresses?: unknown,
     invoice_email_bcc_addresses?: unknown,
@@ -1417,7 +1572,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1466,6 +1621,7 @@ Patches any subset of the non-legal company settings: contact and address, invoi
 - invoice_email_from_address is the From on invoice mail. Null uses the instance default with the company name as the display name. The domain must be verified with the email provider; an unverified domain is rejected (SETTINGS_INVOICE_FROM_DOMAIN_UNVERIFIED) and nothing is sent as another company.
 - reminder_days_level_1 < _2 < _3 must hold after the change (stored values fill in the ones not sent).
 - The booking engine reads default_voucher_series_per_source_type, not default_voucher_series: send the map to move bookings to another series.
+- receipt_voucher_series is the series of vouchers whose underlag is a receipt, whatever way they are booked; it is not a key of default_voucher_series_per_source_type. null or "" clears it.
 - salary_vacation_year_basis cannot change while open vacation balances exist.
 - Turning dimensions_enabled on also registers the dimension codes already on journal lines as archived registry values, as the settings page does; the warning DIMENSION_CODES_IMPORTED says how many.
 
@@ -1506,6 +1662,7 @@ Request body:
   invoice_payment_accounts?: Record<string, { bank_name?: string | null, clearing_number?: string | null | "", account_number?: string | null | "", bankgiro?: string | null | "", plusgiro?: string | null | "", swish?: string | null, iban?: string | null | "", bic?: string | null | "", bank_code?: string | null | "", foreign_account_number?: string | null | "" }>,
   invoice_prefix?: string | null,
   next_invoice_number?: number,
+  next_quote_number?: number,
   next_arrival_number?: number,
   invoice_default_days?: number,
   invoice_default_notes?: string | null,
@@ -1519,6 +1676,7 @@ Request body:
   invoice_qr_mode?: "auto" | "bank_app" | "swish" | "payment_link" | "none",
   invoice_show_logo?: boolean,
   invoice_show_article_number?: boolean,
+  invoice_show_project?: boolean,
   invoice_show_company_name?: boolean,
   invoice_company_name_position?: "header" | "footer",
   invoice_late_fee_text?: string | null,
@@ -1526,6 +1684,7 @@ Request body:
   invoice_late_fee_text_en?: string | null,
   invoice_credit_terms_text_en?: string | null,
   invoice_payment_links_enabled?: boolean,
+  invoice_send_order?: ("peppol" | "kivra" | "billo" | "email")[] | null,
   invoice_email_texts?: {
     sv?: { subject?: string, greeting?: string, body?: string, signoff?: string },
     en?: { subject?: string, greeting?: string, body?: string, signoff?: string }
@@ -1540,6 +1699,7 @@ Request body:
   invoice_font_family?: "Helvetica" | "Times-Roman" | "Courier" | "Source Sans 3" | "Source Serif 4" | "Custom",
   invoice_header_text?: string | null,
   invoice_footer_text?: string | null,
+  invoice_layout?: "standard" | "letter" | "centered",
   send_invoice_reminders?: boolean,
   reminder_days_level_1?: number,
   reminder_days_level_2?: number,
@@ -1554,6 +1714,7 @@ Request body:
   reminder_interest_rate_override?: number | null,
   default_voucher_series?: string,
   default_voucher_series_per_source_type?: Record<string, string>,
+  receipt_voucher_series?: string | null,
   voucher_series_labels?: Record<string, string>,
   sector_slug?: string | null,
   dimensions_enabled?: boolean,
@@ -1588,7 +1749,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -1630,6 +1793,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -1641,6 +1805,7 @@ Response `200`:
     periodisk_sammanstallning_filing_method: string | null,
     accounting_method: string | null,
     bookkeeping_locked_through: string | null,
+    preliminary_tax_first_due_date: string | null,
     ore_rounding: boolean | null,
     invoice_show_ocr: boolean | null,
     invoice_ocr_length_digit: boolean | null,
@@ -1650,6 +1815,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -1663,6 +1829,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -1678,6 +1845,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,
@@ -1692,6 +1860,7 @@ Response `200`:
     auto_lock_period_days: number | null,
     next_self_billing_number: number | null,
     invoice_payment_accounts?: unknown,
+    invoice_send_order?: unknown,
     invoice_email_texts?: unknown,
     invoice_email_cc_addresses?: unknown,
     invoice_email_bcc_addresses?: unknown,
@@ -1704,7 +1873,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1776,7 +1945,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -1818,6 +1989,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -1829,6 +2001,7 @@ Response `200`:
     periodisk_sammanstallning_filing_method: string | null,
     accounting_method: string | null,
     bookkeeping_locked_through: string | null,
+    preliminary_tax_first_due_date: string | null,
     ore_rounding: boolean | null,
     invoice_show_ocr: boolean | null,
     invoice_ocr_length_digit: boolean | null,
@@ -1838,6 +2011,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -1851,6 +2025,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -1866,6 +2041,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,
@@ -1880,6 +2056,7 @@ Response `200`:
     auto_lock_period_days: number | null,
     next_self_billing_number: number | null,
     invoice_payment_accounts?: unknown,
+    invoice_send_order?: unknown,
     invoice_email_texts?: unknown,
     invoice_email_cc_addresses?: unknown,
     invoice_email_bcc_addresses?: unknown,
@@ -1892,7 +2069,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1927,6 +2104,7 @@ Returns the account every skattekonto reader uses now (booking skattekonto rows,
 **Do not use for:** The skattekonto events themselves (the reconciliation and skattekonto sync endpoints).
 
 **Pitfalls:**
+- in_books false: the company keeps its skattekonto outside the books, so do not book or link skattekonto rows; book payments to and from Skatteverket from the bank.
 - chosen is null for a company that never chose: it runs 1630.
 - balances read the ledger through as_of; a change of account moves none of it.
 
@@ -1944,14 +2122,16 @@ Response `200`:
     choices: ("1630" | "2012")[],
     books_suggest: "1630" | "2012" | null,
     as_of: string,
-    balances: { account: "1630" | "2012", balance: number }[]
+    balances: { account: "1630" | "2012", balance: number }[],
+    in_books: boolean,
+    may_stay_outside_books: boolean
   },
   meta: {
     request_id: string,
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -1980,7 +2160,9 @@ Example response `200`:
         "account": "2012",
         "balance": 0
       }
-    ]
+    ],
+    "in_books": true,
+    "may_stay_outside_books": true
   },
   "meta": {
     "request_id": "req_...",
@@ -2028,7 +2210,7 @@ Response `200`:
 ```ts
 {
   data: {
-    state: { entity_type: string, account: "1630" | "2012", chosen: "1630" | "2012" | null, choices: ("1630" | "2012")[], books_suggest: "1630" | "2012" | null, as_of: string, balances: { account: "1630" | "2012", balance: number }[] },
+    state: { entity_type: string, account: "1630" | "2012", chosen: "1630" | "2012" | null, choices: ("1630" | "2012")[], books_suggest: "1630" | "2012" | null, as_of: string, balances: { account: "1630" | "2012", balance: number }[], in_books: boolean, may_stay_outside_books: boolean },
     previous_account: "1630" | "2012",
     left_on_previous: number | null
   },
@@ -2037,7 +2219,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -2067,7 +2249,9 @@ Example response `200`:
           "account": "2012",
           "balance": 0
         }
-      ]
+      ],
+      "in_books": true,
+      "may_stay_outside_books": true
     },
     "previous_account": "1630",
     "left_on_previous": 1250
@@ -2094,8 +2278,9 @@ Patches the settings that decide how the books are kept and declared: VAT regist
 **Pitfalls:**
 - Only an owner or admin of the company may change settings: other members get 403 FORBIDDEN.
 - Saving regenerates the system tax deadlines for this year and next; completed deadlines keep their status.
+- preliminary_tax_first_due_date removes the open F-skatt deadlines due from today until its month; one already past due stays: remove it under Deadlines in the app or with accounted_delete_deadline.
 - vat_registered=true needs vat_number (SE + 12 digits) and moms_period, stored or sent.
-- vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled.
+- vat_registered=false also turns off vat_taxable_base_over_40m, vat_has_eu_trade and periodisk_sammanstallning_enabled; vat_registered=true turns off vat_small_business_exemption.
 - vat_taxable_base_over_40m requires moms_period=monthly; periodisk sammanställning requires VAT registration and EU trade.
 - An enskild firma must keep fiscal_year_start_month=1 (BFL 3 kap.).
 - aktiekapital and antal_aktier are set or cleared together.
@@ -2114,6 +2299,7 @@ Request body:
 {
   f_skatt?: boolean,
   vat_registered?: boolean,
+  vat_small_business_exemption?: boolean,
   vat_number?: string | null,
   moms_period?: "monthly" | "quarterly" | "yearly" | null,
   vat_taxable_base_over_40m?: boolean,
@@ -2131,6 +2317,7 @@ Request body:
   fyllnadsinbetalning_enabled?: boolean,
   fiscal_year_start_month?: number,
   preliminary_tax_monthly?: number | null,
+  preliminary_tax_first_due_date?: string | null,
   pays_salaries?: boolean,
   employer_registered?: boolean | null,
   employer_seasonal?: boolean,
@@ -2160,7 +2347,9 @@ Response `200`:
     org_number: string | null,
     onboarding_complete: boolean | null,
     contact_person: string | null,
+    peppol_gln: string | null,
     invoice_qr_mode: "auto" | "bank_app" | "swish" | "payment_link" | "none" | null,
+    invoice_layout: "standard" | "letter" | "centered" | null,
     company_name: string | null,
     address_line1: string | null,
     address_line2: string | null,
@@ -2202,6 +2391,7 @@ Response `200`:
     invoice_header_text: string | null,
     invoice_footer_text: string | null,
     default_voucher_series: string | null,
+    receipt_voucher_series: string | null,
     sector_slug: string | null,
     self_billing_prefix: string | null,
     self_billing_acceptance_text: string | null,
@@ -2213,6 +2403,7 @@ Response `200`:
     periodisk_sammanstallning_filing_method: string | null,
     accounting_method: string | null,
     bookkeeping_locked_through: string | null,
+    preliminary_tax_first_due_date: string | null,
     ore_rounding: boolean | null,
     invoice_show_ocr: boolean | null,
     invoice_ocr_length_digit: boolean | null,
@@ -2222,6 +2413,7 @@ Response `200`:
     invoice_show_payment_qr: boolean | null,
     invoice_show_logo: boolean | null,
     invoice_show_article_number: boolean | null,
+    invoice_show_project: boolean | null,
     invoice_show_company_name: boolean | null,
     invoice_payment_links_enabled: boolean | null,
     send_invoice_reminders: boolean | null,
@@ -2235,6 +2427,7 @@ Response `200`:
     self_billing_enabled: boolean | null,
     f_skatt: boolean | null,
     vat_registered: boolean | null,
+    vat_small_business_exemption: boolean | null,
     vat_taxable_base_over_40m: boolean | null,
     vat_has_eu_trade: boolean | null,
     periodisk_sammanstallning_enabled: boolean | null,
@@ -2250,6 +2443,7 @@ Response `200`:
     employer_seasonal: boolean | null,
     defer_invoice_booking: boolean | null,
     next_invoice_number: number | null,
+    next_quote_number: number | null,
     next_arrival_number: number | null,
     invoice_default_days: number | null,
     reminder_days_level_1: number | null,
@@ -2264,6 +2458,7 @@ Response `200`:
     auto_lock_period_days: number | null,
     next_self_billing_number: number | null,
     invoice_payment_accounts?: unknown,
+    invoice_send_order?: unknown,
     invoice_email_texts?: unknown,
     invoice_email_cc_addresses?: unknown,
     invoice_email_bcc_addresses?: unknown,
@@ -2277,7 +2472,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -2325,7 +2520,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -2391,7 +2586,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }

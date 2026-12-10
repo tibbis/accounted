@@ -20,6 +20,9 @@ import {
   ContractRevenueRefusedError,
   contractRevenueRefusalFromRpc,
   DeferredTaxAlreadyPostedError,
+  FinanceLeaseRefusedError,
+  financeLeaseRefusalFromRpc,
+  MonthlyCurrencyRevaluationExistsError,
   K3TransitionBlockedError,
   k3TransitionBlockFromRpc,
   CannotCancelNonDraftError,
@@ -29,7 +32,6 @@ import {
   CannotReverseCollectedPaymentError,
   CorrectionChainTooDeepError,
   CutoffCarryReversalDateError,
-  EntryAlreadyReversedError,
   EntryDateOutsideFiscalPeriodError,
   FiscalPeriodNotFoundError,
   KontantmetodCarryHasSettlementsError,
@@ -39,15 +41,20 @@ import {
   JournalEntryNotFoundError,
   UnattendedCommitLimitExceededError,
   AccrualDraftPostedByScheduleError,
+  MonthlyRevaluationPostedInPairError,
+  MonthlyRevaluationStornoRefusedError,
   isBankBookingContextRefusal,
+  stornoCompareAndSetRefusal,
   valueAdjustmentBlockFromRpc,
   type BookkeepingOperation,
 } from '@/lib/bookkeeping/errors'
 import {
+  correctedOriginalOf,
   correctionChainDepth,
   CORRECTION_CHAIN_GUARD_DEPTH,
 } from '@/lib/core/bookkeeping/correction-chain'
 import { assertStornoTarget } from '@/lib/core/bookkeeping/storno-target'
+import { resolvePeriodStatusForDate } from '@/lib/core/bookkeeping/period-status'
 import { resolveDefaultSeriesForSource } from '@/lib/bookkeeping/voucher-series-resolver'
 import { validateEntryDimensions } from '@/lib/bookkeeping/dimension-resolver'
 import {
@@ -59,9 +66,15 @@ import {
 } from '@/lib/bookkeeping/dimension-rules'
 import { fetchEntryLines, type EntryLinesQuery } from '@/lib/bookkeeping/entry-lines'
 import { buildStornoLines } from '@/lib/bookkeeping/line-side'
+import { hasMonthEndRevaluationShapeInYear, isMonthEndRevaluationHalf } from '@/lib/bookkeeping/month-end-revaluation-shape'
 import { backfillStandardBASAccounts } from '@/lib/bookkeeping/account-backfill'
 import { isPaymentSourceType } from '@/lib/bookkeeping/payment-sync'
-import { selectReversalHooks, type ReversalHookAfterContext, type ReversalHookContext } from '@/lib/bookkeeping/reversal-hooks'
+import {
+  selectCorrectionReversalHooks,
+  selectReversalHooks,
+  type ReversalHookAfterContext,
+  type ReversalHookContext,
+} from '@/lib/bookkeeping/reversal-hooks'
 import { REVERSAL_HOOKS } from '@/lib/composition/reversal-hooks'
 import { defaultCommitMethod, getActor } from '@/lib/bookkeeping/actor-context'
 import { rpcWithActor } from '@/lib/bookkeeping/actor-rpc'
@@ -920,7 +933,9 @@ export async function cancelDraftEntry(
  * schedule, through commitAccrualInstallment or commitAccrualDissolution,
  * which mark the month it books in the same transaction. Committed from here,
  * a draft a killed accrual run left behind would be a verifikat no month
- * points at, and the next run would book the month again.
+ * points at, and the next run would book the month again. A draft of a month
+ * end's currency revaluation or its återföring is refused the same way: the
+ * pair is posted only together, by commitMonthlyCurrencyRevaluation.
  */
 export async function commitEntry(
   supabase: SupabaseClient,
@@ -940,10 +955,74 @@ export async function commitEntry(
     throw new BookkeepingDatabaseError('commit_entry', headerError.message, headerError.code)
   }
   // A draft that is not found falls through: the RPC answers it as it always has.
-  if ((header as { source_type?: string | null } | null)?.source_type === 'accrual') {
+  const sourceType = (header as { source_type?: string | null } | null)?.source_type
+  if (sourceType === 'accrual') {
     throw new AccrualDraftPostedByScheduleError(entryId)
   }
+  if (sourceType === 'currency_revaluation' && (await isMonthEndRevaluationDraft(supabase, companyId, entryId))) {
+    throw new MonthlyRevaluationPostedInPairError(entryId)
+  }
   return postDraftEntry(supabase, companyId, userId, entryId, commitMethod, rubricVersion)
+}
+
+/**
+ * Whether a currency_revaluation draft is half of a month end's pair
+ * (lib/bookkeeping/month-end-revaluation-shape.ts), read from its date and
+ * its fiscal year. Only commitEntry asks, and only for that source type: the
+ * year-end close's revaluation and its återföring never reach it, since
+ * createJournalEntry posts them as it drafts them. A failed read refuses the
+ * commit, as the header read does.
+ */
+async function isMonthEndRevaluationDraft(
+  supabase: SupabaseClient,
+  companyId: string,
+  entryId: string,
+): Promise<boolean> {
+  const { data: entry, error } = await supabase
+    .from('journal_entries')
+    .select('source_id, entry_date, fiscal_period_id')
+    .eq('id', entryId)
+    .eq('company_id', companyId)
+    .eq('status', 'draft')
+    .maybeSingle()
+  if (error) throw new BookkeepingDatabaseError('commit_entry', error.message, error.code)
+  if (!entry) return false
+  const draft = entry as { source_id: string | null; entry_date: string; fiscal_period_id: string }
+  return hasMonthEndRevaluationShapeInYear(supabase, companyId, { ...draft, source_type: 'currency_revaluation' }, 'commit_entry')
+}
+
+/**
+ * reverseEntry's refusals for half of a month end's currency revaluation pair
+ * (MonthlyRevaluationStornoRefusedError): a storno dated another day than
+ * the half's own, and a storno of the återföring while the revaluation it
+ * turns back stands (posted) on a month end that takes no write
+ * (resolvePeriodStatusForDate, which fails closed). Nothing is written.
+ */
+async function refuseMonthEndHalfStorno(
+  supabase: SupabaseClient,
+  companyId: string,
+  original: JournalEntry,
+  reversalDate: string | undefined,
+): Promise<void> {
+  if (!(await isMonthEndRevaluationHalf(supabase, companyId, original, 'load_month_end_revaluation_pair'))) return
+  const stornoDate = reversalDate ?? original.entry_date
+  if (stornoDate !== original.entry_date) {
+    throw new MonthlyRevaluationStornoRefusedError(original.id, 'own_date_only', original.entry_date, stornoDate)
+  }
+  if (!original.source_id) return
+  const { data: revaluation, error } = await supabase
+    .from('journal_entries')
+    .select('status, entry_date')
+    .eq('id', original.source_id)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (error) throw new BookkeepingDatabaseError('load_month_end_revaluation_pair', error.message, error.code)
+  const turnedBack = revaluation as { status: string; entry_date: string } | null
+  if (turnedBack?.status !== 'posted') return
+  const monthEnd = await resolvePeriodStatusForDate(supabase, companyId, turnedBack.entry_date)
+  if (monthEnd.status !== 'open') {
+    throw new MonthlyRevaluationStornoRefusedError(original.id, 'month_end_locked', original.entry_date, turnedBack.entry_date)
+  }
 }
 
 /**
@@ -1749,6 +1828,77 @@ export async function commitDeferredTax(
 }
 
 /**
+ * Commit a month end's currency revaluation and its återföring of the next
+ * day (lib/bookkeeping/currency-revaluation-monthly.ts) in one database
+ * transaction (commit_monthly_currency_revaluation, which delegates the
+ * numbering to commit_journal_entry): both are posted or neither is. The
+ * function reads whether the month end is booked already under the company
+ * lock, in the transaction that posts, so a second request for the same month
+ * end posts nothing (MonthlyCurrencyRevaluationExistsError). An API key's
+ * unattended ceiling is checked for each draft before the call, as
+ * commitEntry checks it. Whatever is refused, both drafts are left cancelled:
+ * neither has a voucher number.
+ */
+export async function commitMonthlyCurrencyRevaluation(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  drafts: { revaluation: Pick<JournalEntry, 'id'>; reversal: Pick<JournalEntry, 'id'> },
+): Promise<{ entry: JournalEntry; reversal: JournalEntry }> {
+  const operation = 'commit_monthly_currency_revaluation'
+  const draftIds = [drafts.revaluation.id, drafts.reversal.id]
+  const cancelDrafts = async () => {
+    for (const draftId of draftIds) await cancelRefusedSqlDraft(supabase, companyId, draftId, operation)
+  }
+
+  const actor = getActor()
+  for (const draftId of draftIds) {
+    const overCeiling = await entryUnattendedCeilingRefusal(supabase, draftId, actor)
+    if (overCeiling) {
+      await cancelDrafts()
+      throw overCeiling
+    }
+  }
+
+  const { error } = await supabase.rpc(operation, {
+    p_company_id: companyId,
+    p_revaluation_entry_id: drafts.revaluation.id,
+    p_reversal_entry_id: drafts.reversal.id,
+    p_commit_method: defaultCommitMethod(actor),
+    p_actor_type: actor?.type ?? null,
+    p_actor_label: actor?.label ?? null,
+  })
+  if (error) {
+    const pgCode = (error as { code?: string }).code
+    // One transaction: on any error both drafts are still drafts.
+    await cancelDrafts()
+    if (pgCode === 'PT409' && error.message === 'FX_MONTHLY_REVALUATION_EXISTS') {
+      throw new MonthlyCurrencyRevaluationExistsError()
+    }
+    log.error(`${operation} RPC failed`, error, {
+      operation,
+      companyId,
+      userId,
+      journalEntryId: drafts.revaluation.id,
+      pgCode,
+    })
+    throw new BookkeepingDatabaseError(operation, error.message, error.code)
+  }
+
+  const entry = await reloadCommittedSqlEntry(supabase, companyId, userId, drafts.revaluation.id, {
+    operation,
+    fetchOperation: 'fetch_monthly_currency_revaluation_entry',
+    what: 'monthly currency revaluation',
+  })
+  const reversal = await reloadCommittedSqlEntry(supabase, companyId, userId, drafts.reversal.id, {
+    operation,
+    fetchOperation: 'fetch_monthly_currency_revaluation_entry',
+    what: 'monthly currency revaluation återföring',
+  })
+  return { entry, reversal }
+}
+
+/**
  * What a pågående-arbeten adjustment was computed from (K3 kapitel 23), kept
  * with its verifikat in contract_revenue_bookings.
  */
@@ -2046,6 +2196,72 @@ export async function commitK3Transition(
     what: 'K3 transition',
   })
   return { entry }
+}
+
+/**
+ * A year of finansiella leasingavtal (K3 kapitel 20), drafted through the
+ * posting port: the start of each lease that begins in the year and the
+ * year-end adjustment for every lease.
+ */
+export interface FinanceLeaseYearPostingInput {
+  fiscalPeriodId: string
+  /** Each new lease's start draft (asset and liability, K3 20.5), numbered in this order. */
+  starts: Array<{ leaseId: string; draft: Pick<JournalEntry, 'id'> }>
+  /** The year-end adjustment's draft (K3 20.9, 20.11), or null when the year has none. */
+  yearEnd: Pick<JournalEntry, 'id'> | null
+}
+
+/**
+ * Commit a year of finansiella leasingavtal: the year recorded in
+ * finance_lease_postings, then each start numbered and linked to its lease,
+ * then the year-end verifikat, in one database transaction
+ * (commit_finance_lease_year, which delegates numbering to
+ * commit_journal_entry). A year booked already (a retry, a double click), a
+ * year not reported under K3, a company without the capitalisation choice or
+ * a register that changed since the year was computed is refused
+ * (FinanceLeaseRefusedError) before any number is drawn; every draft is left
+ * cancelled on any refusal.
+ */
+export async function commitFinanceLeaseYear(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  input: FinanceLeaseYearPostingInput,
+): Promise<{ starts: JournalEntry[]; yearEnd: JournalEntry | null }> {
+  const actor = getActor()
+  const { error } = await supabase.rpc('commit_finance_lease_year', {
+    p_company_id: companyId,
+    p_fiscal_period_id: input.fiscalPeriodId,
+    p_starts: input.starts.map((start) => ({ lease_id: start.leaseId, entry_id: start.draft.id })),
+    p_year_end_entry_id: input.yearEnd?.id ?? null,
+    p_actor_type: actor?.type ?? null,
+    p_actor_label: actor?.label ?? null,
+  })
+  if (error) {
+    const pgCode = (error as { code?: string }).code
+    for (const draft of [...input.starts.map((start) => start.draft), ...(input.yearEnd ? [input.yearEnd] : [])]) {
+      await cancelRefusedSqlDraft(supabase, companyId, draft.id, 'commit_finance_lease_year')
+    }
+    const refusal = pgCode === 'PT409' ? financeLeaseRefusalFromRpc(error.message) : null
+    if (refusal) throw new FinanceLeaseRefusedError(refusal)
+    log.error('commit_finance_lease_year RPC failed', error, {
+      operation: 'commit_finance_lease_year',
+      companyId,
+      userId,
+      pgCode,
+    })
+    throw new BookkeepingDatabaseError('commit_finance_lease_year', error.message, error.code)
+  }
+  const reload = (entryId: string, what: string) =>
+    reloadCommittedSqlEntry(supabase, companyId, userId, entryId, {
+      operation: 'commit_finance_lease_year',
+      fetchOperation: 'fetch_finance_lease_year_entry',
+      what,
+    })
+  const starts: JournalEntry[] = []
+  for (const start of input.starts) starts.push(await reload(start.draft.id, 'finance lease start'))
+  const yearEnd = input.yearEnd ? await reload(input.yearEnd.id, 'finance lease year-end') : null
+  return { starts, yearEnd }
 }
 
 /**
@@ -2437,9 +2653,29 @@ export interface MatchBatchAllocationInput {
    */
   debtLines?: SupplierDebtLine[]
   /**
+   * A customer batch: the ROT/RUT begäran Skatteverket paid in the same
+   * deposit, each with the payout verifikat's lines without the bank leg
+   * (planBatchRotRutPayouts, lib/invoices/batch-rot-rut-payouts.ts), sent as
+   * p_payout_lines (migration 20261201233000). Empty or omitted: the
+   * parameter is not sent. Sent to a database without it, the call answers
+   * PGRST202: a refusal, never a booking without the payout.
+   */
+  payoutLines?: Array<{
+    request_id: string
+    amount: number
+    lines: Array<{
+      account_number: string
+      debit_amount: number
+      credit_amount: number
+      line_description?: string
+      dimensions?: Record<string, string>
+    }>
+  }>
+  /**
    * The posting port's events, one per allocation (sale.payment_received or
-   * purchase.paid), linked to the samlingsverifikat before its number is
-   * drawn. Omitted: the RPC is called as before.
+   * purchase.paid) and one per ROT/RUT payout row (se.rot_rut.payout_received),
+   * linked to the samlingsverifikat before its number is drawn. Omitted: the
+   * RPC is called as before.
    */
   businessEvents?: SqlBusinessEventLink
 }
@@ -2477,6 +2713,7 @@ export async function commitMatchBatchAllocation(
       ...(input.feeLines?.length ? { p_fee_lines: input.feeLines } : {}),
       ...(input.cashLines && Object.keys(input.cashLines).length > 0 ? { p_cash_lines: input.cashLines } : {}),
       ...(input.debtLines?.length ? { p_debt_lines: input.debtLines } : {}),
+      ...(input.payoutLines?.length ? { p_payout_lines: input.payoutLines } : {}),
       ...events,
     }),
   )
@@ -2730,6 +2967,13 @@ export async function commitCounterpartySetoff(
  * of how the voucher number was used, and every report excludes cancelled
  * entries by status.
  *
+ * A posted orphan's cancel is a status change of a posted verifikat, which
+ * guard_bank_booking_context refuses with CASH_ACCOUNT_OPERATION_BUSY while
+ * another booking of the company is being numbered. The RPC is one
+ * transaction, so a refusal changes nothing, and it is tried again on the
+ * shared bounded waits (cash-account-busy.ts): an orphan left posted stays in
+ * the ledger, a storno beside an original another storno already reversed.
+ *
  * Never throws: every caller is already on an error path whose own response
  * must survive. A failure is logged and returned.
  */
@@ -2741,12 +2985,16 @@ export async function cancelOrphanedEntry(
   options?: { gapExplanation?: string },
 ): Promise<{ error: { message: string; code?: string } | null }> {
   try {
-    const { error } = await supabase.rpc('cancel_orphaned_entry', {
-      p_company_id: companyId,
-      p_entry_id: entryId,
-      p_user_id: userId,
-      p_gap_explanation: options?.gapExplanation ?? null,
-    })
+    const { error } = await retryWhileCashAccountBusy(
+      async () =>
+        await supabase.rpc('cancel_orphaned_entry', {
+          p_company_id: companyId,
+          p_entry_id: entryId,
+          p_user_id: userId,
+          p_gap_explanation: options?.gapExplanation ?? null,
+        }),
+      (outcome) => isCashAccountBusy(outcome.error),
+    )
     if (error) {
       log.error('orphan cleanup refused or failed (entry left as it is)', error, {
         operation: 'cancel_orphaned_entry',
@@ -3001,6 +3249,32 @@ export async function reverseEntry(
      */
     collectionsRebook?: boolean
     /**
+     * Korrigera lönekörning only (lib/salary/correct-run.ts): lets the storno
+     * of a booked salary run's verifikat through, since the correction
+     * reverses all of them and marks the run corrected after. Every other
+     * caller leaves it unset, so the generic storno of such a verifikat stays
+     * refused (the salary run's reversal hook).
+     */
+    salaryRunCorrection?: boolean
+    /**
+     * Ta bort on an expense claim only (deleteExpenseClaim,
+     * lib/expenses/expense-claims-service.ts): lets the storno of the claim's
+     * verifikat through, since the claim is removed right after it. Every
+     * other caller leaves it unset, so the generic storno of such a verifikat
+     * stays refused while the claim stands (the expense claim's reversal hook).
+     */
+    expenseClaimRemoval?: boolean
+    /**
+     * The year's revaluation on its balansdag only, as the year-end close
+     * runs it (stornoMonthEndHalvesLeftStanding from
+     * executeCurrencyRevaluation, lib/bookkeeping/currency-revaluation.ts,
+     * which refuses any other day while such a half stands): lets the storno
+     * of half of a month end's currency revaluation pair that a storno by
+     * hand left alone be dated the balansdag, before the balansdag is valued. Every other caller leaves it unset, so a storno of
+     * such a half stays on its own date (MonthlyRevaluationStornoRefusedError).
+     */
+    monthEndPairRepair?: boolean
+    /**
      * Posting port: the business event the storno answers, linked right
      * after the reversal's draft header and before its voucher number is
      * drawn (see CreateEntryOptions.businessEvent). Absent, nothing changes.
@@ -3038,6 +3312,29 @@ export async function reverseEntry(
     throw new CannotReverseStornoError(original.source_type)
   }
 
+  // A correction (correctEntry) is booked as source_type 'correction' with no
+  // source_id, while the records the verifikat it corrects booked now name it
+  // (correction-payment-relink.ts). The storno rules follow it back to that
+  // verifikat (correctedOriginalOf, over correction_of_id): the collected
+  // payment refusal below and the reversal hooks marked followsCorrection
+  // apply as for its source type, to the records that name the correction.
+  // One read per correction generation; a storno of anything else reads
+  // nothing here. A chain that ends before its root (a parent not found,
+  // MAX_CHAIN_WALK) runs no hook, as before; a failed read refuses the storno
+  // before anything is written.
+  const correctedRoot =
+    original.source_type === 'correction' && original.correction_of_id
+      ? await correctedOriginalOf(supabase, companyId, original)
+      : null
+  const correctedOriginal: ReversalHookContext['correctedOriginal'] =
+    correctedRoot?.source_type
+      ? {
+          id: correctedRoot.id,
+          source_type: correctedRoot.source_type as JournalEntrySourceType,
+          source_id: correctedRoot.source_id,
+        }
+      : undefined
+
   // A payment the collections provider collected (invoice_payments.source
   // 'collections', step C in lib/collections/collected-payments.ts) is
   // corrected only through the collections rebook, which reopens and
@@ -3045,9 +3342,10 @@ export async function reverseEntry(
   // reverse the voucher while block_delete_collected_payment keeps the
   // payment row: the invoice would stay paid against a reopened receivable,
   // and the provider's payout would still clear the reversed capital.
-  // Checked before any voucher number is drawn.
+  // Checked before any voucher number is drawn. A correction of a payment
+  // verifikat carries its payment rows, so it is checked by its own id.
   let collectionsRebook = false
-  if (isPaymentSourceType(original.source_type)) {
+  if (isPaymentSourceType(correctedOriginal?.source_type ?? original.source_type)) {
     const { data: collected, error: collectedError } = await supabase
       .from('invoice_payments')
       .select('id')
@@ -3109,6 +3407,20 @@ export async function reverseEntry(
     }
   }
 
+  // Half of a month end's currency revaluation pair is undone only whole: a
+  // storno on its own date, then the month end revalued again, which
+  // stornoes the other half and books a new pair
+  // (executeMonthlyCurrencyRevaluation). So the storno keeps the half's own
+  // date, and the återföring is not stornoed while its revaluation stands on
+  // a month end that takes no write: the month cannot be booked again there,
+  // and the pair stands whole and nets to zero across the month end. The
+  // half's own date is judged by assertStornoTarget below. Reads only for a
+  // currency_revaluation; the revaluation on the balansdag passes
+  // monthEndPairRepair.
+  if (original.source_type === 'currency_revaluation' && options?.monthEndPairRepair !== true) {
+    await refuseMonthEndHalfStorno(supabase, companyId, original as JournalEntry, reversalDate)
+  }
+
   // Chain-depth guard: a storno on an entry already deep in a rättelse chain
   // is almost always an agent reflexively cancelling its own correction
   // (Christoffer case 2026-08-11). Same guard and bypass as correctEntry.
@@ -3125,15 +3437,23 @@ export async function reverseEntry(
   // voucher number: a source type that needs a mirror with none registered
   // throws ReversalHookMissingError, and a beforeReversal may refuse (a
   // migrated invoice's deduction reclassification while a begäran holds the
-  // invoice).
-  const reversalHooks = selectReversalHooks(REVERSAL_HOOKS, original.source_type)
+  // invoice). The storno of a correction runs the hooks that follow one, for
+  // the source type of the verifikat it corrects.
+  const reversalHooks = correctedOriginal
+    ? selectCorrectionReversalHooks(REVERSAL_HOOKS, correctedOriginal.source_type)
+    : selectReversalHooks(REVERSAL_HOOKS, original.source_type)
   const reversalHookContext: ReversalHookContext = {
     supabase,
     companyId,
     userId,
     entry: original as JournalEntry,
+    ...(correctedOriginal ? { correctedOriginal } : {}),
     // The rebook removes the collections payment row itself, inside its window.
     ...(collectionsRebook ? { leaveCollectedPaymentRows: true } : {}),
+    // Korrigera lönekörning reverses all of the run's verifikat together.
+    ...(options?.salaryRunCorrection === true ? { salaryRunCorrection: true } : {}),
+    // Ta bort on an expense claim reverses its verifikat and removes the claim.
+    ...(options?.expenseClaimRemoval === true ? { expenseClaimRemoval: true } : {}),
   }
   for (const hook of reversalHooks) {
     if (hook.beforeReversal) await hook.beforeReversal(reversalHookContext)
@@ -3215,12 +3535,11 @@ export async function reverseEntry(
     await linkDraftToBusinessEvent(supabase, companyId, reversalEntry.id, options.businessEvent)
   }
 
-  // Insert reversal lines with dimensions
+  // Insert reversal lines with dimensions, tried again while another booking
+  // of the company is being numbered, as for any draft (insertEntryLines).
   const lineInserts = buildLineInserts(reversalEntry.id, reversedLines, accountIdMap)
 
-  const { error: linesError } = await supabase
-    .from('journal_entry_lines')
-    .insert(lineInserts)
+  const { error: linesError } = await insertEntryLines(supabase, lineInserts)
 
   if (linesError) {
     // Keep the reversal header as cancelled bookkeeping evidence. It is still
@@ -3244,16 +3563,26 @@ export async function reverseEntry(
     throw new BookkeepingDatabaseError('post_reversal_entry', postError.message, postError.code)
   }
 
-  // Mark original as reversed with reversed_by_id link (CAS guard: only if still 'posted')
-  const { data: updatedOriginal, error: casError } = await supabase
-    .from('journal_entries')
-    .update({
-      status: 'reversed',
-      reversed_by_id: reversalEntry.id,
-    })
-    .eq('id', entryId)
-    .eq('status', 'posted')
-    .select('id')
+  // Mark original as reversed with reversed_by_id link (CAS guard: only if
+  // still 'posted'). The storno holds its number by now. This status change
+  // of a posted verifikat is refused with CASH_ACCOUNT_OPERATION_BUSY while
+  // another booking of the company is being numbered
+  // (guard_bank_booking_context), as when "Ångra alla" undoes several rows at
+  // once; a refused attempt changes nothing, so it is tried again on the
+  // shared bounded waits.
+  const { data: updatedOriginal, error: casError } = await retryWhileCashAccountBusy(
+    async () =>
+      await supabase
+        .from('journal_entries')
+        .update({
+          status: 'reversed',
+          reversed_by_id: reversalEntry.id,
+        })
+        .eq('id', entryId)
+        .eq('status', 'posted')
+        .select('id'),
+    (outcome) => isCashAccountBusy(outcome.error),
+  )
 
   if (casError || !updatedOriginal || updatedOriginal.length === 0) {
     // Another concurrent reversal already changed the status: mark the orphaned
@@ -3262,8 +3591,18 @@ export async function reverseEntry(
     // posted -> cancelled is only possible through the gated cleanup door; it
     // refuses if the original in fact points at this reversal (an ambiguous
     // CAS error that did land), which leaves the consistent pair intact.
-    await cancelOrphanedEntry(supabase, companyId, userId, reversalEntry.id)
-    throw new EntryAlreadyReversedError()
+    if (casError) {
+      logWriteFailure('the compare-and-set marking the original reversed failed; its storno is cancelled', casError, {
+        operation: 'mark_original_reversed',
+        companyId,
+        entityType: 'journal_entry',
+        entityId: entryId,
+        stornoId: reversalEntry.id,
+        pgCode: casError.code,
+      })
+    }
+    const cleanup = await cancelOrphanedEntry(supabase, companyId, userId, reversalEntry.id)
+    throw stornoCompareAndSetRefusal(casError, cleanup.error === null)
   }
 
   await releaseBankRowsOfReversedEntry(supabase, companyId, entryId)
@@ -3331,6 +3670,30 @@ export async function reverseEntry(
       .eq('journal_entry_id', entryId)
     if (depreciationReleaseError) {
       log.error('failed to release depreciation schedule from reversed entry', depreciationReleaseError, {
+        entryId,
+      })
+    }
+  }
+
+  // Same hazard on the tax account: a row booked from the skattekonto names
+  // this voucher as its booking (skattekonto_transactions.journal_entry_id).
+  // Left in place, the row reads as booked against a voucher that no longer
+  // stands: it is not open work, and booking it again is refused until
+  // someone unlinks it by hand. Clearing the pointer is the module's own
+  // unlink (unlinkSkattekontoRow writes exactly this), and the row is open
+  // work again. Scoped to this entryId. A skattekonto booking is source_type
+  // 'tax_account', and 'system' when it was booked before that type existed
+  // (migration 20261109170200). Should the storno itself be deleted and this
+  // voucher stand again, journal_entries_system_source_live_unique refuses a
+  // second live voucher for the row, so the release cannot book it twice.
+  if (original.source_type === 'tax_account' || original.source_type === 'system') {
+    const { error: taxRowReleaseError } = await supabase
+      .from('skattekonto_transactions')
+      .update({ journal_entry_id: null })
+      .eq('company_id', companyId)
+      .eq('journal_entry_id', entryId)
+    if (taxRowReleaseError) {
+      log.error('failed to release tax account rows from reversed entry', taxRowReleaseError, {
         entryId,
       })
     }

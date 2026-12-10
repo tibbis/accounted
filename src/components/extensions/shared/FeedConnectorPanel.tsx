@@ -12,7 +12,7 @@
  * connector live in the feed_connector namespace.
  */
 
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useEffectEvent, useState, type ReactNode } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { ArrowPathIcon, ClockIcon, LinkSlashIcon, type Icon as AppIcon } from '@/components/icons'
@@ -83,12 +83,18 @@ export interface FeedConnectorPanelProps<C extends FeedPanelConnection, P extend
   renderBadges?: (connection: C) => ReactNode
   /** Lines under the connection's name (a pending note, a permission notice). */
   renderNotes?: (connection: C) => ReactNode
-  /** Blocks at the end of a connection's card. */
-  renderExtras?: (connection: C) => ReactNode
+  /**
+   * Blocks at the end of a connection's card; `reload` re-reads the status
+   * after an action there, and `connections` is every connection the panel
+   * lists (Stripe shows its company-wide invoice-link switch on one card).
+   */
+  renderExtras?: (connection: C, args: { reload: () => Promise<void>; connections: readonly C[] }) => ReactNode
   /** A sentence appended to the sync toast (WooCommerce's unusable-currency orders). */
   syncNote?: (outcome: FeedSyncOutcome) => string | null
-  /** Sees every sync answer (Shopify learns whether the store withholds addresses). */
-  onSyncPayload?: (payload: P | null) => void
+  /** Sees every sync answer and the connection it ran on (Shopify learns whether the store withholds addresses). */
+  onSyncPayload?: (payload: P | null, connectionId: string) => void
+  /** Told when a sync or backfill request has ended, answered or failed (Stripe re-reads every card's balance account). */
+  onSyncSettled?: (connectionId: string) => void
 }
 
 const STATUS_VARIANT: Record<FeedPanelConnection['status'], 'secondary' | 'destructive' | 'warning' | null> = {
@@ -153,6 +159,27 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
     void loadStatus()
   }, [loadStatus])
 
+  // The toast and the URL cleanup read the connector's props through an
+  // effect event, so only a new URL re-runs the effect below. A connector
+  // passes connectErrorMessage as an inline arrow, a new function on every
+  // render, and every toast re-renders the connector (a useToast consumer):
+  // as a dependency it re-ran the effect while router.replace was pending, a
+  // toast per render, and the page froze.
+  const announceBounce = useEffectEvent((connected: string | null, error: string | null) => {
+    if (connected) {
+      toast({ title: t('connected_toast_title'), description: t('connected_toast_description') })
+    } else if (error) {
+      // searchParams.get already returns the decoded value; decoding again
+      // throws URIError when the message contains a literal % character.
+      toast({
+        title: tf('connect_failed_title'),
+        description: connectErrorMessage ? connectErrorMessage(error) : error,
+        variant: 'destructive',
+      })
+    }
+    router.replace(`/import?mode=${extensionId}`)
+  })
+
   // Consume the one-shot OAuth bounce-back params (?<id>_connected=true /
   // ?<id>_error=...) off the render path.
   useEffect(() => {
@@ -161,24 +188,12 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
     if (!connected && !error) return
     let cancelled = false
     queueMicrotask(() => {
-      if (cancelled) return
-      if (connected) {
-        toast({ title: t('connected_toast_title'), description: t('connected_toast_description') })
-      } else if (error) {
-        // searchParams.get already returns the decoded value; decoding again
-        // throws URIError when the message contains a literal % character.
-        toast({
-          title: tf('connect_failed_title'),
-          description: connectErrorMessage ? connectErrorMessage(error) : error,
-          variant: 'destructive',
-        })
-      }
-      router.replace(`/import?mode=${extensionId}`)
+      if (!cancelled) announceBounce(connected, error)
     })
     return () => {
       cancelled = true
     }
-  }, [searchParams, router, toast, t, tf, extensionId, connectErrorMessage])
+  }, [searchParams, extensionId])
 
   function retryLoadStatus() {
     setLoading(true)
@@ -192,12 +207,13 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
    * the books already held, with the action that fetches them anyway.
    */
   function showSyncOutcome(
+    connectionId: string,
     payload: P | null | undefined,
     doneTitle: string,
     failedTitle: string,
     booked?: { note: string; action: ToastActionElement },
   ) {
-    onSyncPayload?.(payload ?? null)
+    onSyncPayload?.(payload ?? null, connectionId)
     const outcome = summarize(payload ?? null)
     const note = syncNote?.(outcome)
     const withNote = (text: string) => (note ? `${text} ${note}` : text)
@@ -237,10 +253,11 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
         })
         return
       }
-      showSyncOutcome(result.data, tf('sync_done_title'), tf('sync_failed_title'))
+      showSyncOutcome(connectionId, result.data, tf('sync_done_title'), tf('sync_failed_title'))
       await loadStatus()
     } finally {
       setBusyId(null)
+      props.onSyncSettled?.(connectionId)
     }
   }
 
@@ -278,6 +295,7 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
       }
       const bookedThrough = result.data?.booked_through
       showSyncOutcome(
+        connectionId,
         result.data,
         t('backfill_done_title'),
         tf('backfill_failed_title'),
@@ -299,6 +317,7 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
     } finally {
       setBackfillingId(null)
       setBusyId(null)
+      props.onSyncSettled?.(connectionId)
     }
   }
 
@@ -459,9 +478,12 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
                     {props.renderNotes?.(connection)}
                   </div>
                 </div>
-                {/* A failed attempt can be removed too (crm#2056); only an
+                {/* A failed attempt can be removed too (crm#2056), and so can
+                    one the provider revoked (listed with its reason); only an
                     active one can sync. */}
-                {(isActive || connection.status === 'error') &&
+                {(isActive ||
+                  connection.status === 'error' ||
+                  (connection.status === 'revoked' && !!connection.error_message)) &&
                   (confirmDisconnectId === connection.id ? (
                     <div className="flex items-center gap-2">
                       <Button
@@ -562,7 +584,7 @@ export function FeedConnectorPanel<C extends FeedPanelConnection, P extends Feed
                 </div>
               )}
 
-              {props.renderExtras?.(connection)}
+              {props.renderExtras?.(connection, { reload: loadStatus, connections })}
             </div>
           )
         })}

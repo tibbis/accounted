@@ -14,7 +14,9 @@
  */
 
 import { validateBankgiroNumber, validatePlusgiroNumber, validateOcrReference } from '@/lib/bankgiro/luhn'
+import { normalizeIban } from '@/lib/cash-accounts/ledger-slots'
 import { resolveDomesticBankAccount } from '@/lib/payments/bank-account'
+import { isValidBic, isValidIban } from '@/lib/payments/payment-details'
 
 export type SupplierPayee =
   | { type: 'bankgiro'; bankgiro: string }
@@ -88,6 +90,83 @@ export function resolveSupplierPayee(supplier: SupplierPayeeSource): PayeeResolu
   return { ok: false, reason: 'payee_missing' }
 }
 
+/**
+ * What a payment abroad needs of the supplier card: the account (an IBAN
+ * outside Sweden), its bank (BIC and name) and the supplier's postal address,
+ * all of which the provider's cross-border product requires.
+ */
+export interface ForeignPayeeSource {
+  iban: string | null
+  bic?: string | null
+  bank_name?: string | null
+  address_line1?: string | null
+  address_line2?: string | null
+  postal_code?: string | null
+  city?: string | null
+  /** ISO 3166 alpha-2; a legacy card may hold a country name, which does not count. */
+  country?: string | null
+}
+
+export interface ForeignPayee {
+  iban: string
+  bic: string
+  bankName: string
+  address: { street: string; postalCode: string; city: string; country: string }
+}
+
+/** The parts of the supplier card a payment abroad still lacks. */
+export type ForeignPayeeGap = 'iban' | 'bic' | 'bank_name' | 'address'
+
+export type ForeignPayeeResolution = { ok: true; payee: ForeignPayee } | { ok: false; reason: 'payee_abroad_incomplete'; missing: ForeignPayeeGap[] }
+
+/** A card field as one line of text: trimmed, inner whitespace collapsed. */
+function cardText(value: string | null | undefined): string {
+  return (value ?? '').replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * The payee of a payment abroad from the supplier card, or what is missing.
+ * The IBAN must be valid and not Swedish (a Swedish account is paid in
+ * kronor), the BIC valid, and the bank name and a whole postal address
+ * (street, postal code, city, ISO country) present. Nothing is guessed.
+ */
+export function resolveForeignPayee(supplier: ForeignPayeeSource): ForeignPayeeResolution {
+  const missing: ForeignPayeeGap[] = []
+  const iban = normalizeIban(supplier.iban)
+  if (!iban || !isValidIban(iban) || iban.startsWith('SE')) missing.push('iban')
+  const bic = cardText(supplier.bic).replace(/\s/g, '').toUpperCase()
+  if (!isValidBic(bic)) missing.push('bic')
+  const bankName = cardText(supplier.bank_name)
+  if (!bankName) missing.push('bank_name')
+  const street = [cardText(supplier.address_line1), cardText(supplier.address_line2)].filter(Boolean).join(', ')
+  const postalCode = cardText(supplier.postal_code)
+  const city = cardText(supplier.city)
+  const country = cardText(supplier.country).toUpperCase()
+  if (!street || !postalCode || !city || !/^[A-Z]{2}$/.test(country)) missing.push('address')
+  if (missing.length > 0 || !iban) return { ok: false, reason: 'payee_abroad_incomplete', missing }
+  return { ok: true, payee: { iban, bic, bankName, address: { street, postalCode, city, country } } }
+}
+
+/** The longest message a payment abroad carries to the payee (the provider's unstructured remittance). */
+export const FOREIGN_MESSAGE_MAX = 140
+
+/**
+ * The message a payment abroad carries: the invoice's payment reference as
+ * the supplier wrote it (an RF creditor reference, or their own), else the
+ * supplier's invoice number; trimmed, at most FOREIGN_MESSAGE_MAX
+ * characters. A Swedish OCR has no meaning abroad, so nothing is checked
+ * against Luhn. Empty when the invoice states neither.
+ */
+export function foreignPaymentMessage(invoice: PaymentReferenceSource): string {
+  const text = cardText(invoice.payment_reference) || cardText(invoice.supplier_invoice_number)
+  return [...text.normalize('NFC')].slice(0, FOREIGN_MESSAGE_MAX).join('').trimEnd()
+}
+
+/** A foreign payee for previews: the IBAN in groups of four and the BIC. */
+export function formatForeignPayeeLabel(payee: Pick<ForeignPayee, 'iban' | 'bic'>): string {
+  return `${payee.iban.replace(/(.{4})/g, '$1 ').trim()} (${payee.bic})`
+}
+
 /** Human-readable payee label for previews and batch views: "BG 5050-1055". */
 export function formatPayeeLabel(payee: SupplierPayee): string {
   switch (payee.type) {
@@ -137,32 +216,34 @@ export function giroMessage(value: string): string {
  * The reference the receiver uses to match the payment to the invoice.
  *
  * A Luhn-valid payment_reference is a real OCR number and rides the structured
- * rail (pain.001 CdtrRefInf SCOR). Anything else falls back to the supplier's
- * invoice number as a plain message: a mistyped OCR still reaches the supplier
- * as text a human can match, whereas a structured SCOR reference that fails
- * the receiver's OCR check can bounce the whole payment. Callers surface the
- * fallback-on-invalid case as a warning (ocrInvalid) so the typo gets fixed.
- * The message is the invoice number within the giro message field
- * (giroMessage), so every rail sends, stores and shows the same text.
+ * rail (pain.001 CdtrRefInf SCOR). A payment_reference that fails the check
+ * goes as it is written, as a plain message: it is what the invoice asks the
+ * payer to quote (a factoring company's own reference often has no OCR check
+ * digit), whereas a structured SCOR reference that fails the receiver's OCR
+ * check can bounce the whole payment. Callers surface it as a warning
+ * (ocrInvalid), so a mistyped OCR still gets noticed and fixed. Without a
+ * payment_reference the message is the supplier's invoice number. A message
+ * is cut to the giro message field (giroMessage), so every rail sends, stores
+ * and shows the same text. Its type stays 'invoice_number', the name the
+ * payment file and the API give a reference that is not an OCR.
  *
- * An invoice with neither a valid OCR nor the supplier's number (crm#1039)
- * resolves to no reference at all: there is nothing the receiver could match
- * the payment to, and the payment file never carries an empty message.
- * The batch leaves such an invoice out (reference_missing).
+ * An invoice with neither a payment_reference nor the supplier's number
+ * (crm#1039) resolves to no reference at all: there is nothing the receiver
+ * could match the payment to, and the payment file never carries an empty
+ * message. The batch leaves such an invoice out (reference_missing).
  */
 export function resolvePaymentReference(invoice: PaymentReferenceSource): {
   reference: PaymentReference | null
   ocrInvalid: boolean
 } {
-  const number = giroMessage(invoice.supplier_invoice_number ?? '')
-  const fallback: PaymentReference | null = number ? { type: 'invoice_number', value: number } : null
   const raw = invoice.payment_reference?.trim()
   if (raw) {
     const ocr = digits(raw)
     if (validateOcrReference(ocr)) {
       return { reference: { type: 'ocr', value: ocr }, ocrInvalid: false }
     }
-    return { reference: fallback, ocrInvalid: true }
+    return { reference: { type: 'invoice_number', value: giroMessage(raw) }, ocrInvalid: true }
   }
-  return { reference: fallback, ocrInvalid: false }
+  const number = giroMessage(invoice.supplier_invoice_number ?? '')
+  return { reference: number ? { type: 'invoice_number', value: number } : null, ocrInvalid: false }
 }

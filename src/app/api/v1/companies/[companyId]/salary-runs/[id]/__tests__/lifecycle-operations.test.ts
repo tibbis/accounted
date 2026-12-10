@@ -11,6 +11,7 @@
  * status each verb starts from, the AGI-filed refusal, the sandbox and
  * capability gates on the email, and a dry run that writes and sends nothing.
  */
+import { sendingNotActiveRefusal } from '@/lib/digital-mailboxes/sending-not-active'
 import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 beforeAll(() => {
@@ -37,7 +38,24 @@ const mocks = vi.hoisted(() => ({
   rotateLinkForEmployee: vi.fn(),
   isSandboxCompany: vi.fn(),
   hasCapability: vi.fn(),
+  freeEmailLimitRefusal: vi.fn(),
   emit: vi.fn(),
+  payslipMailboxBlock: vi.fn(),
+  deliverPayslipsToMailbox: vi.fn(),
+  usageGateRefusal: vi.fn(),
+}))
+vi.mock('@/lib/salary/payslips/send-digital-mailbox', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/salary/payslips/send-digital-mailbox')>()),
+  payslipMailboxBlock: mocks.payslipMailboxBlock,
+  deliverPayslipsToMailbox: mocks.deliverPayslipsToMailbox,
+}))
+vi.mock('@/lib/usage/gate', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/usage/gate')>()),
+  usageGateRefusal: mocks.usageGateRefusal,
+}))
+vi.mock('@/lib/supabase/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/supabase/server')>()),
+  createServiceClient: () => ({ service: true }),
 }))
 vi.mock('@/lib/email/service', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/email/service')>()),
@@ -55,6 +73,8 @@ vi.mock('@/lib/sandbox/guard', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/sandbox/guard')>()),
   isSandboxCompany: mocks.isSandboxCompany,
 }))
+// Payslip links are emails on every plan: the run asks the month's free emails.
+vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal: mocks.freeEmailLimitRefusal }))
 vi.mock('@/lib/entitlements/has-capability', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/entitlements/has-capability')>()),
   hasCapability: mocks.hasCapability,
@@ -140,6 +160,8 @@ const EMP2_ID = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
 const CLAIM_ID = '99999999-9999-4999-8999-999999999999'
 const LINE_ID = '88888888-8888-4888-8888-888888888888'
 const AGI_ID = '77777777-7777-4777-8777-777777777777'
+/** The declaration's version as read: the delete lands only on the row as read. */
+const VERSION = '2026-09-20T08:00:00.123456+00:00'
 const MEMBER = { data: { company_id: COMPANY_ID, role: 'member' }, error: null }
 const BASE = `https://x.test/api/v1/companies/${COMPANY_ID}/salary-runs/${RUN_ID}`
 
@@ -163,9 +185,13 @@ beforeEach(() => {
   vi.clearAllMocks()
   mocks.isSandboxCompany.mockResolvedValue(false)
   mocks.hasCapability.mockResolvedValue(true)
+  mocks.freeEmailLimitRefusal.mockResolvedValue(null)
   mocks.rotateLinkForEmployee.mockResolvedValue({ token: 'T'.repeat(43) })
   mocks.sendEmail.mockResolvedValue({ success: true, messageId: 'msg-1' })
   mocks.emit.mockResolvedValue(undefined)
+  mocks.payslipMailboxBlock.mockResolvedValue(null)
+  mocks.deliverPayslipsToMailbox.mockResolvedValue([])
+  mocks.usageGateRefusal.mockResolvedValue(null)
   mockValidate.mockResolvedValue({
     userId: 'user-1',
     companyId: COMPANY_ID,
@@ -245,12 +271,19 @@ describe('POST /salary-runs/:id/send-payslips', () => {
     expect(wrote(c)).toBe(false)
   })
 
-  it('403 SALARY_PAYSLIPS_SEND_CAPABILITY_BLOCKED without the email_send capability', async () => {
-    mocks.hasCapability.mockResolvedValue(false)
+  it('409 EMAIL_FREE_LIMIT_REACHED when the month\'s free emails cannot hold the run, sending nothing', async () => {
+    mocks.freeEmailLimitRefusal.mockResolvedValue({
+      ok: false,
+      code: 'EMAIL_FREE_LIMIT_REACHED',
+      details: { period: '2026-12', included: 25, used: 25, left: 0, requested: 1 },
+      messageSv: 'Månadens 25 mejl som ingår utan abonnemang är skickade.',
+    })
     mockServiceClient.mockReturnValue(client())
     const res = await post()
-    expect(res.status).toBe(403)
-    expect((await res.json()).error.code).toBe('SALARY_PAYSLIPS_SEND_CAPABILITY_BLOCKED')
+    expect(res.status).toBe(409)
+    expect((await res.json()).error.code).toBe('EMAIL_FREE_LIMIT_REACHED')
+    // One email per employee with an address on the run.
+    expect(mocks.freeEmailLimitRefusal).toHaveBeenCalledWith(expect.any(String), { requested: 1 })
     expect(mocks.sendEmail).not.toHaveBeenCalled()
   })
 
@@ -299,10 +332,11 @@ describe('POST /salary-runs/:id/send-payslips', () => {
       failed: 0,
       total: 2,
       deliveries: [
-        { employee_id: EMP_ID, employee_name: 'Anna Andersson', status: 'sent', error: null },
-        { employee_id: EMP2_ID, employee_name: 'Björn Berg', status: 'skipped', error: 'Anställd saknar e-postadress' },
+        { employee_id: EMP_ID, employee_name: 'Anna Andersson', status: 'sent', channel: 'email', error: null },
+        { employee_id: EMP2_ID, employee_name: 'Björn Berg', status: 'skipped', channel: 'email', error: 'Anställd saknar e-postadress' },
       ],
     })
+    expect(mocks.deliverPayslipsToMailbox).not.toHaveBeenCalled()
     expect(mocks.rotateLinkForEmployee).toHaveBeenCalledWith(c, {
       companyId: COMPANY_ID,
       salaryRunId: RUN_ID,
@@ -357,6 +391,77 @@ describe('POST /salary-runs/:id/send-payslips', () => {
     expect(body.error.code).toBe('SALARY_PAYSLIPS_EMPLOYEE_NOT_ON_RUN')
     expect(mocks.sendEmail).not.toHaveBeenCalled()
     expect(wrote(c)).toBe(false)
+  })
+
+  // The payslip PDF to each employee's Kivra mailbox where it reaches them,
+  // the email link for the rest: the same send the run page makes.
+  it('channel kivra: the mailbox first, the email link for whoever it does not reach, each delivery naming its channel', async () => {
+    mocks.deliverPayslipsToMailbox.mockResolvedValue([{ employee_id: EMP2_ID, status: 'sent', error: null }])
+    const c = client()
+    mockServiceClient.mockReturnValue(c)
+    const res = await postBody({ channel: 'kivra' })
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.deliveries).toEqual([
+      { employee_id: EMP2_ID, employee_name: 'Björn Berg', status: 'sent', channel: 'kivra', error: null },
+      { employee_id: EMP_ID, employee_name: 'Anna Andersson', status: 'sent', channel: 'email', error: null },
+    ])
+    expect(body.data).toMatchObject({ sent: 2, skipped: 0, failed: 0, total: 2 })
+    expect(mocks.payslipMailboxBlock).toHaveBeenCalledWith(c, COMPANY_ID, 'kivra')
+    expect(mocks.deliverPayslipsToMailbox).toHaveBeenCalledWith(
+      expect.objectContaining({ companyId: COMPANY_ID, userId: 'user-1' }),
+      expect.objectContaining({ provider: 'kivra', salaryRunId: RUN_ID }),
+    )
+    // Björn, reached in Kivra, gets no email link; Anna, not reached there, does.
+    expect(mocks.sendEmail).toHaveBeenCalledTimes(1)
+    expect(mocks.sendEmail.mock.calls[0][0].to).toBe('anna@example.test')
+  })
+
+  it('channel kivra: 409 DIGITAL_MAILBOX_SENDING_NOT_ACTIVE says where sending is switched on, and nothing is sent', async () => {
+    mocks.payslipMailboxBlock.mockResolvedValue(sendingNotActiveRefusal('kivra', null))
+    const c = client()
+    mockServiceClient.mockReturnValue(c)
+    const res = await postBody({ channel: 'kivra' })
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('DIGITAL_MAILBOX_SENDING_NOT_ACTIVE')
+    expect(body.error.details).toMatchObject({ channel: 'kivra', state: 'off' })
+    expect(body.error.message).toMatch(/^Utskick via Kivra är inte påslaget för företaget/)
+    expect(body.error.recovery_hint).toMatch(/\/settings\/connections/)
+    expect(mocks.deliverPayslipsToMailbox).not.toHaveBeenCalled()
+    expect(mocks.sendEmail).not.toHaveBeenCalled()
+    expect(wrote(c)).toBe(false)
+  })
+
+  it('channel kivra: the usage gate stops the run, dry run too, counting every employee on it', async () => {
+    vi.stubEnv('USAGE_BILLING_KINDS', 'kivra_send')
+    try {
+      mocks.usageGateRefusal.mockResolvedValue({
+        ok: false,
+        code: 'USAGE_LIMIT_REACHED',
+        details: { kind: 'kivra_send', period: '2026-11', used: 0, included: 0, requested: 2, unit_price_ore: 300 },
+        messageSv: 'Utskick till Kivra kostar 3,00 kr st. Begär det under Inställningar, Abonnemang, Användning, så öppnar vi.',
+      })
+      const c = client()
+      mockServiceClient.mockReturnValue(c)
+      const res = await postBody({ channel: 'kivra' })
+      expect(res.status).toBe(409)
+      expect((await res.json()).error.code).toBe('USAGE_LIMIT_REACHED')
+      expect(mocks.usageGateRefusal).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, 'kivra_send', { requested: 2 })
+      expect(mocks.deliverPayslipsToMailbox).not.toHaveBeenCalled()
+      expect(mocks.sendEmail).not.toHaveBeenCalled()
+      expect(wrote(c)).toBe(false)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
+
+  it('400 VALIDATION_ERROR for an unknown channel', async () => {
+    mockServiceClient.mockReturnValue(client())
+    const res = await postBody({ channel: 'fax' })
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.code).toBe('VALIDATION_ERROR')
+    expect(mocks.sendEmail).not.toHaveBeenCalled()
   })
 
   it('a provider failure is logged and reported without stopping the batch', async () => {
@@ -437,8 +542,78 @@ describe('POST /salary-runs/:id/revert', () => {
     expect((await res.json()).data).toEqual({ salary_run_id: RUN_ID, status: 'draft' })
     const update = writesTo(c, 'salary_runs', 'update')
     expect(update).toHaveLength(1)
-    expect(update[0].args[0]).toEqual({ status: 'draft' })
+    // No AGI is filed, so the generation stamp goes with the figures it was taken from.
+    expect(update[0].args[0]).toEqual({ status: 'draft', agi_generated_at: null })
     expect(c.calls).toContainEqual({ table: 'salary_runs', method: 'eq', args: ['status', 'review'] })
+    expect(writesTo(c, 'agi_declarations', 'delete')).toHaveLength(0)
+  })
+
+  it('200: deletes the AGI generated in review and not filed, after the status moves', async () => {
+    const c = makeClient({
+      company_members: MEMBER,
+      salary_runs: [
+        { data: { id: RUN_ID, status: 'review', is_correction: false, agi_submitted_at: null }, error: null },
+        { data: { id: RUN_ID, status: 'draft' }, error: null },
+      ],
+      agi_declarations: [
+        { data: [{ id: AGI_ID, status: 'generated', period_year: 2026, period_month: 9, updated_at: VERSION }], error: null },
+        { data: [{ id: AGI_ID }], error: null },
+      ],
+      extension_data: { data: [], error: null },
+    })
+    mockServiceClient.mockReturnValue(c)
+    const res = await post()
+    expect(res.status).toBe(200)
+    expect(writesTo(c, 'agi_declarations', 'delete')).toHaveLength(1)
+    expect(c.calls).toContainEqual({ table: 'agi_declarations', method: 'eq', args: ['id', AGI_ID] })
+    // The delete itself holds to a declaration that is only generated: on the
+    // service role no policy asks it.
+    expect(c.calls).toContainEqual({ table: 'agi_declarations', method: 'eq', args: ['status', 'generated'] })
+    expect(c.calls).toContainEqual({ table: 'agi_declarations', method: 'is', args: ['tax_paid_at', null] })
+    // ...and only on the row as it was read: a run added or a status moved since keeps it.
+    expect(c.calls).toContainEqual({ table: 'agi_declarations', method: 'eq', args: ['updated_at', VERSION] })
+    // The period's submission record was asked for in both spellings of the key.
+    expect(c.calls).toContainEqual({
+      table: 'extension_data',
+      method: 'in',
+      args: ['key', ['agi_submission_202609', 'agi_submission_2026-09']],
+    })
+    const order = c.calls
+      .filter((call) => BOOKS.has(call.table) && WRITES.has(call.method))
+      .map((call) => `${call.table}.${call.method}`)
+    expect(order).toEqual(['salary_runs.update', 'agi_declarations.delete'])
+  })
+
+  it('200: a declaration whose underlag is with Skatteverket stays, though not yet in signing', async () => {
+    const c = makeClient({
+      company_members: MEMBER,
+      salary_runs: [
+        { data: { id: RUN_ID, status: 'review', is_correction: false, agi_submitted_at: null }, error: null },
+        { data: { id: RUN_ID, status: 'draft' }, error: null },
+      ],
+      agi_declarations: { data: [{ id: AGI_ID, status: 'generated', period_year: 2026, period_month: 9 }], error: null },
+      extension_data: { data: [{ key: 'agi_submission_202609' }], error: null },
+    })
+    mockServiceClient.mockReturnValue(c)
+    const res = await post()
+    expect(res.status).toBe(200)
+    expect(writesTo(c, 'agi_declarations', 'delete')).toHaveLength(0)
+  })
+
+  it('200: a declaration in signing stays, and so does the generation stamp', async () => {
+    const c = makeClient({
+      company_members: MEMBER,
+      salary_runs: [
+        { data: { id: RUN_ID, status: 'review', is_correction: false, agi_submitted_at: null }, error: null },
+        { data: { id: RUN_ID, status: 'draft' }, error: null },
+      ],
+      agi_declarations: { data: [{ id: AGI_ID, status: 'pending_signature' }], error: null },
+    })
+    mockServiceClient.mockReturnValue(c)
+    const res = await post()
+    expect(res.status).toBe(200)
+    expect(writesTo(c, 'agi_declarations', 'delete')).toHaveLength(0)
+    expect(writesTo(c, 'salary_runs', 'update')[0].args[0]).toEqual({ status: 'draft' })
   })
 
   it('409 SALARY_RUN_STATUS_CHANGED when the run moves on between the check and the write', async () => {
@@ -511,6 +686,8 @@ describe('POST /salary-runs/:id/unapprove', () => {
   it.each([
     ['a submitted AGI declaration', { data: [{ id: AGI_ID, status: 'submitted' }], error: null }, APPROVED],
     ['an AGI awaiting signature', { data: [{ id: AGI_ID, status: 'pending_signature' }], error: null }, APPROVED],
+    // The old manual download: its file may have been uploaded by hand.
+    ['an exported AGI declaration', { data: [{ id: AGI_ID, status: 'exported' }], error: null }, APPROVED],
     ['agi_submitted_at on the run', { data: [], error: null }, { ...APPROVED, agi_submitted_at: '2026-09-22T10:00:00Z' }],
   ])('409 SALARY_RUN_UNAPPROVE_AGI_FILED with %s, even on a dry run', async (_label, agi, run) => {
     for (const query of ['', '?dry_run=true']) {
@@ -528,7 +705,8 @@ describe('POST /salary-runs/:id/unapprove', () => {
     const c = makeClient({
       company_members: MEMBER,
       salary_runs: { data: APPROVED, error: null },
-      agi_declarations: { data: [{ id: AGI_ID, status: 'generated' }], error: null },
+      agi_declarations: { data: [{ id: AGI_ID, status: 'generated', period_year: 2026, period_month: 9 }], error: null },
+      extension_data: { data: [], error: null },
       salary_payslip_deliveries: { data: null, error: null, count: 2 },
     })
     mockServiceClient.mockReturnValue(c)
@@ -555,9 +733,10 @@ describe('POST /salary-runs/:id/unapprove', () => {
         { data: { id: RUN_ID, status: 'review' }, error: null },
       ],
       agi_declarations: [
-        { data: [{ id: AGI_ID, status: 'exported' }], error: null },
+        { data: [{ id: AGI_ID, status: 'generated', period_year: 2026, period_month: 9, updated_at: VERSION }], error: null },
         { data: [{ id: AGI_ID }], error: null },
       ],
+      extension_data: { data: [], error: null },
     })
     mockServiceClient.mockReturnValue(c)
     const res = await post()

@@ -28,6 +28,7 @@ import {
 } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import {
   ArrowDownTrayIcon,
   ArrowLeftIcon,
@@ -57,6 +58,7 @@ import type { SIEAppendPlan } from '@/lib/import/sie-append'
 import { applyMappingOverride, getMappingStats, isLowConfidenceMapping, isValidBASRange } from '@/lib/import/account-mapper'
 import { decodeFileContent } from '@/lib/import/shared/encoding'
 import type { BankFileParseResult, BankFileFormatId, BankFileDuplicateInfo, GenericCSVColumnMapping } from '@/lib/import/bank-file/types'
+import type { BankFileExecuteOptions } from '@/components/import/BankFileConfirmStep'
 import type { FileAccountMatch } from '@/lib/cash-accounts/file-account'
 import { isCardCashAccount } from '@/lib/cash-accounts/card-ledger'
 import { cardStatementPrintsPurchasesAsPlus, flipCardStatementSigns } from '@/lib/import/bank-file/card-statement'
@@ -96,6 +98,7 @@ import { FullArchiveDialog } from '@/components/import/FullArchiveDialog'
 import CloudBackupCard from '@/extensions/general/cloud-backup/components/CloudBackupCard'
 import { useViewerLock, ViewerLock } from '@/components/ui/viewer-lock'
 import BankSyncStatusChip from '@/components/transactions/BankSyncStatusChip'
+import { useExportDownload } from '@/lib/hooks/use-export-download'
 
 const MigrationWizard = dynamic(
   () => import('@/components/extensions/general/ArcimMigrationWorkspace'),
@@ -431,7 +434,7 @@ function BankFileImportWizard({ onBack }: { onBack: () => void }) {
     setBankStep('confirm')
   }, [rawFileContent, checkDuplicates, cardTarget, checkCardStatement])
 
-  const handleExecuteImport = useCallback(async (options: { skip_duplicates: boolean; auto_categorize: boolean; settlement_account?: string }) => {
+  const handleExecuteImport = useCallback(async (options: BankFileExecuteOptions) => {
     if (!parseResult) return
 
     setBankIsLoading(true)
@@ -455,6 +458,9 @@ function BankFileImportWizard({ onBack }: { onBack: () => void }) {
       const data = await res.json()
 
       if (!res.ok) {
+        // An import a company switch in another tab stopped part-way: the
+        // tab guard checks which company is active and raises its dialog.
+        noteActiveCompanyChanged(data?.error?.code)
         // Map the parsed body plus the status: on the thrown-error path
         // `data.error` is the canonical envelope OBJECT (withRouteContext),
         // which must never be stored into a rendered string state.
@@ -1263,6 +1269,9 @@ function SIEImportWizard({
       const data = await res.json()
 
       if (!res.ok) {
+        // A company switch in another tab stopped the import before it
+        // started: the tab guard checks which company is active.
+        noteActiveCompanyChanged(data?.error?.code)
         // The route's sentence, its details and the reference for support.
         // The theater's last narration line is not the failing step.
         const failure = describeImportResponseFailure({ status: res.status, body: data })
@@ -1747,7 +1756,12 @@ export default function ImportPage() {
   const [manualIbSieFile, setManualIbSieFile] = useState<File | null>(null)
   const [resumeSieFile, setResumeSieFile] = useState<File | null>(null)
   const clearResumeSieFile = useCallback(() => setResumeSieFile(null), [])
-  const [view, setView] = useState<'import' | 'export'>('import')
+  const searchParams = useSearchParams()
+  // The tab the address names is there from the first paint: set in an effect
+  // the import choices were drawn and then replaced by the export rows.
+  const [view, setView] = useState<'import' | 'export'>(
+    searchParams.get('view') === 'export' && searchParams.get('history') !== 'sie' ? 'export' : 'import'
+  )
   const [sieDialogOpen, setSieDialogOpen] = useState(false)
   const [archiveDialogOpen, setArchiveDialogOpen] = useState(false)
   const [cloudOpen, setCloudOpen] = useState(false)
@@ -1760,6 +1774,7 @@ export default function ImportPage() {
   // Off by default: UTF-8 is the deliberate default (2026-08-08); CP437 is for
   // older desktop programs that read #FORMAT PC8 literally.
   const [exportCp437, setExportCp437] = useState(false)
+  const sieDownload = useExportDownload()
   const t = useTranslations('import')
   const tCommon = useTranslations('common')
   // The top bar says what the menu row says (design.md convention 2).
@@ -1770,7 +1785,6 @@ export default function ImportPage() {
 
 
   // Sync mode + view from URL search params (reacts to client-side navigation changes)
-  const searchParams = useSearchParams()
   useEffect(() => {
     // External imports (provider migration, PSD2 bank connection) need live
     // third-party credentials, so their deep links are ignored in the sandbox.
@@ -2184,12 +2198,13 @@ export default function ImportPage() {
                       const params = new URLSearchParams({ period_id: exportPeriodId })
                       if (exportExcludeClosing) params.set('exclude_closing', 'true')
                       if (exportCp437) params.set('encoding', 'cp437')
-                      window.open(`/api/reports/sie-export?${params.toString()}`, '_blank')
+                      void sieDownload.download(`/api/reports/sie-export?${params.toString()}`, 'export.se')
                     }
                   }}
                   disabled={!exportPeriodId}
+                  loading={sieDownload.pending}
                 >
-                  <ArrowDownTrayIcon className="h-4 w-4" />
+                  {!sieDownload.pending && <ArrowDownTrayIcon className="h-4 w-4" />}
                   {t('export_sie_button')}
                 </Button>
               </DialogFooter>
@@ -2341,7 +2356,9 @@ function ImportRow({
           {chip}
         </span>
         <span className="min-w-0 text-sm text-muted-foreground">{sub}</span>
-        {chips && <span className="flex flex-wrap items-center gap-2">{chips}</span>}
+        {/* The marks stand at the line's right end, against the button, so
+            one mark or six sit in the same place on every row. */}
+        {chips && <span className="ml-auto flex flex-wrap items-center justify-end gap-2">{chips}</span>}
       </div>
       <Button
         type="button"

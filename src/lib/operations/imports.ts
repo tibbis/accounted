@@ -25,6 +25,7 @@ import { formatCurrency } from '@/lib/utils'
 import type { ContinuityDiscrepancy } from '@/types'
 import type { OperationOutcome } from './types'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -94,7 +95,7 @@ export const importsBankUndo = defineOperation({
     keywords: ['ångra bankimport', 'ångra import', 'bankfil', 'fel fil importerad', 'ta bort importerade transaktioner'],
     stage: {
       pendingType: 'undo_bank_import',
-      title: () => 'Ångra bankfilsimport',
+      title: () => stagedTitle('undo_bank_import')`Ångra bankfilsimport`,
       // An agent sees transaction ids, not import ids (crm#1528): the
       // approval commits the import the dry run resolved, never a re-lookup.
       pinParams: (input, preview) => ({
@@ -155,7 +156,7 @@ export const importsSieUndo = defineOperation({
       'Queues a batch storno of the import: each verifikat the import posted gets a reversing entry (BFL 5 kap 5 §) and the originals stay in the ledger. Asynchronous: the answer carries state "undoing" and the worker finishes in the background (state "undone"). Refused while another SIE run is active, while a reversal of an imported voucher is already in progress, while an imported voucher has a live correction, or when a date a storno must carry is locked (the fiscal year is closed or locked, or the company lock date covers it). Owner/admin only. Idempotent. Dry-runnable (the dry run counts the entries that would be reversed).',
     useWhen: 'An SIE file was imported into the wrong company or year, or with a wrong mapping, and its entries must be cancelled before a corrected import.',
     doNotUseFor:
-      'Removing single vouchers (POST /journal-entries/{id}/reverse), bank file imports (POST /imports/bank/{id}/undo), or legacy imports made before durable jobs (409 SIE_IMPORT_LEGACY_REVIEW_REQUIRED: review them in the app).',
+      'Removing single vouchers (POST /journal-entries/{id}/reverse), bank file imports (POST /imports/bank/{id}/undo), or legacy imports made before durable jobs (409 SIE_IMPORT_LEGACY_REVIEW_REQUIRED: review them in the app). Nor for starting the books over from a test import: the owner\'s Gör om migrering in the app (Settings > Company > Company details > Danger zone) archives the company and opens an empty copy, with no storno.',
     pitfalls: [
       'Nothing is deleted: the ledger keeps both the imported entries and their reversals, and voucher numbers are never reused.',
       'Each storno is dated like the voucher it reverses. A closed or locked fiscal year, or a company lock date on or after the first imported voucher, returns 409 SIE_IMPORT_PERIOD_LOCKED before anything is queued; details.reason names the locked range and what to unlock (the user\'s decision).',
@@ -196,7 +197,10 @@ export const importsSieUndo = defineOperation({
     hints: { destructive: true },
     stage: {
       pendingType: 'undo_sie_import',
-      title: (_input, preview = {}) => ['Ångra SIE-import', preview.filename].filter(Boolean).join(': '),
+      title: (_input, preview = {}) =>
+        preview.filename
+          ? stagedTitle('undo_sie_import_file')`Ångra SIE-import: ${preview.filename}`
+          : stagedTitle('undo_sie_import')`Ångra SIE-import`,
       preview: (input, preview) => ({
         import_id: preview.import_id,
         filename: preview.filename,
@@ -359,7 +363,9 @@ export const importsOpeningBalanceReviewAcknowledge = defineOperation({
     stage: {
       pendingType: 'acknowledge_opening_balance_review',
       title: (_input, preview) =>
-        `Bekräfta granskningen av ingående balanser för ${String(preview?.period_name ?? 'räkenskapsåret')}`,
+        stagedTitle('acknowledge_opening_balance_review')`Bekräfta granskningen av ingående balanser för ${
+          preview?.period_name != null ? String(preview.period_name) : stagedTitle('the_fiscal_year')`räkenskapsåret`
+        }`,
       // The approval confirms the review the preview compared, never one a
       // later import raised or an IB corrected since.
       pinParams: (input, preview) => ({

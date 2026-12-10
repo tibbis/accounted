@@ -47,6 +47,7 @@ describe('priceOperation', () => {
     // largest settlement paths.
     expect(priceOperation('link_transaction_journal_entry', { transaction_amount: 12500 })).toBe(12500)
     expect(priceOperation('bulk_book_transactions', { tx_sum: 88000 })).toBe(88000)
+    expect(priceOperation('bulk_book_transactions', { tx_sum: 88000, currency: 'SEK' })).toBe(88000)
     expect(priceOperation('link_supplier_invoice_voucher', { payment_amount: 4300 })).toBe(4300)
     expect(priceOperation('match_batch_allocate', { total_allocated: 99000 })).toBe(99000)
     expect(priceOperation('mark_invoice_paid', { total: 6250 })).toBe(6250)
@@ -143,6 +144,24 @@ describe('priceOperation', () => {
     expect(
       priceOperation('match_batch_allocate', { ...sums, expected_lines: [{ debit: '1500.25' }, { debit: '0' }] }),
     ).toBe(1500.25)
+  })
+
+  it('prices ready supplier payments on the rows it books, and over any ceiling when one is not in SEK', () => {
+    const row = (amount: number | null, outcome = 'match', currency = 'SEK') => ({ amount, outcome, currency })
+    expect(
+      priceOperation('match_ready_supplier_payments', { payments: [row(-1250.1), row(-400.2), row(-99999, 'left_out')] }),
+    ).toBe(1650.3)
+    expect(priceOperation('match_ready_supplier_payments', { payments: [row(-1250), row(-100, 'match', 'EUR')] })).toBe(
+      Number.POSITIVE_INFINITY,
+    )
+    expect(priceOperation('match_ready_supplier_payments', { payments: [row(null)] })).toBe(Number.POSITIVE_INFINITY)
+    expect(priceOperation('match_ready_supplier_payments', { payments: [row(-10, 'left_out')] })).toBeNull()
+  })
+
+  it('prices a bulk link of rows in another currency over any ceiling, since tx_sum is not kronor', () => {
+    expect(
+      priceOperation('bulk_book_transactions', { mode: 'link_existing', tx_sum: 125, currency: 'USD' }),
+    ).toBe(Number.POSITIVE_INFINITY)
   })
 
   it('leaves genuinely unpriceable types unpriced rather than inventing a number', () => {
@@ -315,6 +334,34 @@ describe('priceOperation: operation-registry writes that move money', () => {
         previewData: { changed_amount_sek: 182500 },
       }),
     ).toEqual({ exceeded: true, attempted: 182500, limit: 10000 })
+  })
+})
+
+describe('priceOperation: a batch of invoice drafts sent by email (bulk_send_invoices)', () => {
+  const key = { actorType: 'api_key', limit: 1_000_000, operationType: 'bulk_send_invoices' }
+
+  it('prices the batch on its total in SEK', () => {
+    expect(priceOperation('bulk_send_invoices', { total_sek: 13400 })).toBe(13400)
+    expect(exceedsUnattendedLimit({ ...key, limit: 10000, previewData: { total_sek: 13400 } })).toEqual({
+      exceeded: true,
+      attempted: 13400,
+      limit: 10000,
+    })
+  })
+
+  it('fails closed: a total in SEK that is unknown or missing is over any ceiling, with no number to show', () => {
+    expect(priceOperation('bulk_send_invoices', { total_sek: null })).toBe(Number.POSITIVE_INFINITY)
+    expect(priceOperation('bulk_send_invoices', {})).toBe(Number.POSITIVE_INFINITY)
+    expect(exceedsUnattendedLimit({ ...key, previewData: { total_sek: null } })).toEqual({
+      exceeded: true,
+      attempted: null,
+      limit: 1_000_000,
+    })
+  })
+
+  it('an unknown total binds only a key with a ceiling', () => {
+    expect(exceedsUnattendedLimit({ ...key, actorType: 'user', previewData: { total_sek: null } }).exceeded).toBe(false)
+    expect(exceedsUnattendedLimit({ ...key, limit: null, previewData: { total_sek: null } }).exceeded).toBe(false)
   })
 })
 

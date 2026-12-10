@@ -5,14 +5,18 @@
  * (vat-filings.mark, agi-filings.mark); every other deadline was a tick in
  * the dashboard only, and no read listed them.
  *
- * Thin wrappers over lib/deadlines/completion.ts, the service the dashboard
- * route (POST /api/deadlines/:id/complete) runs too, so the rule is the same
- * on every door. A deadline is a reminder: no verifikat, period or filing is
- * touched, and nothing is sent anywhere.
+ * Thin wrappers over lib/deadlines/completion.ts. The dashboard route
+ * (POST /api/deadlines/:id/complete) ticks through completeDeadline below
+ * too, so the rule is the same on every door. No verifikat or period is
+ * touched and nothing is sent anywhere, but a ticked moms deadline is the
+ * period's filing record (lib/vat/filing-record-store.ts).
  *
  * Both doors: the MCP tools (the tick stages for approval) and v1
- * (GET /deadlines, POST /deadlines/{id}/complete). Adding, editing and
- * removing a deadline is still the dashboard only (session-route-parity.ts).
+ * (GET /deadlines, POST /deadlines/{id}/complete). Removing a deadline
+ * (lib/deadlines/removal.ts, the service DELETE /api/deadlines/:id runs too)
+ * and adding one by hand (lib/deadlines/creation.ts, the service Ny deadline's
+ * POST /api/deadlines runs too) are MCP tools that stage for approval.
+ * Editing a deadline is still the dashboard only (session-route-parity.ts).
  */
 import { z } from 'zod'
 import { saneIsoDateSchema } from '@/lib/invariants/zod'
@@ -22,8 +26,14 @@ import {
   listDeadlines,
   setDeadlineCompletion,
   summarizeDeadline,
+  type DeadlineCompletion,
 } from '@/lib/deadlines/completion'
-import { defineOperation } from './types'
+import { removeDeadline } from '@/lib/deadlines/removal'
+import { createDeadline } from '@/lib/deadlines/creation'
+import { vatDeadlineTickProblem } from '@/lib/vat/filing-record-store'
+import { DeadlinePrioritySchema, DeadlineTypeSchema } from '@/lib/api/schemas'
+import { defineOperation, type OperationContext, type OperationOutcome } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -95,11 +105,29 @@ export const deadlinesList = defineOperation({
     name: 'gnubok_list_deadlines',
     title: 'List Deadlines',
     description:
-      "List the company's deadlines by due date: open ones by default, or completed/all. Each has a deadline_id, due_date and overdue. Use to see what is due or to find the deadline to tick off (gnubok_complete_deadline).",
+      "List the company's deadlines by due date: open ones by default, or completed/all. Each has a deadline_id, due_date and overdue. Use to see what is due or to find the deadline to tick off (gnubok_complete_deadline) or remove (gnubok_delete_deadline).",
     keywords: ['deadline', 'deadlines', 'viktiga datum', 'påminnelse', 'förfaller', 'försenad', 'skattekalender'],
   },
   run: (ctx, input) => listDeadlines(ctx, input),
 })
+
+/**
+ * Ticks a deadline off or puts it back: the one way every door does it.
+ * A ticked moms deadline is the period's filing record, filed the day of
+ * the tick, so the tick holds the VAT block's date rule
+ * (vatDeadlineTickProblem): a declaration is filed after its period ends.
+ * The deadlines block cannot ask it itself (vat depends on deadlines).
+ */
+export function completeDeadline(
+  ctx: Pick<OperationContext, 'supabase' | 'companyId'>,
+  input: { deadlineId: string; isCompleted?: boolean },
+  options: { dryRun: boolean; protectConfirmed?: boolean },
+): Promise<OperationOutcome<DeadlineCompletion>> {
+  return setDeadlineCompletion(ctx, input, {
+    ...options,
+    tickRule: (deadline) => vatDeadlineTickProblem(ctx.supabase, ctx.companyId, deadline),
+  })
+}
 
 export const deadlinesComplete = defineOperation({
   id: 'deadlines.complete',
@@ -111,13 +139,14 @@ export const deadlinesComplete = defineOperation({
   docs: {
     summary: 'Tick a deadline off, or put it back on the list.',
     description:
-      'Sets one deadline completed (is_completed true) or open again (false), as the checkbox under Deadlines in the app does. Only the tick changes: no verifikat, period or filing is touched and nothing is sent to Skatteverket. Asking for the state the deadline already has changes nothing (changed false). Dry-runnable.',
+      'Sets one deadline completed (is_completed true) or open again (false), as the checkbox under Deadlines in the app does. Only the tick changes: no verifikat or period is touched and nothing is sent to Skatteverket. A ticked moms deadline is the filing record of its period, filed the day of the tick, so it can be ticked off only once its period has ended. Asking for the state the deadline already has changes nothing (changed false). Dry-runnable.',
     useWhen: 'The work a deadline stands for is done (or was ticked off by mistake) and it should leave (or return to) the open list.',
     doNotUseFor:
-      'A moms or AGI filing made outside Accounted: record the filing instead (moms: POST /reports/vat-declaration/filings or gnubok_mark_vat_period_filed; AGI: gnubok_mark_agi_period_filed), which completes the deadline with the filing date.',
+      'A moms or AGI filing made outside Accounted: record the filing instead (moms: POST /reports/vat-declaration/filings or gnubok_mark_vat_period_filed; AGI: gnubok_mark_agi_period_filed), which completes the deadline with the filing date. A deadline for an obligation the company does not have: remove it (gnubok_delete_deadline).',
     pitfalls: [
       'DEADLINE_NOT_FOUND for an id that is not one of the company\'s listed deadlines (GET /deadlines, gnubok_list_deadlines), including one the company removed.',
       'DEADLINE_CONFIRMED_BY_SKATTEVERKET when is_completed false targets a deadline whose filing Skatteverket confirmed through the connection.',
+      'VAT_FILING_PERIOD_NOT_ENDED when is_completed true targets a moms deadline whose period has not ended yet.',
     ],
     example: {
       request: { deadline_id: EXAMPLE_DEADLINE.deadline_id, is_completed: true },
@@ -140,7 +169,7 @@ export const deadlinesComplete = defineOperation({
     deadline: DeadlineSchema,
     changed: z.boolean().describe('False when the deadline already had the requested state.'),
   }),
-  errorCodes: ['DEADLINE_NOT_FOUND', 'DEADLINE_CONFIRMED_BY_SKATTEVERKET'],
+  errorCodes: ['DEADLINE_NOT_FOUND', 'DEADLINE_CONFIRMED_BY_SKATTEVERKET', 'VAT_FILING_PERIOD_NOT_ENDED'],
   http: {
     method: 'POST',
     path: '/api/v1/companies/:companyId/deadlines/:id/complete',
@@ -157,17 +186,143 @@ export const deadlinesComplete = defineOperation({
       pendingType: 'complete_deadline',
       title: (input, preview) => {
         const name = typeof preview?.title === 'string' ? `: ${preview.title}` : ''
-        return input.is_completed === false ? `Sätt tillbaka deadline${name}` : `Bocka av deadline${name}`
+        return input.is_completed === false ? stagedTitle('reopen_deadline')`Sätt tillbaka deadline${name}` : stagedTitle('complete_deadline')`Bocka av deadline${name}`
       },
     },
   },
   run: async (ctx, { deadline_id, is_completed }, { dryRun }) => {
-    const outcome = await setDeadlineCompletion(
+    const outcome = await completeDeadline(
       ctx,
       { deadlineId: deadline_id, isCompleted: is_completed },
       { dryRun, protectConfirmed: true },
     )
     if (!outcome.ok || outcome.dryRun) return outcome
     return { ok: true, data: { deadline: summarizeDeadline(outcome.data.deadline), changed: outcome.data.changed } }
+  },
+})
+
+export const deadlinesDelete = defineOperation({
+  id: 'deadlines.delete',
+  kind: 'write',
+  scope: 'bookkeeping:write',
+  risk: 'low',
+  // No door puts a removed deadline back: one added by hand is deleted, a
+  // generated one stays dismissed.
+  reversible: false,
+  docs: {
+    summary: "Remove a deadline from the company's list.",
+    description:
+      "Removes one deadline, as Ta bort under Deadlines in the app does. A deadline added by hand is deleted. A deadline generated from the tax settings is dismissed: hidden everywhere and never generated again for its period, which a plain delete would not achieve (the nightly repair recreates a missing one). Open or ticked off alike. No verifikat, period or filing is touched and nothing is sent to Skatteverket. Dry-runnable: the preview says which of the two happens.",
+    useWhen:
+      "A deadline stands for an obligation the company does not have, e.g. a preliminary-tax payment for a month before Skatteverket's first debitering, or a deadline added by mistake.",
+    doNotUseFor:
+      'Work that is done: tick it off (gnubok_complete_deadline). A kind of deadline that no longer applies: change the tax profile (gnubok_update_company_tax_profile, e.g. preliminary_tax_first_due_date), which regenerates the list.',
+    pitfalls: [
+      "DEADLINE_NOT_FOUND for an id that is not one of the company's listed deadlines (gnubok_list_deadlines), including one already removed.",
+      'A removed generated deadline does not come back when the tax settings change, and nothing here undoes the removal.',
+    ],
+    example: {
+      request: { deadline_id: EXAMPLE_DEADLINE.deadline_id },
+      response: {
+        data: {
+          deadline_id: EXAMPLE_DEADLINE.deadline_id,
+          title: 'Betala preliminärskatt december 2026',
+          source: 'system',
+          effect: 'dismissed',
+        },
+        meta: META,
+      },
+    },
+  },
+  input: z
+    .object({
+      deadline_id: z.string().uuid().describe('From the deadline list (gnubok_list_deadlines).'),
+    })
+    .strict(),
+  output: z.object({
+    deadline_id: z.string().uuid(),
+    title: z.string(),
+    source: z.enum(['system', 'user']).describe('system: generated from the tax settings; user: added by hand.'),
+    effect: z
+      .enum(['deleted', 'dismissed'])
+      .describe('deleted: a deadline added by hand is gone. dismissed: a generated one is hidden for good.'),
+  }),
+  errorCodes: ['DEADLINE_NOT_FOUND'],
+  mcp: {
+    name: 'gnubok_delete_deadline',
+    title: 'Delete Deadline',
+    description:
+      'Stage removing a deadline, by deadline_id from gnubok_list_deadlines: one added by hand is deleted, a generated one is dismissed for good. For work that is done use gnubok_complete_deadline. Books and files nothing.',
+    keywords: ['deadline', 'ta bort deadline', 'radera deadline', 'påminnelse', 'preliminärskatt', 'viktiga datum'],
+    stage: {
+      pendingType: 'delete_deadline',
+      title: (_input, preview) => {
+        const name = typeof preview?.title === 'string' ? `: ${preview.title}` : ''
+        return stagedTitle('delete_deadline')`Ta bort deadline${name}`
+      },
+    },
+  },
+  run: (ctx, { deadline_id }, { dryRun }) => removeDeadline(ctx, deadline_id, { dryRun }),
+})
+
+export const deadlinesCreate = defineOperation({
+  id: 'deadlines.create',
+  kind: 'write',
+  scope: 'bookkeeping:write',
+  risk: 'low',
+  // Removing it (deadlines.delete) deletes a deadline added by hand.
+  reversible: true,
+  docs: {
+    summary: "Add a deadline of the company's own to its list.",
+    description:
+      'Adds a deadline by hand, as Ny deadline under Deadlines in the app does: a reminder with a title and a due date, listed with the generated tax deadlines and ticked off the same way. deadline_type defaults to other and priority to normal. No verifikat, period or filing is touched and nothing is sent anywhere. Dry-runnable: the preview is the deadline as it would be added.',
+    useWhen:
+      'A date the company must keep is missing from its list, e.g. a notice period in an agreement, a filing the tax settings do not generate, or a date an authority gave in a letter.',
+    doNotUseFor:
+      'A tax or filing deadline the tax settings generate (moms, AGI, preliminary tax): change the tax profile (gnubok_update_company_tax_profile), which regenerates the list. Ticking a deadline off (gnubok_complete_deadline).',
+    pitfalls: [
+      'Nothing stops a second deadline with the same title and date: list first (gnubok_list_deadlines) and add only what is missing.',
+      'A deadline added here is removed with gnubok_delete_deadline, which deletes it.',
+    ],
+    example: {
+      request: { title: 'Säg upp lokalhyresavtalet', due_date: '2026-12-31', notes: 'Nio månaders uppsägningstid.' },
+      response: {
+        data: {
+          ...EXAMPLE_DEADLINE,
+          title: 'Säg upp lokalhyresavtalet',
+          due_date: '2026-12-31',
+          deadline_type: 'other',
+          priority: 'normal',
+          notes: 'Nio månaders uppsägningstid.',
+        },
+        meta: META,
+      },
+    },
+  },
+  input: z
+    .object({
+      title: z.string().trim().min(1).describe('What is due, as the list shows it.'),
+      due_date: saneIsoDateSchema.describe('YYYY-MM-DD.'),
+      deadline_type: DeadlineTypeSchema.optional().describe('tax, report, invoicing, delivery or other (default).'),
+      priority: DeadlinePrioritySchema.optional().describe('critical, important or normal (default).'),
+      notes: z.string().trim().optional().describe('Free text shown with the deadline.'),
+    })
+    .strict(),
+  output: DeadlineSchema,
+  mcp: {
+    name: 'gnubok_create_deadline',
+    title: 'Create Deadline',
+    description:
+      "Stage adding a deadline of the company's own (title, due_date), as Ny deadline in the app. A reminder only: books and files nothing. Check gnubok_list_deadlines first; tax deadlines come from the tax settings.",
+    keywords: ['deadline', 'ny deadline', 'lägg till deadline', 'påminnelse', 'frist', 'viktiga datum', 'uppsägningstid'],
+    stage: {
+      pendingType: 'create_deadline',
+      title: (input) => stagedTitle('create_deadline')`Ny deadline: ${String(input.title ?? '')}`,
+    },
+  },
+  run: async (ctx, input, { dryRun }) => {
+    const outcome = await createDeadline(ctx, input, { dryRun })
+    if (!outcome.ok || outcome.dryRun) return outcome
+    return { ok: true, data: summarizeDeadline(outcome.data) }
   },
 })

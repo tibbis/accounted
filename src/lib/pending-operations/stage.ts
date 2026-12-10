@@ -23,16 +23,19 @@ import type { Logger } from '@/lib/logger'
 import type { PendingOperation, PendingOperationActorType } from '@/types'
 import { traceIdColumn, writeWithTraceId } from '@/lib/observability/trace-column'
 import { agentReasonColumn, writeWithAgentReason } from './agent-reason'
-import { stagedFiledVatNote } from './filed-vat-note'
+import { stagedAdvisories } from './staged-advisories'
 import { getRiskLevel } from './risk-tiers'
 import { assertNoPlaintextPersonnummer } from './staging-pii-guard'
+import type { StagedTitle } from './staged-title'
+import { titleI18nColumn, writeWithTitleMessage } from './staged-title-column'
 
 export interface StagedOperationInsert {
   companyId: string
   userId: string
   /** pending_operations.operation_type. */
   operationType: string
-  title: string
+  /** The approver's title (./staged-title.ts): its Swedish text and its message. */
+  title: StagedTitle
   params: Record<string, unknown>
   previewData: Record<string, unknown>
   actor: { type: PendingOperationActorType; id?: string | null; label?: string | null }
@@ -73,14 +76,11 @@ export async function insertStagedOperation(
 
   // An approval that would change a momsdeklaration already filed says so
   // on the proposal, as the MCP staging path does (./filed-vat-note.ts).
-  const filedVatNote = await stagedFiledVatNote(
-    supabase,
-    input.companyId,
+  const { preview: previewData } = await stagedAdvisories(
+    { supabase, companyId: input.companyId, userId: input.userId, log },
     { operation_type: input.operationType, params: input.params, preview_data: input.previewData },
-    log,
+    input.complianceNote,
   )
-  const complianceNote = [input.complianceNote, filedVatNote].filter((note): note is string => !!note).join(' ')
-  const previewData = complianceNote ? { ...input.previewData, compliance_warning: complianceNote } : input.previewData
 
   // A hint for the client, never a gate: the dry run the operation staged
   // with already ran the commit's checks, and the DB triggers stay the
@@ -97,14 +97,16 @@ export async function insertStagedOperation(
     }
   }
 
-  const { data, error } = await writeWithTraceId((traceId) => writeWithAgentReason(input.agentReason, (agentReason) =>
+  const { data, error } = await writeWithTraceId((traceId) => writeWithAgentReason(input.agentReason, (agentReason) => writeWithTitleMessage(input.title.message, (titleMessage) =>
     supabase
       .from('pending_operations')
       .insert({
         company_id: input.companyId,
         user_id: input.userId,
         operation_type: input.operationType,
-        title: input.title,
+        title: input.title.text,
+        // The title in the approver's language (./staged-title.ts).
+        ...titleI18nColumn(titleMessage),
         params: input.params,
         preview_data: previewData,
         actor_type: input.actor.type,
@@ -117,7 +119,7 @@ export async function insertStagedOperation(
       })
       .select('*')
       .single(),
-  ))
+  )))
 
   if (error || !data) throw new Error(`Failed to stage operation: ${error?.message ?? 'no row returned'}`)
   return { row: data as PendingOperation, ...(periodStatus ? { periodStatus } : {}) }

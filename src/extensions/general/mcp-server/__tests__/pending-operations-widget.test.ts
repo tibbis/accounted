@@ -210,13 +210,13 @@ describe('Pending operations widget', () => {
       const html = findUiWidget('ui://pending-operations/app.html')!.html
       expect(html).toContain('canApprove = sc.can_approve !== false')
       expect(html).toContain(`if (!canApprove) return '<span class="status-note">I Accounted</span>'`)
-      expect(html).toContain('Att g\\u00f6ra \\u203a Agentf\\u00f6rslag')
+      expect(html).toContain('Att g\\u00f6ra \\u203a Att godk\\u00e4nna')
     })
 
-    it('the instructions send the user to Att göra › Rutin instead of promising chat approval', async () => {
+    it('the instructions send the user to Att göra › Att godkänna instead of promising chat approval', async () => {
       const text = await instructions()
       expect(text).toContain('APPROVAL ON THIS CONNECTION')
-      expect(text).toContain('Att göra › Rutin')
+      expect(text).toContain('Att göra › Att godkänna')
       expect(text).toContain('connect again with Godkänn ticked')
       expect(text).not.toContain('APPROVAL IS A FIRST-CLASS AGENT ACTION')
       expect(text).not.toContain('approves/rejects with a click')
@@ -229,6 +229,79 @@ describe('Pending operations widget', () => {
       expect(text).toContain('APPROVAL IS A FIRST-CLASS AGENT ACTION')
       expect(text).toContain('approves/rejects with a click')
       expect(text).not.toContain('APPROVAL ON THIS CONNECTION')
+    })
+  })
+
+  describe('the expanded row', () => {
+    // The widget's own helpers, cut out of its script and run here: the row a
+    // click on a title opens shows the reason and the kontering, not raw JSON.
+    const helpers = () => {
+      const html = findUiWidget('ui://pending-operations/app.html')!.html
+      const source = (name: string) => {
+        const start = html.indexOf(`function ${name}(`)
+        let depth = 0
+        for (let i = html.indexOf('{', start); i < html.length; i++) {
+          if (html[i] === '{') depth++
+          if (html[i] === '}' && --depth === 0) return html.slice(start, i + 1)
+        }
+        throw new Error(`no ${name} in the widget`)
+      }
+      const esc = (s: unknown) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      const body = ['reviewHtml', 'warnings', 'isPostingLines', 'postingLines', 'money'].map(source).join('\n')
+      return new Function('esc', `${body}\nreturn { reviewHtml, postingLines }`)(esc) as {
+        reviewHtml: (op: Record<string, unknown>) => string
+        postingLines: (data: unknown) => unknown[]
+      }
+    }
+
+    const bulkBook = {
+      agent_reason: 'Apple Store 14 990 kr: datorn är till bolaget.',
+      preview_data: {
+        tx_sum: -16276,
+        lines: [
+          { account_number: '5410', account_name: 'Förbrukningsinventarier', debit_amount: 11992, credit_amount: 0 },
+          { account_number: '2641', account_name: 'Ingående moms', debit_amount: 4284, credit_amount: 0 },
+          { account_number: '1930', account_name: 'Företagskonto', debit_amount: 0, credit_amount: 16276 },
+        ],
+      },
+    }
+
+    it('shows Varför and the kontering the approval posts', () => {
+      const out = helpers().reviewHtml(bulkBook)
+      expect(out).toContain('Varför')
+      expect(out).toContain('Apple Store 14 990 kr: datorn är till bolaget.')
+      expect(out).toContain('Kontering')
+      expect(out).toContain('5410 Förbrukningsinventarier')
+      expect(out).toContain('1930 Företagskonto')
+    })
+
+    it('keeps the whole preview one click away and shows the warnings staging added', () => {
+      const out = helpers().reviewHtml({
+        ...bulkBook,
+        preview_data: { ...bulkBook.preview_data, compliance_warning: 'Underlag saknas för 2 transaktioner.' },
+      })
+      expect(out).toContain('<div class="warn-note">Underlag saknas för 2 transaktioner.</div>')
+      expect(out).toContain('<details><summary>Alla uppgifter</summary><pre>')
+      expect(out).toContain('"compliance_warning"')
+      const vat = helpers().reviewHtml({ ...bulkBook, preview_data: { ...bulkBook.preview_data, vat_warnings: [{ message_sv: 'Momsen avviker.' }] } })
+      expect(vat).toContain('Momsen avviker.')
+    })
+
+    it('shows the kontering alone when the stager gave no reason', () => {
+      const out = helpers().reviewHtml({ preview_data: bulkBook.preview_data })
+      expect(out).not.toContain('Varför')
+      expect(out).toContain('Kontering')
+    })
+
+    it('finds lines one level down, the way the app review does', () => {
+      expect(helpers().postingLines({ journal_entry: { lines: bulkBook.preview_data.lines } })).toHaveLength(3)
+      expect(helpers().postingLines({ lines: [{ note: 'not a kontering row' }] })).toHaveLength(0)
+    })
+
+    it('falls back to the raw preview when it has neither a reason nor lines', () => {
+      const out = helpers().reviewHtml({ preview_data: { customer_name: 'Grönfors AB' } })
+      expect(out).toContain('<pre>')
+      expect(out).toContain('Grönfors AB')
     })
   })
 

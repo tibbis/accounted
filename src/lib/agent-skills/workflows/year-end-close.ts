@@ -58,7 +58,7 @@ Blockers and what to do:
 | Blocker \`kind\` | Meaning | What you do |
 |---|---|---|
 | \`unbooked_transactions\` | Bank rows in the year are neither booked nor ignored | Load \`bookkeep\`. Book or ignore each one with the user; a private one is handled per that skill, never guessed. |
-| \`draft_entries\` | Unposted drafts in the period; readiness lists them under \`drafts\` | Show the user each draft. One they say will never be booked: stage \`gnubok_cancel_draft_entry({ journal_entry_id })\` (not in tools/list: through \`gnubok_stage_tool\`). It keeps the row as cancelled and burns no voucher number. A draft with underlag is refused (\`DRAFT_HAS_DOCUMENTS\`): the user books it instead. The rest the user finishes in Accounted. Never cancel a draft on your own judgement. |
+| \`draft_entries\` | Unposted drafts in the period; readiness lists them under \`drafts\` | Show the user each draft. One they say will never be booked: stage \`gnubok_cancel_draft_entry({ journal_entry_id })\` (not in tools/list: through \`gnubok_stage_tool\`). It keeps the row as cancelled and burns no voucher number. A draft with underlag is refused (\`DRAFT_HAS_DOCUMENTS\`): the user deletes it in Accounted instead (Bokföring › the verifikat › Fler alternativ › Radera utkast), which keeps the underlag so it can be linked to another verifikat, or books it. The rest the user finishes in Accounted. Never cancel a draft on your own judgement. |
 | \`unexplained_voucher_gap\` | A gap in voucher numbering with no explanation (BFNAR 2013:2) | \`gnubok_list_voucher_gaps\`, ask the user why each gap exists, then \`gnubok_explain_voucher_gap\` with their answer in Swedish. Never invent a reason. |
 | \`kontantmetod_cutoff_required\` | Kontantmetoden: open receivables and payables must be booked at balansdagen (BFL 5 kap 2 §) | Step 3 below. |
 | \`period_locked\` | The period was locked beforehand | \`gnubok_unlock_period\` (staged, high-risk), after telling the user why: the close posts into the period and locks it itself. |
@@ -103,9 +103,10 @@ ${CUTOFF_STEP}
 - A purchase not in the register: register it with \`gnubok_create_asset\` after the user confirms cost, date put into use and useful life. A purchase below half a prisbasbelopp (29 400 SEK for 2025, 29 600 SEK for 2026, 29 800 SEK for 2027) or with a useful life of three years or less is normally a förbrukningsinventarie and expensed: ask before moving anything. A sold or scrapped asset: \`gnubok_dispose_asset\`, with the user's facts.
 - \`gnubok_propose_annual_depreciation({ fiscal_period_id })\`, show the per-asset amounts, then \`gnubok_post_annual_depreciation({ fiscal_period_id })\` (or with \`asset_ids\` for a subset). One verifikat per asset, staged. Assets that already have a posting this year are skipped.
 - This is planenlig avskrivning. The tax-side difference (överavskrivning, 2150/8850) is a bokslutsdisposition, Step 5, not a depreciation posting.
+- Buildings, förbättringsutgifter på annans fastighet (1120-1129) and markanläggningar, under K2 and K3 alike: \`gnubok_set_asset_tax_plan\` with the tax depreciation rate the user or their tax adviser gives (a building: IL 19 kap. 5 §). It is search-only: if your client does not list it, stage it through \`gnubok_stage_tool\`. A förbättringsutgift på annans fastighet takes at most 5 % a year, 10 % for täckdiken (IL 19 kap. 26 §); when the lease ends and it leaves the register (\`gnubok_dispose_asset\`), INK2S 4.9 deducts what is left of it (19 kap. 28 § andra stycket). Byggnadsinventarier in rented premises are inventarier, with no tax plan (19 kap. 27 §). Without a plan INK2S 4.9 makes no adjustment for the asset.
 
 ### Currency revaluation (optional)
-The close revalues open foreign-currency items at the balansdag rate by itself. Run \`gnubok_run_currency_revaluation({ fiscal_period_id, closing_date })\` with \`closing_date\` = the period's \`period_end\` only if the user wants to see the FX effect before the close. One revaluation per period: never run it twice.
+The close revalues open foreign-currency items at the balansdag rate by itself: open invoices against 3960/7960, and every foreign-currency bank account that is avstämd through balansdagen against 8331/8336. \`gnubok_year_end_readiness\` names a currency account it leaves out (not avstämd, or kronor booked on it): reconcile that account before the close. Run \`gnubok_run_currency_revaluation({ fiscal_period_id, closing_date })\` with \`closing_date\` = the period's \`period_end\` only if the user wants to see the FX effect before the close. One revaluation per period: never run it twice.
 
 ## Step 5: Bokslutsdispositioner and tax: decisions the owner takes
 
@@ -139,6 +140,7 @@ Do not call \`gnubok_lock_period\`, \`gnubok_close_period\` or \`gnubok_set_open
 - \`gnubok_validate_arsredovisning({ fiscal_period_id, stage: "signing" })\`: list every blocker in plain words. Förvaltningsberättelse text, the board's proposed resultatdisposition and notes such as medelantal anställda need the owner's input: ask for them, do not write facts you were not given.
 - \`gnubok_preview_arsredovisning\` shows \`eligibility\` and \`capabilities\`: follow what they say about PDF, versions and filing. Signing (all board members, and the VD if there is one) and filing with Bolagsverket are the user's acts. Never say the report is filed. Deadlines to pass on: årsstämma within six months and filing with Bolagsverket within seven months of balansdagen; late filing triggers förseningsavgift.
 - Resultatdisposition (moving the result from 2098 to 2091, or a dividend) happens after the årsstämma, in the next year: put it under "next step".
+- Everything after the close, from the texts to the filing with Bolagsverket, is the \`arsredovisning\` skill: load it with \`gnubok_load_skill\`.
 
 ## Handover to a revisor or accountant
 
@@ -157,7 +159,7 @@ Read \`gnubok_get_k3_transition({ fiscal_period_id })\` first: \`year.framework\
 4. Other differences in principle the accountant has computed: each as a balance sheet account and amount in \`adjustments\`. Stage \`gnubok_commit_k3_transition\` (high-risk) and read its preview with the user: every line is booked against balanserat resultat on the transition date.
 
 **Every K3 year.**
-- Buildings and markanläggningar: \`gnubok_set_asset_tax_plan\` with the tax depreciation rate the user or their tax adviser gives (IL 19 kap. 5 §). Without it INK2S 4.9 makes no adjustment and the deferred tax leaves the building out.
+- The tax plans from Step 4 also drive the deferred tax: an asset without one is left out of it.
 - A replaced part of a component asset: \`gnubok_replace_asset_component\` on the replacement date.
 - After the year's depreciation: ask whether any asset has lost value materially and lastingly (K3 27.4). Only with the user's recoverable amount and their reason: \`gnubok_post_asset_value_adjustment\` on the balansdag (a reversal the same way; never for goodwill).
 - Own development: \`gnubok_set_development_model\` (owners and admins) when the company capitalises it; the fond för utvecklingsutgifter then shows among the dispositions.
@@ -216,7 +218,8 @@ In the user's language, short groups:
 - \`gnubok_propose_accruals\`, \`gnubok_list_accrual_schedules\`: periodiseringar
 - \`gnubok_list_assets\`, \`gnubok_create_asset\`, \`gnubok_dispose_asset\`, \`gnubok_propose_annual_depreciation\`, \`gnubok_post_annual_depreciation\`: avskrivningar
 - \`gnubok_get_k3_transition\`, \`gnubok_start_k3_transition\`, \`gnubok_split_asset_at_k3_transition\`, \`gnubok_update_k3_transition\`, \`gnubok_commit_k3_transition\`, \`gnubok_delete_k3_transition\`: the transition to K3
-- \`gnubok_set_asset_tax_plan\`, \`gnubok_replace_asset_component\`, \`gnubok_post_asset_value_adjustment\`, \`gnubok_set_development_model\`, \`gnubok_set_deferred_tax_inputs\`: K3 years
+- \`gnubok_set_asset_tax_plan\`: the tax plan of a building, förbättringsutgift på annans fastighet or markanläggning, K2 and K3 (search-only, via \`gnubok_stage_tool\`)
+- \`gnubok_replace_asset_component\`, \`gnubok_post_asset_value_adjustment\`, \`gnubok_set_development_model\`, \`gnubok_set_deferred_tax_inputs\`: K3 years
 - \`gnubok_run_currency_revaluation\`: optional FX review before the close
 - \`gnubok_propose_dispositioner\`, \`gnubok_create_voucher\`: bokslutsdispositioner and tax
 - \`gnubok_run_year_end\`: the close (high-risk, irreversible)

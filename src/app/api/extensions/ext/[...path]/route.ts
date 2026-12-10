@@ -2,9 +2,10 @@ import { requireAuth } from '@/lib/auth/require-auth'
 import { NextResponse } from 'next/server'
 import { extensionRegistry } from '@/lib/extensions/registry'
 import { createExtensionContext } from '@/lib/extensions/context-factory'
-import { resolveSessionCompany } from '@/lib/api/with-route-context'
+import { resolveSessionCompany, withActiveCompanyHeader } from '@/lib/api/with-route-context'
+import { TAB_COMPANY_HEADER, shouldRefuseForTabCompany } from '@/lib/company/tab-guard'
 import type { ActiveCompanyFacts } from '@/lib/company/active-company'
-import { isInvoicerRole } from '@/lib/auth/invoicer-role'
+import { INVOICER_ROUTE_REFUSAL, isInvoicerRole } from '@/lib/auth/invoicer-role'
 import {
   companyAdminRequiredResponse,
   isCompanyAdmin,
@@ -12,10 +13,11 @@ import {
 } from '@/lib/auth/require-write'
 import { requireCapability } from '@/lib/entitlements/has-capability'
 import { requiredCapabilityForExtensionId } from '@/lib/extensions/sectors'
-import { createLogger } from '@/lib/logger'
+import { createLogger, type Logger } from '@/lib/logger'
 import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { traceIdFromRequest } from '@/lib/observability/trace-context'
 import { runRequestInTrace } from '@/lib/observability/trace-context-node'
+import { runLoggingAnswered500 } from '@/lib/observability/request-errors-node'
 import type { ApiRouteDefinition } from '@/lib/extensions/types'
 import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { startPackageForKey } from '@/lib/modules/package-doors'
@@ -24,6 +26,16 @@ import { readCompletionLog, shouldWriteCompletionLog } from '@/lib/extensions/co
 import { sessionShadow } from '@/lib/permissions/shadow'
 
 const dispatcherLog = createLogger('extension-dispatcher')
+
+/**
+ * The handler's answer, with a 500 it answered without an error line of its
+ * own logged at error level: the "extension call completed" info line would
+ * be all it left. The cause is the last error the handler made a message from
+ * (getErrorMessage): name, message, code and stack, never row values.
+ */
+function dispatch(log: Logger, handler: () => Promise<Response>): Promise<Response> {
+  return runLoggingAnswered500(log, handler, 'extension call answered 500')
+}
 
 function generateRequestId(): string {
   return `req_${crypto.randomUUID()}`
@@ -168,6 +180,9 @@ function matchPath(
  *   the trace of a valid `traceparent` header, else a new one, named on the
  *   response in X-Trace-Id unless the handler named its own (the MCP
  *   dispatch reads a trace per JSON-RPC message)
+ * - Logs a 500 the handler answered without an error line of its own
+ *   ("extension call answered 500"), with the error it made the message from
+ *   (lib/observability/request-errors-node.ts)
  */
 async function handleRequest(
   request: Request,
@@ -265,7 +280,7 @@ async function dispatchRequest(
         duplex: 'half',
       })
     }
-    const response = await route.handler(handlerRequest)
+    const response = await dispatch(log, () => route.handler(handlerRequest))
     // The handler may name the call (the MCP endpoint: method, tool, key) or
     // mark it as protocol chatter that needs no line (lib/extensions/completion-log.ts).
     const note = readCompletionLog(handlerRequest)
@@ -315,7 +330,7 @@ async function dispatchRequest(
   // /lookup during onboarding, for example) opt out of company resolution.
   // Dispatch without a context: handlers that opt in must not rely on ctx.
   if (route.skipCompanyContext) {
-    const response = await route.handler(handlerRequest)
+    const response = await dispatch(log.child({ userId: user.id }), () => route.handler(handlerRequest))
     log.info('extension call completed', {
       durationMs: Date.now() - start,
       status: response.status,
@@ -331,6 +346,25 @@ async function dispatchRequest(
   const company = await resolveSessionCompany(supabase, user.id, resolved, log.child({ userId: user.id }), requestId)
   if (!company.ok) return decorateResponse(company.response, requestId)
   const { companyId } = company
+
+  // Every answer from here on names the company the server acted on
+  // (ACTIVE_COMPANY_HEADER), the refusals of the gates below included.
+  const answer = async (response: Response): Promise<Response> =>
+    withActiveCompanyHeader(await decorateResponse(response, requestId), companyId)
+
+  // A write from a tab that shows another company than the session has active
+  // now is refused before anything runs, as withRouteContext refuses it.
+  if (
+    shouldRefuseForTabCompany({
+      method,
+      pathname: new URL(request.url).pathname,
+      tabCompanyHeader: request.headers.get(TAB_COMPANY_HEADER),
+      activeCompanyId: companyId,
+    })
+  ) {
+    log.warn('extension call refused: the tab shows another company than the active one', { userId: user.id })
+    return answer(errorResponseFromCode('ACTIVE_COMPANY_CHANGED', log, { requestId }))
+  }
 
   // The permission shadow (lib/permissions/shadow.ts): decide() beside the
   // role gates below, told what they did. It reads nothing and changes nothing.
@@ -348,15 +382,14 @@ async function dispatchRequest(
   // does not narrow (lib/auth/invoicer-role.ts).
   if (isInvoicerRole(resolved.role)) {
     log.warn('extension call blocked: invoicer role', { userId: user.id })
-    recordShadow({ outcome: 'deny', code: 'INVOICER_ROUTE_NOT_ALLOWED', by: 'gate' })
-    return decorateResponse(
+    recordShadow({ outcome: 'deny', code: INVOICER_ROUTE_REFUSAL.code, by: 'gate' })
+    return answer(
       errorResponseFromCode('FORBIDDEN', log, {
         requestId,
-        messageSv: 'Rollen Fakturering når bara kunder, fakturor, offerter, order och artiklar.',
-        messageEn: 'The Invoicing role reaches only customers, invoices, quotes, orders and articles.',
-        details: { code: 'INVOICER_ROUTE_NOT_ALLOWED' },
+        messageSv: INVOICER_ROUTE_REFUSAL.messageSv,
+        messageEn: INVOICER_ROUTE_REFUSAL.messageEn,
+        details: { code: INVOICER_ROUTE_REFUSAL.code },
       }),
-      requestId,
     )
   }
 
@@ -368,23 +401,22 @@ async function dispatchRequest(
   if (route.requireAdmin) {
     if (!(await isCompanyAdmin(supabase, companyId))) {
       recordShadow({ outcome: 'deny', code: 'ADMIN_REQUIRED', by: 'gate' })
-      return decorateResponse(companyAdminRequiredResponse(log, requestId), requestId)
+      return answer(companyAdminRequiredResponse(log, requestId))
     }
   } else if (route.requireWrite || (route.method !== 'GET' && route.viewerMay !== true)) {
     const writeCheck = await requireWritePermission(supabase, user.id, { companyId, role: resolved.role })
     if (!writeCheck.ok) {
       log.warn('extension call blocked: write permission denied', { userId: user.id })
       recordShadow({ outcome: 'deny', code: 'WRITE_REQUIRED', by: 'gate' })
-      return decorateResponse(writeCheck.response, requestId)
+      return answer(writeCheck.response)
     }
   }
 
   // Paywall: this dispatcher is the single chokepoint for the whole enabled-
   // extension API surface (same reasoning as the MFA gate above), so an
-  // extension whose workspace is a paid service (EXTENSION_REQUIRED_CAPABILITY,
-  // e.g. the AI-only invoice-inbox) gates EVERY one of its company-context routes
-  // here, not just its AI-extraction steps. Mirrors the sidebar/page gate off the
-  // same map. The skipAuth ingestion webhook (/inbound) returned above is exempt
+  // extension whose workspace is a paid service (EXTENSION_REQUIRED_CAPABILITY)
+  // gates EVERY one of its company-context routes here, not just its paid
+  // steps. Mirrors the sidebar/page gate off the same map. The skipAuth ingestion webhook (/inbound) returned above is exempt
   // by construction: a lapsed company's inbound documents must still be stored
   // (freeze-and-retain), and booked documents stay reachable via the verifikat.
   const requiredCapability = requiredCapabilityForExtensionId(extensionId)
@@ -392,7 +424,7 @@ async function dispatchRequest(
     const blocked = await requireCapability(supabase, companyId, requiredCapability)
     if (blocked) {
       log.info('extension call blocked: capability required', { capability: requiredCapability })
-      return decorateResponse(blocked, requestId)
+      return answer(blocked)
     }
   }
 
@@ -404,14 +436,13 @@ async function dispatchRequest(
     const refusal = await packageStartRefusal(supabase, companyId, startPackage)
     if (refusal) {
       log.info('extension call blocked: package off', { packageId: refusal.packageId })
-      return decorateResponse(
+      return answer(
         errorResponseFromCode(refusal.code, log, {
           requestId,
           messageSv: refusal.messageSv,
           messageEn: refusal.messageEn,
           details: refusal.details,
         }),
-        requestId,
       )
     }
   }
@@ -421,7 +452,9 @@ async function dispatchRequest(
   // invoices) record the signed-in user as their actor, as there, and so do
   // the audit rows of its service-role writes.
   const ctx = createExtensionContext(supabase, user.id, companyId, extensionId, requestId, Boolean(user.is_anonymous))
-  const response = await runWithActor({ type: 'user', userId: user.id }, () => route.handler(handlerRequest, ctx))
+  const response = await runWithActor({ type: 'user', userId: user.id }, () =>
+    dispatch(log.child({ userId: user.id, companyId }), () => route.handler(handlerRequest, ctx)),
+  )
   // A 403 from the handler is a check of its own after the gates passed.
   recordShadow(
     response?.status === 403 ? { outcome: 'deny', code: 'HANDLER_FORBIDDEN', by: 'handler' } : { outcome: 'allow' },
@@ -432,7 +465,7 @@ async function dispatchRequest(
     userId: user.id,
     companyId,
   })
-  return decorateResponse(response, requestId)
+  return answer(response)
 }
 
 export const GET = handleRequest

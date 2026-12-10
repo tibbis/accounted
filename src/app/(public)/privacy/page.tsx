@@ -123,7 +123,7 @@ export default function PrivacyPolicyPage() {
             ],
             [
               'Telefonnummer som du kopplar till WhatsApp-inlämning (lagras krypterat och som hash), chattmeddelanden',
-              'Ta emot kvitton du skickar via WhatsApp och fråga om det som saknas',
+              'Ta emot kvitton du skickar via WhatsApp, fråga om det som saknas och ställa frågor om företagets bokföring',
               'Avtal (art. 6.1 b)',
               'Chattens text 90 dagar; kopplingen tills du tar bort den. Kvittot blir underlag i bokföringen (se biträdesavtalet)',
             ],
@@ -139,7 +139,9 @@ export default function PrivacyPolicyPage() {
           När du raderar ditt konto tar vi direkt bort e-postadress, namn, BankID-uppgifter,
           inloggningssessioner, API-nycklar, inställningar och assistentkonversationer, och
           återkallar de bank-, e-post- och Skatteverketskopplingar du har godkänt. Kvar blir ett
-          spärrat konto-ID, som bokföringen i företagen pekar på. Har du rättat en verifikation i ett
+          spärrat konto-ID, som bokföringen i företagen pekar på. Står ditt namn eller din
+          e-postadress i en händelse i tjänstens händelselogg tas de bort när händelsen är 30 dagar
+          gammal. Har du rättat en verifikation i ett
           företags bokföring sparas ditt namn och din e-postadress ändå hos det företaget, eftersom
           bokföringslagen kräver att det framgår vem som har gjort rättelsen (5 kap. 5 §). De raderas
           när bevarandetiden har gått ut, efter det sjunde året efter det kalenderår då det senaste
@@ -350,6 +352,10 @@ export default function PrivacyPolicyPage() {
           eller en agent som du själv har kopplat till tjänsten, godkänner det. Automatisk bokföring
           sker bara enligt regler som du själv har ställt in. Inga beslut med rättslig verkan eller
           annan betydande påverkan för en person fattas automatiskt (art. 22).
+        </p>
+        <p>
+          Om företaget har sagt ja läser en AI-agent företagets bokföring och ställer frågor om det
+          som är oklart. Svaren sparas hos företaget.
         </p>
         <p>
           En ägare eller administratör kan stänga av AI-funktionerna för företaget under

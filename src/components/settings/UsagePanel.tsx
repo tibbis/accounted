@@ -72,9 +72,11 @@ export function UsagePanel() {
   }
 
   const month = monthName(usage.period, locale)
-  const lines = usage.lines.filter((line) => line.used > 0 || (line.unit_price_ore ?? 0) > 0)
+  // The Peppol add-on shows only while it is on, and is ordered on the
+  // Peppol page, not asked for here.
+  const lines = usage.lines.filter((line) => (line.kind === 'peppol_addon' ? line.used > 0 : line.used > 0 || (line.unit_price_ore ?? 0) > 0))
   const anyBilled = lines.some((line) => line.billed)
-  const offered = usage.lines.filter((line) => line.offered)
+  const offered = usage.lines.filter((line) => line.offered && line.kind !== 'peppol_addon')
 
   if (lines.length === 0) return <p className="text-[13px] text-muted-foreground">{t('usage_empty', { month })}</p>
 
@@ -113,7 +115,7 @@ export function UsagePanel() {
       {offered.length > 0 && (
         <SettingsGroup className="mt-6" label={t('usage_charges_label')} help={t('usage_charges_help')}>
           {offered.map((line) => (
-            <UsageChargeRow key={line.kind} line={line} paying={usage.paying} />
+            <UsageChargeRow key={line.kind} line={line} paying={usage.paying} starting={usage.subscription_starting === true} />
           ))}
         </SettingsGroup>
       )}
@@ -124,10 +126,12 @@ export function UsagePanel() {
 /**
  * One service on offer: stopping at what is included, with Begär fler, or
  * open at its price since a date. Nobody paying for the company (a trial)
- * stops it at what is included, and the row says so instead. Bank payments
+ * stops it at what is included, and the row says so instead: that a
+ * subscription is needed, or that more opens once the subscription started
+ * during the trial has its first charge. Bank payments
  * ask through their own request, which also asks how many a month.
  */
-function UsageChargeRow({ line, paying }: { line: CompanyUsageLine; paying: boolean }) {
+function UsageChargeRow({ line, paying, starting }: { line: CompanyUsageLine; paying: boolean; starting: boolean }) {
   const t = useTranslations('settings_billing')
   const { role } = useCompany()
   const { canWrite, lockedTitle } = useViewerLock()
@@ -142,7 +146,9 @@ function UsageChargeRow({ line, paying }: { line: CompanyUsageLine; paying: bool
     <SettingsRow label={t(`usage_kind_${line.kind}`)}>
       <SettingsRowNote className="tabular-nums">
         {!paying
-          ? t('usage_charge_needs_subscription', { included, price })
+          ? starting
+            ? t('usage_charge_subscription_starting', { included, price })
+            : t('usage_charge_needs_subscription', { included, price })
           : line.accepted && line.accepted_at
             ? t('usage_charge_on', { price, included, date: formatDateLong(line.accepted_at) })
             : t('usage_charge_off', { included, price })}
@@ -181,7 +187,8 @@ function includedCell(line: CompanyUsageLine, t: Translate): string {
 function priceCell(line: CompanyUsageLine, t: Translate): string {
   if (line.unit_price_ore === null) return '–'
   if (line.unit_price_ore === 0) return t('usage_included')
-  return t('usage_unit_price', { price: formatCurrency(line.unit_price_ore / 100) })
+  const price = formatCurrency(line.unit_price_ore / 100)
+  return line.kind === 'peppol_addon' ? t('usage_unit_price_month', { price }) : t('usage_unit_price', { price })
 }
 
 /** "oktober" / "October" for 2026-10, in the viewer's language. */

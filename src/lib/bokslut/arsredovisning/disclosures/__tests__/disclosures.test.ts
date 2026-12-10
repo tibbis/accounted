@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import {
   DISCLOSURE_REQUIREMENTS,
+  K3_EDITOR_CODES,
   collectDisclosureFacts,
   disclosureIssues,
   evaluateDisclosures,
@@ -8,9 +9,13 @@ import {
   normalizeDisclosureAnswers,
   requirementsFor,
   temporaryDifferenceSignals,
+  type DisclosureAnswer,
   type DisclosureContext,
   type DisclosureFacts,
 } from '..'
+import { editableDisclosures } from '../editor-model'
+import type { K3TransitionForYear } from '@/lib/bokslut/k3-transition/transition-service'
+import type { EquitySpecification } from '../../equity-specification'
 
 function facts(overrides: Partial<DisclosureFacts> = {}): DisclosureFacts {
   return {
@@ -20,7 +25,6 @@ function facts(overrides: Partial<DisclosureFacts> = {}): DisclosureFacts {
     contractsInProgress: 0,
     shareholderLoans: 0,
     ownShares: false,
-    deferredTaxInBooks: { asset: 0, liability: 0, expense: 0 },
     buildingAssets: false,
     componentAssets: false,
     financialFixedAssets: false,
@@ -189,8 +193,12 @@ describe('the K3 disclosure matrix', () => {
     )
     expect(goingConcern.status).toBe('unsupported')
     expect(goingConcern.code).toBe('AR-K3-GOING-CONCERN-UNSUPPORTED')
+  })
+
+  it('asks for the kind of an equity verifikat the ledger cannot classify, not as unsupported (K3 6.3)', () => {
+    const r = requirement('fb.eget_kapital')
     const unclassified = evaluateRequirement(
-      requirement('fb.eget_kapital'),
+      r,
       ctx({
         facts: facts({
           equityUnclassified: [
@@ -199,8 +207,104 @@ describe('the K3 disclosure matrix', () => {
         }),
       }),
     )
-    expect(unclassified.status).toBe('unsupported')
+    expect(unclassified.status).toBe('missing')
     expect(unclassified.code).toBe('AR-K3-EQUITY-UNCLASSIFIED')
+    expect(unclassified.message).toMatch(/Ange för varje verifikat/)
+    const [issue] = disclosureIssues([unclassified])
+    expect(issue.remediation).toBe('Svara under K3-upplysningar och klicka på Spara K3-upplysningar.')
+    // Classified: the specification is met from the books, with nothing printed of its own.
+    const classified = evaluateRequirement(r, ctx())
+    expect(classified.status).toBe('met')
+    expect(classified.content).toBeNull()
+  })
+
+  it('names the K3 editor and its own button only for what the editor answers', () => {
+    const issues = disclosureIssues(
+      evaluateDisclosures(
+        ctx({
+          facts: facts({ fixedAssetsInLedger: true, fairValueReserve: true }),
+          answers: { 'fb.fortlevnad': { choice: 'tillampas_inte' } },
+        }),
+      ),
+    )
+    const remediation = (code: string) => issues.find((issue) => issue.code === code)?.remediation
+    expect(remediation('AR-K3-FB-MAJOR-OWNERS')).toBe('Svara under K3-upplysningar och klicka på Spara K3-upplysningar.')
+    expect(remediation('AR-K3-PRINCIPLES-GRANTS')).toBe('Svara under K3-upplysningar och klicka på Spara K3-upplysningar.')
+    // Fixed in the asset register, as its message says, or not supported: nothing to answer in the editor.
+    expect(issues.find((issue) => issue.code === 'AR-K3-NOTE-FIXED-ASSETS')).toBeDefined()
+    expect(remediation('AR-K3-NOTE-FIXED-ASSETS')).toBeUndefined()
+    expect(remediation('AR-K3-GOING-CONCERN-UNSUPPORTED')).toBeUndefined()
+    expect(remediation('AR-K3-FAIR-VALUE-UNSUPPORTED')).toBeUndefined()
+    expect(issues.some((issue) => issue.remediation?.includes('Spara texten'))).toBe(false)
+  })
+
+  it('takes as editor codes exactly the open requirements the editor asks, and the equity classification', () => {
+    expect([...K3_EDITOR_CODES].every((code) => code.startsWith('AR-K3-'))).toBe(true)
+    expect(K3_EDITOR_CODES.has('AR-K3-EQUITY-UNCLASSIFIED')).toBe(true)
+    for (const code of ['AR-K3-NOTE-FIXED-ASSETS', 'AR-K3-GOING-CONCERN-UNSUPPORTED', 'AR-K3-FAIR-VALUE-UNSUPPORTED', 'AR-K3-FB-MULTI-YEAR']) {
+      expect(K3_EDITOR_CODES.has(code)).toBe(false)
+    }
+    // Every fact that opens a requirement, nothing answered: each requirement
+    // left missing is an editor code exactly when the editor lists it.
+    const evaluations = evaluateDisclosures(
+      ctx({
+        facts: facts({
+          goodwill: 1,
+          capitalizedDevelopment: 1,
+          inventory: 1,
+          contractsInProgress: 1,
+          ownShares: true,
+          fixedAssetsInLedger: true,
+          revaluationReserveChanged: true,
+          equityBelowHalfShareCapital: true,
+          publicCompany: true,
+          equityUnclassified: [
+            { journal_entry_id: 'e1', voucher: 'A12', entry_date: '2026-03-01', description: null, amount: -5000, concepts: ['BalanseratResultat'] },
+          ],
+        }),
+      }),
+    )
+    const listed = new Set(editableDisclosures(evaluations).map((e) => e.code))
+    const missing = evaluations.filter((e) => e.status === 'missing').map((e) => e.code)
+    expect(missing.length).toBeGreaterThan(20)
+    for (const code of missing) {
+      expect(K3_EDITOR_CODES.has(code)).toBe(listed.has(code) || code === 'AR-K3-EQUITY-UNCLASSIFIED')
+    }
+  })
+
+  it('stops the document on a deviation from allmänna råd (K3 1.4, 1.6), until the answer is changed', () => {
+    const evaluate = (answer: DisclosureAnswer) =>
+      evaluateRequirement(requirement('not.avvikelser'), ctx({ answers: { 'not.avvikelser': answer } }))
+    const blocked = evaluate({ applies: true, choice: 'allmant_rad', text: 'Skälen.' })
+    expect(blocked.status).toBe('unsupported')
+    expect(blocked.code).toBe('AR-K3-NOTE-DEPARTURES-UNSUPPORTED')
+    expect(blocked.content).toBeNull()
+    expect(blocked.message).toMatch(/inte ange att den är upprättad enligt K3 \(K3 punkt 1\.4 och 1\.6\)/)
+    expect(blocked.message).toMatch(/redovisningskonsult eller revisor/)
+    expect(blocked.message).toMatch(/utkastet som PDF eller SIE-exporten/)
+    expect(disclosureIssues([blocked])).toEqual([
+      expect.objectContaining({ code: 'AR-K3-NOTE-DEPARTURES-UNSUPPORTED', severity: 'error' }),
+    ])
+    // Given by mistake: changed to the other deviation, or to none, the block is gone.
+    const principle = evaluate({ applies: true, choice: 'grundlaggande_princip', text: 'Skälen.' })
+    expect(principle.status).toBe('met')
+    expect(principle.code).toBe('AR-K3-NOTE-DEPARTURES')
+    expect(principle.content).toBe('Skälen.')
+    const none = evaluate({ applies: false, choice: 'allmant_rad', text: 'Skälen.' })
+    expect(none.status).toBe('met')
+    expect(none.content).toBeNull()
+    expect(disclosureIssues([principle, none])).toEqual([])
+  })
+
+  it('asks for the reasons, the effect and, for netting, the gross amounts of a deviation (ÅRL 5 kap. 5 §)', () => {
+    const e = evaluateRequirement(requirement('not.avvikelser'), ctx())
+    expect(e.question).toMatch(/till exempel genom kvittning/)
+    for (const prompt of [e.text_label, e.message]) {
+      expect(prompt).toMatch(/skälen/)
+      expect(prompt).toMatch(/bedömning av effekten på (företagets )?ställning och resultat/)
+      expect(prompt).toMatch(/kvittning/)
+      expect(prompt).toMatch(/bruttobelopp/)
+    }
   })
 
   it('blocks fixed assets in the ledger that the register cannot roll forward (ÅRL 5:8)', () => {
@@ -229,6 +333,93 @@ describe('the K3 disclosure matrix', () => {
     expect(e.status).toBe('met')
     expect(e.content).toMatch(/första gången/)
     expect(e.content).toMatch(/35\.21-35\.30/)
+  })
+
+  describe('the first K3 year after K2 (K3 kapitel 35)', () => {
+    const transition = (overrides: Partial<K3TransitionForYear> = {}): K3TransitionForYear => ({
+      this_year: true,
+      earlier: false,
+      year_name: null,
+      committed: true,
+      journal_entry_id: 'je-k3',
+      voucher_date: '2026-01-01',
+      transition_date: '2026-01-01',
+      deferred_tax_relief: false,
+      relief_rules: [],
+      changed_principles: '  Byggnader skrivs av per komponent.  ',
+      ...overrides,
+    })
+    const afterK2 = (stated: K3TransitionForYear | null, more: Partial<DisclosureFacts> = {}) =>
+      ctx({ firstYear: 'after_k2', facts: facts({ transition: stated, ...more }) })
+
+    it('prints the note from the transition: K3 applied for the first time, the principles changed, the relief rules, the comparatives', () => {
+      const e = evaluateRequirement(
+        requirement('not.forsta_k3_aret'),
+        afterK2(transition({ relief_rules: ['35.34', '35.21'], deferred_tax_relief: true })),
+      )
+      expect(e.status).toBe('met')
+      expect(e.concept).toBe('RedovisningsprinciperUpplysningForstaTillampningK3')
+      const paragraphs = e.content!.split('\n\n')
+      expect(paragraphs).toHaveLength(4)
+      // K3 35.31: the first application, and the K2 report before it.
+      expect(paragraphs[0]).toMatch(/^Detta är första gången företaget tillämpar .*BFNAR 2012:1/)
+      expect(paragraphs[0]).toMatch(/BFNAR 2016:10 .*\(K2\)\.$/)
+      // K3 35.33: the principles changed, as stated, trimmed.
+      expect(paragraphs[1]).toBe('Redovisningsprinciper som har ändrats vid övergången till K3:\nByggnader skrivs av per komponent.')
+      // K3 35.31: the relief rules applied, in the order of the points, 35.27 among them.
+      expect(paragraphs[2].split('\n').map((line) => line.match(/\(punkt (35\.\d+)\)\.$/)?.[1] ?? line)).toEqual([
+        'Följande lättnadsregler har tillämpats vid övergången:',
+        '35.21',
+        '35.27',
+        '35.34',
+      ])
+      // ÅRL 3 kap. 5 § fjärde stycket: comparatives not restated, and the lack of comparability.
+      expect(paragraphs[3]).toMatch(/^Jämförelsetalen för föregående räkenskapsår har inte räknats om/)
+      expect(paragraphs[3]).toMatch(/inte jämförbara/)
+    })
+
+    it('says no relief rule was applied when none was', () => {
+      const e = evaluateRequirement(requirement('not.forsta_k3_aret'), afterK2(transition()))
+      expect(e.content).toContain('Inga lättnadsregler enligt punkterna 35.21-35.30 har tillämpats vid övergången.')
+      expect(e.content).not.toMatch(/punkt 35\.27/)
+    })
+
+    it('is missing while the principles changed are not stated (35.33), and says where they are', () => {
+      const e = evaluateRequirement(requirement('not.forsta_k3_aret'), afterK2(transition({ changed_principles: '   ' })))
+      expect(e.status).toBe('missing')
+      expect(e.message).toMatch(/35\.33/)
+      expect(e.message).toMatch(/steg Kontroll/)
+      expect(e.message).toMatch(/Spara upplysningarna/)
+      expect(disclosureIssues([e])[0]).toMatchObject({ code: 'AR-K3-NOTE-FIRST-YEAR', section: 'notes', severity: 'error' })
+    })
+
+    it('has nothing to state without a transition committed on the year (the scope check blocks the year)', () => {
+      const r = requirement('not.forsta_k3_aret')
+      expect(evaluateRequirement(r, afterK2(null)).status).toBe('not_applicable')
+      expect(evaluateRequirement(r, afterK2(transition({ committed: false }))).status).toBe('not_applicable')
+      expect(evaluateRequirement(r, afterK2(transition({ this_year: false, year_name: '2025' }))).status).toBe('not_applicable')
+      // A later K3 year reads the transition too, but prints nothing of it.
+      expect(evaluateRequirement(r, ctx({ facts: facts({ transition: transition() }) })).status).toBe('not_applicable')
+    })
+
+    it('keeps the new company\'s note as it was', () => {
+      const e = evaluateRequirement(requirement('not.forsta_k3_aret'), ctx({ firstYear: 'new_company', facts: facts({ transition: null }) }))
+      expect(e.status).toBe('met')
+      expect(e.content).toMatch(/^Detta är företagets första årsredovisning/)
+    })
+
+    it('hides the kapitel 10 question on a change of principle: the transition is kapitel 35', () => {
+      const r = requirement('not.principbyte')
+      const withVoucher = { equityKinds: ['andrad_redovisningsprincip' as const] }
+      expect(evaluateRequirement(r, afterK2(transition(), withVoucher)).status).toBe('not_applicable')
+      expect(evaluateRequirement(r, afterK2(null)).status).toBe('not_applicable')
+      expect(editableDisclosures(evaluateDisclosures(afterK2(transition(), withVoucher))).map((e) => e.id)).not.toContain(
+        'not.principbyte',
+      )
+      // Any other year asks it, and a change of principle in the books makes it apply.
+      expect(evaluateRequirement(r, ctx()).applicability).toBe('ask')
+      expect(evaluateRequirement(r, ctx({ facts: facts(withVoucher) })).applicability).toBe('applies')
+    })
   })
 
   it('asks a publikt aktiebolag only about the MTF prospectus note (ÅRL 5:18 a)', () => {
@@ -307,16 +498,36 @@ describe('collectDisclosureFacts', () => {
     expect(f.ownShares).toBe(true)
     expect(f.financialFixedAssets).toBe(true)
     expect(f.buildingAssets).toBe(true)
-    expect(f.deferredTaxInBooks.asset).toBe(400)
   })
 
-  it('splits booked deferred tax from the hints for the profile question', () => {
-    const signals = temporaryDifferenceSignals(
-      facts({ deferredTaxInBooks: { asset: 0, liability: 12000, expense: 1 }, buildingAssets: true }),
-    )
-    expect(signals.booked).toHaveLength(2)
-    expect(signals.booked[0]).toMatch(/2240/)
-    expect(signals.hints).toEqual(['företaget har byggnader eller markanläggningar'])
-    expect(temporaryDifferenceSignals(facts())).toEqual({ booked: [], hints: [] })
+  it('lists the kinds of equity movements of the year itself, not of the comparison year (K3 10.6-10.7 kommentar)', () => {
+    const post = (movements: Record<string, number>) => ({ concept: 'BalanseratResultat', movements })
+    const spec = {
+      kinds: ['andrad_redovisningsprincip', 'utdelning', 'arets_resultat'],
+      current: { posts: [post({ utdelning: -10_000 }), post({ arets_resultat: 50_000 })], unclassified: [] },
+      previous: { posts: [post({ andrad_redovisningsprincip: 25_000 })], unclassified: [] },
+    } as unknown as EquitySpecification
+    const read = (equitySpecification: EquitySpecification | undefined, transition?: K3TransitionForYear | null) =>
+      collectDisclosureFacts({
+        tbFullRows: [],
+        assets: [],
+        equitySpecification,
+        equityBelowHalfShareCapital: false,
+        publicCompany: null,
+        fixedAssetNoteFromRegister: false,
+        ...(transition !== undefined ? { transition } : {}),
+      })
+    expect(read(spec).equityKinds).toEqual(['utdelning', 'arets_resultat'])
+    expect(read(undefined).equityKinds).toEqual([])
+    // The transition is carried as read; absent when not read (a K2 report).
+    expect(read(spec, null).transition).toBeNull()
+    expect('transition' in read(spec)).toBe(false)
+  })
+
+  it('names the assets that often carry temporary differences, for the profile question', () => {
+    expect(temporaryDifferenceSignals(facts({ buildingAssets: true }))).toEqual({
+      hints: ['företaget har byggnader eller markanläggningar'],
+    })
+    expect(temporaryDifferenceSignals(facts())).toEqual({ hints: [] })
   })
 })

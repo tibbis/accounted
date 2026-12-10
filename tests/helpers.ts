@@ -3,7 +3,6 @@
  */
 import { vi } from 'vitest'
 import type {
-  Receipt,
   Transaction,
   FiscalPeriod,
   JournalEntry,
@@ -110,40 +109,6 @@ export function createMockSupabase() {
 
 let _counter = 0
 const nextId = () => `test-${++_counter}`
-
-export function makeReceipt(overrides: Partial<Receipt> = {}): Receipt {
-  return {
-    id: nextId(),
-    user_id: 'user-1',
-    company_id: 'company-1',
-    image_url: 'https://example.com/receipt.jpg',
-    image_thumbnail_url: null,
-    status: 'confirmed',
-    extraction_confidence: 0.95,
-    merchant_name: 'ICA Maxi',
-    merchant_org_number: null,
-    merchant_vat_number: null,
-    receipt_date: '2024-06-15',
-    receipt_time: '14:30',
-    total_amount: 299.0,
-    currency: 'SEK',
-    vat_amount: 59.8,
-    is_restaurant: false,
-    is_systembolaget: false,
-    is_foreign_merchant: false,
-    representation_persons: null,
-    representation_purpose: null,
-    representation_business_connection: null,
-    source: 'upload',
-    email_from: null,
-    matched_transaction_id: null,
-    match_confidence: null,
-    raw_extraction: null,
-    created_at: '2024-06-15T14:30:00Z',
-    updated_at: '2024-06-15T14:30:00Z',
-    ...overrides,
-  }
-}
 
 export function makeTransaction(overrides: Partial<Transaction> = {}): Transaction {
   return {
@@ -361,6 +326,7 @@ export function makeCustomer(overrides: Partial<Customer> = {}): Customer {
     default_payment_terms: 30,
     invoice_reference: null,
     invoice_marking: null,
+    services_supplied_abroad: false,
     notes: null,
     created_at: '2024-01-01T00:00:00Z',
     updated_at: '2024-01-01T00:00:00Z',
@@ -389,6 +355,7 @@ export function makeSupplier(overrides: Partial<Supplier> = {}): Supplier {
     bank_account: null,
     iban: null,
     bic: null,
+    bank_name: null,
     clearing_number: null,
     account_number: null,
     default_expense_account: '6200',
@@ -473,6 +440,7 @@ export function makeCompanySettings(
     // (ML 17 kap. 24 §). Tests exercising the missing-number state override
     // vat_number to null explicitly.
     vat_registered: true,
+    vat_small_business_exemption: false,
     vat_number: 'SE556012579001',
     moms_period: 'quarterly',
     periodisk_sammanstallning_period: 'quarterly',
@@ -559,6 +527,7 @@ export function makeCompanySettings(
     invoice_footer_text: null,
     invoice_email_texts: null,
     invoice_payment_links_enabled: false,
+    invoice_send_order: null,
     send_invoice_reminders: true,
     reminder_text_overrides: null,
     reminder_days_level_1: 15,
@@ -982,25 +951,81 @@ export function createTableMockSupabase(
 
 /**
  * createTableMockSupabase answering from rows: every read applies the chain's
- * eq/neq/in/lt/lte/gt/gte/is/contains/order/limit to the table's rows, so a door gets what
+ * eq/neq/in/lt/lte/gt/gte/is/contains/or/order/limit/range to the table's rows, so a door gets what
  * a real query would return whichever way it asks. For a test of a rule across
  * doors, where a queue of answers would pin each door's reads instead of what
- * it concludes. Writes are recorded in `writes` and answer with the row.
+ * it concludes. Writes are recorded in `writes` and answer with the row, or
+ * with what `options.answerWrite` returns for them.
  */
 export function createRowsMockSupabase(
   tables: Record<string, Record<string, unknown>[]>,
   writes: { table: string; method: string; row: unknown }[] = [],
+  options: {
+    /**
+     * The answer to one write in place of the row (an error, or the rows an
+     * `.update().select()` returns); undefined keeps the row. Called once the
+     * write is recorded, when its chain is awaited: a row it adds to `tables`
+     * lands between the reads before that write and the reads after it.
+     */
+    answerWrite?: (write: { table: string; method: string; row: unknown }) => TableMockResult | undefined
+  } = {},
 ) {
   type Row = Record<string, unknown>
+  // PostgREST's logic tree, as .or() takes it: 'a.lt.x,and(a.eq.x,id.gt.y)'.
+  // The comparisons of the plain filters above; any other operator narrows
+  // nothing, as .or() did here before it was read.
+  const terms = (list: string): string[] => {
+    const parts: string[] = []
+    let depth = 0
+    let start = 0
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] === '(') depth++
+      else if (list[i] === ')') depth--
+      else if (list[i] === ',' && depth === 0) {
+        parts.push(list.slice(start, i))
+        start = i + 1
+      }
+    }
+    parts.push(list.slice(start))
+    return parts
+  }
+  const holds = (row: Row, term: string): boolean => {
+    const group = /^(and|or)\((.*)\)$/.exec(term)
+    if (group) return group[1] === 'and' ? terms(group[2]).every((t) => holds(row, t)) : anyOf(row, group[2])
+    const [column, op] = term.split('.', 2)
+    const value = term.slice(column.length + op.length + 2)
+    const cell = row[column]
+    if (op === 'eq') return String(cell) === value
+    if (op === 'neq') return String(cell) !== value
+    if (op === 'lt') return String(cell) < value
+    if (op === 'lte') return String(cell) <= value
+    if (op === 'gt') return String(cell) > value
+    if (op === 'gte') return String(cell) >= value
+    if (op === 'is') return value === 'null' ? (cell ?? null) === null : String(cell) === value
+    return true
+  }
+  const anyOf = (row: Row, list: string): boolean => terms(list).some((t) => holds(row, t))
   const answer = (rows: Row[], chain: { method: string; args: unknown[] }[]) => {
     let out = [...rows]
     let one = false
     let head = false
+    // Every .order() so far, first key first, as SQL's ORDER BY a, b reads.
+    const orders: { column: string; direction: number }[] = []
     for (const { method, args } of chain) {
       const [column, value] = args as [string, unknown]
-      if (method === 'eq') out = out.filter((row) => row[column] === value)
+      if (method === 'eq' && column.includes('.')) {
+        // A filter on an embedded resource ('document.sha256_hash'): the row
+        // carries the embed as a nested object.
+        const [embed, field] = column.split('.') as [string, string]
+        out = out.filter((row) => (row[embed] as Row | null | undefined)?.[field] === value)
+      } else if (method === 'eq') out = out.filter((row) => row[column] === value)
       else if (method === 'neq') out = out.filter((row) => row[column] !== value)
       else if (method === 'in') out = out.filter((row) => (value as unknown[]).includes(row[column]))
+      else if (method === 'not' && args[1] === 'in') {
+        // .not(column, 'in', '(a,b)'): PostgREST's list form.
+        const listed = String(args[2]).replace(/^\(|\)$/g, '').split(',')
+        out = out.filter((row) => !listed.includes(String(row[column])))
+      }
       else if (method === 'lt') out = out.filter((row) => String(row[column]) < String(value))
       else if (method === 'lte') out = out.filter((row) => String(row[column]) <= String(value))
       else if (method === 'gt') out = out.filter((row) => String(row[column]) > String(value))
@@ -1009,10 +1034,29 @@ export function createRowsMockSupabase(
       else if (method === 'contains') {
         const wanted = value as unknown[]
         out = out.filter((row) => Array.isArray(row[column]) && wanted.every((v) => (row[column] as unknown[]).includes(v)))
+      } else if (method === 'or') {
+        // A filter on an embedded resource ({ referencedTable }) is not read.
+        const options = args[1] as { referencedTable?: string; foreignTable?: string } | undefined
+        if (!options?.referencedTable && !options?.foreignTable) out = out.filter((row) => anyOf(row, String(column)))
       } else if (method === 'order') {
         const direction = (args[1] as { ascending?: boolean } | undefined)?.ascending === false ? -1 : 1
-        out.sort((a, b) => (String(a[column]) < String(b[column]) ? -1 : 1) * direction)
+        if (orders.length === 0) {
+          out.sort((a, b) => (String(a[column]) < String(b[column]) ? -1 : 1) * direction)
+        } else {
+          // A later key only breaks the ties of the earlier ones.
+          const keys = [...orders, { column, direction }]
+          out.sort((a, b) => {
+            for (const key of keys) {
+              const x = String(a[key.column])
+              const y = String(b[key.column])
+              if (x !== y) return (x < y ? -1 : 1) * key.direction
+            }
+            return 0
+          })
+        }
+        orders.push({ column, direction })
       } else if (method === 'limit') out = out.slice(0, Number(args[0]))
+      else if (method === 'range') out = out.slice(Number(args[0]), Number(args[1]) + 1)
       else if (method === 'single' || method === 'maybeSingle') one = true
       else if (method === 'select' && (args[1] as { head?: boolean } | undefined)?.head) head = true
     }
@@ -1025,7 +1069,10 @@ export function createRowsMockSupabase(
       const write = chain.find(({ method }) => ['insert', 'upsert', 'update', 'delete'].includes(method))
       if (!write) return answer(rows, chain)
       const row = write.args[0]
-      writes.push({ table, method: write.method, row })
+      const recorded = { table, method: write.method, row }
+      writes.push(recorded)
+      const answered = options.answerWrite?.(recorded)
+      if (answered) return answered
       if (write.method === 'insert' || write.method === 'upsert') {
         const added = { id: `new-${writes.length}`, ...(row as Row) }
         rows.push(added)
@@ -1065,6 +1112,26 @@ export function routeRpcCalls(rpc: { mock: { calls: unknown[][] } }): unknown[][
   return rpc.mock.calls.filter(([name]) => name !== IDEMPOTENCY_CLAIM_RPC)
 }
 
+/**
+ * The company_members read keepRowsOfCurrentMembers makes before a
+ * Skatteverket token row may serve a company
+ * (src/extensions/general/skatteverket/lib/resolve-auth.ts), answering that
+ * each of `userIds` is a member of every company the read asks about. For a
+ * hand-rolled stub whose token owners are all still in their company.
+ */
+export function companyMembersChain(userIds: readonly string[]) {
+  let companyIds: string[] = []
+  const chain: Record<string, unknown> = {}
+  for (const method of ['select', 'eq', 'order', 'range']) chain[method] = vi.fn(() => chain)
+  chain.in = vi.fn((_column: string, ids: string[]) => {
+    companyIds = ids
+    return chain
+  })
+  chain.then = (resolve: (value: unknown) => void) =>
+    resolve({ data: companyIds.flatMap((company_id) => userIds.map((user_id) => ({ company_id, user_id }))), error: null })
+  return chain
+}
+
 // ============================================================
 // Paging Supabase mock
 // ============================================================
@@ -1101,7 +1168,7 @@ interface MockOrder {
 }
 
 /** Two values in one order column, as Postgres compares them. */
-function compareLikePostgres(x: unknown, y: unknown, { ascending, nullsFirst }: MockOrder): number {
+export function compareLikePostgres(x: unknown, y: unknown, { ascending, nullsFirst }: MockOrder): number {
   const xNull = x === null || x === undefined
   const yNull = y === null || y === undefined
   if (xNull || yNull) return xNull === yNull ? 0 : xNull === nullsFirst ? -1 : 1

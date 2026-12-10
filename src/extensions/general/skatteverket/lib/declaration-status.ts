@@ -1,6 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createExtensionContext } from '@/lib/extensions/context-factory'
-import type { ExtensionSettings } from '@/lib/extensions/types'
 import type {
   SkvVatDeclarationStatusInput,
   SkvVatDeclarationStatusResult,
@@ -11,6 +10,10 @@ import { resolveRedovisare, resolveRedovisningsperiod } from './declaration-prep
 import { skvAuthCodeToStructured } from './error-map'
 import { isSkatteverketEnabled } from '@/lib/skatteverket/enabled'
 import { recordVatFilingConfirmed } from '@/lib/vat/filing-record-store'
+import { readVatFilings, vatFilingAfterLock, vatLockOf, type VatLock } from '@/lib/skatteverket/inlamnat'
+import { recordVatDecision } from '@/lib/reports/vat-skatteverket-decisions'
+import { createServiceClient } from '@/lib/supabase/server'
+import { getErrorMessage } from '@/lib/errors/get-error-message'
 
 /**
  * Registry-resolved read service for filed momsdeklarationer (issue #1663).
@@ -18,9 +21,10 @@ import { recordVatFilingConfirmed } from '@/lib/vat/filing-record-store'
  * Fetches Skatteverket's /inlamnat (the declaration as submitted) and/or
  * /beslutat (the beslut) views for one period, so API consumers (v1 REST) can
  * compare their books against actually-filed data. Read-only on SKV's side.
- * Locally it writes the regulator audit rows and, for a declaration this app
- * locked for signing that Skatteverket now has on file, the period's
- * confirmed filing record (confirmLockedSubmission below, crm#1607).
+ * Locally it writes the regulator audit rows, the beslut it read
+ * (fetchDeclarationView below) and, for a declaration this app locked for
+ * signing that Skatteverket now has on file, the period's confirmed filing
+ * record (confirmLockedSubmission below, crm#1607).
  *
  * Auth follows the company-scoped read model (#1673, resolve-auth.ts): the
  * caller's own token when they connected, otherwise any other member's active
@@ -59,13 +63,14 @@ export async function fetchVatDeclarationStatus(
     redovisare = await resolveRedovisare(supabase, companyId)
   } catch (err) {
     // Missing org number in company settings: a configuration problem the
-    // caller can fix, not a server error.
+    // caller can fix, not a server error. In Swedish, as this door has always
+    // answered it: the refusal's own text (SKV_ORG_NUMBER_MISSING) is English.
     return {
       ok: false,
       code: 'VALIDATION_ERROR',
       http_status: 400,
       error:
-        err instanceof Error ? err.message : 'Organisationsnummer saknas i företagsinställningar',
+        err instanceof Error ? getErrorMessage(err) : 'Organisationsnummer saknas i företagsinställningar',
     }
   }
 
@@ -87,8 +92,8 @@ export async function fetchVatDeclarationStatus(
         http_status: 401,
         error:
           resolved.reason === 'needs_reconsent'
-            ? 'Anslutningen mot Skatteverket behöver förnyas: Skatteverkets personliga inloggning räcker i ungefär tio timmar, så detta är normalt. Be användaren ansluta igen med BankID under Inställningar → Skatteverket. Bara en person kan göra det; försök inte igen förrän användaren bekräftat.'
-            : 'Inte ansluten till Skatteverket. Be användaren ansluta med BankID under Inställningar → Skatteverket.',
+            ? 'Anslutningen mot Skatteverket behöver förnyas: Skatteverkets personliga inloggning räcker i ungefär tio timmar, så detta är normalt. Be användaren ansluta igen med BankID under Inställningar → Kopplingar → Skatteverket. Bara en person kan göra det; försök inte igen förrän användaren bekräftat.'
+            : 'Inte ansluten till Skatteverket. Be användaren ansluta med BankID under Inställningar → Kopplingar → Skatteverket.',
       }
     }
 
@@ -108,11 +113,17 @@ export async function fetchVatDeclarationStatus(
       decided = result.body
     }
 
+    // A declaration this app locked for signing rides along with its lock, as
+    // on /declaration/submitted: the answer lists every filing of the period,
+    // and only one made after the lock is its signature (vatFilingAfterLock).
+    let lock: VatLock | null = null
     if (vatDeclarationOnFile(submitted, decided)) {
-      // Best effort: the answer is Skatteverket's, and a failed local write
-      // must not hide it. The cron still reconciles a period left behind.
+      // Best effort: the answer is Skatteverket's, and a failed local read or
+      // write must not hide it. The cron still reconciles a period left behind.
       try {
-        await confirmLockedSubmission(supabase, companyId, redovisningsperiod, ctx.settings)
+        const stored = await ctx.settings.get<unknown>(`submission_${redovisningsperiod}`)
+        lock = vatLockOf(stored)
+        await confirmLockedSubmission(supabase, companyId, stored, submitted)
       } catch (err) {
         ctx.log.warn('skv declaration-status: recording the confirmed filing failed', {
           message: err instanceof Error ? err.message : String(err),
@@ -120,7 +131,7 @@ export async function fetchVatDeclarationStatus(
       }
     }
 
-    return { ok: true, redovisare, redovisningsperiod, submitted, decided }
+    return { ok: true, redovisare, redovisningsperiod, submitted, decided, ...(lock ? { lock } : {}) }
   } catch (err) {
     if (err instanceof SkatteverketAuthError) {
       const mapped = skvAuthCodeToStructured(err.code)
@@ -144,7 +155,8 @@ export async function fetchVatDeclarationStatus(
  * Whether Skatteverket has a declaration on file for the period: /inlamnat or
  * /beslutat answered a body (nothing on file is a 404, read as null). One
  * test for the readers of fetchVatDeclarationStatus's answer: the filing is
- * recorded on it here, and the MCP status tool offers the lock on it.
+ * recorded on it here, and the MCP status tool offers the lock on it unless
+ * a declaration locked here still waits for its signature.
  */
 export function vatDeclarationOnFile(submitted: unknown, decided: unknown): boolean {
   return Boolean(submitted || decided)
@@ -166,14 +178,17 @@ export function vatDeclarationOnFile(submitted: unknown, decided: unknown): bool
  * to 'signed' and the kvittens email stay with the cron, which finds this row
  * still locked and records nothing twice (recordVatFilingConfirmed is a no-op
  * on a confirmed period).
+ *
+ * The record keeps the kvittensnummer and filing time of the filing that
+ * files the period: the one made after the lock once it is signed, otherwise
+ * the newest one on file (the filing a locked correction corrects).
  */
 async function confirmLockedSubmission(
   supabase: SupabaseClient,
   companyId: string,
-  redovisningsperiod: string,
-  settings: Pick<ExtensionSettings, 'get'>,
+  raw: unknown,
+  submitted: unknown,
 ): Promise<void> {
-  const raw = await settings.get<unknown>(`submission_${redovisningsperiod}`)
   const state = (typeof raw === 'string' ? JSON.parse(raw) : raw) as {
     status?: unknown
     periodType?: unknown
@@ -186,7 +201,15 @@ async function confirmLockedSubmission(
   const year = Number(state.year)
   const period = periodType === 'yearly' ? 1 : Number(state.period)
   if (!year || !period) return
-  await recordVatFilingConfirmed(supabase, companyId, { periodType, year, period })
+  const filings = readVatFilings(submitted)
+  const lock = vatLockOf(state)
+  const filing = (lock ? vatFilingAfterLock(filings, lock) : null) ?? filings[0] ?? null
+  await recordVatFilingConfirmed(
+    supabase,
+    companyId,
+    { periodType, year, period },
+    filing ? { reference: filing.kvittensnummer, filedAt: filing.filedAt } : {},
+  )
 }
 
 export type DeclarationViewFetch =
@@ -203,6 +226,11 @@ export type DeclarationViewFetch =
  * skv_error (expectJson) and fails as SKATTEVERKET_API_ERROR. The upstream
  * body is logged server-side only: forwarding it would leak Skatteverket
  * system details, so the caller gets the status and a generic sentence.
+ *
+ * A beslut read here is kept (lib/reports/vat-skatteverket-decisions.ts): which
+ * periods Skatteverket decided on their own places a helårsmoms period after
+ * a switch from shorter periods. Best effort: the answer is Skatteverket's
+ * either way, and the next read keeps it.
  */
 export async function fetchDeclarationView(
   auth: Parameters<typeof skvRequestWithAuth>[0],
@@ -248,6 +276,16 @@ export async function fetchDeclarationView(
           ? 'Skatteverket svarade med ett svar som inte kunde tolkas.'
           : `Skatteverket svarade med ${res.status}.`,
       },
+    }
+  }
+  if (view === 'beslutat' && body !== null) {
+    try {
+      await recordVatDecision(createServiceClient(), companyId, redovisningsperiod, body)
+    } catch (err) {
+      log.warn('skv declaration-status: keeping the beslut failed', {
+        redovisningsperiod,
+        message: err instanceof Error ? err.message : String(err),
+      })
     }
   }
   return { ok: true, body }

@@ -18,7 +18,7 @@ import { DEFAULT_LIMIT, MAX_LIMIT, decodeDefaultCursor, nextCursorFromPage } fro
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { getCanonicalAppOrigin } from '@/lib/domains/trusted-app-origin'
 import { isoDateSchema } from '@/lib/invariants/zod'
-import { formatPeriodLabel } from '@/lib/reports/period-dates'
+import { periodTitle } from '@/lib/pending-operations/period-title'
 import {
   getCompanyPaymentVerification,
   getPaymentsAvailability,
@@ -27,6 +27,7 @@ import {
 import { PAYMENTS_PAGE_PATH } from '@/lib/payments/orders/page-path'
 import { VERIFICATION_STATES } from '@/lib/payments/orders/verification-state'
 import { approvePaymentOrders, cancelPaymentOrder, unapprovePaymentOrders } from '@/lib/payments/orders/lifecycle'
+import { APPROVAL_NOTE_MAX_LENGTH, ApprovalNoteSchema } from '@/lib/payments/orders/approval-note'
 import { preparePaymentOrders } from '@/lib/payments/orders/prepare'
 import { prepareSkattekontoPaymentOrder } from '@/lib/payments/orders/prepare-skattekonto'
 import { refineSkattekontoSource, SKATTEKONTO_SOURCE_FIELDS, toSkattekontoSource } from '@/lib/payments/orders/skattekonto-sources'
@@ -34,12 +35,9 @@ import { BANK_ACCOUNTS_INCLUDED_PER_MONTH, BANK_PAYMENTS_INCLUDED_PER_MONTH, get
 import { isBankConfirming, PAYMENT_ORDER_STATUSES } from '@/lib/payments/orders/status'
 import type { PaymentOrderRow } from '@/lib/payments/orders/types'
 import { formatPayeeLabel } from '@/lib/payments/supplier-payee'
-import { maskPayeeAccount } from '@/lib/payments/bank-account'
-import { maskIban } from './supplier-payment-batches'
+import { maskIban, maskPayeeAccount } from '@/lib/payments/account-mask'
 import { defineOperation, type OperationContext } from './types'
-
-/** The Betalningar page: where a person approves and signs with BankID. */
-export { PAYMENTS_PAGE_PATH } from '@/lib/payments/orders/page-path'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const ORDER_ID = z
   .string()
@@ -72,11 +70,12 @@ const Payee = z.object({
     .string()
     .describe('The payee name as the order carries it (the supplier name, Skatteverket for a skattekonto payment, or the employee for a salary payment).'),
   source: z
-    .enum(['invoice', 'supplier', 'skatteverket', 'employee'])
+    .enum(['invoice', 'supplier', 'skatteverket', 'employee', 'manual'])
     .describe(
       'Where the account came from: the invoice (as the document states it), the supplier card, skatteverket ' +
-        '(a payment in to the skattekonto: bankgiro 5050-1055 with the company\'s OCR number, no supplier invoice), or employee ' +
-        '(one employee\'s net pay on a salary run, to the account on the employee card, no supplier invoice).',
+        '(a payment in to the skattekonto: bankgiro 5050-1055 with the company\'s OCR number, no supplier invoice), employee ' +
+        '(one employee\'s net pay on a salary run, to the account on the employee card, no supplier invoice), or manual ' +
+        '(a payment a person entered in Accounted with the payee typed in, no supplier invoice).',
     ),
   check: z
     .enum(['unchecked', 'known', 'new', 'changed'])
@@ -87,11 +86,12 @@ const Payee = z.object({
 })
 
 const Reference = z.object({
-  type: z.enum(['ocr', 'message']).describe('ocr: a valid OCR number; message: the invoice number sent as a message to the payee.'),
+  type: z.enum(['ocr', 'message']).describe('ocr: a valid OCR number; message: the reference the invoice states when it is no valid OCR, else the invoice number, sent as a message to the payee.'),
   value: z.string(),
 })
 
-const OrderOut = z.object({
+/** A payment order as every door answers it (also the salary run's bank payment, ./salary-run-bank-payment.ts). */
+export const OrderOut = z.object({
   payment_order_id: z.string().uuid(),
   supplier_invoice_id: z.string().uuid().nullable(),
   payment_order_batch_id: z
@@ -324,7 +324,7 @@ export const paymentOrdersList = defineOperation({
     description:
       'Returns the company\'s bank payment orders, newest first, cursor-paginated: status, amount, execution date, the payee as ' +
       'the order carries it (with its check), the reference, the bank\'s own status, and the supplier invoice each order pays. ' +
-      'Filter by one status, by open (everything not yet closed) or by supplier_invoice_id. Pass next_cursor from the answer ' +
+      'Filter by status (one status, open for everything not yet closed, or all) or by supplier_invoice_id. Pass next_cursor from the answer ' +
       'as cursor to get the next page; it is null on the last page.',
     useWhen: 'Following up bank payments: what is waiting for approval or signing, what the bank holds, what is paid.',
     doNotUseFor: 'Payment files (betalfiler): GET /supplier-payment-batches. Preparing a payment: POST /payment-orders.',
@@ -360,7 +360,8 @@ export const paymentOrdersList = defineOperation({
     title: 'List Payment Orders',
     description:
       'List bank payments (betalningar via banken), newest first: status, amount, payee, reference, the bank\'s status and the ' +
-      'supplier invoice paid. Filter by status, open, or supplier_invoice_id. Paginate with cursor = next_cursor.',
+      'supplier invoice paid. Filter by status (one status, "open" for orders not yet closed, or "all") or by ' +
+      'supplier_invoice_id. Paginate with cursor = next_cursor.',
     keywords: [
       'bankbetalningar',
       'betalningar via banken',
@@ -472,9 +473,15 @@ const SKIP_REASON = z
     'in_payment_file',
     'already_in_payment',
     'auto_debit',
+    'payee_abroad_incomplete',
+    'abroad_over_reporting_limit',
+    'abroad_rate_missing',
   ])
   .describe(
-    'not_payable: not approved (or paid, credited...); nothing_remaining; credit_note; foreign_currency (only SEK); payee_missing / payee_invalid ' +
+    'not_payable: not approved (or paid, credited...); nothing_remaining; credit_note; foreign_currency (another currency than SEK, where ' +
+      'payments abroad are not open: availability cross_border false); payee_abroad_incomplete (a payment abroad: the supplier card lacks a ' +
+      'foreign IBAN, the BIC, the bank name or a whole postal address); abroad_over_reporting_limit (a payment abroad above 150 000 kr, paid in ' +
+      'the online bank); abroad_rate_missing (the invoice has no exchange rate); payee_missing / payee_invalid ' +
       '(the supplier card has no valid bankgiro, plusgiro or clearing + account); reference_missing; attest_required (the attest policy requires ' +
       'attest and it has not been given); payee_unconfirmed / payee_rejected (the invoice states bank details the supplier card lacks, not ' +
       'approved or rejected by a person: gnubok_confirm_supplier_payee stages the approval); not_found; in_payment_file (sits in an active ' +
@@ -486,7 +493,7 @@ const PrepareWarning = z.object({
   code: z
     .enum(['unattested', 'ocr_invalid', 'payee_changed', 'payee_new', 'date_moved'])
     .describe(
-      'unattested: the invoice is not attested; ocr_invalid: the OCR fails its check digit, so the invoice number goes as a message; ' +
+      'unattested: the invoice is not attested; ocr_invalid: the OCR fails its check digit, so it goes as written as a message; ' +
         'payee_changed: the account differs from the supplier card; payee_new: never confirmed for this supplier. The payee warnings ' +
         'need a person\'s confirmation at approval. date_moved: the day asked for was no banking day; from and to say which.',
     ),
@@ -554,7 +561,8 @@ const SkattekontoPrepared = z.object({
         .describe(
           'late: the day is on or after the due date (Skatteverket charges kostnadsränta); date_moved: the day asked for was no banking ' +
             'day; not_filed: the declaration is not on record as filed; possible_duplicate: a bank payment to the skattekonto of the ' +
-            'same amount was executed since the period; same_due_date_parts: other declarations (parts) are due the same day (due), ' +
+            'same amount was made since the period, one warning per payment, executed or not gone out yet (status, ' +
+            'requested_execution_date, pays_declaration); same_due_date_parts: other declarations (parts) are due the same day (due), ' +
             'total for all: pay them as one with suggested_source.',
         ),
       due: z.string().optional(),
@@ -562,6 +570,12 @@ const SkattekontoPrepared = z.object({
       to: z.string().optional(),
       payment_order_id: z.string().optional(),
       executed_at: z.string().nullable().optional(),
+      status: z.string().optional().describe('possible_duplicate: where that payment stands (a payment order status).'),
+      requested_execution_date: z.string().optional().describe('possible_duplicate: the day that payment goes out (YYYY-MM-DD).'),
+      pays_declaration: z
+        .boolean()
+        .optional()
+        .describe('possible_duplicate: true when that payment is executed or signed, so the bank pays it; false while it waits for a person to approve or sign it.'),
       source: z.enum(['vat_declaration', 'agi']).optional().describe('With several declarations in the payment: the one the warning is about.'),
       period: z.string().optional(),
       parts: z.array(DueDatePart).optional(),
@@ -638,7 +652,7 @@ export const paymentOrdersPrepare = defineOperation({
       'Creates one draft payment order per payable supplier invoice, from one of the company\'s own bank accounts: the remaining ' +
       'amount, the due date (the banking day before it when it falls on a weekend or holiday, or today when that has passed) unless ' +
       'execution_date is given, the supplier\'s bankgiro, plusgiro or bank ' +
-      'account, and the OCR or invoice number as reference. Nothing reaches the bank: a draft is approved by a person ' +
+      'account, and as reference the OCR, else the invoice\'s payment reference as written, else the invoice number. Nothing reaches the bank: a draft is approved by a person ' +
       '(POST /payment-orders/approve) and then signed with BankID on the Betalningar page in Accounted. The database decides each ' +
       'order\'s payee check (known, new, changed) from the supplier card, the invoice and payments a person already approved; new and ' +
       'changed accounts need that person\'s confirmation at approval. Invoices that cannot be paid are skipped with a reason; the ' +
@@ -665,12 +679,12 @@ export const paymentOrdersPrepare = defineOperation({
       'PAYMENT_ORDERS_INELIGIBLE: no invoice in the selection is payable; details.skipped names each reason.',
       'An invoice already in an open bank payment or an active betalfil is skipped (already_in_payment, in_payment_file), never paid twice.',
       'use_stated_payee_for pays the account the invoice states instead of the supplier card for the listed invoices; the database then marks the order\'s payee changed and a person confirms it at approval.',
-      'Only SEK; at most 100 invoices per call; execution_date may not be in the past.',
+      'SEK invoices; another currency only where availability says cross_border (paid abroad from the SEK account under the bank\'s exchange quote, one payment per BankID); at most 100 invoices per call; execution_date may not be in the past.',
       'Send supplier_invoice_ids or skattekonto, never both.',
       'One open payment to Skatteverket per execution_date: an unsigned one takes the amount as an addition (skattekonto.merged_into); a signed one refuses SKATTEKONTO_PAYMENT_ALREADY_IN_PAYMENT, pick another day. VAT and AGI due the same day: source due_date. Paying one alone warns same_due_date_parts.',
       'source due_date never nets: a declaration asking for nothing (a refund in ruta 49, already paid) is left out and listed in skattekonto.combined.excluded.',
       'SKATTEKONTO_PAYMENT_NOTHING_DUE: the declaration asks for no payment (details.reason refund, zero, already_paid, period_not_ended; for due_date also no_declaration, nothing_payable) or nothing is due on the skattekonto; skattekonto.amount pays in anyway.',
-      'skattekonto.warnings not_filed: the declaration is not on record as filed; possible_duplicate: a bank payment to the skattekonto of the same amount was executed since the period. Tell the person before they sign.',
+      'skattekonto.warnings not_filed: the declaration is not on record as filed; possible_duplicate: a bank payment to the skattekonto of the same amount was made since the period, one warning per payment: executed or signed (pays_declaration true), or waiting for a person to approve or sign it (pays_declaration false), with its status and requested_execution_date. Tell the person before they sign: one not signed is signed or cancelled on the Betalningar page instead of paying again. When a possible_duplicate has the payment_order_id of merged_into, this amount was added to a payment that already held the same amount, so it now holds it twice: tell the person, who cancels it there unless both are meant. An addition of another amount (moms and AGI due the same day) is no duplicate.',
     ],
     example: {
       request: { supplier_invoice_ids: [EXAMPLE_INVOICE_ID], cash_account_id: EXAMPLE_ACCOUNT_ID },
@@ -692,7 +706,7 @@ export const paymentOrdersPrepare = defineOperation({
       .min(1)
       .max(100)
       .optional()
-      .describe('The supplier invoices to pay (supplier_invoice_id), 1-100. Only SEK. Omit when skattekonto is sent.'),
+      .describe('The supplier invoices to pay (supplier_invoice_id), 1-100. SEK, or another currency where availability says cross_border. Omit when skattekonto is sent.'),
     skattekonto: SkattekontoPayment.optional().describe(
       'Instead of supplier_invoice_ids: one payment in to the skattekonto (bankgiro 5050-1055, the company\'s OCR number).',
     ),
@@ -771,18 +785,20 @@ export const paymentOrdersPrepare = defineOperation({
           | undefined
         if (skattekonto) {
           if (skattekonto.source === 'due_date') {
-            return `Förbered bankbetalning till Skatteverket: allt som förfaller ${skattekonto.due_date}`
+            return stagedTitle('prepare_skattekonto_payment_due')`Förbered bankbetalning till Skatteverket: allt som förfaller ${skattekonto.due_date}`
           }
           if (skattekonto.source === 'vat_declaration') {
-            return `Förbered bankbetalning till Skatteverket: moms ${formatPeriodLabel(skattekonto.period_type as 'monthly' | 'quarterly' | 'yearly', Number(skattekonto.year), Number(skattekonto.period))}`
+            return stagedTitle('prepare_skattekonto_payment_vat')`Förbered bankbetalning till Skatteverket: moms ${periodTitle(skattekonto.period_type as 'monthly' | 'quarterly' | 'yearly', Number(skattekonto.year), Number(skattekonto.period))}`
           }
           if (skattekonto.source === 'agi') {
-            return `Förbered bankbetalning till Skatteverket: arbetsgivardeklaration ${skattekonto.year}-${String(skattekonto.month).padStart(2, '0')}`
+            return stagedTitle('prepare_skattekonto_payment_agi')`Förbered bankbetalning till Skatteverket: arbetsgivardeklaration ${skattekonto.year}-${String(skattekonto.month).padStart(2, '0')}`
           }
-          return 'Förbered bankbetalning till Skatteverket'
+          return stagedTitle('prepare_skattekonto_payment')`Förbered bankbetalning till Skatteverket`
         }
         const count = Array.isArray(input.supplier_invoice_ids) ? input.supplier_invoice_ids.length : 0
-        return `Förbered bankbetalning: ${count} ${count === 1 ? 'leverantörsfaktura' : 'leverantörsfakturor'}`
+        return count === 1
+          ? stagedTitle('prepare_payment_orders_one')`Förbered bankbetalning: ${count} leverantörsfaktura`
+          : stagedTitle('prepare_payment_orders')`Förbered bankbetalning: ${count} leverantörsfakturor`
       },
     },
   },
@@ -863,8 +879,13 @@ export const paymentOrdersApprove = defineOperation({
       'An order to an account that is new for the supplier or differs from the supplier card (payee.check new or changed) needs ' +
       'its invoice named in confirmed_payee_invoice_ids: one confirmation per invoice, never one flag for a whole selection. ' +
       'Nothing reaches the bank: signing with BankID happens on the Betalningar page, by a person. All or nothing: a draft that ' +
-      'changed meanwhile fails the request. Undo with POST /payment-orders/unapprove.',
-    useWhen: 'The person behind the API key has checked the drafts and attests them before signing in Accounted.',
+      'changed meanwhile fails the request. Undo with POST /payment-orders/unapprove. ' +
+      'Accounted records the key\'s user as the approver. When the call relays an approval made in your own system (a client ' +
+      'who attested in your portal), name that person in approval_note: it is kept in each payment\'s history and shown on the ' +
+      'Betalningar page.',
+    useWhen:
+      'The person behind the API key has checked the drafts and attests them, or the key relays an approval a person made in ' +
+      'your own system (name them in approval_note), before signing in Accounted.',
     doNotUseFor: 'Signing (only a person signs, in Accounted) or preparing (POST /payment-orders).',
     pitfalls: [
       'PAYMENT_ORDERS_PAYEE_CONFIRMATION_REQUIRED: details.invoices lists the invoices whose account must be confirmed; resend with them in confirmed_payee_invoice_ids after checking the account.',
@@ -873,7 +894,7 @@ export const paymentOrdersApprove = defineOperation({
       'Not offered over MCP: attestation is a person\'s act. An agent prepares and hands out the Betalningar link.',
     ],
     example: {
-      request: { payment_order_ids: [EXAMPLE_ORDER_ID] },
+      request: { payment_order_ids: [EXAMPLE_ORDER_ID], approval_note: 'Approved in our client portal by Anna Berg' },
       response: { data: { approved_payment_order_ids: [EXAMPLE_ORDER_ID], sign_in_app: 'https://app.accounted.se/payments' }, meta: META },
     },
   },
@@ -884,6 +905,10 @@ export const paymentOrdersApprove = defineOperation({
       .max(100)
       .optional()
       .describe('Supplier invoice ids whose payee account the person checked; required for every order with payee.check new or changed.'),
+    approval_note: ApprovalNoteSchema.optional().describe(
+      `Who approved in your own system when this call relays their approval, e.g. the person who attested in your portal. One line, at most ${APPROVAL_NOTE_MAX_LENGTH} characters. ` +
+        'Kept in each payment\'s history and shown on the Betalningar page; the key\'s user stays the approver on record.',
+    ),
   }),
   output: z.object({
     approved_payment_order_ids: z.array(z.string().uuid()),
@@ -902,6 +927,7 @@ export const paymentOrdersApprove = defineOperation({
     const outcome = await approvePaymentOrders(ctx, {
       orderIds: input.payment_order_ids,
       confirmedPayeeInvoiceIds: input.confirmed_payee_invoice_ids,
+      approvalNote: input.approval_note,
     })
     if (!outcome.ok || outcome.dryRun) return outcome
     return {
@@ -1008,7 +1034,7 @@ export const paymentOrdersCancel = defineOperation({
       'Stage cancelling a bank payment. Before the bank has it the draft is cancelled in Accounted; after that the bank is asked and ' +
       'the order is cancelled only when the bank confirms. An executed payment cannot be cancelled.',
     keywords: ['makulera betalning', 'avbryt bankbetalning', 'stoppa betalning', 'ta bort betalningsuppdrag', 'återkalla betalning'],
-    stage: { pendingType: 'cancel_payment_order', title: () => 'Makulera bankbetalning' },
+    stage: { pendingType: 'cancel_payment_order', title: () => stagedTitle('cancel_payment_order')`Makulera bankbetalning` },
   },
   run: async (ctx, { payment_order_id }, { dryRun }) => {
     const outcome = await cancelPaymentOrder(ctx, { orderId: payment_order_id, dryRun })
@@ -1035,7 +1061,7 @@ export const paymentsAvailability = defineOperation({
     description:
       'Answers available (a payment provider serves this installation, the company is on a paid plan and it is not a sandbox), ' +
       'why not when it is false (reason: no_provider, not_in_pilot, subscription, sandbox), the provider, and the company\'s bank accounts with ' +
-      'payable true or a reason (account_disabled, not_sek, iban_missing, bank_unknown, bank_not_supported: the payment provider does not pay from this bank, Svea Bank today). signer_known says whether the calling ' +
+      'payable true or a reason (account_disabled, not_sek, iban_missing, bank_unknown, bank_not_supported: the payment provider does not pay from this bank, Svea Bank and Ålandsbanken today). signer_known says whether the calling ' +
       'person has a BankID login on file, so signing needs no typed personnummer. IBANs are masked.',
     useWhen: 'Before preparing a bank payment: pick a payable cash_account_id.',
     doNotUseFor: 'Payment files, which need no provider (GET /supplier-payment-batches/preview).',
@@ -1051,6 +1077,7 @@ export const paymentsAvailability = defineOperation({
           provider: 'open_payments',
           accounts: [{ cash_account_id: EXAMPLE_ACCOUNT_ID, name: 'Företagskonto', ledger_account: '1930', iban: 'SE35 **** 0003', bank_name: 'Swedbank', payable: true, reason: null }],
           signer_known: true,
+          cross_border: false,
         },
         meta: META,
       },
@@ -1073,6 +1100,9 @@ export const paymentsAvailability = defineOperation({
       }),
     ),
     signer_known: z.boolean(),
+    cross_border: z
+      .boolean()
+      .describe('Supplier invoices in another currency can be paid abroad from a SEK account under the bank\'s exchange quote; false: only SEK invoices.'),
   }),
   http: { method: 'GET', path: '/api/v1/companies/:companyId/payment-orders/availability' },
   mcp: {
@@ -1119,9 +1149,10 @@ export const paymentsUsage = defineOperation({
       'sent it to the provider, not the month it was drafted. included_payments is what the month includes (10 unless raised ' +
       'for the company) and cap_payments the hard stop: the same number, or a higher safety ceiling once billed_above_included ' +
       'is true and payments above what is included cost unit_price_ore each, billed in arrears. extra_offered says that charge ' +
-      'can be accepted; only a person with the admin role accepts it, under Settings, Billing, Usage. subscription_required says ' +
+      'can be accepted; only a person with the admin role accepts it, under Settings → Company → Subscription → Usage. subscription_required says ' +
       'it would be, but the company has no subscription of its own (a trial or a free period) and stops at what is included until a ' +
-      'person starts one under Settings, Billing. remaining_payments is what the ' +
+      'person starts one under Settings → Company → Subscription. subscription_starting says the company has one, started during the trial, and ' +
+      'stops at what is included until its first charge at the end of the trial; nothing is to be started. remaining_payments is what the ' +
       'month still takes, and a BankID signing that would pass the cap is refused with BANK_PAYMENTS_ALLOWANCE_EXCEEDED. ' +
       'Accounts are counted, not capped. Payment files are not counted. The month defaults to the current one.',
     useWhen: 'Before a batch of bank payments, to see how many the month still takes.',
@@ -1142,6 +1173,7 @@ export const paymentsUsage = defineOperation({
           extra_offered: false,
           billed_above_included: false,
           subscription_required: false,
+          subscription_starting: false,
           unit_price_ore: 200,
           remaining_payments: BANK_PAYMENTS_INCLUDED_PER_MONTH - 4,
           extra_payments: 0,
@@ -1168,6 +1200,7 @@ export const paymentsUsage = defineOperation({
     extra_offered: z.boolean(),
     billed_above_included: z.boolean(),
     subscription_required: z.boolean(),
+    subscription_starting: z.boolean(),
     unit_price_ore: z.number().int(),
     remaining_payments: z.number().int(),
     extra_payments: z.number().int(),

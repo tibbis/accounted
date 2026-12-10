@@ -2,18 +2,19 @@ import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import type { StoredSkattekontoTransaction } from '@/types/skatteverket'
 import { z } from 'zod'
 import { requestCspNonce } from '@/lib/security/csp'
+import { renderPopupOutcomePage } from '@/lib/branding/popup-outcome-page'
 import { parseEntityType } from '@/lib/company/entity-type'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Extension, ExtensionContext } from '@/lib/extensions/types'
 import { NextResponse, after } from 'next/server'
-import { isTimeoutError, TimeoutError } from '@/lib/http/fetch-with-timeout'
+import { isTimeoutError, SKATTEVERKET_EXCHANGE_TIMEOUT_MS, TimeoutError } from '@/lib/http/fetch-with-timeout'
 import { capabilityBlockedResponse, requireCapability } from '@/lib/entitlements/has-capability'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import { isMembershipActive } from '@/lib/entitlements/multi-user'
 import { isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { isUuid } from '@/lib/invariants/uuid'
 import { buildAuthorizeUrl, exchangeCodeForTokens, generatePkcePair } from './lib/oauth'
-import { skatteverketConnectorMode, startConnectorAuthorization } from './lib/connector-mode'
+import { ConnectorAuthorizationRefusedError, skatteverketConnectorMode, startConnectorAuthorization } from './lib/connector-mode'
 import { isConnectorState, verifyConnectorState } from '@/lib/connect/hosted/state'
 import {
   requireFlowInitiator,
@@ -23,27 +24,32 @@ import {
   consumeOAuthFlowHandoff,
   consumeOAuthFlowState,
   createOAuthFlow,
+  inspectOAuthFlowHandoff,
+  inspectOAuthFlowState,
   mintOAuthFlowHandoff,
-  newOAuthFlowId,
   peekOAuthFlowHandoff,
   peekOAuthFlowState,
   purgeExpiredOAuthFlows,
   requestMatchesOrigin,
   resolveOAuthOrigin,
   type OAuthFlow,
+  type UsedOAuthFlow,
 } from '@/lib/auth/oauth-flows'
+import { newSkvOAuthState } from './lib/oauth-routing'
 import { storeTokens, getTokens, deleteTokens, getTokenHealth } from './lib/token-store'
 import { skvRequest, SkatteverketAuthError, getSkatteverketEnvironment, isApigwClientRefusal, skvUnreachable, skvUnavailableAnswer } from './lib/api-client'
 import { skvAuthCodeToStructured } from './lib/error-map'
 import {
   buildMomsuppgift,
+  orgNumberMissingRefusal,
   resolveRedovisare,
   type VatDeclarationPrep,
 } from './lib/declaration-prep'
-import { submitVatDeclarationChain, vatDeclarationIncompleteFailure } from './lib/vat-submit'
+import { readVatDeclarationForFiling, submitVatDeclarationChain, vatDeclarationIncompleteFailure } from './lib/vat-submit'
 import { readVatRefusal, SKV_SERVICE_FAILING_SV, type VatRefusal, type VatRefusalStep } from './lib/vat-refusal'
 import { awaitingSignatureOf } from './lib/submission-state'
-import { vatFilingVerdict } from '@/lib/reports/vat-close-check'
+import { lockedSubmissionState } from './lib/vat-lock-state'
+import { vatLockOf } from '@/lib/skatteverket/inlamnat'
 import {
   agiRunTarget,
   createAgiSigningLink,
@@ -61,8 +67,10 @@ import {
   markConnectionRevoked,
   recordProbeResult,
 } from './lib/connection-store'
-import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { errorResponseFromCode, extractBookkeepingDetails } from '@/lib/errors/get-structured-error'
+import { toError } from '@/lib/errors/to-error'
 import { userFacingFailure } from '@/lib/errors/get-error-message'
+import { isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { currentSkvEnvironment, hasOmbudReadAccess, isSystemReadActive, resolveReadAuth } from './lib/resolve-auth'
 import { probeCompanyGrants } from './lib/grant-probe'
 import { formatRedovisare } from '@/lib/skatteverket/format'
@@ -72,6 +80,8 @@ import { ombudAppointment } from '@/lib/skatteverket/ombud-appointment'
 import { ombudVerifyRetryAfterSeconds } from '@/lib/skatteverket/ombud-verify-retry'
 import { resolveSkattekontoAccount, type SkattekontoLedgerAccount } from '@/lib/skatteverket/skattekonto-account'
 import { readSkattekontoOpeningDate } from '@/lib/skatteverket/skattekonto-open-rows'
+import { isSkattekontoNotInBooksRefusal, readSkattekontoInBooksOrDefault } from '@/lib/company/skattekonto-in-books'
+import { getErrorEntry, type StructuredErrorEntry } from '@/lib/errors/structured-errors'
 import { createUtseOmbudDeepLink, OMBUD_COMPANY_GUIDE_URL, OMBUD_ROLE_KEYS, OmbudApiError } from './lib/ombud-client'
 import { createExtensionContext } from '@/lib/extensions/context-factory'
 import type {
@@ -97,7 +107,8 @@ import {
 } from './lib/skattekonto-sync'
 import { fetchDeclarationView, fetchVatDeclarationStatus } from './lib/declaration-status'
 import { runPostConnectRefresh } from './lib/post-connect-refresh'
-import { declarationKvittens, newestAgiKvittens, promoteAgiDeclaration } from './lib/agi-kvittens-reconcile'
+import { declarationKvittens, filedRunIds, newestAgiKvittens, promoteAgiDeclaration } from './lib/agi-kvittens-reconcile'
+import { isSalaryExtraRunsEnabled } from '@/lib/env/salary-extra-runs-switch'
 import { recordAgiKvittenser } from './lib/agi-kvittens-history'
 import { readAgiSubmissionStatus } from './lib/agi-submission-status'
 import {
@@ -130,9 +141,17 @@ const log = createLogger('skatteverket')
 
 // Every state or handoff failure on the unauthenticated callback gets this
 // one message: unknown, forged, expired, replayed, wrong origin. Telling the
-// caller which one would make the route an oracle for live flows.
+// caller which one would make the route an oracle for live flows; the server
+// log names the check that refused.
 const SKV_STATE_REJECTED_MESSAGE =
   'Anslutningen kunde inte verifieras (ogiltig eller förbrukad state). Stäng fliken och försök ansluta igen.'
+
+// How long after the first delivery consumed the state a second delivery
+// waits for that first one to store the connection: the token exchange's
+// own timeout plus the hops and the store around it. A phone that opens
+// Skatteverket's redirect in two tabs sends both within a few seconds.
+const SKV_REPLAY_WAIT_AFTER_USE_MS = SKATTEVERKET_EXCHANGE_TIMEOUT_MS + 7_000
+const SKV_REPLAY_POLL_MS = 500
 
 // Answered only when the session vanished between the identity check and
 // the consume (a race, not the normal path: a session-less arrival is sent
@@ -389,7 +408,10 @@ async function resolveConnectCompany(
     .eq('company_id', requested)
     .eq('user_id', ctx.userId)
     .maybeSingle()
-  if (error) return { ok: false, status: 500, message: 'Behörighetskontroll misslyckades.' }
+  if (error) {
+    log.error('connect company membership read failed', toError(error))
+    return { ok: false, status: 500, message: 'Behörighetskontroll misslyckades.' }
+  }
   const role = (data as { role?: string | null } | null)?.role ?? null
   if (!role || isInvoicerRole(role) || !(await isMembershipActive(ctx.supabase, requested, role))) {
     return { ok: false, status: 403, message: CONNECT_COMPANY_REFUSED_MESSAGE }
@@ -400,6 +422,66 @@ async function resolveConnectCompany(
 /** `path` with one more query parameter. */
 function withQueryParam(path: string, key: string, value: string): string {
   return `${path}${path.includes('?') ? '&' : '?'}${key}=${encodeURIComponent(value)}`
+}
+
+// The pages the OAuth tab shows. Injection-safety invariants: the opener
+// origin a page posts to is either deployment configuration
+// (NEXT_PUBLIC_APP_URL) or a server-validated origin, never request input,
+// and jsLiteral JSON-encodes and escapes `<` so embedded values cannot break
+// out of the script context. The per-response CSP nonce below is defense in
+// depth on top of that: even injected markup could never execute.
+function jsLiteral(value: unknown): string {
+  return JSON.stringify(value ?? '').replace(/</g, '\\u003c')
+}
+
+// CSP allows only the nonce-carrying inline script; everything else is
+// blocked. The nonce is the proxy's for this request, so the script also runs
+// under the proxy's CSP header (the only one a self-hosted `next start`
+// delivers). Cache-Control: no-store because the callback URL carries a
+// one-shot authorization code and must never be cached.
+function responseHeaders(nonce: string): Record<string, string> {
+  return {
+    'Content-Type': 'text/html; charset=utf-8',
+    'Content-Security-Policy':
+      `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'`,
+    'Cache-Control': 'no-store',
+    'Referrer-Policy': 'no-referrer',
+  }
+}
+
+/**
+ * A failed step in the OAuth tab: the opener (the connect panel that opened
+ * the tab) is told the reason and shows it, and the tab keeps it on screen
+ * unless `closeTab`. A tab without an opener (a full-page flow) goes to
+ * `fallbackUrl`, whose page shows the reason; location.replace drops this URL
+ * from history.
+ */
+function oauthErrorPage(
+  request: Request,
+  reason: string,
+  openerOrigin: string,
+  fallbackUrl: string,
+  options: { closeTab?: boolean } = {},
+): Response {
+  const nonce = requestCspNonce(request.headers)
+  const html = renderPopupOutcomePage({
+    title: 'Anslutningen misslyckades',
+    message: reason,
+    note: 'Du kan stänga det här fönstret.',
+    cspNonce: nonce,
+    script: `
+    if (window.opener) {
+      window.opener.postMessage({ type: 'skatteverket-oauth-error', reason: ${jsLiteral(reason)} }, ${jsLiteral(openerOrigin)});
+      ${options.closeTab ? 'window.close();' : ''}
+    } else {
+      window.location.replace(${jsLiteral(fallbackUrl)});
+    }
+  `,
+  })
+  return new Response(html, {
+    status: 200,
+    headers: responseHeaders(nonce),
+  })
 }
 
 /**
@@ -527,6 +609,7 @@ async function requireSkvWriteRole(ctx: ExtensionContext): Promise<NextResponse 
     .maybeSingle()
 
   if (error) {
+    log.error('write role read failed', toError(error))
     return NextResponse.json(
       { error: 'Behörighetskontroll misslyckades.' },
       { status: 500 },
@@ -607,7 +690,7 @@ export const skatteverketExtension: Extension = {
         const blocked = await requireSkvCapability({ ...ctx, companyId })
         if (blocked) return blocked
 
-        const state = newOAuthFlowId()
+        const state = newSkvOAuthState()
         let redirectUri = `${getSkvOauthBaseUrl()}/api/extensions/ext/skatteverket/callback`
 
         // Generate PKCE pair: verifier persisted server-side, challenge sent
@@ -637,6 +720,19 @@ export const skatteverketExtension: Extension = {
             connectorState = started.connectorState
             authorizeUrl = started.authorizeUrl
           } catch (err) {
+            // The connector key covers no more companies: a reason the person
+            // can act on, not a fault here, so it is said where they came from.
+            // The connect panels open this route in a new tab and wait for the
+            // tab's message, which the callback's error page also sends; a
+            // page that navigated here itself gets the reason as skv_error.
+            if (err instanceof ConnectorAuthorizationRefusedError && err.code === 'CONNECTOR_COMPANY_LIMIT') {
+              const message = getErrorEntry('CONNECTOR_COMPANY_LIMIT')?.message_sv
+              if (returnTo && message) {
+                log.warn('connector key covers no more companies', { companyId })
+                return oauthErrorPage(request, message, origin, `${origin}${withQueryParam(returnTo, 'skv_error', message)}`)
+              }
+              return errorResponseFromCode('CONNECTOR_COMPANY_LIMIT', log)
+            }
             log.error('connector authorize-url failed', err as Error, { companyId })
             return NextResponse.json(
               {
@@ -695,6 +791,9 @@ export const skatteverketExtension: Extension = {
         const state = url.searchParams.get('state')
         const error = url.searchParams.get('error')
         const handoffId = url.searchParams.get('handoff')
+        // A second delivery of a spent state, bounced here from the
+        // registered callback host (refuseOrReplayState below).
+        const replayState = url.searchParams.get('replay')
         // Where the opener tab lives. The canonical app origin until the flow
         // row says otherwise; never derived from the request itself.
         let responseOrigin = new URL(appUrl).origin
@@ -720,28 +819,9 @@ export const skatteverketExtension: Extension = {
           return NextResponse.redirect(ret.toString())
         }
 
-        // Injection-safety invariants: responseOrigin is either deployment
-        // configuration (NEXT_PUBLIC_APP_URL) or a server-validated origin
-        // written by /authorize, never callback input, and jsLiteral
-        // JSON-encodes and escapes `<` so embedded values cannot break out of
-        // the script context. The per-response CSP nonce below is defense in
-        // depth on top of that: even injected markup could never execute.
-        const jsLiteral = (value: unknown) =>
-          JSON.stringify(value ?? '').replace(/</g, '\\u003c')
-
-        // CSP allows only the nonce-carrying inline script; everything else
-        // is blocked. The nonce is the proxy's for this request, so the
-        // script also runs under the proxy's CSP header (the only one a
-        // self-hosted `next start` delivers). Cache-Control: no-store because
-        // the callback URL carries a one-shot authorization code and must
-        // never be cached.
-        const responseHeaders = (nonce: string) => ({
-          'Content-Type': 'text/html; charset=utf-8',
-          'Content-Security-Policy':
-            `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'`,
-          'Cache-Control': 'no-store',
-          'Referrer-Policy': 'no-referrer',
-        })
+        // responseOrigin is the opener origin of the pages below (jsLiteral,
+        // responseHeaders): deployment configuration or the server-validated
+        // origin written by /authorize, never callback input.
 
         // Build an HTML response that detects whether we're running inside an
         // OAuth popup. If `window.opener` exists, post a message back to the
@@ -753,14 +833,19 @@ export const skatteverketExtension: Extension = {
         // callback into a guaranteed state error.
         const respondWithSuccess = (fallbackPath: string) => {
           const nonce = requestCspNonce(request.headers)
-          const html = `<!DOCTYPE html><html><body><script nonce="${nonce}">
+          const html = renderPopupOutcomePage({
+            title: 'Anslutningen lyckades',
+            note: 'Du kan stänga det här fönstret.',
+            cspNonce: nonce,
+            script: `
             if (window.opener) {
               window.opener.postMessage({ type: 'skatteverket-oauth-success' }, ${jsLiteral(responseOrigin)});
               window.close();
             } else {
               window.location.replace(${jsLiteral(`${responseOrigin}${fallbackPath}`)});
             }
-          </script><p>Anslutningen lyckades. Du kan stänga denna flik.</p></body></html>`
+          `,
+          })
           return new Response(html, {
             status: 200,
             headers: responseHeaders(nonce),
@@ -778,30 +863,16 @@ export const skatteverketExtension: Extension = {
           reason: string,
           fallbackPath: string,
           options: { closeTab?: boolean } = {},
-        ) => {
-          const nonce = requestCspNonce(request.headers)
-          const escapedReason = reason
-            .replace(/&/g, '&amp;')
-            .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;')
-          const html = `<!DOCTYPE html><html><body><script nonce="${nonce}">
-            if (window.opener) {
-              window.opener.postMessage({ type: 'skatteverket-oauth-error', reason: ${jsLiteral(reason)} }, ${jsLiteral(responseOrigin)});
-              ${options.closeTab ? 'window.close();' : ''}
-            } else {
-              window.location.replace(${jsLiteral(`${responseOrigin}${fallbackPath}`)});
-            }
-          </script><p>Anslutningen misslyckades: ${escapedReason}</p><p>Du kan stänga denna flik.</p></body></html>`
-          return new Response(html, {
-            status: 200,
-            headers: responseHeaders(nonce),
-          })
-        }
+        ) => oauthErrorPage(request, reason, responseOrigin, `${responseOrigin}${fallbackPath}`, options)
 
         const defaultErrorPath = (msg: string) =>
           `/reports?tab=vat-declaration&skv_error=${encodeURIComponent(msg)}`
+        const successPathFor = (returnTo: string | null) =>
+          returnTo
+            ? `${returnTo}${returnTo.includes('?') ? '&' : '?'}skv_connected=true`
+            : `/reports?tab=vat-declaration&skv_connected=true`
 
-        if (!handoffId && ((!code && !error) || !state)) {
+        if (!handoffId && !replayState && ((!code && !error) || !state)) {
           return respondWithError('Saknar auktoriseringskod', defaultErrorPath('Saknar auktoriseringskod'), { closeTab: true })
         }
 
@@ -813,7 +884,9 @@ export const skatteverketExtension: Extension = {
         // provider's state. Both consumes are atomic and single-use, and
         // every failure (unknown, forged, expired, replayed, wrong origin) is
         // the same answer: this route is unauthenticated and must not be an
-        // oracle. The handoff is claimed for the validated origin this
+        // oracle. The one exception is answerReplay below: a second delivery
+        // of a spent state, for its own signed-in initiator whose connection
+        // that flow stored. The handoff is claimed for the validated origin this
         // request arrived on: decided by host with the scheme from
         // configuration, so a proxy that drops x-forwarded-proto cannot make
         // hop 2 disagree with what /authorize recorded.
@@ -834,6 +907,15 @@ export const skatteverketExtension: Extension = {
         // can be revoked between /authorize and this callback (#1091), and
         // a revoked initiator must not burn the one-shot provider code on
         // the way to being refused.
+        const isCompanyMember = async (companyId: string, userId: string) => {
+          const { data: membership } = await db
+            .from('company_members')
+            .select('user_id')
+            .eq('company_id', companyId)
+            .eq('user_id', userId)
+            .maybeSingle()
+          return Boolean(membership)
+        }
         const bindInitiator = async (identity: { userId: string; companyId: string; origin: string }) => {
           responseOrigin = identity.origin
           const initiator = await requireFlowInitiator(request, identity.userId, {
@@ -850,13 +932,7 @@ export const skatteverketExtension: Extension = {
               ),
             }
           }
-          const { data: membership } = await db
-            .from('company_members')
-            .select('user_id')
-            .eq('company_id', identity.companyId)
-            .eq('user_id', initiator.userId)
-            .maybeSingle()
-          if (!membership) {
+          if (!(await isCompanyMember(identity.companyId, initiator.userId))) {
             return {
               userId: null,
               response: respondWithError(
@@ -868,6 +944,95 @@ export const skatteverketExtension: Extension = {
           return { userId: initiator.userId, response: null }
         }
 
+        // Every refused state or handoff: the same page whatever the check
+        // (no oracle), and one log line naming the check. Never the state
+        // or handoff value, never whose flow it was.
+        const refuseFlow = (check: string, detail: Record<string, string> = {}) => {
+          log.warn('skatteverket callback refused the flow', { check, ...detail })
+          return respondWithError(SKV_STATE_REJECTED_MESSAGE, defaultErrorPath(SKV_STATE_REJECTED_MESSAGE), { closeTab: true })
+        }
+
+        // The connection a spent flow stored: tokens for its user and
+        // company stored after it started. A first delivery still
+        // exchanging is waited for, up to SKV_REPLAY_WAIT_AFTER_USE_MS
+        // after it consumed the state. An unreadable token is no connection.
+        const connectionStoredBy = async (spent: UsedOAuthFlow): Promise<boolean> => {
+          const waitUntil = spent.usedAt + SKV_REPLAY_WAIT_AFTER_USE_MS
+          for (;;) {
+            let storedAt: number | null
+            try {
+              storedAt = (await getTokens(db, spent.userId, spent.companyId))?.stored_at ?? null
+            } catch (err) {
+              log.warn('stored connection unreadable for a second callback delivery', {
+                error: (err as Error).message,
+              })
+              return false
+            }
+            if (storedAt !== null && storedAt >= spent.startedAt) return true
+            if (Date.now() + SKV_REPLAY_POLL_MS > waitUntil) return false
+            await new Promise((resolve) => setTimeout(resolve, SKV_REPLAY_POLL_MS))
+          }
+        }
+
+        // A second delivery of a provider redirect whose state is already
+        // spent: a phone that opens Skatteverket's redirect in a second tab
+        // sends the same URL twice, one tab connects and the other used to
+        // show the refusal. It never consumes, exchanges or stores anything.
+        // It lands where the first delivery landed only for the signed-in
+        // initiator, still a member, once the connection that flow stored
+        // exists. A signed-out arrival is not sent to login: it is refused.
+        const answerReplay = async (spent: UsedOAuthFlow): Promise<Response> => {
+          const initiator = await requireFlowInitiator(request, spent.userId, {
+            flow: 'skatteverket.callback.replay',
+            returnOrigin: spent.origin,
+          })
+          if (!initiator.ok) {
+            return refuseFlow('used', { replay: initiator.reason === 'no_session' ? 'signed_out' : 'other_user' })
+          }
+          if (!(await isCompanyMember(spent.companyId, initiator.userId))) {
+            return refuseFlow('used', { replay: 'not_member' })
+          }
+          if (!(await connectionStoredBy(spent))) return refuseFlow('used', { replay: 'not_connected' })
+          responseOrigin = spent.origin
+          log.info('skatteverket callback answered a second delivery of a connected flow', {
+            companyId: spent.companyId,
+          })
+          return respondWithSuccess(successPathFor(spent.returnTo))
+        }
+
+        // A state the peek or the consume refused: name the check, and
+        // recognise a second delivery of a spent flow. On the origin the
+        // flow started on the session is here, so it is answered here. On
+        // the registered callback host no session can be: the browser goes
+        // to that origin with the spent state (never the provider code),
+        // where the branch below answers it.
+        const refuseOrReplayState = async (): Promise<Response> => {
+          const inspected = await inspectOAuthFlowState(db, state as string, 'skatteverket')
+          if (inspected.status !== 'used') {
+            return refuseFlow(inspected.status === 'live' ? 'lookup_failed' : inspected.status)
+          }
+          if (requestMatchesOrigin(request, inspected.flow.origin)) return answerReplay(inspected.flow)
+          const target = new URL('/api/extensions/ext/skatteverket/callback', inspected.flow.origin)
+          target.searchParams.set('replay', inspected.flow.id)
+          return new Response(null, {
+            status: 302,
+            headers: {
+              Location: target.toString(),
+              'Cache-Control': 'no-store',
+              'Referrer-Policy': 'no-referrer',
+            },
+          })
+        }
+
+        if (replayState) {
+          const inspected = await inspectOAuthFlowState(db, replayState, 'skatteverket')
+          if (inspected.status !== 'used') return refuseFlow(inspected.status, { replay: 'bounced' })
+          if (inspected.flow.origin !== (await resolveOAuthOrigin(request))) {
+            return refuseFlow('used', { replay: 'wrong_origin' })
+          }
+          return answerReplay(inspected.flow)
+        }
+
         let flow: OAuthFlow
         let providerError: string | null = null
         let boundUserId: string | null = null
@@ -875,23 +1040,21 @@ export const skatteverketExtension: Extension = {
           const arrivedOn = await resolveOAuthOrigin(request)
           const identity = await peekOAuthFlowHandoff(db, handoffId, arrivedOn, 'skatteverket')
           if (!identity) {
-            return respondWithError(SKV_STATE_REJECTED_MESSAGE, defaultErrorPath(SKV_STATE_REJECTED_MESSAGE), { closeTab: true })
+            return refuseFlow(await inspectOAuthFlowHandoff(db, handoffId, arrivedOn, 'skatteverket'))
           }
           const bound = await bindInitiator(identity)
           if (bound.response) return bound.response
           boundUserId = bound.userId
           const handoff = await consumeOAuthFlowHandoff(db, handoffId, arrivedOn, 'skatteverket')
           if (!handoff) {
-            return respondWithError(SKV_STATE_REJECTED_MESSAGE, defaultErrorPath(SKV_STATE_REJECTED_MESSAGE), { closeTab: true })
+            return refuseFlow(await inspectOAuthFlowHandoff(db, handoffId, arrivedOn, 'skatteverket'))
           }
           flow = handoff
           code = handoff.providerCode
           providerError = handoff.providerError
         } else {
           const identity = await peekOAuthFlowState(db, state as string, 'skatteverket')
-          if (!identity) {
-            return respondWithError(SKV_STATE_REJECTED_MESSAGE, defaultErrorPath(SKV_STATE_REJECTED_MESSAGE), { closeTab: true })
-          }
+          if (!identity) return refuseOrReplayState()
           // Single hop (the callback host is the initiating host): bind here.
           // Hop 1 on the registered host has no session to bind; hop 2 does.
           if (requestMatchesOrigin(request, identity.origin)) {
@@ -900,9 +1063,9 @@ export const skatteverketExtension: Extension = {
             boundUserId = bound.userId
           }
           const consumed = await consumeOAuthFlowState(db, state as string, 'skatteverket')
-          if (!consumed) {
-            return respondWithError(SKV_STATE_REJECTED_MESSAGE, defaultErrorPath(SKV_STATE_REJECTED_MESSAGE), { closeTab: true })
-          }
+          // Lost to a concurrent delivery of the same redirect, or expired
+          // since the peek.
+          if (!consumed) return refuseOrReplayState()
           flow = consumed
           if (error) {
             // Skatteverket's code and description are for the log. What is
@@ -918,9 +1081,7 @@ export const skatteverketExtension: Extension = {
         }
         responseOrigin = flow.origin
 
-        const successPath = flow.returnTo
-          ? `${flow.returnTo}${flow.returnTo.includes('?') ? '&' : '?'}skv_connected=true`
-          : `/reports?tab=vat-declaration&skv_connected=true`
+        const successPath = successPathFor(flow.returnTo)
         const errorPath = (msg: string) =>
           flow.returnTo
             ? `${flow.returnTo}${flow.returnTo.includes('?') ? '&' : '?'}skv_error=${encodeURIComponent(msg)}`
@@ -1134,7 +1295,15 @@ export const skatteverketExtension: Extension = {
         const mode = getSystemAuthMode()
         const available = entitled && mode !== 'off' && isSystemAuthConfigured()
         if (!available) {
-          return NextResponse.json({ available: false, mode })
+          // A row the company opted into while it had the feature (a lapsed
+          // trial) still counts as live for the migration reset: its status
+          // comes along, so the card can offer Koppla från and nothing else.
+          const leftover = await getConnection(ctx.companyId, currentSkvEnvironment())
+          return NextResponse.json(
+            leftover && leftover.status !== 'revoked'
+              ? { available: false, mode, connection: { status: leftover.status } }
+              : { available: false, mode }
+          )
         }
 
         const connection = await getConnection(ctx.companyId, currentSkvEnvironment())
@@ -1200,12 +1369,9 @@ export const skatteverketExtension: Extension = {
           .select('org_number, entity_type')
           .eq('company_id', ctx.companyId)
           .single()
-        if (!settings?.org_number) {
-          return NextResponse.json(
-            { error: 'Organisationsnummer saknas. Ange det under Inställningar först.' },
-            { status: 400 }
-          )
-        }
+        // No number: the refusal every Skatteverket door gives for it, with
+        // where it is filled in (SKV_ORG_NUMBER_MISSING).
+        if (!settings?.org_number) return handleSkvError(orgNumberMissingRefusal())
         try {
           const orgNumber = formatRedovisare(
             settings.org_number as string,
@@ -1260,12 +1426,9 @@ export const skatteverketExtension: Extension = {
           .select('org_number, entity_type')
           .eq('company_id', ctx.companyId)
           .single()
-        if (!settings?.org_number) {
-          return NextResponse.json(
-            { error: 'Organisationsnummer saknas. Ange det under Inställningar först.' },
-            { status: 400 }
-          )
-        }
+        // No number: the refusal every Skatteverket door gives for it, with
+        // where it is filled in (SKV_ORG_NUMBER_MISSING).
+        if (!settings?.org_number) return handleSkvError(orgNumberMissingRefusal())
         try {
           const orgNumber = formatRedovisare(
             settings.org_number as string,
@@ -1287,10 +1450,11 @@ export const skatteverketExtension: Extension = {
             { companyId: ctx.companyId, userId: ctx.userId },
             OMBUD_ROLE_KEYS
           )
-          // Minting the link is the tenant's opt-in: record a pending row
-          // (no grant state yet) so the hourly ombud sync, which only ever
-          // touches existing rows, picks the signed grant up on its own. A
-          // grant Skatteverket withdrew is awaited again from here on.
+          // Minting the link is the tenant's opt-in, also after a Koppla
+          // från: record a pending row (no grant state yet) so the hourly
+          // ombud sync, which only ever touches existing rows, picks the
+          // signed grant up on its own. A grant Skatteverket withdrew is
+          // awaited again from here on.
           const optIn = await recordProbeResult({
             companyId: ctx.companyId,
             environment: currentSkvEnvironment(),
@@ -1298,6 +1462,7 @@ export const skatteverketExtension: Extension = {
             createdBy: ctx.userId,
             error: null,
             reopened: true,
+            optIn: true,
           })
           if (!optIn) {
             // Handing out the link without the row would let the company
@@ -1346,8 +1511,16 @@ export const skatteverketExtension: Extension = {
 
         // Marks the local row revoked (kept for history). Withdrawing the
         // actual behorighet happens at skatteverket.se; this only stops us
-        // from using system credentials for the company.
-        await markConnectionRevoked(ctx.companyId, currentSkvEnvironment())
+        // from using system credentials for the company. It is also what
+        // clears the migration reset's integrations blocker, so a failed
+        // write is never reported as done.
+        const revoked = await markConnectionRevoked(ctx.companyId, currentSkvEnvironment())
+        if (!revoked) {
+          return NextResponse.json(
+            { error: 'Ombudet kunde inte kopplas från. Försök igen.' },
+            { status: 500 }
+          )
+        }
         return NextResponse.json({ success: true })
       },
     },
@@ -1404,16 +1577,18 @@ export const skatteverketExtension: Extension = {
         if (roleBlocked) return roleBlocked
 
         try {
+          // Read as the submit chain reads it, inside the SIE import's read
+          // lease: no draft is saved from books an unfinished import holds
+          // (SIE_IMPORT_UNFINISHED, answered by handleSkvError). PUT
+          // /declaration/lock locks the saved draft for signing without
+          // reading the books again.
           const input = await parseDeclarationInput(request)
-          const { redovisare, redovisningsperiod, momsuppgift, declaration } =
-            await buildMomsuppgift(ctx.supabase, ctx.companyId, input)
+          const { redovisare, redovisningsperiod, momsuppgift, verdict } =
+            await readVatDeclarationForFiling(ctx.supabase, ctx.companyId, input)
 
           // The "Kontroll av underlaget" gate on the server, before anything
           // reaches Eget utrymme: the panel's own check is no gate for a
           // caller that posts here directly.
-          const verdict = await vatFilingVerdict(ctx.supabase, ctx.companyId, declaration, {
-            fiscalPeriodId: input.fiscalPeriodId,
-          })
           if (verdict.blocked) {
             const refused = vatDeclarationIncompleteFailure(verdict.checks)
             return NextResponse.json(
@@ -1557,17 +1732,18 @@ export const skatteverketExtension: Extension = {
 
           if (!response.ok) return vatRefusalResponse(response, 'lock')
 
+          const lockedAt = new Date()
           const data = await response.json()
 
+          // The one-click chain's writer: the lock's time and the filings
+          // already on file ride along (lib/vat-lock-state.ts).
           await ctx.settings.set(
             `submission_${redovisningsperiod}`,
-            JSON.stringify({
-              status: 'draft_locked',
-              redovisare,
-              redovisningsperiod,
-              signeringsLank: data.signeringsLank,
-              updatedAt: new Date().toISOString(),
-            })
+            await lockedSubmissionState(
+              ctx,
+              { redovisare, redovisningsperiod, signeringsLank: data.signeringsLank },
+              lockedAt,
+            )
           )
 
           return NextResponse.json({ data })
@@ -1729,14 +1905,20 @@ export const skatteverketExtension: Extension = {
             )
           }
 
-          // A non-null inlamnat means the declaration is filed: complete the
+          // A non-null inlamnat means the period is filed: complete the
           // period's moms deadline. Best-effort, gated on the caller passing
           // the picker params (older clients omit them).
           if (fetched.body) {
             await completeVatDeadlineFromRequest(request, ctx, 'submitted')
           }
 
-          return NextResponse.json({ data: fetched.body })
+          // A declaration locked for signing rides along with its lock: the
+          // answer lists every filing of the period, earlier ones included,
+          // and only the lock tells the panel whether the locked declaration
+          // is among them (vatFilingAfterLock, lib/skatteverket/inlamnat.ts).
+          const lock = vatLockOf(await ctx.settings.get<unknown>(`submission_${redovisningsperiod}`))
+
+          return NextResponse.json({ data: fetched.body, ...(lock ? { lock } : {}) })
         } catch (err) {
           return handleSkvError(err)
         }
@@ -1978,15 +2160,33 @@ export const skatteverketExtension: Extension = {
             // Pin the receipt to the most recent declaration for this period
             // so a correction chain doesn't get its kvittens written onto a
             // superseded row.
-            const { data: latest } = await ctx.supabase
-              .from('agi_declarations')
-              .select('id, salary_run_id, status')
-              .eq('company_id', ctx.companyId)
-              .eq('period_year', periodYear)
-              .eq('period_month', periodMonth)
-              .order('created_at', { ascending: false })
-              .limit(1)
-              .maybeSingle()
+            // salary_run_ids only where a declaration can have it (several
+            // runs in one month): elsewhere the read is the one it always was.
+            const latestRead = isSalaryExtraRunsEnabled(ctx.companyId)
+              ? await ctx.supabase
+                  .from('agi_declarations')
+                  .select('id, salary_run_id, salary_run_ids, status')
+                  .eq('company_id', ctx.companyId)
+                  .eq('period_year', periodYear)
+                  .eq('period_month', periodMonth)
+                  .order('created_at', { ascending: false })
+                  .limit(1)
+                  .maybeSingle()
+              : await ctx.supabase
+                  .from('agi_declarations')
+                  .select('id, salary_run_id, status')
+                  .eq('company_id', ctx.companyId)
+                  .eq('period_year', periodYear)
+                  .eq('period_month', periodMonth)
+                  .order('created_at', { ascending: false })
+                  .limit(1)
+                  .maybeSingle()
+            const latest = latestRead.data as {
+              id: string
+              salary_run_id: string | null
+              salary_run_ids?: string[] | null
+              status: string
+            } | null
 
             // The declaration's own receipt, never an earlier filing's of the
             // month (declarationKvittens): the same pick the cron makes.
@@ -2103,7 +2303,18 @@ export const skatteverketExtension: Extension = {
                   })
                   .eq('id', latest.id)
 
-                if (latest.salary_run_id) {
+                // Every run a month summed over several runs covers.
+                const filedIds = filedRunIds(
+                  (latest.salary_run_id as string | null) ?? null,
+                  latest.salary_run_ids as string[] | null | undefined,
+                )
+                if (filedIds.length > 1) {
+                  await ctx.supabase
+                    .from('salary_runs')
+                    .update({ agi_submitted_at: submittedAt })
+                    .in('id', filedIds)
+                    .eq('company_id', ctx.companyId)
+                } else if (latest.salary_run_id) {
                   await ctx.supabase
                     .from('salary_runs')
                     .update({ agi_submitted_at: submittedAt })
@@ -2237,7 +2448,9 @@ export const skatteverketExtension: Extension = {
     // rows themselves (the "Ignorerade" band). Never silently dropped.
     // `opening_balance_date` is the date of the ingående balans on the
     // skattekonto account (null without one): the pages read the open rows
-    // with it (lib/skatteverket/skattekonto-open-rows.ts).
+    // with it (lib/skatteverket/skattekonto-open-rows.ts). `in_books` false:
+    // the company keeps its skattekonto outside the books
+    // (lib/company/skattekonto-in-books.ts), so no row is work.
     {
       method: 'GET',
       path: '/skattekonto/transaktioner',
@@ -2265,11 +2478,23 @@ export const skatteverketExtension: Extension = {
             return query.range(rangeFrom, rangeTo)
           })
         } catch (error) {
+          log.error('skattekonto transactions read failed', toError(error))
           return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 })
         }
 
         const today = todayIsoStockholm()
         const { booked, overdue, upcoming, ignored } = splitTransactions(rows, today)
+
+        // Whether the books run the skattekonto at all
+        // (lib/company/skattekonto-in-books.ts). Outside them the rows
+        // are shown as they stand at Skatteverket: no row is work, so no
+        // booking or match suggestion and no opening balance to read.
+        const inBooks = await readSkattekontoInBooksOrDefault(ctx.supabase, ctx.companyId, (error) =>
+          log.warn('skattekonto in-books read failed; rows show as work', {
+            companyId: ctx.companyId,
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        )
 
         // The skattekonto's ledger account (1630, or 2012 for an enskild
         // firma that runs it there): the suggestions below and the page's
@@ -2278,7 +2503,23 @@ export const skatteverketExtension: Extension = {
         try {
           skattekontoAccount = await resolveSkattekontoAccount(ctx.supabase, ctx.companyId)
         } catch (error) {
+          log.error('skattekonto account read failed', toError(error))
           return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 })
+        }
+
+        if (!inBooks) {
+          return NextResponse.json({
+            data: {
+              booked,
+              overdue,
+              upcoming,
+              ignored_count: ignored.length,
+              ...(includeIgnored ? { ignored } : {}),
+              skattekonto_account: skattekontoAccount,
+              opening_balance_date: null,
+              in_books: false,
+            },
+          })
         }
 
         // Enrich obokförda rader with a single-best-candidate suggestion.
@@ -2344,6 +2585,7 @@ export const skatteverketExtension: Extension = {
             ...(includeIgnored ? { ignored } : {}),
             skattekonto_account: skattekontoAccount,
             opening_balance_date: openingBalanceDate,
+            in_books: true,
           },
         })
       },
@@ -2934,6 +3176,45 @@ async function vatRefusalResponse(response: Response, step: VatRefusalStep): Pro
   return NextResponse.json({ error: refusal.message, skv: refusal.details }, { status: refusal.status })
 }
 
+/**
+ * A momsdeklaration whose read of the books waits for an unfinished SIE
+ * import (withSIEPeriodRead answers SIE_IMPORT_UNFINISHED), refused before
+ * anything went to Skatteverket: the registry's entry, whose sentence says to
+ * wait, or resume or undo the import, and try again. Null for any other
+ * failure.
+ */
+function sieImportHold(err: unknown): StructuredErrorEntry | null {
+  return (err as { code?: unknown } | null)?.code === 'SIE_IMPORT_UNFINISHED'
+    ? (getErrorEntry('SIE_IMPORT_UNFINISHED') ?? null)
+    : null
+}
+
+/**
+ * A typed error of the bookkeeping engine, which reaches handleSkvError today
+ * when a skattekonto row is booked (an account that is not active in the
+ * chart, a verifikat that does not balance, a required dimension): the books'
+ * own answer, not a failure of the contact with Skatteverket. Its code, the
+ * status the registry gives the code, its Swedish sentence (the registry's
+ * when the mapped one does not read as written for a person) and its
+ * details, in the { error, code } shape the panels read. It used to fall to
+ * handleSkvError's last resort: a 500 without a code, logged as an API error.
+ * Null for anything else, and for a code the registry does not hold.
+ */
+function bookkeepingRefusalResponse(err: unknown): NextResponse | null {
+  if (!isBookkeepingError(err)) return null
+  const { code, details } = extractBookkeepingDetails(err)
+  const entry = getErrorEntry(code)
+  if (!entry) return null
+  // A refusal is an expected answer; only the engine's own failure (a 500 in
+  // the registry) is an error.
+  if (entry.httpStatus >= 500) log.error(code, toError(err))
+  else log.warn(code, toError(err))
+  return NextResponse.json(
+    { error: userFacingFailure(err, entry.message_sv), code, ...(details ? { details } : {}) },
+    { status: entry.httpStatus },
+  )
+}
+
 function handleSkvError(err: unknown): NextResponse {
   if (err instanceof SkatteverketAuthError) {
     // MISSING_SCOPE returns 401: the existing token works, but it doesn't
@@ -2958,8 +3239,33 @@ function handleSkvError(err: unknown): NextResponse {
     return NextResponse.json({ error: err.message, code: err.code }, { status: 422 })
   }
 
+  // The company has no organisationsnummer (resolveRedovisare): a refusal the
+  // person resolves in the settings, in the { error, code } shape the panels read.
+  if ((err as { code?: unknown } | null)?.code === 'SKV_ORG_NUMBER_MISSING') {
+    const entry = getErrorEntry('SKV_ORG_NUMBER_MISSING')!
+    return NextResponse.json({ error: entry.message_sv, code: 'SKV_ORG_NUMBER_MISSING' }, { status: entry.httpStatus })
+  }
+
   if (err instanceof RedovisareNotCompanyError) {
     return errorResponseFromCode(err.code, log)
+  }
+
+  // The company keeps its skattekonto outside the books
+  // (lib/company/skattekonto-in-books.ts): a refusal, in the
+  // { error, code } shape the panels read.
+  if (isSkattekontoNotInBooksRefusal(err)) {
+    const entry = getErrorEntry('SKATTEKONTO_NOT_IN_BOOKS')
+    return NextResponse.json(
+      { error: entry?.message_sv ?? (err as Error).message, code: 'SKATTEKONTO_NOT_IN_BOOKS' },
+      { status: entry?.httpStatus ?? 409 },
+    )
+  }
+
+  // An SIE import of the company is unfinished (sieImportHold): a refusal,
+  // in the same shape.
+  const held = sieImportHold(err)
+  if (held) {
+    return NextResponse.json({ error: held.message_sv, code: 'SIE_IMPORT_UNFINISHED' }, { status: held.httpStatus })
   }
 
   // Skatteverket gave no answer: its side, not a fault of ours, so a warning
@@ -2970,6 +3276,9 @@ function handleSkvError(err: unknown): NextResponse {
     const answer = skvUnavailableAnswer()
     return NextResponse.json({ error: answer.messageSv, code: answer.code }, { status: answer.httpStatus })
   }
+
+  const refused = bookkeepingRefusalResponse(err)
+  if (refused) return refused
 
   log.error('API error', err)
   return NextResponse.json(
@@ -3059,6 +3368,18 @@ async function commitBookSkattekontoRows(
     })
     return { ok: true, ...result }
   } catch (err) {
+    // The company chose to keep its skattekonto outside the books after the
+    // op was staged: a refusal, not a failure.
+    if (isSkattekontoNotInBooksRefusal(err)) {
+      const entry = getErrorEntry('SKATTEKONTO_NOT_IN_BOOKS')
+      return {
+        ok: false,
+        code: 'SKATTEKONTO_NOT_IN_BOOKS',
+        http_status: entry?.httpStatus ?? 409,
+        recoverable: false,
+        error: entry?.message_sv ?? (err as Error).message,
+      }
+    }
     // bokforSkattekontoTransactionsBatch catches per-row errors itself; a
     // throw here is a batch-level failure (e.g. rule-context load): internal,
     // non-recoverable, the user re-stages after the underlying issue is fixed.
@@ -3132,6 +3453,13 @@ function mapServiceError(
       cause: err.cause instanceof Error ? err.cause.message : String(err.cause),
     })
     return skvUnavailableSubmitResult()
+  }
+  // An SIE import of the company is unfinished (sieImportHold): nothing was
+  // sent, so the operation is kept and approved again once the import is
+  // completed or undone.
+  const held = sieImportHold(err)
+  if (held) {
+    return { ok: false, code: 'SIE_IMPORT_UNFINISHED', http_status: held.httpStatus, recoverable: true, error: held.message_sv }
   }
   // The thrown text is for the log, and this is its only record: the approver
   // (a person in the app, or an agent) reads a sentence.

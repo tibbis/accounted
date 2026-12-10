@@ -141,7 +141,8 @@ async function askBankToCancel(
 /**
  * The bank holds a payment for this order in this signing: cancel it there,
  * and only a confirmed cancel lets the order go. 'kept' leaves the order
- * submitted with its payment id, for the status sync or a person; 'moved'
+ * submitted with its payment id, for a person: Betalningar shows it as a
+ * stopped signing (isKeptInStoppedSigning), never as on its way; 'moved'
  * means the order was no longer this payment in this signing, so nothing was
  * asked of the bank.
  */
@@ -278,6 +279,11 @@ export async function stopSigningOrders(
  * nothing offers a failed signing to be signed again, so no restart starts on
  * payments being cancelled. Null when the attempt was no longer current:
  * nothing was done.
+ *
+ * `failure.providerCode` is the bank's own code for the failed BankID. An
+ * order whose cancel the bank did not confirm keeps it as its reason
+ * (provider_error_code): the bank may reject that payment later without
+ * naming one, and the person then still sees why it failed.
  */
 export async function endFailedSigning(
   writer: SupabaseClient,
@@ -286,7 +292,7 @@ export async function endFailedSigning(
   party: PaymentPartyContext,
   signing: { batchId: string; authorisationId: string },
   orders: readonly PaymentOrderRow[],
-  failure: { reason: string; detail: Record<string, unknown> },
+  failure: { reason: string; detail: Record<string, unknown>; providerCode?: string | null },
 ): Promise<StoppedSigning | null> {
   const { data: ended } = await writer
     .from('payment_order_batches')
@@ -300,7 +306,19 @@ export async function endFailedSigning(
   await logPaymentOrderEvents(writer, [
     { company_id: actor.companyId, batch_id: signing.batchId, event_type: 'error', actor_user_id: actor.userId, detail: failure.detail },
   ], actor.log)
-  return stopSigningOrders(writer, actor, provider, party, signing.batchId, orders, failure.reason)
+  const stopped = await stopSigningOrders(writer, actor, provider, party, signing.batchId, orders, failure.reason)
+  if (failure.providerCode && stopped.kept.length > 0) {
+    // Only while the order is still held unsigned: a status the bank gave since then has its own reason.
+    const { error } = await writer
+      .from('payment_orders')
+      .update({ provider_error_code: failure.providerCode })
+      .eq('company_id', actor.companyId)
+      .eq('batch_id', signing.batchId)
+      .eq('status', 'submitted')
+      .in('id', stopped.kept)
+    if (error) actor.log.warn('the signing failure reason was not kept on its held orders', { batchId: signing.batchId, code: failure.providerCode })
+  }
+  return stopped
 }
 
 /**

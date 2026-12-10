@@ -22,7 +22,10 @@
  *     original whose rows do not add up to its payable (or that has no rows
  *     at all) is refused instead (SI_CREDIT_ROWS_MISMATCH), on a dry run too
  *     and before an ankomstnummer is drawn or anything is written;
- *   - the original moves to 'credited' with nothing left to pay;
+ *   - the original moves to 'credited' with nothing left to pay, and its
+ *     underlag is released: the document stays on the original and its
+ *     verifikat, and may be registered again, the new registration getting a
+ *     byte-identical copy (released-underlag.ts);
  *   - periodisering schedules on the original stop, and their posted
  *     dissolutions are stornoed (best-effort: a warning, never a failure).
  *
@@ -222,6 +225,12 @@ function creditItemsFor(creditNoteId: string, items: SupplierInvoiceItem[]) {
     // The self-assessed RC rate, so the credit reverses fiktiv moms at the
     // rate the original was booked at.
     reverse_charge_rate: item.reverse_charge_rate ?? null,
+    // The share of that fiktiv moms the original deducted, when it has one,
+    // so the credit note's own rows tell the same (a kontantmetod carry books
+    // from them). Named only when stored, as on every insert of a row.
+    ...(item.reverse_charge_deduction_share != null
+      ? { reverse_charge_deduction_share: item.reverse_charge_deduction_share }
+      : {}),
     // Display parity: the journal reversal reads the ORIGINAL items, so the
     // 7533/2514 swap and the dimension cells are right either way.
     apply_slp: item.apply_slp ?? false,
@@ -243,7 +252,7 @@ async function rollbackCreditNote(
 ): Promise<void> {
   const { supabase, companyId, log } = ctx
   if (!journalEntryPosted) {
-    await supabase.from('supplier_invoice_items').delete().eq('supplier_invoice_id', creditNoteId)
+    // Its rows go with it (ON DELETE CASCADE): a refused delete keeps them.
     const { error } = await supabase.from('supplier_invoices').delete().eq('id', creditNoteId).eq('company_id', companyId)
     if (error) log.error('credit note hard rollback failed: orphan row', error as unknown as Error, { creditNoteId, reason })
     return

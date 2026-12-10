@@ -107,6 +107,12 @@ vi.mock('@/lib/auth/api-keys', async (importOriginal) => {
 import { handleMcpRequest } from '../server'
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
 
+// The aktiebok's fåmansföretag reading has its own tests (profile-knowledge); here every register is empty.
+vi.mock('@/lib/bolaget/capital/famans', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bolaget/capital/famans')>()),
+  aktiebokSuggestsFamansforetag: vi.fn(async () => false),
+}))
+
 /** Alias for the legacy workflow-only array. New code reads `workflowSkills`. */
 const skills = workflowSkills
 
@@ -424,7 +430,7 @@ describe('gnubok_list_skills tool', () => {
     ['aktiebolag', true],
     ['enskild_firma', false],
     ['ideell_forening', false],
-  ] as const)('shows the AB-only year-end close to %s: %s', async (entityType, shown) => {
+  ] as const)('shows the AB-only year-end close and årsredovisning to %s: %s', async (entityType, shown) => {
     const tool = tools.find((t) => t.name === 'gnubok_list_skills')!
     const supabase = makeSupabaseWithEmptyAtomRegistry([], { entityType })
     const result = (await tool.execute({}, 'company-1', 'user-1', supabase as never, { type: 'api_key' })) as {
@@ -434,10 +440,11 @@ describe('gnubok_list_skills tool', () => {
     }
     const slugs = result.skills.map((s) => s.slug)
     expect(slugs.includes('year-end-close')).toBe(shown)
+    expect(slugs.includes('arsredovisning')).toBe(shown)
     // Skills tagged 'both' show for every form, a förening included.
     expect(slugs).toContain('month-end-close')
     expect(slugs).toContain('payroll-monthly')
-    expect(result.hidden_count).toBe(shown ? 0 : 1)
+    expect(result.hidden_count).toBe(shown ? 0 : 2)
     expect(result.company_context.entity_type).toBe(entityType)
   })
 
@@ -746,6 +753,44 @@ describe('gnubok_create_skill tool', () => {
     await expect(tool().execute({ kind: 'rules', name: 'Tom', description: 'Inget här.' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' })).rejects.toThrow()
     await expect(tool().execute({ ...args, extra: true }, 'company-1', 'user-1', supabase as never, { type: 'api_key' })).rejects.toThrow()
     expect(insert).not.toHaveBeenCalled()
+  })
+
+  it('says what a save needs and the limits the refusal applies', async () => {
+    // Agents were refused for an item without steps or text, more than ten
+    // rules, and steps or rules over 200 characters, none of which the
+    // listed tool said.
+    expect(tool().description).toContain('steps for a workflow (default kind), else text; max 12 steps, 10 rules, 200 chars each.')
+
+    const { supabase: emptySupabase, insert: noInsert } = insertMock()
+    for (const input of [
+      { name: 'Utan steg', description: 'Ett arbetsflöde.', text: 'Steg som text.' },
+      { kind: 'rules', name: 'Utan text', description: 'Kunskap.', rules: ['Regel.'] },
+    ]) {
+      await expect(tool().execute(input, 'company-1', 'user-1', emptySupabase as never, { type: 'api_key' })).rejects.toMatchObject({
+        code: 'VALIDATION_ERROR',
+        message: expect.stringContaining('A workflow needs steps; knowledge and an analysis need text'),
+      })
+    }
+    expect(noInsert).not.toHaveBeenCalled()
+
+    const line = 'x'.repeat(200)
+    const save = (input: Record<string, unknown>) => {
+      const { supabase, insert } = insertMock()
+      return { insert, done: tool().execute(input, 'company-1', 'user-1', supabase as never, { type: 'api_key' }) }
+    }
+    for (const [input, field] of [
+      [{ ...args, steps: Array(13).fill('Steg.') }, 'steps'],
+      [{ ...args, steps: [`${line}x`] }, 'steps.0'],
+      [{ ...args, rules: Array(11).fill('Regel.') }, 'rules'],
+      [{ ...args, rules: [`${line}x`] }, 'rules.0'],
+    ] as const) {
+      const { insert, done } = save(input)
+      await expect(done).rejects.toMatchObject({ code: 'VALIDATION_ERROR', issues: [expect.objectContaining({ field })] })
+      expect(insert).not.toHaveBeenCalled()
+    }
+    const { insert, done } = save({ ...args, steps: Array(12).fill(line), rules: Array(10).fill(line) })
+    await expect(done).resolves.toEqual({ company_skill_id: 'skill-1', slug: 'own/skill-1' })
+    expect(insert).toHaveBeenCalledOnce()
   })
 
   it('is loadable as the create-skill workflow', async () => {

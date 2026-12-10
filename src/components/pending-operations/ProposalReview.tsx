@@ -7,11 +7,14 @@
 // on the full page (/pending/[id]); only their arrangement differs. Nothing
 // here approves or rejects: the page that owns the queue passes its handlers.
 
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Kbd } from '@/components/ui/count-tile'
+import { Input } from '@/components/ui/input'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import { AttnLine } from '@/components/ui/attn-line'
 import { EmptyState } from '@/components/ui/empty-state'
@@ -21,12 +24,17 @@ import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { CheckIcon, ChevronRightIcon, DocumentTextIcon } from '@/components/icons'
 import { cn, formatAmount, formatCurrency, formatDate, formatDateLong } from '@/lib/utils'
 import { operationNumberOf } from '@/lib/pending-operations/operation-number'
-import type { PendingOperation } from '@/types'
+import { foldReason } from '@/lib/pending-operations/reason-fold'
+import { resolveWalkKey, walkKeyLegend, type WalkLegendAction } from '@/lib/pending-operations/review-walk-keys'
+import { SECOND_PRESS_IDLE, SECOND_PRESS_WINDOW_MS, pressSecond, type SecondPressState } from '@/lib/pending-operations/second-press'
+import { approvalLine } from '@/lib/pending-operations/approver'
+import { useAttribution } from '@/lib/attribution/use-attribution'
+import type { PendingOperation, PendingOperationRejectionCategory } from '@/types'
 import { OperationPreview, useComplianceWarningText } from './OperationPreview'
 import { ProposalDocument } from './ProposalDocument'
 import { ProposalNumber, proposalNumberLabel } from './ProposalNumber'
 import { bankRowDocumentRef, type ProposalDocumentRef } from './proposal-document'
-import { Fact, FactList, MissingLabelsContext, MissingMark, PreviewDensityContext, ReviewTitleContext, factLabelText } from './preview-parts'
+import { Fact, FactList, MissingLabelsContext, MissingMark, PreviewDensityContext, ReviewTitleContext, STACKED_TEXT, factLabelText } from './preview-parts'
 import {
   headlineAmount,
   missingFields,
@@ -44,7 +52,8 @@ import {
   type UnderlagState,
 } from './review-model'
 import { useRowsUnderlag } from './use-rows-underlag'
-import { rejectionCategoryLabel } from './vocabulary'
+import { REJECTION_CATEGORY_LABELS, rejectionCategoryLabel } from './vocabulary'
+import { useProposalTitle } from './proposal-title'
 
 const SECTION_TITLE_CLASS = 'text-[15px] font-medium text-strong'
 const SLOT_LABEL_CLASS = 'mb-1 text-xs font-medium text-muted-foreground'
@@ -305,6 +314,7 @@ export function ReviewUnderlag({
  */
 export function ReviewProposal({ op }: { op: PendingOperation }) {
   const t = useTranslations('pending')
+  const proposalTitle = useProposalTitle()
   const posts = stagedPostingLines(op.preview_data).length > 0
   const { reason, note } = reviewReason(op)
   const missing = missingFields(op).map((label) => factLabelText(label, t))
@@ -317,7 +327,7 @@ export function ReviewProposal({ op }: { op: PendingOperation }) {
       <h3 className={SECTION_TITLE_CLASS}>{t(posts ? 'review_posts_heading' : 'review_proposal_heading')}</h3>
       <div className="mt-2">
         <MissingLabelsContext.Provider value={new Set(missing)}>
-          <ReviewTitleContext.Provider value={op.title}>
+          <ReviewTitleContext.Provider value={proposalTitle(op)}>
             <OperationPreview op={op} detail template />
           </ReviewTitleContext.Provider>
         </MissingLabelsContext.Provider>
@@ -341,13 +351,41 @@ export function ReviewProposal({ op }: { op: PendingOperation }) {
             {/* One reason line, in the stager's own words: free text, may name people. */}
             {reason && (
               <Fact label={t('review_why')} textLength={reason.length}>
-                <span className="whitespace-pre-wrap">{reason}</span>
+                <ReviewReasonText key={op.id} reason={reason} />
               </Fact>
             )}
           </FactList>
         )}
       </PreviewDensityContext.Provider>
     </section>
+  )
+}
+
+/**
+ * The stager's reason. A short one, or one of a single sentence, is shown
+ * whole; a longer one keeps its first sentence in view and folds the rest
+ * behind a quiet disclosure, closed until asked for (lib/pending-operations/
+ * reason-fold.ts), so the proposal reads at a glance.
+ */
+function ReviewReasonText({ reason }: { reason: string }) {
+  const t = useTranslations('pending')
+  const [open, setOpen] = useState(false)
+  const { first, rest } = foldReason(reason, STACKED_TEXT)
+  if (!rest) return <span className="whitespace-pre-wrap">{first}</span>
+  return (
+    <>
+      <span className="whitespace-pre-wrap">{first}</span>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen((value) => !value)}
+        className="mt-0.5 flex min-h-7 w-fit items-center gap-1 rounded-md text-xs text-muted-foreground transition-colors duration-150 hover:text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/70 pointer-coarse:min-h-10"
+      >
+        {t('review_why_more')}
+        <ChevronRightIcon className={cn('h-3 w-3 transition-transform duration-150', open && 'rotate-90')} />
+      </button>
+      {open && <span className="block whitespace-pre-wrap">{rest}</span>}
+    </>
   )
 }
 
@@ -363,7 +401,8 @@ export function ReviewAttention({ op }: { op: PendingOperation }) {
 
 /**
  * Who did what, closed until asked for: when the proposal was staged and by
- * whom, the instructions the agent retrieved, and how it was resolved.
+ * whom, the instructions the agent retrieved, and how it was resolved and by
+ * whom.
  * `origin` is the page's attribution line ("Föreslaget av Claude åt Jonas
  * Ek"), `retrieved` its instruction names; `trailing` a quiet link that
  * belongs with the trail (the conversation the proposal came from).
@@ -381,9 +420,25 @@ export function ReviewHistory({
 }) {
   const t = useTranslations('pending')
   const locale = useLocale()
+  const { words, personName } = useAttribution()
   const [open, setOpen] = useState(false)
   const events = reviewHistory(op)
   const when = (at: string | null) => (at ? formatDateLong(at, locale) : null)
+  // Who approved: the person, or the agent and the person it acted for,
+  // never the person alone for an agent's approval (approver.ts).
+  const approved = (by: Extract<HistoryEvent, { kind: 'approved' }>['by']): string => {
+    const approval = approvalLine(by, personName, words)
+    switch (approval.key) {
+      case 'approved':
+        return t('badge_approved')
+      case 'approved_by_rule':
+        return t('review_history_approved_by_rule')
+      case 'approved_by':
+        return t('review_history_approved_by', { who: approval.who })
+      case 'approved_in_view':
+        return t('review_history_approved_in_view', { who: approval.who, client: approval.client })
+    }
+  }
   const line = (event: HistoryEvent): { text: string; sub: string | null } | null => {
     switch (event.kind) {
       case 'staged':
@@ -391,7 +446,7 @@ export function ReviewHistory({
       case 'instructions':
         return retrieved ? { text: t('skills_retrieved', { skills: retrieved }), sub: null } : null
       case 'approved':
-        return { text: t('badge_approved'), sub: when(event.at) }
+        return { text: approved(event.by), sub: when(event.at) }
       case 'rejected':
         return {
           text: [
@@ -449,6 +504,11 @@ export interface ReviewPrimary {
   disabled?: boolean
   /** Why it is disabled (a locked period), as the button's hover text. */
   title?: string
+  /**
+   * A longer label the button changes to. The button keeps its width from the
+   * start, so neither button moves under the pointer when the label changes.
+   */
+  reserveLabel?: string
 }
 
 /**
@@ -466,47 +526,255 @@ export function useReviewGate(op: PendingOperation | null, consequence: string) 
   return { blocked: missing.length > 0, note }
 }
 
-/** "Ser fel ut" (the reject dialog) and the one filled primary, in that order. */
+/** What a person says when they reject a proposal: a reason, and a note when they write one. */
+export type RejectFeedback = { rejection_category: PendingOperationRejectionCategory; rejection_reason?: string }
+
+/** The reasons a person picks from, in the order the chips and the number keys follow. */
+const REJECT_CATEGORIES = Object.keys(REJECTION_CATEGORY_LABELS) as PendingOperationRejectionCategory[]
+
+/**
+ * The second press of a proposal that cannot be undone
+ * (lib/pending-operations/second-press.ts), kept per proposal: it starts over
+ * when another proposal is on screen and lapses by itself. `press` arms the
+ * button or, on the second press, calls the approval.
+ */
+export function useSecondPress(resetKey: string | null) {
+  const [press, setPress] = useState<{ key: string | null; state: SecondPressState }>({ key: resetKey, state: SECOND_PRESS_IDLE })
+  // The state a key press reads: a held key can press twice before a render.
+  const latest = useRef(press)
+  useEffect(() => {
+    latest.current = press
+  })
+  const armedAt = press.key === resetKey ? press.state.armedAt : null
+  useEffect(() => {
+    if (armedAt === null) return
+    const timer = setTimeout(() => setPress({ key: resetKey, state: SECOND_PRESS_IDLE }), SECOND_PRESS_WINDOW_MS)
+    return () => clearTimeout(timer)
+  }, [armedAt, resetKey])
+  const onPress = useCallback(
+    (approve: () => void) => {
+      const current = latest.current.key === resetKey ? latest.current.state : SECOND_PRESS_IDLE
+      const next = pressSecond(current, Date.now())
+      const value = { key: resetKey, state: next.state }
+      latest.current = value
+      setPress(value)
+      if (next.approve) approve()
+    },
+    [resetKey],
+  )
+  return { armed: armedAt !== null, press: onPress }
+}
+
+/**
+ * The primary of a proposal that cannot be undone, behind the second press:
+ * the first press arms it and it names what it cannot undo; the second press
+ * approves. Any other proposal's primary is returned as it is.
+ */
+export function useIrreversiblePrimary(op: PendingOperation | null, primary: ReviewPrimary | null) {
+  const t = useTranslations('pending')
+  const { armed, press } = useSecondPress(op?.id ?? null)
+  if (!op || !primary || op.risk_level !== 'high') return { primary, armed: false }
+  return {
+    armed,
+    primary: {
+      ...primary,
+      label: armed ? t('approve_irreversible') : primary.label,
+      reserveLabel: t('approve_irreversible'),
+      onClick: () => press(primary.onClick),
+    },
+  }
+}
+
+/** Avvisa and the one filled primary, in that order. An armed primary is the red one: what it does cannot be undone. */
 export function ReviewActionButtons({
   primary,
   blocked,
   onReject,
   rejectDisabled,
+  armed = false,
   primaryShortcut,
+  rejectShortcut,
 }: {
   primary: ReviewPrimary
   blocked: boolean
   onReject: () => void
   rejectDisabled?: boolean
+  /** The first press of a proposal that cannot be undone has been made (useIrreversiblePrimary). */
+  armed?: boolean
   /** The key that presses the primary on the full-page walk, announced to assistive technology. */
   primaryShortcut?: string
+  /** The key that opens the reasons on the full-page walk, announced the same way. */
+  rejectShortcut?: string
 }) {
   const t = useTranslations('pending')
   // A read-only member reads the proposal and walks the queue; both verdicts are locked.
   const { canWrite, lockedTitle } = useViewerLock()
   return (
     <>
-      <Button variant="ghost" onClick={onReject} disabled={!canWrite || rejectDisabled} title={lockedTitle}>
-        {t('spot_looks_wrong')}
+      <Button
+        variant="ghost"
+        onClick={onReject}
+        disabled={!canWrite || rejectDisabled}
+        title={lockedTitle}
+        aria-keyshortcuts={rejectShortcut}
+      >
+        {t('reject')}
       </Button>
       <Button
+        variant={armed ? 'destructive' : 'default'}
         onClick={primary.onClick}
         disabled={!canWrite || primary.disabled || blocked}
         title={lockedTitle ?? primary.title}
         aria-keyshortcuts={primaryShortcut}
       >
-        {primary.label}
+        {primary.reserveLabel ? (
+          // Both labels in one cell: the button is as wide as the longer one.
+          <span className="grid justify-items-center">
+            <span className="col-start-1 row-start-1">{primary.label}</span>
+            <span aria-hidden className="invisible col-start-1 row-start-1">
+              {primary.reserveLabel}
+            </span>
+          </span>
+        ) : (
+          primary.label
+        )}
       </Button>
     </>
+  )
+}
+
+/**
+ * The reasons to reject, in the footer where Avvisa was pressed: one press on
+ * a reason rejects with it, and the note goes with it when one is written.
+ * Opened from the e key it starts on the wrong account, with the note open for
+ * what it should be; Enter in the note sends that reason. With `keyboard`, the
+ * number keys pick a reason and Esc closes the reasons (before the walk's own
+ * keys see them).
+ */
+export function ReviewRejectChips({
+  preset,
+  busy,
+  keyboard = false,
+  onReject,
+  onCancel,
+}: {
+  preset: PendingOperationRejectionCategory | null
+  busy: boolean
+  keyboard?: boolean
+  onReject: (feedback: RejectFeedback) => void
+  onCancel: () => void
+}) {
+  const t = useTranslations('pending')
+  const tCommon = useTranslations('common')
+  const [noteOpen, setNoteOpen] = useState(preset !== null)
+  const [note, setNote] = useState('')
+  const send = useCallback(
+    (category: PendingOperationRejectionCategory) => {
+      if (busy) return
+      const reason = note.trim()
+      onReject({ rejection_category: category, ...(reason ? { rejection_reason: reason } : {}) })
+    },
+    [busy, note, onReject],
+  )
+  const keys = useRef({ send, onCancel })
+  useEffect(() => {
+    keys.current = { send, onCancel }
+  })
+  useEffect(() => {
+    if (!keyboard) return
+    const onKey = (event: KeyboardEvent) => {
+      if (event.metaKey || event.ctrlKey || event.altKey) return
+      const target = event.target instanceof HTMLElement ? event.target : null
+      const typing = target != null && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        keys.current.onCancel()
+        return
+      }
+      if (typing) return
+      const index = Number(event.key) - 1
+      if (Number.isInteger(index) && index >= 0 && index < REJECT_CATEGORIES.length) {
+        event.preventDefault()
+        keys.current.send(REJECT_CATEGORIES[index])
+      }
+    }
+    // Capture: the reasons answer the keys before the walk does.
+    window.addEventListener('keydown', onKey, true)
+    return () => window.removeEventListener('keydown', onKey, true)
+  }, [keyboard])
+
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-2">
+      <div className="flex flex-wrap items-center gap-1.5">
+        <span className="mr-1 text-xs text-muted-foreground">{t('reject_why')}</span>
+        {REJECT_CATEGORIES.map((category, index) => (
+          <Button
+            key={category}
+            variant="outline"
+            disabled={busy}
+            aria-keyshortcuts={keyboard ? String(index + 1) : undefined}
+            className={cn(category === preset && 'bg-secondary text-strong')}
+            onClick={() => send(category)}
+          >
+            {keyboard && <Kbd className="hidden md:pointer-fine:inline-flex">{index + 1}</Kbd>}
+            {REJECTION_CATEGORY_LABELS[category]}
+          </Button>
+        ))}
+        <Button variant="link" onClick={() => setNoteOpen((open) => !open)} aria-expanded={noteOpen}>
+          {t('reject_add_note')}
+        </Button>
+      </div>
+      {noteOpen && (
+        <Input
+          autoFocus
+          value={note}
+          maxLength={2000}
+          aria-label={t('reject_note_label')}
+          placeholder={t('reject_note_placeholder')}
+          onChange={(event) => setNote(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key !== 'Enter') return
+            event.preventDefault()
+            send(preset ?? 'other')
+          }}
+        />
+      )}
+      <div className="flex items-center gap-2">
+        <p className="min-w-0 flex-1 text-xs text-muted-foreground">{t('reject_note_help')}</p>
+        <Button variant="ghost" onClick={onCancel} disabled={busy}>
+          {tCommon('cancel')}
+        </Button>
+      </div>
+    </div>
   )
 }
 
 /* ------------------------------------------------------------------ drawer */
 
 /**
- * The template inside the Rutin drawer: one column. The proposal comes
- * before the underlag here (the file is tall, and what posts must be read
- * without scrolling past it); the full page sets them side by side.
+ * Whether the drawer sets the proposal's underlag beside it: the
+ * proposal rests on one (a file, the bank row it acts on, the rows of a
+ * batch). The page that holds the drawer widens it for these
+ * (REVIEW_DRAWER_WIDE_CLASS), and the body lays them out as the full page
+ * does once it is wide enough.
+ */
+export function drawerSetsUnderlagBeside(op: PendingOperation): boolean {
+  return underlagOf(op) !== null
+}
+
+/** The drawer's width: 640px, wide enough for the underlag beside the proposal where it has one. */
+export const REVIEW_DRAWER_CLASS = 'w-[640px]'
+export const REVIEW_DRAWER_WIDE_CLASS = 'w-[1120px]'
+
+/**
+ * The template inside the Rutin drawer. A proposal that rests on an underlag
+ * has it in a fixed column beside the proposal, on the left and sticky while
+ * the proposal scrolls, as on the full page; the slot then keeps its place
+ * and says when there is none. Where the drawer is narrow (a phone), and for
+ * a proposal with no underlag, one column: the proposal comes before the
+ * underlag (the file is tall, and what posts must be read without scrolling
+ * past it).
  */
 export function ProposalReviewDrawerBody({
   op,
@@ -526,8 +794,9 @@ export function ProposalReviewDrawerBody({
   historyTrailing?: ReactNode
 }) {
   const amount = headlineAmount(op)
+  const history = <ReviewHistory op={op} origin={origin} retrieved={retrieved} trailing={historyTrailing} />
   return (
-    <div className="space-y-5">
+    <div className="@container space-y-5">
       {banner}
       {(amount || op.risk_level !== 'low') && (
         <div className="flex items-center gap-3">
@@ -536,10 +805,25 @@ export function ProposalReviewDrawerBody({
         </div>
       )}
       <ReviewAttention op={op} />
-      <ReviewProposal op={op} />
-      <ReviewUnderlag op={op} viewerClassName="h-[56vh]" />
-      {outcome}
-      <ReviewHistory op={op} origin={origin} retrieved={retrieved} trailing={historyTrailing} />
+      {drawerSetsUnderlagBeside(op) ? (
+        <div className={WALK_COLUMNS_CLASS}>
+          <div className="order-last min-w-0 @[700px]:sticky @[700px]:top-0 @[700px]:order-none">
+            <ReviewUnderlag op={op} viewerClassName="h-[56vh] @[700px]:h-[min(62vh,640px)]" slot />
+          </div>
+          <div className="min-w-0 space-y-5">
+            <ReviewProposal op={op} />
+            {outcome}
+            {history}
+          </div>
+        </div>
+      ) : (
+        <>
+          <ReviewProposal op={op} />
+          <ReviewUnderlag op={op} viewerClassName="h-[56vh]" />
+          {outcome}
+          {history}
+        </>
+      )}
     </div>
   )
 }
@@ -563,13 +847,17 @@ export function ReviewWalkLoading() {
             <Skeleton key={i} className="h-[22px] w-full rounded-sm" />
           ))}
         </div>
-        <div className="space-y-5">
-          <div className="flex items-start gap-6 md:min-h-[4.75rem]">
-            <div className="flex-1 space-y-2">
-              <Skeleton className="h-7 w-2/3 rounded-sm" />
-              <Skeleton className="h-4 w-1/3 rounded-sm" />
+        <div className="flex min-w-0 flex-col gap-5 max-md:pb-52 md:min-h-[calc(100dvh-7.25rem)]">
+          <div>
+            <div className="flex items-start gap-6 md:min-h-[4.75rem]">
+              <div className="flex-1 space-y-2">
+                <Skeleton className="h-7 w-2/3 rounded-sm" />
+                <Skeleton className="h-4 w-1/3 rounded-sm" />
+              </div>
+              <Skeleton className="h-8 w-32 rounded-sm" />
             </div>
-            <Skeleton className="h-8 w-32 rounded-sm" />
+            {/* The head's muted line. */}
+            <div className="mt-1 hidden md:block md:h-5" />
           </div>
           <div className="@container">
             <div className={WALK_COLUMNS_CLASS}>
@@ -580,6 +868,14 @@ export function ReviewWalkLoading() {
                 ))}
               </div>
             </div>
+          </div>
+          {/* The step's bar, so the assistant button does not move when it mounts. */}
+          <div
+            {...PAGE_BOTTOM_BAR_PROPS}
+            className="z-10 mt-auto flex items-center gap-2 border-t-hairline bg-background py-3 max-md:fixed max-md:inset-x-0 max-md:bottom-[var(--bottom-nav-h)] max-md:px-4 md:sticky md:bottom-0 md:-mb-8"
+          >
+            <Skeleton className="h-7 w-40 rounded-md" />
+            <Skeleton className="ml-auto h-7 w-40 rounded-md" />
           </div>
         </div>
       </div>
@@ -594,6 +890,14 @@ const WALK_GRID_CLASS = 'grid grid-cols-[minmax(0,1fr)] gap-x-8 lg:grid-cols-[20
 // comes first and the file after it.
 const WALK_COLUMNS_CLASS =
   'grid grid-cols-[minmax(0,1fr)] items-start gap-6 @[700px]:grid-cols-[minmax(280px,5fr)_minmax(400px,6fr)] @[700px]:gap-x-8'
+
+/** The words of the key legend, by what the keys do. */
+const LEGEND_LABEL_KEYS: Record<WalkLegendAction, string> = {
+  browse: 'review_keys_browse',
+  approve: 'review_keys_approve',
+  wrong_account: 'review_keys_wrong_account',
+  reject: 'review_keys_reject',
+}
 
 /**
  * The queue's name for a proposal: the staged title without its leading type
@@ -612,9 +916,14 @@ function queueName(title: string): string {
  * the bottom of the panel (above the bottom nav on a phone) with the
  * progress, Föregående, Hoppa över, "Ser fel ut" and the one primary.
  *
- * Keys: j or the right arrow steps on, k or the left arrow steps back, Enter
- * presses the primary (never while a button, a link or a field has the
- * focus, or a dialog is open), Esc leaves for the list.
+ * Keys (lib/pending-operations/review-walk-keys.ts): j or the right arrow
+ * steps on, k or the left arrow steps back, Enter presses the primary (never
+ * while a button, a link or a field has the focus, or a dialog is open), e
+ * opens the reasons with the account as the reason, x opens them plain, Esc
+ * leaves for the list (or closes the reasons). The reasons open in the bar
+ * itself, and a proposal that cannot be undone approves on a second press of
+ * the same primary. One muted line under the head names the keys that work,
+ * on a desktop with a fine pointer only.
  */
 export function ReviewWalk({
   groups,
@@ -635,6 +944,7 @@ export function ReviewWalk({
   gone,
   failure = null,
   queueMarks,
+  streak = null,
 }: {
   groups: ReviewQueueGroup[]
   /** The proposal on screen; null once the walk is through, or when the linked one is no longer waiting. */
@@ -650,7 +960,8 @@ export function ReviewWalk({
   note: string
   blocked: boolean
   primary: ReviewPrimary | null
-  onReject: () => void
+  /** Rejects the proposal on screen with the reason picked in the bar. */
+  onReject: (feedback: RejectFeedback) => void
   rejectDisabled?: boolean
   onStep: (id: string | null) => void
   /** Proposals still waiting in Rutin. */
@@ -665,45 +976,71 @@ export function ReviewWalk({
   failure?: { message: string; action?: ReactNode } | null
   /** Proposals in the queue whose last approval did not go through, and the word that says how (refused, not sent). */
   queueMarks?: ReadonlyMap<string, string>
+  /**
+   * The run of approvals without a change the counterparty on screen has
+   * (lib/pending-operations/walk-streak.ts), and the way to its rule once
+   * one was found.
+   */
+  streak?: { name: string; count: number; ruleHref: string | null } | null
 }) {
   const t = useTranslations('pending')
   const tHem = useTranslations('hem')
+  const proposalTitle = useProposalTitle()
   const router = useRouter()
   const { canWrite } = useViewerLock()
   const titleRef = useRef<HTMLHeadingElement>(null)
   const currentRef = useRef<HTMLButtonElement>(null)
   const shownId = useRef<string | null>(null)
 
+  // The reasons, open in the bar for the proposal on screen (the e key opens
+  // them on the wrong account). Another proposal on screen closes them.
+  const [rejecting, setRejecting] = useState<{ opId: string; preset: PendingOperationRejectionCategory | null } | null>(null)
+  const rejectOpen = rejecting !== null && rejecting.opId === op?.id
+  const openReasons = (preset: PendingOperationRejectionCategory | null) => {
+    if (op) setRejecting((open) => (open && open.opId === op.id && preset === null ? null : { opId: op.id, preset }))
+  }
+
+  // A proposal that cannot be undone approves on the second press.
+  const gated = useIrreversiblePrimary(op, primary)
+  const shownPrimary = gated.primary
+
+  // The proposal states the verifikat it posts, so its account can be what is wrong.
+  const books = op != null && stagedPostingLines(op.preview_data).length > 0
+  const wrongAccount = books ? () => openReasons('wrong_category') : undefined
+  const onRejectKey = () => openReasons(null)
+
   // What the keys act on, as it is when the key is pressed.
-  const keyState = useRef({ position, primary, blocked, canWrite, onStep })
+  const keyState = useRef({ position, primary: shownPrimary, blocked: blocked || rejectOpen, canWrite, onStep, onReject: onRejectKey, rejectDisabled, wrongAccount, hasOp: op != null })
   useEffect(() => {
-    keyState.current = { position, primary, blocked, canWrite, onStep }
+    keyState.current = { position, primary: shownPrimary, blocked: blocked || rejectOpen, canWrite, onStep, onReject: onRejectKey, rejectDisabled, wrongAccount, hasOp: op != null }
   })
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
-      // An overlay (the reject dialog, a confirmation, a menu) owns the keys while it is open.
-      if (document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]')) return
       const target = event.target instanceof HTMLElement ? event.target : null
-      if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return
       const state = keyState.current
-      if (event.key === 'j' || event.key === 'ArrowRight') {
-        if (state.position.next === null) return
-        event.preventDefault()
-        state.onStep(state.position.next)
-      } else if (event.key === 'k' || event.key === 'ArrowLeft') {
-        if (state.position.previous === null) return
-        event.preventDefault()
-        state.onStep(state.position.previous)
-      } else if (event.key === 'Enter') {
+      const action = resolveWalkKey(event, {
+        // An overlay (the reject dialog, a confirmation, a menu) owns the keys while it is open.
+        overlayOpen: document.querySelector('[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"]') != null,
+        typing: target != null && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)),
         // Enter on a button, a link or the file is that control's own.
-        if (target?.closest('button, a, summary, iframe, object, embed, [role="button"]')) return
-        if (!state.primary || state.primary.disabled || state.blocked || !state.canWrite) return
-        event.preventDefault()
-        state.primary.onClick()
-      } else if (event.key === 'Escape') {
+        onControl: target?.closest('button, a, summary, iframe, object, embed, [role="button"]') != null,
+        hasNext: state.position.next !== null,
+        hasPrevious: state.position.previous !== null,
+        canApprove: state.primary != null && !state.primary.disabled && !state.blocked && state.canWrite,
+        canReject: state.hasOp && state.canWrite && !state.rejectDisabled,
+        books: state.wrongAccount != null,
+      })
+      if (action === null) return
+      if (action === 'leave') {
         router.push('/pending')
+        return
       }
+      event.preventDefault()
+      if (action === 'next') state.onStep(state.position.next)
+      else if (action === 'previous') state.onStep(state.position.previous)
+      else if (action === 'approve') state.primary?.onClick()
+      else if (action === 'wrong_account') state.wrongAccount?.()
+      else state.onReject()
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
@@ -741,14 +1078,15 @@ export function ReviewWalk({
   // The place in this walk ("3 av 12") moves as proposals are approved; the
   // proposal's own number does not. Both are said, each as what it is.
   const number = operationNumberOf(op)
+  const legend = walkKeyLegend({ several: position.count > 1, canWrite, books: wrongAccount != null })
 
   return (
     <div className={WALK_GRID_CLASS}>
       {/* Says which proposal is on screen when it changes (an approval moves on by itself). */}
       <p className="sr-only" role="status" aria-live="polite" data-ph-mask="">
         {number === null
-          ? t('review_live_position', { index: position.index + 1, count: position.count, title: op.title })
-          : t('review_live_position_numbered', { index: position.index + 1, count: position.count, number: String(number), title: op.title })}
+          ? t('review_live_position', { index: position.index + 1, count: position.count, title: proposalTitle(op) })
+          : t('review_live_position_numbered', { index: position.index + 1, count: position.count, number: String(number), title: proposalTitle(op) })}
       </p>
 
       {/* The queue: where you are and what comes next. Beside the step on a
@@ -776,8 +1114,8 @@ export function ReviewWalk({
                   ref={on ? currentRef : undefined}
                   type="button"
                   aria-current={on ? 'step' : undefined}
-                  aria-label={[proposalNumberLabel(item, t), item.title, mark].filter(Boolean).join(', ')}
-                  title={item.title}
+                  aria-label={[proposalNumberLabel(item, t), proposalTitle(item), mark].filter(Boolean).join(', ')}
+                  title={proposalTitle(item)}
                   onClick={() => onStep(item.id)}
                   className={cn(
                     '-mx-2 flex min-h-[30px] w-[calc(100%+1rem)] items-center gap-2 rounded-md px-2 text-left text-[13px] transition-colors duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70',
@@ -786,7 +1124,7 @@ export function ReviewWalk({
                 >
                   <ProposalNumber op={item} className="text-xs" />
                   <span className="min-w-0 flex-1 truncate" data-ph-mask="">
-                    {queueName(item.title)}
+                    {queueName(proposalTitle(item))}
                   </span>
                   {mark ? (
                     <span className="shrink-0 text-xs font-normal text-attn" data-refused="">
@@ -806,25 +1144,65 @@ export function ReviewWalk({
         {/* Head: what it is, who proposed it for whom and when, the amount.
             Its height is the same for a one-line and a two-line title, so the
             slots under it never move between proposals. */}
-        <header className="flex items-start gap-x-6 gap-y-2 max-sm:flex-wrap md:min-h-[4.75rem]">
-          <div className="min-w-0 flex-1 basis-64">
-            <h2
-              ref={titleRef}
-              tabIndex={-1}
-              className="break-words text-xl text-strong outline-none md:line-clamp-2"
-              title={op.title}
-              data-ph-mask=""
+        <header>
+          <div className="flex items-start gap-x-6 gap-y-2 max-sm:flex-wrap md:min-h-[4.75rem]">
+            <div className="min-w-0 flex-1 basis-64">
+              <h2
+                ref={titleRef}
+                tabIndex={-1}
+                className="break-words text-xl text-strong outline-none md:line-clamp-2"
+                title={proposalTitle(op)}
+                data-ph-mask=""
+              >
+                {proposalTitle(op)}
+              </h2>
+              <p className="mt-0.5 break-words text-[13px] text-muted-foreground md:truncate" title={kicker} data-ph-mask="">
+                {kicker}
+              </p>
+            </div>
+            <div className="flex shrink-0 flex-col items-end gap-1 max-sm:flex-row max-sm:items-center max-sm:gap-3">
+              <ReviewAmount op={op} />
+              <ReviewRisk op={op} />
+            </div>
+          </div>
+          {/* One muted line, its place kept from md up: the run of approvals
+              the counterparty has, and the keys that work here (decorative:
+              the buttons announce their keys). The keys are left out on a
+              phone and wherever there is no fine pointer. */}
+          {(streak || legend.length > 0) && (
+            <div
+              className={cn(
+                'mt-1 min-w-0 items-center gap-x-6 text-xs text-muted-foreground md:min-h-5',
+                streak ? 'flex' : 'hidden md:flex',
+              )}
             >
-              {op.title}
-            </h2>
-            <p className="mt-0.5 break-words text-[13px] text-muted-foreground md:truncate" title={kicker} data-ph-mask="">
-              {kicker}
-            </p>
-          </div>
-          <div className="flex shrink-0 flex-col items-end gap-1 max-sm:flex-row max-sm:items-center max-sm:gap-3">
-            <ReviewAmount op={op} />
-            <ReviewRisk op={op} />
-          </div>
+              {streak && (
+                <p className="min-w-0 flex-1 truncate" data-ph-mask="">
+                  {t('review_streak', { name: streak.name, count: streak.count })}
+                  {streak.ruleHref && (
+                    <>
+                      {' · '}
+                      <Link href={streak.ruleHref} className={QUIET_LINK_CLASS}>
+                        {t('review_streak_rule')}
+                      </Link>
+                    </>
+                  )}
+                </p>
+              )}
+              {legend.length > 0 && (
+                <p aria-hidden="true" className="ml-auto hidden shrink-0 items-center gap-x-3 md:pointer-fine:flex">
+                  {legend.map((entry) => (
+                    <span key={entry.action} className="inline-flex items-center gap-1">
+                      {entry.keys.map((key) => (
+                        <Kbd key={key}>{key}</Kbd>
+                      ))}
+                      <span className="ml-0.5">{t(LEGEND_LABEL_KEYS[entry.action])}</span>
+                    </span>
+                  ))}
+                </p>
+              )}
+            </div>
+          )}
         </header>
 
         {/* The one attention line and the period lock: a line is kept for
@@ -848,50 +1226,71 @@ export function ReviewWalk({
 
         {/* The step's bar, always in view: the progress and the way past on
             the left, what the approval does (or what is missing) in the
-            middle, "Ser fel ut" and the one primary last. */}
+            middle, Avvisa and the one primary last. Avvisa turns the bar into
+            the reasons, in the same place. */}
         <div
           {...PAGE_BOTTOM_BAR_PROPS}
           className="z-10 mt-auto flex flex-wrap items-center gap-x-2 gap-y-2 border-t-hairline bg-background py-3 max-md:fixed max-md:inset-x-0 max-md:bottom-[var(--bottom-nav-h)] max-md:px-4 md:sticky md:bottom-0 md:-mb-8"
         >
-          <span className="whitespace-nowrap pr-1 text-xs tabular-nums text-muted-foreground">
-            {tHem('borja_progress', { index: position.index + 1, count: position.count })}
-          </span>
-          <Button
-            variant="ghost"
-            disabled={position.previous === null}
-            aria-keyshortcuts="k ArrowLeft"
-            onClick={() => onStep(position.previous)}
-          >
-            {t('review_previous')}
-          </Button>
-          <Button variant="ghost" aria-keyshortcuts="j ArrowRight" onClick={() => onStep(position.next)}>
-            {tHem('borja_skip')}
-          </Button>
-          {failure ? (
-            <p className="min-w-0 flex-1 basis-56 break-words text-xs text-attn max-md:order-first max-md:basis-full md:px-2" data-ph-mask="">
-              {failure.message} {failure.action}
-            </p>
-          ) : (
-            note && (
-              <p
-                className={cn(
-                  'min-w-0 flex-1 basis-56 text-xs max-md:order-first max-md:basis-full md:px-2',
-                  blocked ? 'text-attn' : 'text-muted-foreground',
-                )}
-              >
-                {note}
-              </p>
-            )
-          )}
-          <span className="ml-auto flex items-center justify-end gap-2 max-md:w-full max-md:[&>*]:flex-1">
-            <ReviewActionButtons
-              primary={primary}
-              blocked={blocked}
-              onReject={onReject}
-              rejectDisabled={rejectDisabled}
-              primaryShortcut="Enter"
+          {rejectOpen && rejecting ? (
+            <ReviewRejectChips
+              key={`${rejecting.opId}:${rejecting.preset ?? ''}`}
+              preset={rejecting.preset}
+              busy={rejectDisabled ?? false}
+              keyboard
+              onReject={(feedback) => {
+                setRejecting(null)
+                onReject(feedback)
+              }}
+              onCancel={() => setRejecting(null)}
             />
-          </span>
+          ) : (
+            <>
+              <span className="whitespace-nowrap pr-1 text-xs tabular-nums text-muted-foreground">
+                {tHem('borja_progress', { index: position.index + 1, count: position.count })}
+              </span>
+              <Button
+                variant="ghost"
+                disabled={position.previous === null}
+                aria-keyshortcuts="k ArrowLeft"
+                onClick={() => onStep(position.previous)}
+              >
+                {t('review_previous')}
+              </Button>
+              <Button variant="ghost" aria-keyshortcuts="j ArrowRight" onClick={() => onStep(position.next)}>
+                {tHem('borja_skip')}
+              </Button>
+              {failure ? (
+                <p className="min-w-0 flex-1 basis-56 break-words text-xs text-attn max-md:order-first max-md:basis-full md:px-2" data-ph-mask="">
+                  {failure.message} {failure.action}
+                </p>
+              ) : (
+                // An armed primary always says it wants the second press, also
+                // for a proposal whose footer has no consequence sentence.
+                (note || gated.armed) && (
+                  <p
+                    className={cn(
+                      'min-w-0 flex-1 basis-56 text-xs max-md:order-first max-md:basis-full md:px-2',
+                      blocked || gated.armed ? 'text-attn' : 'text-muted-foreground',
+                    )}
+                  >
+                    {[note, gated.armed ? t('approve_irreversible_again') : null].filter(Boolean).join(' ')}
+                  </p>
+                )
+              )}
+              <span className="ml-auto flex items-center justify-end gap-2 max-md:w-full max-md:[&>*]:flex-1">
+                <ReviewActionButtons
+                  primary={shownPrimary ?? primary}
+                  blocked={blocked}
+                  onReject={() => openReasons(null)}
+                  rejectDisabled={rejectDisabled}
+                  armed={gated.armed}
+                  primaryShortcut="Enter"
+                  rejectShortcut="x"
+                />
+              </span>
+            </>
+          )}
         </div>
       </div>
     </div>

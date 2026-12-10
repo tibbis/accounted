@@ -69,6 +69,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import {
   BEHANDLINGSHISTORIK_CATEGORIES,
   BEHANDLINGSHISTORIK_CATEGORY_LABELS,
+  IMPORTED_VOUCHER_COMMIT_METHOD,
   type BehandlingshistorikActorType,
   type BehandlingshistorikCategory,
   type BehandlingshistorikEvent,
@@ -78,15 +79,10 @@ import {
 } from '@/lib/reports/behandlingshistorik-types'
 
 export {
-  BEHANDLINGSHISTORIK_CATEGORIES,
-  BEHANDLINGSHISTORIK_CATEGORY_LABELS,
-  type BehandlingshistorikActor,
-  type BehandlingshistorikActorType,
   type BehandlingshistorikCategory,
   type BehandlingshistorikEvent,
   type BehandlingshistorikReport,
   type BehandlingshistorikSource,
-  type BehandlingshistorikVerifiedPrincipal,
 } from '@/lib/reports/behandlingshistorik-types'
 
 export interface BehandlingshistorikParams {
@@ -408,7 +404,7 @@ const COMMIT_METHOD_LABELS: Record<string, string> = {
   api_key: 'Via API-nyckel',
   agent_relay: 'Godkänd via assistenten',
   // An SIE import or provider migration (write_sie_job_entries, 20261015235000).
-  migration: 'Importerad (SIE)',
+  migration: IMPORTED_VOUCHER_COMMIT_METHOD,
 }
 
 const JOURNAL_ENTRY_FIELDS: Record<string, string> = {
@@ -444,6 +440,7 @@ const SETTINGS_FIELDS: Record<string, string> = {
   accounting_method: 'Redovisningsmetod',
   moms_period: 'Momsperiod',
   vat_registered: 'Momsregistrerad',
+  vat_small_business_exemption: 'Momsbefriad (ML 18 kap.)',
   vat_filing_method: 'Momsdeklaration, inlämningssätt',
   vat_has_eu_trade: 'EU-handel',
   vat_taxable_base_over_40m: 'Beskattningsunderlag över 40 mkr',
@@ -451,6 +448,7 @@ const SETTINGS_FIELDS: Record<string, string> = {
   fiscal_year_start_month: 'Räkenskapsårets startmånad',
   default_voucher_series: 'Standardserie för verifikat',
   default_voucher_series_per_source_type: 'Verifikationsserier per källa',
+  receipt_voucher_series: 'Verifikationsserie för kvitton',
   bookkeeping_locked_through: 'Bokföringen låst till och med',
   auto_lock_period_days: 'Automatisk låsning (dagar)',
   defer_invoice_booking: 'Bokför kundfakturor vid betalning',
@@ -473,6 +471,7 @@ const SETTINGS_FIELDS: Record<string, string> = {
   kontrolluppgifter_enabled: 'Kontrolluppgifter',
   fyllnadsinbetalning_enabled: 'Fyllnadsinbetalning',
   preliminary_tax_monthly: 'Preliminärskatt per månad',
+  preliminary_tax_first_due_date: 'Första förfallodag för debiterad preliminärskatt',
   entity_type: 'Företagsform',
   org_number: 'Organisationsnummer',
   company_name: 'Företagsnamn',
@@ -486,6 +485,8 @@ const SETTINGS_FIELDS: Record<string, string> = {
   dimensions_enabled: 'Dimensioner',
   // accounted#130: off, every bank-row and Inkorg suggestion opens its review.
   direct_booking_enabled: 'Bokföring med ett klick',
+  // crm#2226: on, a payment that names its customer invoice by OCR books without a person.
+  auto_book_customer_payments: 'Automatisk bokföring av kundbetalningar',
   invoice_payment_accounts: 'Betalkonton för kundfakturor',
   last_supplier_payment_account: 'Standardkonto för leverantörsbetalning',
   schablon_mileage_rate: 'Milersättning (schablon)',
@@ -495,6 +496,9 @@ const SETTINGS_FIELDS: Record<string, string> = {
   aktiekapital: 'Aktiekapital',
   antal_aktier: 'Antal aktier',
   is_sandbox: 'Sandlåda',
+  // K3 20.5 instead of the legal-entity relief of K3 20.29.
+  finance_lease_capitalisation: 'Finansiella leasingavtal som tillgång och skuld (K3 kap. 20)',
+  fx_revaluation_monthly: 'Valutaomvärdering varje månadsskifte',
 }
 
 const SETTINGS_VALUE_LABELS: Record<string, Record<string, string>> = {
@@ -603,6 +607,8 @@ const CATEGORIZATION_TEMPLATE_FIELDS: Record<string, string> = {
   line_pattern: 'Radmönster',
   default_dimensions: 'Dimensioner',
   is_active: 'Aktiv',
+  // Why a person paused the rule (migration 20261130150000), beside the pause itself.
+  paused_reason: 'Skäl till paus',
   // accounted#130: the rule never books with one click.
   always_review: 'Granskas alltid',
 }
@@ -906,6 +912,159 @@ interface NormaliseContext {
    * period (fetchLinkedEntries). Absent when nothing was looked up.
    */
   linkedEntryById?: Map<string, LinkedEntryRow>
+  /** The two rows of each period decision, read as one event (pairPeriodDecisionRows). */
+  periodDecisionTwins?: PeriodDecisionTwins
+}
+
+/**
+ * A period decision (unlock, klarmarkera, undoing klarmarkera, the owner's
+ * reopen of a year closed with a bokslut) leaves two audit_log rows: the
+ * trigger's row, with the whole period row before and after and the
+ * credential that changed it, and the decision's own row (period-service
+ * recordPeriodDecision, or reopen_closed_fiscal_year in the same transaction),
+ * which names what was decided. They describe one event, so the report shows
+ * the decision row, with the trigger row's actor, and leaves the trigger row
+ * out. Both rows stay in audit_log; only the report reads them as one.
+ */
+interface PeriodDecisionTwins {
+  /** Decision row id → the trigger row of the same change. */
+  triggerOf: Map<string, AuditLogEntry>
+  /** Trigger row ids the report shows through their decision row. */
+  folded: Set<string>
+}
+
+/** How far apart the two rows of one decision may lie; in production they are under a second apart. */
+const PERIOD_DECISION_TWIN_WINDOW_MS = 30_000
+
+type PeriodDecisionKind = 'unlocked' | 'closed_externally' | 'reopened_externally' | 'reopened_by_owner'
+
+/**
+ * How each decision row opens its description: recordPeriodDecision
+ * (period-service.ts) writes the first three, reopen_closed_fiscal_year (the
+ * owner's reopen of a year closed with a bokslut) the last. Only a row that
+ * opens this way is a decision row; a support script's row about the same
+ * change stays an event of its own.
+ */
+const PERIOD_DECISION_PREFIX: Record<PeriodDecisionKind, string> = {
+  unlocked: 'Period unlocked: ',
+  closed_externally: 'Period marked as closed in previous system: ',
+  reopened_externally: 'Period reopened, previous-system close undone: ',
+  reopened_by_owner: 'Fiscal year reopened by the owner: ',
+}
+
+/** The decision a decision row records, read from how its description opens; null for any other row. */
+function periodDecisionRowKind(row: AuditLogEntry): PeriodDecisionKind | null {
+  // The trigger's row holds the whole period row; a decision row only the fields it decided.
+  if (row.table_name !== 'fiscal_periods' || row.action !== 'UPDATE' || typeof row.new_state?.id === 'string') return null
+  const description = row.description ?? ''
+  for (const [kind, prefix] of Object.entries(PERIOD_DECISION_PREFIX) as Array<[PeriodDecisionKind, string]>) {
+    if (description.startsWith(prefix)) return kind
+  }
+  return null
+}
+
+/** Whether a trigger row's change (the whole period row before and after) is the change a decision of this kind makes. */
+function triggerMakesDecision(trigger: AuditLogEntry, kind: PeriodDecisionKind): boolean {
+  const before = trigger.old_state
+  const after = trigger.new_state
+  if (!before || !after) return false
+  switch (kind) {
+    case 'closed_externally':
+      return after.closed_externally === true && before.closed_externally !== true
+    case 'reopened_externally':
+      return before.closed_externally === true && after.closed_externally !== true
+    case 'unlocked':
+      return !!before.locked_at && !after.locked_at && !before.is_closed
+    case 'reopened_by_owner':
+      // A year closed with a bokslut opened, or a reopen that stopped halfway resumed (its lock lifted).
+      return before.closed_externally !== true &&
+        ((before.is_closed === true && after.is_closed !== true) || (!!before.locked_at && !after.locked_at))
+  }
+}
+
+/**
+ * Pair each decision row with the trigger row of the same change: the same
+ * period, a change of the decision's kind, written at most a short while
+ * before it, with the values it repeats. The values keep two quick unlocks of
+ * one year apart (each repeats the lock it lifted), so a decision row written
+ * late cannot take the other's twin.
+ */
+function pairPeriodDecisionRows(rows: AuditLogEntry[]): PeriodDecisionTwins {
+  const twins: PeriodDecisionTwins = { triggerOf: new Map(), folded: new Set() }
+  const triggersByPeriod = new Map<string, AuditLogEntry[]>()
+  const decisions: Array<{ row: AuditLogEntry; kind: PeriodDecisionKind; periodId: string }> = []
+  for (const row of rows) {
+    if (row.table_name !== 'fiscal_periods' || !row.record_id) continue
+    if (typeof row.new_state?.id === 'string') {
+      const list = triggersByPeriod.get(row.record_id) ?? []
+      list.push(row)
+      triggersByPeriod.set(row.record_id, list)
+      continue
+    }
+    const kind = periodDecisionRowKind(row)
+    if (kind) decisions.push({ row, kind, periodId: row.record_id })
+  }
+  // Oldest first, so the pairs do not depend on the order the rows arrive in.
+  decisions.sort((a, b) => toMs(a.row.created_at) - toMs(b.row.created_at) || a.row.id.localeCompare(b.row.id))
+  for (const { row, kind, periodId } of decisions) {
+    const at = toMs(row.created_at)
+    let twin: AuditLogEntry | null = null
+    for (const trigger of triggersByPeriod.get(periodId) ?? []) {
+      // The decision row is written after the change it records, or in the same transaction.
+      const lead = at - toMs(trigger.created_at)
+      if (!(lead >= 0 && lead <= PERIOD_DECISION_TWIN_WINDOW_MS) || twins.folded.has(trigger.id)) continue
+      if (!triggerMakesDecision(trigger, kind) || !sameDecidedValues(row, trigger)) continue
+      if (!twin || toMs(trigger.created_at) > toMs(twin.created_at)) twin = trigger
+    }
+    if (twin) {
+      twins.triggerOf.set(row.id, twin)
+      twins.folded.add(twin.id)
+    }
+  }
+  return twins
+}
+
+/**
+ * What reopen_closed_fiscal_year's row records beside the change: the
+ * owner's confirmation, the unsigned årsredovisning versions it replaced and
+ * the pending signatures that can no longer be given.
+ */
+function ownerReopenDetails(after: Record<string, unknown> | null): string[] {
+  const details: string[] = []
+  const confirmation = after?.confirmation as Record<string, unknown> | null | undefined
+  if (confirmation?.annual_report_not_signed_adopted_or_filed === true) {
+    details.push('Ägaren bekräftade att årsredovisningen inte är undertecknad, fastställd på stämma eller inskickad')
+  }
+  if (after?.resumed === true) details.push('Året var redan öppet med bokslutsverifikatet kvar')
+  const replaced = Array.isArray(after?.superseded_annual_report_version_ids) ? after.superseded_annual_report_version_ids.length : 0
+  if (replaced > 0) details.push(`Osignerade årsredovisningsversioner som ersattes: ${replaced}`)
+  const voided = Array.isArray(after?.voided_signature_request_ids) ? after.voided_signature_request_ids.length : 0
+  if (voided > 0) details.push(`Väntande underskrifter som inte längre kan göras: ${voided}`)
+  return details
+}
+
+/** A decision row without its trigger row names the year by its description, less the decision's opening. */
+function periodDecisionObject(row: AuditLogEntry, kind: PeriodDecisionKind): string | null {
+  const prefix = PERIOD_DECISION_PREFIX[kind]
+  const description = row.description ?? ''
+  const rest = description.startsWith(prefix) ? description.slice(prefix.length) : description
+  // The owner's reopen goes on after "name (start to end)" in English; the year is enough.
+  const year = kind === 'reopened_by_owner' ? /^.*?\(\d{4}-\d{2}-\d{2} to \d{4}-\d{2}-\d{2}\)/.exec(rest)?.[0] : undefined
+  return (year ?? rest) || null
+}
+
+/** Every value a decision row records equals the trigger row's for that column; timestamps compare as instants. */
+function sameDecidedValues(decision: AuditLogEntry, trigger: AuditLogEntry): boolean {
+  for (const side of ['old_state', 'new_state'] as const) {
+    const whole = trigger[side] ?? {}
+    for (const [column, value] of Object.entries(decision[side] ?? {})) {
+      if (!(column in whole) || value === whole[column]) continue
+      const decided = typeof value === 'string' ? Date.parse(value) : Number.NaN
+      const stored = typeof whole[column] === 'string' ? Date.parse(whole[column] as string) : Number.NaN
+      if (Number.isNaN(decided) || decided !== stored) return false
+    }
+  }
+  return true
 }
 
 /** A verifikat a skattekonto row was linked to or unlinked from: its label and its origin. */
@@ -1261,8 +1420,18 @@ function settingsAuditEvent(row: AuditLogEntry): RawBehandlingshistorikEvent | n
   }
 }
 
-function periodAuditEvent(row: AuditLogEntry): RawBehandlingshistorikEvent | null {
-  const state = row.new_state ?? row.old_state
+function periodAuditEvent(row: AuditLogEntry, ctx: NormaliseContext): RawBehandlingshistorikEvent | null {
+  // The trigger's half of a decision its decision row shows.
+  if (ctx.periodDecisionTwins?.folded.has(row.id)) return null
+  // A decision row takes from its trigger row the period's name and, when
+  // that row names the same person, its actor with the credential: the
+  // decision row itself records only 'user'. A trigger row naming someone
+  // else (a write outside any actor scope falls back to the period row's own
+  // user_id) lends nothing, so no one else's credential lands on the decision.
+  const twin = ctx.periodDecisionTwins?.triggerOf.get(row.id)
+  const twinActor = twin ? baseAuditActor(twin) : undefined
+  const actor = twinActor && twinActor.user_id === (row.user_id ?? row.actor_id ?? null) ? twinActor : undefined
+  const state = (twin ?? row).new_state ?? (twin ?? row).old_state
   const name = str(state?.name)
   const span =
     str(state?.period_start) && str(state?.period_end)
@@ -1292,13 +1461,35 @@ function periodAuditEvent(row: AuditLogEntry): RawBehandlingshistorikEvent | nul
     case 'UPDATE': {
       const oldState = row.old_state
       const newState = row.new_state
+      // Ahead of the unlock: the owner's reopen lifts the lock as well.
+      if (periodDecisionRowKind(row) === 'reopened_by_owner') {
+        return auditEvent(row, {
+          category: 'period',
+          code: 'period.reopened',
+          event: 'Räkenskapsår öppnat igen av ägaren (bokslutet återförs med storno)',
+          object: object ?? periodDecisionObject(row, 'reopened_by_owner'),
+          details: ownerReopenDetails(newState),
+          actor,
+        })
+      }
+      // Ahead of the unlock: undoing klarmarkera clears the lock too.
+      if (oldState?.closed_externally && !newState?.closed_externally) {
+        return auditEvent(row, {
+          category: 'period',
+          code: 'period.reopened_externally',
+          event: 'Räkenskapsår öppnat igen (markeringen som stängt i tidigare system ångrad)',
+          object: object ?? periodDecisionObject(row, 'reopened_externally'),
+          actor,
+        })
+      }
       // App-written unlock rows carry only { locked_at } in both states.
       if (oldState?.locked_at && !newState?.locked_at) {
         return auditEvent(row, {
           category: 'period',
           code: 'period.unlocked',
           event: 'Räkenskapsår upplåst',
-          object: object ?? (row.description?.replace(/^Period unlocked: /, '') || null),
+          object: object ?? periodDecisionObject(row, 'unlocked'),
+          actor,
         })
       }
       if (newState?.closed_externally && !oldState?.closed_externally) {
@@ -1306,7 +1497,8 @@ function periodAuditEvent(row: AuditLogEntry): RawBehandlingshistorikEvent | nul
           category: 'period',
           code: 'period.closed_externally',
           event: 'Räkenskapsår markerat som stängt i tidigare system',
-          object: object ?? (row.description?.replace(/^Period marked as closed in previous system: /, '') || null),
+          object: object ?? periodDecisionObject(row, 'closed_externally'),
+          actor,
         })
       }
       if (!oldState?.locked_at && newState?.locked_at) {
@@ -2108,7 +2300,7 @@ export function auditRowToEvent(
     case 'company_settings':
       return settingsAuditEvent(row)
     case 'fiscal_periods':
-      return periodAuditEvent(row)
+      return periodAuditEvent(row, ctx)
     case 'api_keys':
       return apiKeyAuditEvent(row)
     case 'service_accounts':
@@ -3067,18 +3259,28 @@ function decisionEventLabel(r: DecisionReceipt): string {
 }
 
 /**
- * Who approved, by the door: what the server knows and what it does not. It
- * never sees the chat, so an AI's approval cannot say whether a person asked
- * for it there; a click in the approval view is the client's word for it.
+ * Who approved, by the door: what the server knows and what it does not. An
+ * AI's own approval is the AI's, made for the person whose connection it
+ * used (the key's owner, a service account's sponsor: decided_by.user_id),
+ * and is never written as that person's click. The server never sees the
+ * chat, so it cannot say whether the person asked for it there. A click in
+ * the approval view is the person's, on the client's word.
  */
-function approvalDoorDetails(r: DecisionReceipt): string[] {
+function approvalDoorDetails(r: DecisionReceipt, userLabels: Map<string, string>): string[] {
   const door = receiptDoor(r)
-  const client = r.decided_by.label ? agentDisplayName(r.decided_by.actor_type, r.decided_by.label) : 'AI-klienten'
+  const person = formatActorLabel({ type: 'user', user_id: r.decided_by.user_id, actor_label: null }, userLabels)
   if (door === 'mcp_view') {
-    return [`Godkännande: en person klickade Godkänn i granskningsrutan i ${client} (intygat av klienten, inte en inloggning i Accounted)`]
+    const client = r.decided_by.label ? agentDisplayName(r.decided_by.actor_type, r.decided_by.label) : 'AI-klienten'
+    return [`Godkännande: ${person} klickade Godkänn i granskningsrutan i ${client} (intygat av klienten, inte en inloggning i Accounted)`]
   }
   if (door === 'mcp_chat') {
-    return [`Godkännande: AI-assistenten (${client}) godkände förslaget själv; om en person bad om det i chatten syns inte i Accounted`]
+    const agent = formatActorLabel(
+      { type: normaliseActorType(r.decided_by.actor_type), user_id: r.decided_by.user_id, actor_label: r.decided_by.label ?? null },
+      userLabels,
+    )
+    return [
+      `Godkännande: ${agent} godkände förslaget, med anslutningens rätt att godkänna; ${person} klickade inte Godkänn själv, och om det begärdes i chatten syns inte i Accounted`,
+    ]
   }
   return []
 }
@@ -3131,7 +3333,7 @@ export function decisionDetails(r: DecisionReceipt, userLabels: Map<string, stri
   if (grant) {
     details.push(`Bokfört utan godkännande av en person, enligt regel ${grant.grantId} version ${grant.grantVersion}`)
   }
-  details.push(...approvalDoorDetails(r))
+  details.push(...approvalDoorDetails(r, userLabels))
   details.push(...decisionProvenanceDetails(r))
   return details
 }
@@ -3943,7 +4145,8 @@ export async function generateBehandlingshistorik(
 
   const linkedIds = linkedEntryIds(auditRows)
   const linkedEntryById = linkedIds.length > 0 ? await fetchLinkedEntries(supabase, companyId, linkedIds) : undefined
-  const ctx: NormaliseContext = { rattelseMetadataAt, entryById, linkedEntryById }
+  const periodDecisionTwins = pairPeriodDecisionRows(auditRows)
+  const ctx: NormaliseContext = { rattelseMetadataAt, entryById, linkedEntryById, periodDecisionTwins }
   for (const row of auditRows) {
     const ev = auditRowToEvent(row, ctx)
     if (ev) raw.push(ev)
@@ -3977,12 +4180,14 @@ export async function generateBehandlingshistorik(
   }
   // Beslut och förslag: each decision read as its receipt (suggestions on
   // offer, the one taken, who decided, the agent proposal that carried it
-  // and the person the agent staged it for, named before the details are
-  // written).
+  // and the person the agent staged it for, and the person an approving
+  // agent acted for, named before the details are written).
   const userLabels = new Map<string, string>()
   if (decisions.rows.length > 0) {
     const receipts = await withProposalSponsors(supabase, companyId, buildDecisionReceipts(decisions.rows, decisions.context))
-    const sponsorIds = [...new Set(receipts.map((r) => r.proposed_by?.user_id).filter((id): id is string => !!id))]
+    const sponsorIds = [
+      ...new Set(receipts.flatMap((r) => [r.proposed_by?.user_id, r.decided_by.user_id]).filter((id): id is string => !!id)),
+    ]
     if (options.resolveUserLabels && sponsorIds.length > 0) {
       for (const [id, label] of await options.resolveUserLabels(sponsorIds)) userLabels.set(id, label)
     }

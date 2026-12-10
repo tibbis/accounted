@@ -3,6 +3,13 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 
 const switchStateMock = vi.hoisted(() => vi.fn())
+// The company runs its skattekonto in the books (the default): the choice is
+// read through its own module, tested in lib/skatteverket/__tests__.
+const inBooks = vi.hoisted(() => ({ value: true }))
+vi.mock('@/lib/company/skattekonto-in-books', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/company/skattekonto-in-books')>()),
+  readSkattekontoInBooksOrDefault: async () => inBooks.value,
+}))
 vi.mock('@/lib/bank-feed/switch-campaign', () => ({
   switchStateFor: (...args: unknown[]) => switchStateMock(...args),
 }))
@@ -142,6 +149,8 @@ describe('countFoundPairs', () => {
     expect(findCalls('open_bank_rows', 'in')).toEqual([['id', ['tx-1', 'tx-2']]])
     expect(findCalls('open_bank_rows', 'is')).toContainEqual(['document_id', null])
     expect(findCalls('invoice_inbox_items', 'is')).toContainEqual(['matched_transaction_id', null])
+    // A proposal on the amount alone (mojlig) is never shown on its bank row, so it is not counted as one.
+    expect(findCalls('invoice_inbox_items', 'in')).toContainEqual(['bank_match_evidence_level', ['exakt', 'stark', 'trolig']])
   })
 
   it('reads no bank rows when nothing was matched', async () => {
@@ -182,11 +191,18 @@ describe('watchCountFailures', () => {
 })
 
 describe('countSupplierInvoicesAwaitingApproval', () => {
+  /** The reads after the count: the settings row, then the attest policy (on unless said). */
+  const attesting = (method: string | null = 'accrual', policy: Record<string, unknown> | null = { enabled: true }) => {
+    enqueue({ data: method === null ? null : { accounting_method: method } })
+    enqueue({ data: policy })
+  }
+
   it('counts unattested registered invoices but never credit notes', async () => {
     // A credit note is a reversal with nothing to attest; the detail page
     // offers no attest button for it, so counting one here made an item
     // nobody could clear (support case 2026-09-04).
     enqueue({ count: 1 })
+    attesting()
     await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(1)
     const eqCalls = findCalls('supplier_invoices', 'eq')
     expect(eqCalls).toContainEqual(['is_credit_note', false])
@@ -199,6 +215,7 @@ describe('countSupplierInvoicesAwaitingApproval', () => {
     // so a 'registered'-only count dropped it from Att göra the day it fell
     // due. The count reads the same statuses as canApproveSupplierInvoice.
     enqueue({ count: 3 })
+    attesting()
     await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(3)
     expect(findCalls('supplier_invoices', 'in')).toContainEqual(['status', [...ATTESTABLE_SUPPLIER_INVOICE_STATUSES]])
     expect([...ATTESTABLE_SUPPLIER_INVOICE_STATUSES]).toEqual(['registered', 'overdue'])
@@ -221,31 +238,48 @@ describe('countSupplierInvoicesAwaitingApproval', () => {
     // kontantmetoden, so a registered invoice counted here was an Att göra
     // item nobody could clear.
     enqueue({ count: 2 })
-    enqueue({ data: { accounting_method: 'cash' } })
+    attesting('cash')
     await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(0)
     expect(findCall('company_settings', 'select')).toEqual(['accounting_method'])
     expect(findCalls('company_settings', 'eq')).toContainEqual(['company_id', COMPANY])
   })
 
-  it('keeps counting under faktureringsmetoden, and for a company with no setting', async () => {
+  it('counts nothing under faktureringsmetoden without an attest policy on: no page asks for attest there', async () => {
+    for (const policy of [null, { enabled: false }]) {
+      reset()
+      enqueue({ count: 2 })
+      attesting('accrual', policy)
+      await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY), JSON.stringify(policy)).resolves.toBe(0)
+      expect(findCall('company_attest_policies', 'select')).toEqual(['enabled'])
+      expect(findCalls('company_attest_policies', 'eq')).toContainEqual(['company_id', COMPANY])
+    }
+  })
+
+  it('keeps counting under faktureringsmetoden with the attest policy on, and for a company with no setting', async () => {
     enqueue({ count: 2 })
-    enqueue({ data: { accounting_method: 'accrual' } })
+    attesting('accrual')
     await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(2)
     // The credit-note exclusion is unchanged by the method gate.
     expect(findCalls('supplier_invoices', 'eq')).toContainEqual(['is_credit_note', false])
     reset()
     enqueue({ count: 2 })
-    enqueue({ data: null })
+    attesting(null)
     await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(2)
   })
 
-  it('soft-fails to 0 when either read fails', async () => {
+  it('soft-fails to 0 when any read fails', async () => {
     enqueue({ error: { message: 'boom' } })
-    enqueue({ data: { accounting_method: 'accrual' } })
+    attesting()
     await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(0)
     reset()
     enqueue({ count: 2 })
     enqueue({ error: { message: 'settings boom' } })
+    enqueue({ data: { enabled: true } })
+    await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(0)
+    reset()
+    enqueue({ count: 2 })
+    enqueue({ data: { accounting_method: 'accrual' } })
+    enqueue({ error: { message: 'policy boom' } })
     await expect(countSupplierInvoicesAwaitingApproval(supabase, COMPANY)).resolves.toBe(0)
   })
 })
@@ -266,6 +300,17 @@ describe('countUnbookedSkattekontoRows', () => {
   it('soft-fails to 0 on query error', async () => {
     enqueue({ error: { message: 'boom' } })
     await expect(countUnbookedSkattekontoRows(supabase, COMPANY)).resolves.toBe(0)
+  })
+
+  it('counts nothing for a company that keeps its skattekonto outside the books', async () => {
+    enqueue({ count: 3 })
+    inBooks.value = false
+    try {
+      await expect(countUnbookedSkattekontoRows(supabase, COMPANY)).resolves.toBe(0)
+      expect(mockSupabase.rpc).not.toHaveBeenCalled()
+    } finally {
+      inBooks.value = true
+    }
   })
 
   it('reads no IB when there is no open row', async () => {
@@ -403,6 +448,11 @@ describe('simple head counts', () => {
     ['countPendingOperations', countPendingOperations, 'pending_operations'],
   ] as const)('%s returns the count and targets the right table', async (_name, fn, table) => {
     enqueue({ count: 3 })
+    // The attest count reads the settings row and the attest policy (on) next.
+    if (fn === countSupplierInvoicesAwaitingApproval) {
+      enqueue({ data: { accounting_method: 'accrual' } })
+      enqueue({ data: { enabled: true } })
+    }
     await expect(fn(supabase, COMPANY)).resolves.toBe(3)
     expect(mockSupabase.from).toHaveBeenCalledWith(table)
   })
@@ -1382,7 +1432,7 @@ describe('listSkattekontoPaymentDue', () => {
       ['approved', 'submitted', 'awaiting_signature', 'awaiting_second_signer', 'accepted', 'executed'],
     ])
     expect(findCall('payment_orders', 'select')).toEqual([
-      'amount, status, executed_at, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)',
+      'amount, status, executed_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)',
     ])
   })
 
@@ -1397,6 +1447,37 @@ describe('listSkattekontoPaymentDue', () => {
     enqueue({ data: null })
     const due = await listSkattekontoPaymentDue(supabase, COMPANY, TODAY)
     expect(due).toMatchObject({ charge: 1000, balance: 250, amount: 750 })
+  })
+
+  it('asks again for the whole shortfall when its payment is one a stopped signing kept at the bank unsigned: it never pays', async () => {
+    // A payment made for exactly the shortfall of the next charge. Its BankID
+    // ended unsigned and the bank did not confirm the cancel the stop asked
+    // for, so the order stays submitted with its payment id in a failed
+    // signing (isKeptInStoppedSigning), and Skatteverket still draws on the 12th.
+    enqueue({
+      data: [
+        { transaktionsdatum: '2026-09-12', forfallodatum: '2026-09-12', belopp_skatteverket: -18000 },
+        { transaktionsdatum: '2026-09-12', forfallodatum: '2026-09-12', belopp_skatteverket: -9500 },
+      ],
+    })
+    enqueue(snapshot(20000))
+    enqueue({
+      data: [
+        {
+          amount: '7500.00',
+          status: 'submitted',
+          executed_at: null,
+          provider_payment_id: 'pay-1',
+          outcome_unknown_at: null,
+          batch_id: 'signing-1',
+          signing: { status: 'failed', signing_started_at: '2026-08-31T08:00:00Z' },
+        },
+      ],
+    })
+    enqueue({ data: company })
+    enqueue({ data: null })
+    const due = await listSkattekontoPaymentDue(supabase, COMPANY, TODAY)
+    expect(due).toMatchObject({ due: '2026-09-12', charge: 27500, balance: 20000, amount: 7500 })
   })
 
   it('never asks again for a charge a bank payment on its way covers', async () => {

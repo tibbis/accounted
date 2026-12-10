@@ -95,6 +95,11 @@ interface StagedOperation {
   operation_number?: number | null
   risk_level: 'low' | 'medium' | 'high'
   message: string
+  // The proposal's stored title and its message (pending_operations.title,
+  // title_i18n), which the card says in the viewer's language; absent on a
+  // live card whose row could not be read.
+  title?: string | null
+  title_i18n?: unknown
   // The originating tool name (e.g. 'gnubok_categorize_transaction'), as
   // carried by live staged_operation stream events.
   tool_name?: string
@@ -725,6 +730,8 @@ export default function AgentChat({
                 operation_number: stagedRaw.operation_number,
                 risk_level: stagedRaw.risk_level,
                 message: stagedRaw.message,
+                title: typeof ev.title === 'string' ? ev.title : undefined,
+                title_i18n: ev.title_i18n,
                 preview: stagedRaw.preview,
                 period_status: stagedRaw.period_status,
               },
@@ -1068,6 +1075,8 @@ function MessageBubble({
                 operationNumber={s.operation_number}
                 riskLevel={s.risk_level}
                 message={s.message}
+                title={s.title}
+                titleI18n={s.title_i18n}
                 toolName={s.tool_name}
                 operationType={s.operation_type}
                 params={s.params}
@@ -1151,8 +1160,10 @@ function MessageActions({
   const btn =
     'inline-flex items-center gap-1.5 rounded-sm px-1.5 py-1 text-xs text-muted-foreground hover:bg-secondary/60 hover:text-foreground transition-colors'
 
+  // Hover-revealed with a mouse; always shown on a touch screen, which has no
+  // hover (the named group/msg escapes the coarse-pointer rule in globals.css).
   return (
-    <div className="flex items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/msg:opacity-100 transition-opacity">
+    <div className="flex items-center gap-0.5 opacity-0 focus-within:opacity-100 group-hover/msg:opacity-100 pointer-coarse:opacity-100 transition-opacity">
       <button type="button" onClick={handleCopy} className={btn} title="Kopiera svaret">
         {copied ? <CheckIcon className="h-3 w-3" /> : <Square2StackIcon className="h-3 w-3" />}
         {copied ? 'Kopierat' : 'Kopiera'}
@@ -1377,6 +1388,8 @@ export function attachStagedOperations(
     risk_level:
       op.risk_level === 'high' || op.risk_level === 'medium' ? op.risk_level : 'low',
     message: op.title ?? 'Förslag väntar på granskning.',
+    title: op.title,
+    title_i18n: op.title_i18n,
     // The stored bare operation_type drives the preview dispatch directly.
     // Its predecessor mapped it onto an MCP tool name here ('gnubok_' +
     // type) for ApprovalCard's old 4-case tool-name switch, so every other

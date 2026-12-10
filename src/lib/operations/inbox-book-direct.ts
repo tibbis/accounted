@@ -17,7 +17,11 @@
  *   - the verifikat posts through the posting port, then the bank row and
  *     the item are claimed for it by compare-and-set (a lost race is
  *     reversed with a storno), the document is linked, the decision logged,
- *     and the receipt the invoice came with follows it onto the booking.
+ *     and the receipt the invoice came with follows it onto the booking;
+ *   - booked with no bank row, the verifikat meets an open row it books, as
+ *     every typed verifikat does; booked against a bank row, its lines on
+ *     other bank-fed accounts meet those accounts' open rows, as on every
+ *     booking of a bank row (lib/reconciliation/voucher-bank-link.ts).
  *
  * Failures answer the response the door has always answered (their shapes
  * predate the error envelope for some), so both doors return it as is.
@@ -34,10 +38,13 @@ import {
 import { bookDirectDocumentCurrency, bookDirectFxRefusal } from '@/lib/bookkeeping/book-direct-prefill'
 import { refuseImportVatWithoutBase } from '@/lib/bookkeeping/import-vat-base'
 import { recordVoucherWarningsAcknowledged, runVoucherWarningsGuard } from '@/lib/bookkeeping/voucher-warnings-guard'
+import { foreignSellerVoucherWarnings } from '@/lib/vat/voucher-foreign-seller-warning'
 import { reverseOrphanedJournalEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { isCashAccountBusy, retryWhileCashAccountBusy } from '@/lib/bookkeeping/cash-account-busy'
 import { bookkeepingErrorResponse } from '@/lib/bookkeeping/errors'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
+import { resolveCashAccountVoucherSeries } from '@/lib/bookkeeping/cash-account-voucher-series'
+import { firstVoucherSeries, resolveReceiptVoucherSeries } from '@/lib/bookkeeping/receipt-voucher-series'
 import { linkToJournalEntry } from '@/lib/core/documents/document-service'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { renderChannelContextNotes } from '@/lib/documents/channel-context-notes'
@@ -48,6 +55,7 @@ import { INBOX_ITEM_DOCUMENT_HOLD, withDocumentHold, type DocumentHoldRow } from
 import { linkBasisColumns } from '@/lib/links/stamp'
 import { createLogger } from '@/lib/logger'
 import { postingPort } from '@/lib/posting/port'
+import { linkOpenBankRowsToVoucher, linkOtherAccountRows } from '@/lib/reconciliation/voucher-bank-link'
 import { passed, type DecisionCheck } from '@/lib/suggestion-log/checks'
 import { recordInboxDecision, snapshotInboxExtraction } from '@/lib/suggestion-log/inbox'
 import { bookedTotals } from '@/lib/suggestion-log/inbox-classify'
@@ -85,7 +93,8 @@ export async function bookInboxItemDirectly(
     .eq('company_id', ctx.companyId)
     .maybeSingle()
 
-  if (fetchError) {
+  // 22P02: an id that is not a UUID names no item, answered 404 below.
+  if (fetchError && fetchError.code !== '22P02') {
     // Surface the real DB error instead of masking as 404. Common cause:
     // the migration adding `created_journal_entry_id` hasn't been
     // applied to this database (e.g. local dev DB lagging staging).
@@ -198,9 +207,15 @@ export async function bookInboxItemDirectly(
 
   // The person's own lines: the booking-time VAT, revenue and duplicate
   // warnings apply, confirmed through acknowledged_warnings
-  // (lib/bookkeeping/voucher-warnings-guard.ts).
+  // (lib/bookkeeping/voucher-warnings-guard.ts), and so does the item's
+  // seller abroad against the lines (no reverse charge, or the wrong box).
+  const reading = (item as { extracted_data?: unknown }).extracted_data ?? null
+  const foreignSeller = reading
+    ? await foreignSellerVoucherWarnings(ctx.supabase, ctx.companyId, body.lines, [reading], ctx.log)
+    : []
   const voucherGuard = await runVoucherWarningsGuard(ctx.supabase, ctx.companyId, body, ctx.log, {
     acknowledged: body.acknowledged_warnings,
+    ...(foreignSeller.length > 0 ? { extra: foreignSeller } : {}),
   })
   if (!voucherGuard.ok) {
     return refused(errorResponseFromCode(voucherGuard.code, ctx.log, { requestId: ctx.requestId, details: voucherGuard.details }))
@@ -244,7 +259,32 @@ export async function bookInboxItemDirectly(
     ? ({ type: 'transaction', id: transaction!.id } as const)
     : ({ type: 'inbox_item', id: item.id } as const)
   let journalEntry
+  // The bank row's own ledger account: the booking context names it, and the
+  // row holds the verifikat's line on it once claimed below.
+  let settlementAccount: string | null = null
+  // A receipt takes the receipts series when the company has one, behind the
+  // bank account's own series when booked against a bank row
+  // (receipt-voucher-series.ts). Anything else posts on its type's series as
+  // it always has: this door names no series unless the receipt rule applies.
+  const receiptSeries = await resolveReceiptVoucherSeries(ctx.supabase, ctx.companyId, {
+    inboxItemIds: [item.id],
+    transactionId: transaction?.id ?? null,
+  })
+  const voucherSeries = receiptSeries
+    ? (
+        await firstVoucherSeries({
+          bankAccount: transaction
+            ? () => resolveCashAccountVoucherSeries(ctx.supabase, ctx.companyId, transaction!.cash_account_id)
+            : undefined,
+          receipt: async () => receiptSeries,
+        })
+      )?.series
+    : undefined
   try {
+    if (transaction) {
+      settlementAccount = await resolveSettlementAccount(ctx.supabase, ctx.companyId, transaction.cash_account_id,
+        createLogger('invoice-inbox.book-direct'), transaction.currency)
+    }
     journalEntry = await postingPort.postJournalEntry({
       supabase: ctx.supabase,
       companyId: ctx.companyId,
@@ -265,12 +305,12 @@ export async function bookInboxItemDirectly(
         description: body.description,
         source_type: body.transaction_id ? 'bank_transaction' : 'inbox_item',
         source_id: body.transaction_id ? transaction!.id : item.id,
-        ...(transaction ? { bank_booking_context: [bankBookingContext(transaction,
-          await resolveSettlementAccount(ctx.supabase, ctx.companyId, transaction.cash_account_id,
-            createLogger('invoice-inbox.book-direct'), transaction.currency),
-        )] } : {}),
+        ...(transaction && settlementAccount
+          ? { bank_booking_context: [bankBookingContext(transaction, settlementAccount)] }
+          : {}),
         notes: effectiveNotes,
         lines: body.lines,
+        ...(voucherSeries ? { voucher_series: voucherSeries } : {}),
       },
     })
   } catch (err) {
@@ -434,6 +474,36 @@ export async function bookInboxItemDirectly(
   // inbox to be booked a second time. Best effort and idempotent: the
   // Inkorg's own follow-up call then answers already_done.
   await followPairedReceipt(ctx, id)
+
+  // Booked on the person's own lines with no bank row named or matched: the
+  // verifikat can still book a bank movement whose row is in already (a card
+  // receipt paid from 1930 the bank feed brought in last week). It meets that
+  // row as every typed verifikat does (lib/reconciliation/voucher-bank-link.ts):
+  // an exact, unrivalled pair links, a near date becomes a suggestion. Last,
+  // once the claim above is won: a verifikat reversed for a lost claim never
+  // takes a row. Booked against a row, claimed above: that row holds the line
+  // on its own account, and a line on another bank-fed account (the other leg
+  // of a transfer between own accounts, a card bill) meets that account's open
+  // row, as on every booking of a bank row (linkOtherAccountRows), so the
+  // transfer is not booked a second time from its other row.
+  if (!transaction) {
+    await linkOpenBankRowsToVoucher(
+      ctx.supabase,
+      ctx.companyId,
+      ctx.userId,
+      { journalEntryId: journalEntry.id, entryDate: body.entry_date, lines: body.lines },
+      ctx.log,
+    )
+  } else if (settlementAccount) {
+    await linkOtherAccountRows(
+      ctx.supabase,
+      ctx.companyId,
+      ctx.userId,
+      { journalEntryId: journalEntry.id, entryDate: body.entry_date, lines: body.lines },
+      [settlementAccount],
+      ctx.log,
+    )
+  }
 
   // The engine already emits journal_entry.committed: no need to
   // re-emit. Transaction categorization is implicit: the entry is

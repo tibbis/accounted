@@ -1,14 +1,17 @@
 import { describe, expect, it } from 'vitest'
 import {
+  deliveryHistoryEmptyState,
   findArchivedInvoiceDelivery,
   invoiceArchivedPdfUrl,
   invoiceDocumentCaveat,
   invoicePaymentConfirmationUrl,
   invoiceRerenderUrl,
+  latestSentDeliveryDocumentId,
   paymentConfirmationPdfSource,
   resolveInvoicePdfSource,
   type InvoicePdfDelivery,
 } from '@/lib/invoices/invoice-pdf-source'
+import { isCopyAfterManualIssue, type DeliveredFileRow } from '@/lib/core/documents/delivered-invoice-document'
 
 const INVOICE_ID = '3f2b9a6e-1c4d-4a51-9d0f-8b7c6e5d4a31'
 const DOCUMENT_ID = 'a1b2c3d4-e5f6-4708-89ab-cdef01234567'
@@ -343,5 +346,142 @@ describe('findArchivedInvoiceDelivery', () => {
     })
 
     expect(source).toMatchObject({ kind: 'archived', deliveryId: findArchivedInvoiceDelivery(deliveries)?.id })
+  })
+})
+
+describe('latestSentDeliveryDocumentId', () => {
+  it('takes the latest sent_at, not the first row listed', () => {
+    expect(
+      latestSentDeliveryDocumentId([
+        // Created last but sent earlier: list order is created_at, not sent_at.
+        emailDelivery({ id: 'created-last', document_attachment_id: 'earlier-send', sent_at: '2026-11-20T08:00:00.000Z' }),
+        emailDelivery({ id: 'created-first', document_attachment_id: 'later-send', sent_at: '2026-11-25T16:33:41.000Z' }),
+      ]),
+    ).toBe('later-send')
+  })
+
+  it('keeps the emailed copy past a later manual mark, unlike the download', () => {
+    const deliveries = [
+      emailDelivery({ id: 'manual', status: 'marked_sent', document_attachment_id: null, sent_at: '2026-11-26T09:00:00.000Z' }),
+      emailDelivery({ id: 'emailed' }),
+    ]
+
+    expect(latestSentDeliveryDocumentId(deliveries)).toBe(DOCUMENT_ID)
+    expect(findArchivedInvoiceDelivery(deliveries)).toBeNull()
+  })
+
+  // "Mejla fakturan" emails an invoice marked sent by hand as a fresh
+  // render: that copy is recorded after the mark and is never the issued file.
+  it('never takes a copy emailed after the invoice was marked sent by hand', () => {
+    const mark: DeliveredFileRow = {
+      status: 'marked_sent',
+      document_attachment_id: null,
+      sent_at: '2026-11-01T09:00:00.000Z',
+      created_at: '2026-11-26T09:00:00.000Z',
+    }
+    const copy: DeliveredFileRow = {
+      status: 'sent',
+      document_attachment_id: 'fresh-render',
+      sent_at: '2026-11-27T10:00:00.000Z',
+      created_at: '2026-11-27T09:59:58.000Z',
+    }
+
+    expect(latestSentDeliveryDocumentId([copy, mark])).toBeNull()
+    expect(isCopyAfterManualIssue(copy, [copy, mark])).toBe(true)
+    // An email recorded before the mark is still the emailed file, even when
+    // the mark names an earlier day.
+    const emailed: DeliveredFileRow = {
+      status: 'sent',
+      document_attachment_id: DOCUMENT_ID,
+      sent_at: '2026-11-25T08:00:02.000Z',
+      created_at: '2026-11-25T08:00:00.000Z',
+    }
+    expect(latestSentDeliveryDocumentId([copy, mark, emailed])).toBe(DOCUMENT_ID)
+    expect(isCopyAfterManualIssue(emailed, [copy, mark, emailed])).toBe(false)
+  })
+
+  // A migrated invoice issued here by hand (bulk Bokför och markera som
+  // skickade) before the document import ran: the import records the previous
+  // system's PDF as a delivery after the mark. That PDF is the issued
+  // original, never a copy made afterwards.
+  it('takes the original imported from the previous system although the import ran after a manual mark', () => {
+    const mark: DeliveredFileRow = {
+      channel: 'manual',
+      status: 'marked_sent',
+      document_attachment_id: null,
+      sent_at: '2026-11-21T09:00:00.000Z',
+      created_at: '2026-11-21T09:00:00.000Z',
+    }
+    const imported: DeliveredFileRow = {
+      channel: 'import',
+      status: 'sent',
+      document_attachment_id: 'imported-original',
+      sent_at: '2026-11-22T14:00:00.000Z',
+      created_at: '2026-11-22T14:00:00.000Z',
+    }
+
+    expect(isCopyAfterManualIssue(imported, [imported, mark])).toBe(false)
+    expect(latestSentDeliveryDocumentId([imported, mark])).toBe('imported-original')
+    // A copy emailed after the mark is still never taken over the original.
+    const copy: DeliveredFileRow = {
+      channel: 'email',
+      status: 'sent',
+      document_attachment_id: 'fresh-render',
+      sent_at: '2026-11-27T10:00:00.000Z',
+      created_at: '2026-11-27T09:59:58.000Z',
+    }
+    expect(latestSentDeliveryDocumentId([copy, imported, mark])).toBe('imported-original')
+  })
+
+  it('is null when no delivery completed as sent with a file', () => {
+    expect(latestSentDeliveryDocumentId([])).toBeNull()
+    expect(
+      latestSentDeliveryDocumentId([
+        emailDelivery({ status: 'failed', document_attachment_id: null, sent_at: null }),
+        emailDelivery({ status: 'pending', sent_at: null }),
+        emailDelivery({ status: 'marked_sent', document_attachment_id: null }),
+      ]),
+    ).toBeNull()
+  })
+})
+
+describe('deliveryHistoryEmptyState', () => {
+  it('says a credit note issued after the history began was never emailed', () => {
+    // A kreditfaktura issued through a door that sends nothing (the MCP and
+    // v1 credit doors): status sent, no delivery row, created in November.
+    expect(
+      deliveryHistoryEmptyState({ status: 'sent', created_at: '2026-11-29T14:56:47.733Z', isCreditNote: true }),
+    ).toBe('credit_note_not_emailed')
+  })
+
+  it('says an invoice issued after the history began was never emailed', () => {
+    expect(
+      deliveryHistoryEmptyState({ status: 'paid', created_at: '2026-09-01T08:00:00.000Z', isCreditNote: false }),
+    ).toBe('not_emailed')
+  })
+
+  it('keeps the hedged text for a document created before the history began', () => {
+    expect(
+      deliveryHistoryEmptyState({ status: 'sent', created_at: '2026-07-20T10:00:00.000Z', isCreditNote: false }),
+    ).toBe('predates_history')
+    // The rollout days count as before: a send then may have left no row.
+    expect(
+      deliveryHistoryEmptyState({ status: 'credited', created_at: '2026-07-23T21:59:59.000Z', isCreditNote: false }),
+    ).toBe('predates_history')
+    expect(
+      deliveryHistoryEmptyState({ status: 'sent', created_at: '2026-07-23T22:00:00.000Z', isCreditNote: false }),
+    ).toBe('not_emailed')
+  })
+
+  it('keeps the hedged text when the creation time cannot be read', () => {
+    expect(deliveryHistoryEmptyState({ status: 'sent', created_at: '', isCreditNote: true })).toBe('predates_history')
+  })
+
+  it('shows nothing for a document that was never issued', () => {
+    for (const status of ['draft', 'cancelled']) {
+      expect(
+        deliveryHistoryEmptyState({ status, created_at: '2026-11-29T14:56:47.733Z', isCreditNote: false }),
+      ).toBeNull()
+    }
   })
 })

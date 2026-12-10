@@ -1,7 +1,8 @@
 'use client'
 
 import { useEffect, useState } from 'react'
-import { useLocale } from 'next-intl'
+import Link from 'next/link'
+import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
 import { Skeleton, LateReveal } from '@/components/ui/skeleton'
 import { LoadError } from '@/components/ui/empty-state'
@@ -9,7 +10,6 @@ import { Table, TableBody, TableHead, TableHeader, TableRow } from '@/components
 import {
   ArrowDownTrayIcon,
   ExclamationCircleIcon,
-  ExclamationTriangleIcon,
 } from '@/components/icons'
 import {
   DeclarationRutaRow,
@@ -18,21 +18,26 @@ import {
 import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
 import {
   ink2PensionTaxRows,
+  ink2ResultRows,
   ink2sBuildingRows,
+  ink2sDeficitRows,
   ink2sSchablonintaktRows,
   ink2sSplitAdjustmentRows,
   type INK2Declaration,
 } from '@/lib/reports/ink2/types'
 import {
-  INK2R_RUTA_LABELS,
+  ink2rRutaLabel,
   INK2R_ASSET_CODES,
   INK2R_EQUITY_LIABILITY_CODES,
   INK2R_INCOME_CODES,
 } from '@/lib/reports/ink2/types'
 import { downloadFile, RENDERED_DOWNLOAD_TIMEOUT_MS } from '@/lib/browser/download-file'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { DeclarationWarnings } from '@/components/reports/DeclarationWarnings'
+import { Ink2OutsideFileNotice } from '@/components/reports/Ink2OutsideFileNotice'
 
-export function INK2DeclarationView({ periodId }: { periodId: string }) {
+export function INK2DeclarationView({ periodId, ownerTaxHref = null }: { periodId: string; ownerTaxHref?: string | null }) {
+  const t = useTranslations('reports')
   const errorLocale = useLocale() as ErrorLocale
   // Fetch outcome tagged with the key it was requested under: switching
   // fiscal year discards stale responses instead of leaving last year's
@@ -123,8 +128,15 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
           "?" with the filing steps (Ink2FilingHelp) live in the top bar, so
           no second title block here; company and org.nr print on paper via
           ReportPrintHeader. A declaration that does not tie to the books has
-          no file: the reasons are the first warnings below. */}
+          no file: the reasons are the first warnings below. The owner's
+          K10 belongs with this declaration, so its underlag is one click
+          away in the same row where the company has it. */}
       <ReportExportMenu>
+        {ownerTaxHref && (
+          <Button variant="ghost" asChild>
+            <Link href={ownerTaxHref}>{t('ink2_k10_link')}</Link>
+          </Button>
+        )}
         <Button
           variant="outline"
           onClick={downloadSRU}
@@ -143,20 +155,7 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
       )}
 
       {/* Warnings */}
-      {data.warnings.length > 0 && (
-        <div className="flex items-start gap-2 px-1">
-          <ExclamationTriangleIcon className="mt-0.5 h-4 w-4 shrink-0 text-attn" aria-hidden="true" />
-          <div className="space-y-1">
-            <p className="text-xs font-medium leading-5 text-attn">
-              {data.warnings.length}{' '}
-              {data.warnings.length === 1 ? 'varning' : 'varningar'}
-            </p>
-            {data.warnings.map((warning, i) => (
-              <p key={i} className="text-xs leading-5 text-muted-foreground">{warning}</p>
-            ))}
-          </div>
-        </div>
-      )}
+      <DeclarationWarnings warnings={data.warnings} companyInfo={data.companyInfo} />
 
       {/* Assets section */}
       <section>
@@ -177,7 +176,7 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
                 <DeclarationRutaRow
                   key={code}
                   code={code}
-                  label={INK2R_RUTA_LABELS[code]}
+                  label={ink2rRutaLabel(code, data.fieldTableEdition)}
                   amount={data.ink2r[code]}
                   accounts={data.breakdown[code]?.accounts || []}
                 />
@@ -214,7 +213,7 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
                 <DeclarationRutaRow
                   key={code}
                   code={code}
-                  label={INK2R_RUTA_LABELS[code]}
+                  label={ink2rRutaLabel(code, data.fieldTableEdition)}
                   amount={data.ink2r[code]}
                   accounts={data.breakdown[code]?.accounts || []}
                 />
@@ -251,7 +250,7 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
                 <DeclarationRutaRow
                   key={code}
                   code={code}
-                  label={INK2R_RUTA_LABELS[code]}
+                  label={ink2rRutaLabel(code, data.fieldTableEdition)}
                   amount={data.ink2r[code]}
                   accounts={data.breakdown[code]?.accounts || []}
                 />
@@ -299,10 +298,15 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
             på fonderna vid årets ingång, även för brutet, förkortat och förlängt
             räkenskapsår. När en av dem inte kan räknas ut står det som en
             varning ovan. Punkt 4.14a är det underskott som angetts i
-            bokslutet, det hämtas inte från förra årets deklaration. Övriga
-            punkter på INK2S och upplysningarna om årsredovisningen (biträde av
-            uppdragstagare, revision) ingår inte i SRU-filen: fyll i dem i
-            Skatteverkets e-tjänst.
+            bokslutet eller i underskottsregistret, det hämtas inte från förra
+            årets deklaration. Med underskottsregistret står hela underskottet
+            på 4.14a och de spärrade delarna på 4.14b och 4.14c; 4.14c tas
+            också upp i punkt 1.2. Upplysningarna om årsredovisningen (biträde
+            av uppdragstagare, revision) tas med i SRU-filen när de är besvarade
+            i bokslutets skattesteg. Övriga punkter på INK2S ingår inte i
+            SRU-filen. Vid filöverföring ska hela deklarationen finnas i filen:
+            behöver deklarationen någon av dem lämnar du den i stället i
+            Skatteverkets e-tjänst Inkomstdeklaration 2, 3 och 4.
           </p>
           <Table>
             <TableHeader>
@@ -357,27 +361,21 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
               {ink2sBuildingRows(data.ink2s).map((row) => (
                 <DeclarationRutaRow key={row.field} code="4.9" label={row.label} amount={row.amount} />
               ))}
-              <DeclarationRutaRow
-                code="4.14a"
-                label="Outnyttjat underskott från föregående beskattningsår"
-                amount={data.ink2s['7763']}
-              />
+              {ink2sDeficitRows(data.ink2s).map((row) => (
+                <DeclarationRutaRow key={row.field} code={row.code} label={row.label} amount={row.amount} />
+              ))}
             </TableBody>
             <tfoot>
-              <tr className="border-t font-medium">
-                <td className="py-2">
-                  {data.ink2s['7670'] > 0 ? 'Överskott (punkt 1.1)' : 'Underskott (punkt 1.2)'}
-                </td>
-                <td
-                  className={`py-2 text-right tabular-nums ${
-                    data.ink2s['7670'] > 0 ? 'text-success' : 'text-destructive'
-                  }`}
-                >
-                  {formatWholeKronor(
-                    data.ink2s['7670'] > 0 ? data.ink2s['7670'] : data.ink2s['7770']
-                  )}
-                </td>
-              </tr>
+              {/* 1.1 is the 4.15 överskott; 1.2 the 4.16 underskott plus 4.14c,
+                  so a year with a koncernbidragsspärr can have both. */}
+              {ink2ResultRows(data.ink2).map((row) => (
+                <tr key={row.field} className="border-t font-medium">
+                  <td className="py-2">{row.label}</td>
+                  <td className={`py-2 text-right tabular-nums ${row.field === '7104' ? 'text-success' : 'text-destructive'}`}>
+                    {formatWholeKronor(row.amount)}
+                  </td>
+                </tr>
+              ))}
             </tfoot>
           </Table>
           {ink2PensionTaxRows(data.ink2).length > 0 && (
@@ -390,6 +388,11 @@ export function INK2DeclarationView({ periodId }: { periodId: string }) {
             </Table>
           )}
         </div>
+      </section>
+
+      {/* What the declaration can need that the file does not hold. */}
+      <section className="px-1 text-sm text-muted-foreground">
+        <Ink2OutsideFileNotice />
       </section>
     </div>
   )

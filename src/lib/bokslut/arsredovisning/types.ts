@@ -1,7 +1,10 @@
-import type { KassaflodesanalysReport } from '@/lib/reports/kassaflodesanalys'
+import type { KassaflodesanalysStatement } from '@/lib/reports/kassaflodesanalys-layout'
+import type { CashFlowKronor } from '@/lib/bokslut/ixbrl/k3-cash-flow-kronor'
 import type { EquitySpecification } from './equity-specification'
 import type { EquityMovementKind } from './equity-kinds'
+import type { PreviousYearEquityMovements } from './balance-file-equity'
 import type { DisclosureAnswers, DisclosureEvaluation, K3FirstYearStatus } from './disclosures/types'
+import type { PreviousYearGap } from './eligibility'
 import type { FixedAssetNoteTable } from './k2-fixed-asset-note'
 
 /**
@@ -13,6 +16,25 @@ export interface K3ForvaltningsberattelseItem {
   concept: string | null
   heading: string
   text: string
+}
+
+/** What Accounted holds about the year before a K3 year (k3-first-year.ts, k3PreviousYear). */
+export interface K3PreviousYear {
+  /** Accounted holds the fiscal year before this one, so this is not the company's first årsredovisning. */
+  held: boolean
+  /**
+   * The framework that year's årsredovisning was prepared under, from the
+   * per-year record when it can be relied on; null when the record does not
+   * decide and the profile answer does.
+   */
+  recorded_framework: 'k2' | 'k3' | null
+  /**
+   * Why that year gives no figures of its own (build-data.ts): no
+   * bookkeeping, only its ingående balans from an SIE balance file, or
+   * figures that could not be read. Null when it gives them or is not held;
+   * absent on reports built before it.
+   */
+  figures_gap?: PreviousYearGap | null
 }
 
 /**
@@ -28,6 +50,13 @@ export interface FlerarsoversiktRow {
   result_after_financial: number
   /** Soliditet = eget kapital / totala tillgångar, in percent. */
   soliditet_pct: number | null
+  /**
+   * K3 only: balansomslutning, the year's Summa tillgångar in whole kronor,
+   * as both K3 examples on taxonomier.se show it (K3 element list rev
+   * 2026-08-31, sheet Förvaltningsberättelse, row 59: Tillgangar). Absent
+   * for K2, whose flerårsöversikt does not have it.
+   */
+  balance_sheet_total?: number
 }
 
 export interface EgenKapitalRow {
@@ -62,6 +91,25 @@ export interface NoteEntry {
    * iXBRL document tags the figures from these.
    */
   fixedAssets?: FixedAssetNoteTable[]
+  /**
+   * K3: the taxonomy concept the iXBRL document tags the note's text with,
+   * the disclosure matrix's (disclosures/k3-mindre.ts). Absent on K2 notes
+   * and on the notes the document tags by their kind.
+   */
+  concept?: string
+  /**
+   * K3 note 1: the body as its parts in order (the framework, then each
+   * principle), each with the concept the iXBRL document tags it with. The
+   * body is these texts joined by a blank line (note-concept-texts.ts); once
+   * it no longer is (the user replaced the text), the parts no longer apply.
+   */
+  conceptTexts?: NoteConceptText[]
+}
+
+/** A part of a note's text and the taxonomy concept it is tagged with (null: none, printed untagged). */
+export interface NoteConceptText {
+  concept: string | null
+  text: string
 }
 
 /** One row of the "Avskrivningar" note: a kind of asset and the period it is depreciated over. */
@@ -90,11 +138,8 @@ export interface CashFlowOmissionState {
   confirmed: boolean
   /** Final outcome: the statement is left out of this document. */
   omitted: boolean
-  /** K3 mindre företag: left out by the product whatever the choice, until
-   *  the statement meets K3 kapitel 7 (model.ts applyCashFlowOmission). */
-  withheld?: boolean
   /** The form always carries the statement whatever its size (a
-   *  bostadsrättsförening, ÅRL 2 kap. 1 §): never withheld, never omitted. */
+   *  bostadsrättsförening, ÅRL 2 kap. 1 §): never omitted. */
   required_by_form?: boolean
 }
 
@@ -235,10 +280,11 @@ export interface ArsredovisningData {
     total_equity_liabilities_previous: number | null
   }
   noter: NoteEntry[]
-  /** K3-only: full kassaflödesanalys (indirect method) rendered as its own
-   *  PDF page. K2 omits this entirely (per BFNAR 2016:10 kassaflöde is not
-   *  required for K2 mindre företag). */
-  kassaflodesanalys?: KassaflodesAnalysisSummary
+  /** K3-only: the kassaflödesanalys (K3 kapitel 7, indirect method), a
+   *  statement of its own in the PDF and the iXBRL file. K2 omits this
+   *  entirely (per BFNAR 2016:10 kassaflöde is not required for K2 mindre
+   *  företag). */
+  kassaflodesanalys?: ArsredovisningKassaflodesanalys
   /** K3-only: the user's choice to leave the kassaflödesanalys out and
    *  whether the law lets this company do so. Set by
    *  buildCanonicalAnnualReport once the size classification is known;
@@ -270,6 +316,9 @@ export interface ArsredovisningData {
   k3_release?: 'review_draft' | 'final'
   /** K3 only: whether this is the company's first K3 year (K3 35.3). */
   k3_first_year?: K3FirstYearStatus
+  /** K3 only: what decides the first-year status besides the profile
+   *  answer (k3-first-year.ts, k3PreviousYear). Absent on reports built before it. */
+  k3_previous_year?: K3PreviousYear
   /** Underskrifter: names of board members + VD, and the revisor's slots
    *  (revisor roles, the revisorspåteckning). Filled by signature flow. */
   signatures: {
@@ -338,6 +387,10 @@ export interface ArsredovisningData {
     /** K3 only: print the specification of changes in equity as a statement
      *  of its own instead of in förvaltningsberättelsen. */
     equity_statement_separate?: boolean
+    /** K3 only: the comparison year's movements in equity the user stated,
+     *  for a year read from an SIE balance file (balance-file-equity.ts).
+     *  Absent when none are stated. */
+    previous_year_equity_movements?: PreviousYearEquityMovements
     confirmations: {
       long_term_debt_over_five_years: boolean
       securities_pledged: boolean
@@ -348,9 +401,17 @@ export interface ArsredovisningData {
 }
 
 /**
- * Kassaflödesanalys carried in ArsredovisningData: the generator's report
- * without fiscal_period_id, which ArsredovisningData.fiscal_period already
- * holds. Derived from KassaflodesanalysReport so the two cannot drift: the K3
- * PDF renders every line the generator produces.
+ * The K3 kassaflödesanalys carried in ArsredovisningData: the chapter 7
+ * statement with its comparative year (lib/reports/kassaflodesanalys-
+ * statement.ts), and the same statement in whole kronor as the PDF, the iXBRL
+ * file and the flow print it (lib/bokslut/ixbrl/k3-cash-flow-kronor.ts). A
+ * version stored before the statement reached the årsredovisning carries the
+ * older summary report instead: read it through k3CashFlowInput
+ * (lib/bokslut/ixbrl/k3-adapters.ts), which takes both.
  */
-export type KassaflodesAnalysisSummary = Omit<KassaflodesanalysReport, 'fiscal_period_id'>
+export interface ArsredovisningKassaflodesanalys {
+  period_start: string
+  period_end: string
+  statement: KassaflodesanalysStatement
+  kronor: CashFlowKronor
+}

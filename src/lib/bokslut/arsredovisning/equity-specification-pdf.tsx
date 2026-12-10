@@ -1,5 +1,6 @@
 import { Text, View, StyleSheet } from '@react-pdf/renderer'
 import { formatPdfKronor } from './pdf-format'
+import type { EquityRowLabels } from './equity-kinds'
 import { equitySpecificationTable, type EquitySpecificationYear } from './equity-specification'
 
 /**
@@ -51,13 +52,16 @@ const styles = StyleSheet.create({
 export function EquitySpecificationTable({
   year,
   caption,
-  framework = 'k3',
+  framework,
 }: {
   year: EquitySpecificationYear
   /** Printed above the table (the year's name when both years are shown). */
   caption?: string
-  /** The year's regelverk: a K2 årsredovisning prints the K2 taxonomy's row labels. */
-  framework?: 'k2' | 'k3'
+  /**
+   * The specification's row_labels: a K2 or K3 årsredovisning prints its
+   * taxonomy's row labels, a version locked before them the general ones.
+   */
+  framework?: EquityRowLabels
 }) {
   const table = equitySpecificationTable(year, framework)
   return (
@@ -75,12 +79,12 @@ export function EquitySpecificationTable({
       {table.rows.map((row) => (
         <View key={row.key} style={row.is_total ? styles.totalRow : styles.row}>
           <Text style={styles.label}>{row.label}</Text>
-          {row.cells.map((cell, index) => (
-            <Text key={table.columns[index].concept} style={styles.amount}>
-              {formatPdfKronor(cell)}
+          {table.columns.map((column, index) => (
+            <Text key={column.concept} style={styles.amount}>
+              {row.is_heading ? '' : formatPdfKronor(row.cells[index])}
             </Text>
           ))}
-          <Text style={styles.amount}>{formatPdfKronor(row.total)}</Text>
+          <Text style={styles.amount}>{row.is_heading ? '' : formatPdfKronor(row.total)}</Text>
         </View>
       ))}
     </View>

@@ -82,7 +82,6 @@ import {
 
 const log = createLogger('whatsapp-inbox/process-inbound')
 
-export { CHAT_ALLOWED_MIME_TYPES } from './chat-mime'
 import { CHAT_ALLOWED_MIME_TYPES, normalizeChatMime } from './chat-mime'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { formatCurrency } from '@/lib/utils'
@@ -95,6 +94,22 @@ const MAX_DEBOUNCE_WAIT_MS = 15 * 1000
 
 /** Rows one combined ack covers at most (defensive bound). */
 const MAX_BURST_ROWS = 20
+
+/**
+ * How long after an album arrives its photos may still come. Meta delivers an
+ * album as a notice of its own and sends the photos as messages of their own
+ * a few seconds after it, or never: only then is the sender told.
+ */
+const ALBUM_PHOTOS_WAIT_MS = 30 * 1000
+
+/** A photo this much older than the album notice still counts as one of its
+ *  photos: separate webhook deliveries can arrive out of order. */
+const ALBUM_PHOTOS_LEAD_MS = 10 * 1000
+
+/** error_message on an album row whose photos came as messages of their own. */
+const ALBUM_PHOTOS_ARRIVED = 'Album: its photos arrived as messages of their own'
+/** error_message on an album row whose photos never came: the sender was told. */
+const ALBUM_PHOTOS_MISSING = 'Album: its photos never arrived, sender told'
 
 const EXTENSION_FOR_MIME: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -111,9 +126,27 @@ const STATE_FOR_QUESTION: Record<QuestionType, WhatsAppConversation['state']> = 
 
 const sleepFn = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms))
 
-function fallbackFilename(mime: string): string {
+const STOCKHOLM_CLOCK = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Europe/Stockholm',
+  hourCycle: 'h23',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+})
+
+/**
+ * The name of a file WhatsApp sent without one (every photo; only a document
+ * carries its own): the Swedish day and time the message arrived, to the
+ * second, and the start of the message's own id. A day's receipts used to
+ * share one name, and the photos of one album arrive within the same second.
+ */
+function fallbackFilename(mime: string, row: Pick<WhatsAppMessage, 'id' | 'created_at'>): string {
   const ext = EXTENSION_FOR_MIME[mime] ?? 'bin'
-  return `whatsapp-${todayIsoStockholm()}.${ext}`
+  const stored = new Date(row.created_at)
+  const arrived = Number.isNaN(stored.getTime()) ? new Date() : stored
+  const clock = STOCKHOLM_CLOCK.format(arrived).replace(/:/g, '')
+  const tag = row.id.replace(/-/g, '').slice(0, 4)
+  return `whatsapp-${todayIsoStockholm(arrived)}-${clock}-${tag}.${ext}`
 }
 
 /**
@@ -211,14 +244,15 @@ async function existingInboxItemId(
 }
 
 /**
- * True when an M18 failure notice already went out for this message. A send
+ * True when a notice (M18, M34) already went out for this message. A send
  * Meta refused (persisted as 'failed' with no wamid) did not go out: counting
  * it blocked every later M18, so nothing could ever reach the sender (the
  * sweep resends it, pass 7).
  */
-async function errorNoticeAlreadySent(
+async function noticeAlreadySent(
   supabase: SupabaseClient,
   correlationId: string | null,
+  template: TemplateId,
 ): Promise<boolean> {
   if (!correlationId) return false
   const { data } = await supabase
@@ -226,7 +260,7 @@ async function errorNoticeAlreadySent(
     .select('id')
     .eq('direction', 'outbound')
     .eq('correlation_id', correlationId)
-    .eq('raw_payload->>template', TEMPLATE.m18Error)
+    .eq('raw_payload->>template', template)
     .or('wamid.not.is.null,delivery_status.neq.failed')
     .limit(1)
     .maybeSingle()
@@ -251,7 +285,7 @@ export async function sendErrorNoticeOnce(
     correlationId: string | null
   },
 ): Promise<boolean> {
-  if (await errorNoticeAlreadySent(supabase, args.correlationId)) return false
+  if (await noticeAlreadySent(supabase, args.correlationId, TEMPLATE.m18Error)) return false
   await sendText(supabase, {
     to: args.to,
     body: botCopy('sv').m18Error(),
@@ -371,7 +405,105 @@ export async function processInboundMessage(
   if (row.message_type === 'text') {
     return processAnswerMessage(supabase, row)
   }
+  if (row.message_type === 'album') {
+    return processAlbumNotice(supabase, row)
+  }
   return processMediaMessage(supabase, row, attempt, opts)
+}
+
+// ── Album without its photos ─────────────────────────────────
+
+/** True when a photo or file from the same sender came with the album. */
+async function albumPhotosArrived(
+  supabase: SupabaseClient,
+  row: WhatsAppMessage & { phone_link_id: string },
+): Promise<boolean> {
+  const since = new Date(new Date(row.created_at).getTime() - ALBUM_PHOTOS_LEAD_MS).toISOString()
+  const { data, error } = await supabase
+    .from('whatsapp_messages')
+    .select('id')
+    .eq('direction', 'inbound')
+    .eq('phone_link_id', row.phone_link_id)
+    .in('message_type', ['image', 'document'])
+    .gte('created_at', since)
+    .limit(1)
+    .maybeSingle()
+  if (error) throw new Error(`album photos could not be read: ${error.message}`)
+  return data != null
+}
+
+/**
+ * An album notice from Meta. Its photos normally follow as messages of their
+ * own within seconds and are filed like any other; this only waits for them
+ * and, when none came, tells the sender once to send them one at a time.
+ * Staying silent here made the chat look broken: the photos never reached
+ * Accounted and nothing said so.
+ */
+async function processAlbumNotice(
+  supabase: SupabaseClient,
+  row: WhatsAppMessage,
+): Promise<ProcessOutcome> {
+  try {
+    const phoneLinkId = row.phone_link_id
+    if (!phoneLinkId) {
+      await markStatus(supabase, row.id, 'skipped', { errorMessage: 'Album: no phone link' })
+      return { kind: 'none' }
+    }
+    const albumRow = { ...row, phone_link_id: phoneLinkId }
+    let arrived = await albumPhotosArrived(supabase, albumRow)
+    const waitMs = new Date(row.created_at).getTime() + ALBUM_PHOTOS_WAIT_MS - Date.now()
+    if (!arrived && waitMs > 0) {
+      await sleepFn(waitMs)
+      arrived = await albumPhotosArrived(supabase, albumRow)
+    }
+    if (arrived) {
+      await markStatus(supabase, row.id, 'skipped', { errorMessage: ALBUM_PHOTOS_ARRIVED })
+      return { kind: 'none' }
+    }
+
+    // A failed read is not a missing link: it goes to the sweep's retry, so a
+    // database blip never silences the notice for good.
+    const { data: linkData, error: linkError } = await supabase
+      .from('whatsapp_phone_links')
+      .select('*')
+      .eq('id', phoneLinkId)
+      .maybeSingle()
+    if (linkError) throw new Error(`phone link could not be read: ${linkError.message}`)
+    const link = linkData as WhatsAppPhoneLink | null
+    const to = link && !link.revoked_at && !link.muted_at ? resolveRecipient(row, link) : null
+    if (!to) {
+      await markStatus(supabase, row.id, 'skipped', { errorMessage: 'Album: no one to tell' })
+      return { kind: 'none' }
+    }
+    // A re-claim after the notice went out (the terminal write failed) only
+    // finishes the row: the sender is never told twice.
+    if (await noticeAlreadySent(supabase, row.correlation_id, TEMPLATE.m34AlbumMissing)) {
+      await markStatus(supabase, row.id, 'done', { errorMessage: ALBUM_PHOTOS_MISSING })
+      return { kind: 'none' }
+    }
+    const sent = await sendText(supabase, {
+      to,
+      body: botCopy('sv').m34AlbumMissing(),
+      template: TEMPLATE.m34AlbumMissing,
+      senderPhoneHash: row.sender_phone_hash,
+      phoneLinkId,
+      conversationId: row.conversation_id,
+      correlationId: row.correlation_id,
+    })
+    // Meta refused it, so nothing reached the phone: the sweep sends it again.
+    // A transport error is not retried: Meta may already have delivered it.
+    if (!sent.ok && sent.failure === 'http_rejected') {
+      throw new Error(`album notice refused: ${sent.errorDetail ?? 'no detail'}`)
+    }
+    await markStatus(supabase, row.id, 'done', { errorMessage: ALBUM_PHOTOS_MISSING })
+    return { kind: 'none' }
+  } catch (err) {
+    // The row stays claimed: the sweep re-claims it like any stuck row.
+    log.warn('album check failed; the sweep will retry', {
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return { kind: 'none' }
+  }
 }
 
 // ── Media intake ─────────────────────────────────────────────
@@ -640,7 +772,7 @@ async function processMediaMessage(
         supabase,
         link.user_id,
         companyId,
-        { name: row.media_filename || fallbackFilename(mime), buffer: media.buffer, type: mime },
+        { name: row.media_filename || fallbackFilename(mime, row), buffer: media.buffer, type: mime },
         'whatsapp',
         undefined,
         undefined,

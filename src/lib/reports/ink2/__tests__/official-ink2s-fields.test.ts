@@ -1,20 +1,27 @@
 import { describe, expect, it } from 'vitest'
-import official from '../official-ink2s-fields.json'
+import { INK2_FIELD_TABLES } from '../field-table'
 import { generateSRUSubmission } from '../sru-generator'
 import type { INK2Declaration, INK2SRutor } from '../types'
 
 /**
  * Every INK2S field code the engine emits must exist in Skatteverket's
- * official field table (INK2S_SKV2002-33-01-24-04, 2025P4 package, valid
- * through 2026P3), transcribed in official-ink2s-fields.json, and must sit
- * on the row the code is documented to carry. #2686: the taxable result was
+ * official field table, in every pinned edition (field-table.ts: the 2025P4
+ * and 2026P4 packages), and must sit on the row the code is documented to
+ * carry. #2686: the taxable result was
  * filed on 8020/8021 (4.17/4.18, värdeminskningsavdrag byggnader and
  * markanläggningar) instead of 7670/7770 (4.15/4.16), so every generated
  * BLANKETTER.SRU left the result rows empty and put the amount in the
  * building-depreciation fields.
  */
 
-const fields = official.fields as Record<string, { row: string | null; label: string; sign: string | null; rule?: string }>
+/** INK2S as each edition has it, keyed by code: the row (ruta), label, sign and rule. */
+const EDITIONS = Object.values(INK2_FIELD_TABLES).map((table) => ({
+  edition: table.beskattningsperiod,
+  fields: Object.fromEntries(
+    [...table.byBlankett.INK2S].map(([code, field]) => [code, { row: field.ruta, label: field.label, sign: field.sign, rule: field.rule }]),
+  ),
+}))
+const fields = EDITIONS[0].fields
 
 /** Row each emitted code is meant to carry, as documented in types.ts. */
 const EMITTED_INK2S_ROWS: Record<keyof INK2SRutor, string | null> = {
@@ -30,6 +37,8 @@ const EMITTED_INK2S_ROWS: Record<keyof INK2SRutor, string | null> = {
   '7654': '4.6a',
   '7673': '4.6d',
   '7763': '4.14a',
+  '7671': '4.14b',
+  '7672': '4.14c',
   '7666': '4.9',
   '7765': '4.9',
   '7670': '4.15',
@@ -49,6 +58,7 @@ function sampleDeclaration(overrides: Partial<INK2SRutor>): INK2Declaration {
     ink2r: {} as INK2Declaration['ink2r'],
     breakdown: {} as INK2Declaration['breakdown'],
     totals: { totalAssets: 0, totalEquityLiabilities: 0, operatingResult: 0, aretsResultat: 0 },
+    arsredovisningUpplysningar: { uppdragstagare: null, revision: null },
     companyInfo: {
       companyName: 'Testbolaget AB',
       entityType: 'aktiebolag',
@@ -71,22 +81,27 @@ function sampleDeclaration(overrides: Partial<INK2SRutor>): INK2Declaration {
       '7654': 0,
       '7673': 0,
       '7763': 0,
+      '7671': 0,
+      '7672': 0,
       '7666': 0,
       '7765': 0,
       '7670': 0,
       '7770': 0,
       ...overrides,
     },
+    fieldTableEdition: '2025P4',
     warnings: [],
     sruBlockers: [],
   }
 }
 
 describe('INK2S field codes against the official Skatteverket table', () => {
-  it('emits only codes that exist on INK2S, each on its documented row', () => {
-    for (const [code, row] of Object.entries(EMITTED_INK2S_ROWS)) {
-      expect(fields[code], `SRU code ${code} is not an INK2S field`).toBeDefined()
-      expect(fields[code].row, `SRU code ${code} sits on row ${fields[code].row}`).toBe(row)
+  it('emits only codes that exist on INK2S, each on its documented row, in every edition', () => {
+    for (const { edition, fields } of EDITIONS) {
+      for (const [code, row] of Object.entries(EMITTED_INK2S_ROWS)) {
+        expect(fields[code], `SRU code ${code} is not an INK2S field in ${edition}`).toBeDefined()
+        expect(fields[code].row, `SRU code ${code} sits on row ${fields[code].row} in ${edition}`).toBe(row)
+      }
     }
   })
 

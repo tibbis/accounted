@@ -4,12 +4,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { createSIEHistoryPollGate, startSIEHistoryPolling, type SIEHistoryPollGate } from '@/lib/import/sie-history-poll'
 import { ArrowUturnLeftIcon } from '@/components/icons'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { LoadError } from '@/components/ui/empty-state'
 import { AttnLine } from '@/components/ui/attn-line'
 import { useToast } from '@/components/ui/use-toast'
 import { DestructiveConfirmDialog } from '@/components/ui/destructive-confirm-dialog'
+import { MigrationRestartOffer } from '@/components/import/MigrationRestartOffer'
 import { TH_CLASS, TD_CLASS } from '@/components/ui/dry-table'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { cn, formatDate } from '@/lib/utils'
@@ -272,7 +272,9 @@ export default function SIEImportHistory() {
         description={confirmDescription}
         confirmLabel={t('sie_history_undo_confirm_label')}
         onConfirm={handleUndoConfirm}
-      />
+      >
+        <MigrationRestartOffer />
+      </DestructiveConfirmDialog>
     </div>
   )
 }

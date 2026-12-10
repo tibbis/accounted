@@ -31,14 +31,14 @@ Response `200`:
 ```ts
 {
   data: {
-    assets: { name: string, category: "immaterial" | "building" | "land" | "land_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible", acquisition_date: string, acquisition_type: "purchase" | "business_acquisition" | "merger" | "reclassification", acquisition_cost: number, salvage_value: number, useful_life_months: number, depreciation_start_date: string | null, depreciation_method: string, bas_asset_account: string, bas_accumulated_account: string, bas_expense_account: string, k3_components: { component_id?: string, name: string, cost: number, useful_life_months: number | null, salvage_value?: number, acquisition_date?: string | null, depreciation_start_date?: string | null, opening_accumulated_depreciation?: number, opening_depreciation_date?: string | null }[] | null, components: { component_id: string, name: string, cost: number, useful_life_months: number | null, salvage_value: number, acquisition_date: string, depreciation_start_date: string, opening_accumulated_depreciation: number, opening_depreciation_date: string | null, replaces_component_id: string | null, derecognised_at: string | null, derecognition_journal_entry_id: string | null }[], opening_accumulated_depreciation: number, opening_depreciation_date: string | null, notes: string | null, disposed_at: string | null, disposal_type: "sale" | "scrap" | "business_transfer" | null, disposed_proceeds: number | null, disposal_journal_entry_id: string | null, has_posted_depreciation: boolean, deletable: boolean, created_at: string, updated_at: string, id: string, handle?: string }[]
+    assets: { name: string, category: "immaterial" | "building" | "land" | "land_improvement" | "leasehold_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible", acquisition_date: string, acquisition_type: "purchase" | "business_acquisition" | "merger" | "reclassification", acquisition_cost: number, salvage_value: number, useful_life_months: number, depreciation_start_date: string | null, depreciation_method: string, bas_asset_account: string, bas_accumulated_account: string, bas_expense_account: string, k3_components: { component_id?: string, name: string, cost: number, useful_life_months: number | null, salvage_value?: number, acquisition_date?: string | null, depreciation_start_date?: string | null, opening_accumulated_depreciation?: number, opening_depreciation_date?: string | null }[] | null, components: { component_id: string, name: string, cost: number, useful_life_months: number | null, salvage_value: number, acquisition_date: string, depreciation_start_date: string, opening_accumulated_depreciation: number, opening_depreciation_date: string | null, replaces_component_id: string | null, derecognised_at: string | null, derecognition_journal_entry_id: string | null }[], opening_accumulated_depreciation: number, opening_depreciation_date: string | null, notes: string | null, disposed_at: string | null, disposal_type: "sale" | "scrap" | "business_transfer" | null, disposed_proceeds: number | null, disposal_journal_entry_id: string | null, has_posted_depreciation: boolean, deletable: boolean, created_at: string, updated_at: string, id: string, handle?: string }[]
   },
   meta: {
     request_id: string,
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -114,7 +114,7 @@ Request body:
 ```ts
 {
   name: string,
-  category: "immaterial" | "building" | "land" | "land_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
+  category: "immaterial" | "building" | "land" | "land_improvement" | "leasehold_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
   acquisition_date: string,
   acquisition_type?: "purchase" | "business_acquisition" | "merger" | "reclassification",
   acquisition_cost: number,
@@ -150,7 +150,7 @@ Response `200`:
 {
   data: {
     name: string,
-    category: "immaterial" | "building" | "land" | "land_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
+    category: "immaterial" | "building" | "land" | "land_improvement" | "leasehold_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
     acquisition_date: string,
     acquisition_type: "purchase" | "business_acquisition" | "merger" | "reclassification",
     acquisition_cost: number,
@@ -182,7 +182,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -249,7 +249,7 @@ Response `200`:
 {
   data: {
     name: string,
-    category: "immaterial" | "building" | "land" | "land_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
+    category: "immaterial" | "building" | "land" | "land_improvement" | "leasehold_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
     acquisition_date: string,
     acquisition_type: "purchase" | "business_acquisition" | "merger" | "reclassification",
     acquisition_cost: number,
@@ -281,7 +281,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -354,7 +354,7 @@ Request body:
   name?: string,
   notes?: string | null,
   acquisition_type?: "purchase" | "business_acquisition" | "merger" | "reclassification",
-  category?: "immaterial" | "building" | "land" | "land_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
+  category?: "immaterial" | "building" | "land" | "land_improvement" | "leasehold_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
   acquisition_date?: string,
   acquisition_cost?: number,
   salvage_value?: number,
@@ -385,7 +385,7 @@ Response `200`:
 {
   data: {
     name: string,
-    category: "immaterial" | "building" | "land" | "land_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
+    category: "immaterial" | "building" | "land" | "land_improvement" | "leasehold_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible",
     acquisition_date: string,
     acquisition_type: "purchase" | "business_acquisition" | "merger" | "reclassification",
     acquisition_cost: number,
@@ -417,7 +417,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -549,7 +549,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -626,7 +626,7 @@ Response `200`:
 ```ts
 {
   data: {
-    asset: { name: string, category: "immaterial" | "building" | "land" | "land_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible", acquisition_date: string, acquisition_type: "purchase" | "business_acquisition" | "merger" | "reclassification", acquisition_cost: number, salvage_value: number, useful_life_months: number, depreciation_start_date: string | null, depreciation_method: string, bas_asset_account: string, bas_accumulated_account: string, bas_expense_account: string, k3_components: { component_id?: string, name: string, cost: number, useful_life_months: number | null, salvage_value?: number, acquisition_date?: string | null, depreciation_start_date?: string | null, opening_accumulated_depreciation?: number, opening_depreciation_date?: string | null }[] | null, components: { component_id: string, name: string, cost: number, useful_life_months: number | null, salvage_value: number, acquisition_date: string, depreciation_start_date: string, opening_accumulated_depreciation: number, opening_depreciation_date: string | null, replaces_component_id: string | null, derecognised_at: string | null, derecognition_journal_entry_id: string | null }[], opening_accumulated_depreciation: number, opening_depreciation_date: string | null, notes: string | null, disposed_at: string | null, disposal_type: "sale" | "scrap" | "business_transfer" | null, disposed_proceeds: number | null, disposal_journal_entry_id: string | null, has_posted_depreciation: boolean, deletable: boolean, created_at: string, updated_at: string, id: string, handle?: string },
+    asset: { name: string, category: "immaterial" | "building" | "land" | "land_improvement" | "leasehold_improvement" | "machinery" | "equipment" | "vehicle" | "computer" | "other_tangible", acquisition_date: string, acquisition_type: "purchase" | "business_acquisition" | "merger" | "reclassification", acquisition_cost: number, salvage_value: number, useful_life_months: number, depreciation_start_date: string | null, depreciation_method: string, bas_asset_account: string, bas_accumulated_account: string, bas_expense_account: string, k3_components: { component_id?: string, name: string, cost: number, useful_life_months: number | null, salvage_value?: number, acquisition_date?: string | null, depreciation_start_date?: string | null, opening_accumulated_depreciation?: number, opening_depreciation_date?: string | null }[] | null, components: { component_id: string, name: string, cost: number, useful_life_months: number | null, salvage_value: number, acquisition_date: string, depreciation_start_date: string, opening_accumulated_depreciation: number, opening_depreciation_date: string | null, replaces_component_id: string | null, derecognised_at: string | null, derecognition_journal_entry_id: string | null }[], opening_accumulated_depreciation: number, opening_depreciation_date: string | null, notes: string | null, disposed_at: string | null, disposal_type: "sale" | "scrap" | "business_transfer" | null, disposed_proceeds: number | null, disposal_journal_entry_id: string | null, has_posted_depreciation: boolean, deletable: boolean, created_at: string, updated_at: string, id: string, handle?: string },
     disposal_entry: { journal_entry_id: string, voucher_number: number | null } | null,
     gain_or_loss: number
   },
@@ -635,7 +635,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -688,17 +688,17 @@ Example response `200`:
 
 ### `PUT /api/v1/companies/{companyId}/assets/{id}/tax-plan`
 
-**State the tax depreciation plan of a building or markanläggning: percent a year, the day it starts, the primäravdrag.**
+**State the tax depreciation plan of a building, förbättringsutgift på annans fastighet or markanläggning: percent a year, the day it starts, the primäravdrag.**
 `scope:bookkeeping:write · risk:low · idempotent · dry-run · reversible`
 
-IL 19 kap. 5 § (buildings: a percentage a year of the acquisition value set by the economic life, from completion or acquisition), 5 a § (primäravdrag, two percentage points a year for six years on a new, extended or rebuilt hyreshus) and 20 kap. 5 § (markanläggningar: at most 5 %, 10 % for täckdiken and skogsvägar). The plan drives INK2S punkt 4.9 (the book depreciation added back, the tax plan deducted) and, under K3, the deferred tax on the building, for the fiscal years still open when it is stated. A null rate clears it. No verifikat. Dry-runnable.
+IL 19 kap. 5 § (buildings: a percentage a year of the acquisition value set by the economic life, from completion or acquisition), 5 a § (primäravdrag, two percentage points a year for six years on a new, extended or rebuilt hyreshus), 26 § (förbättringsutgifter på annans fastighet: at most 5 %, 10 % for täckdiken) and 20 kap. 5 § (markanläggningar: at most 5 %, 10 % for täckdiken and skogsvägar). The plan drives INK2S punkt 4.9 (the book depreciation added back, the tax plan deducted) and, under K3, the deferred tax on the building, for the fiscal years still open when it is stated. A null rate clears it. No verifikat. Dry-runnable.
 
-**Use when:** A building or markanläggning is registered, or its tax depreciation rate is known or changes.
+**Use when:** A building, förbättringsutgift på annans fastighet or markanläggning is registered, or its tax depreciation rate is known or changes.
 **Do not use for:** Machinery and equipment (räkenskapsenlig avskrivning, IL 18 kap.) or the book depreciation plan (update the asset).
 
 **Pitfalls:**
-- Only buildings and markanläggningar; mark is never depreciated: 400 INVALID_TAX_PLAN.
-- A markanläggning takes at most 10 %, the primäravdrag only a building.
+- Only buildings, förbättringsutgifter på annans fastighet and markanläggningar; mark is never depreciated: 400 INVALID_TAX_PLAN.
+- A förbättringsutgift på annans fastighet and a markanläggning take at most 10 %, the primäravdrag only a building.
 - The plan reaches only fiscal years still open when it is stated, so a declared INK2 never moves; once a year it reached is closed or locked, it cannot be changed or cleared: 409 TAX_PLAN_USED_BY_CLOSED_YEAR.
 
 | Parameter | In | Type | Required | Notes |
@@ -740,7 +740,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -825,7 +825,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }
@@ -900,7 +900,7 @@ Response `200`:
     api_version: string,
     next_cursor?: string | null,
     audit?: { voucher_number?: string, voucher_url?: string, audit_trail_url?: string, immutable_at?: string },
-    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string } }[],
+    warnings?: { code: string, message_sv: string, message_en: string, remediation?: { description: string, tool?: string, args?: Record<string, unknown>, resource?: string }, payment_order_id?: string, supplier_invoice_id?: string, details?: Record<string, unknown> }[],
     partial_expansions?: string[],
     coverage?: Record<string, unknown>
   }

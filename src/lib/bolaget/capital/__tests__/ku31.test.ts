@@ -17,14 +17,17 @@ vi.mock('@/lib/reports/trial-balance', () => ({ generateTrialBalance: vi.fn() })
 vi.mock('@/lib/bookkeeping/entry-lines', () => ({ fetchEntryLines: vi.fn() }))
 vi.mock('../free-equity', () => ({ checkFreeEquity: vi.fn() }))
 vi.mock('../deadlines', () => ({ syncKu31Deadline: vi.fn(), upsertCapitalDeadline: vi.fn() }))
+vi.mock('../ku-file-identifiers', () => ({ loadKuWithdrawals: vi.fn(), loadKuBorttag: vi.fn(), recordKuFile: vi.fn() }))
 vi.mock('@/lib/dates/iso', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/dates/iso')>()),
   todayIsoStockholm: () => '2027-01-10',
 }))
 
 const { loadShareRegisterData } = await import('@/lib/bolaget/share-register')
+const { fetchEntryLines } = await import('@/lib/bookkeeping/entry-lines')
 const { loadRegisterParties, loadFullPersonnummer } = await import('@/lib/bolaget/people')
 const { requireCompanyAdmin } = await import('@/lib/operations/access')
+const { loadKuWithdrawals, loadKuBorttag, recordKuFile } = await import('../ku-file-identifiers')
 const { loadKu31Status, generateKu31File, saveKu31Settings, splitName } = await import('../ku31')
 
 function withCheck(nine: string): string {
@@ -56,7 +59,13 @@ const PERSON = (party_id: string, name: string, masked: string | null) => ({
   address: null,
   email: null,
 })
+const JOHN = 'party-john'
+const KARI = 'party-kari'
 const ALL_PARTIES = new Map<string, unknown>([
+  // Resident in Norway: a foreign id and no personnummer (kupongskatt, not KU31).
+  [JOHN, { ...PERSON(JOHN, 'John Hansen', null), foreign_id_masked: 'XXXXXXX4567', address: { line1: 'Storgata 1', line2: null, postal_code: '0155', city: 'Oslo', country: 'NO' } }],
+  // A Swedish personnummer and an address in Denmark: resident abroad too.
+  [KARI, { ...PERSON(KARI, 'Kari Holm', 'XXXXXXXX-5675'), address: { line1: 'Gade 2', line2: null, postal_code: '1000', city: 'København', country: 'DK' } }],
   [ANNA, PERSON(ANNA, 'Anna Ek', 'XXXXXXXX-1231')],
   [BO, PERSON(BO, 'Bo Ek', 'XXXXXXXX-2342')],
   [CIA, PERSON(CIA, 'Cia Berg', 'XXXXXXXX-3453')],
@@ -109,9 +118,23 @@ function setup(distributions: Array<{ dividend_id: string; party_id: string; amo
   vi.mocked(loadRegisterParties).mockImplementation(async (_c, list) => new Map([...ALL_PARTIES].filter(([id]) => (list as string[]).includes(id) && ids.has(id))) as never)
 }
 
+const WITHDRAWAL = {
+  id: 'w1',
+  specification_number: 4,
+  identity: 'XXXXXXXX-4564',
+  name: 'Dödsboet efter Dan Ek',
+  party_id: DODSBO,
+  last_in_file_at: '2026-12-01T10:00:00.000Z',
+  withdrawn_in_file_at: null,
+  never_filed: false,
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   vi.mocked(requireCompanyAdmin).mockResolvedValue(null)
+  vi.mocked(loadKuWithdrawals).mockResolvedValue([])
+  vi.mocked(loadKuBorttag).mockResolvedValue([])
+  vi.mocked(fetchEntryLines).mockResolvedValue([] as never)
   vi.mocked(loadShareRegisterData).mockResolvedValue({
     summary: { holders: [{ party_id: ANNA, votes: 600 }, { party_id: BO, votes: 400 }] },
   } as never)
@@ -148,11 +171,45 @@ describe('loadKu31Status', () => {
     ])
   })
 
-  it('blocks until the fåmansföretag question and the contact are answered, and counts dividends only decided', async () => {
-    setup([{ dividend_id: 'd1', party_id: ANNA, amount: 1 }], [dividendRow('d1'), dividendRow('d3', { status: 'decided' })], null)
+  it('blocks until the fåmansföretag question and the contact are answered', async () => {
+    setup([{ dividend_id: 'd1', party_id: ANNA, amount: 1 }], [dividendRow('d1')], null)
     const status = await loadKu31Status(ctx, 2026)
     expect(status.blockers.map((b) => b.code)).toEqual(['KU31_FAMANS_UNANSWERED', 'KU31_CONTACT_MISSING'])
+  })
+
+  it('blocks the file while a dividend with a betalningsdag in the year is decided but not booked', async () => {
+    setup([{ dividend_id: 'd1', party_id: ANNA, amount: 1 }], [dividendRow('d1'), dividendRow('d3', { status: 'decided' }), dividendRow('d4', { status: 'decided', payment_date: '2027-05-15' })])
+    const status = await loadKu31Status(ctx, 2026)
     expect(status.unbooked_dividends).toBe(1)
+    expect(status.blockers).toEqual([expect.objectContaining({ code: 'KU31_UNBOOKED_DIVIDEND', message_sv: expect.stringContaining('Bokför eller avbryt den') })])
+    expect(status.ready).toBe(false)
+    expect(await generateKu31File(ctx, 2026)).toMatchObject({ ok: false, code: 'KU31_NOT_READY' })
+  })
+
+  it('a holder resident abroad is left out as kupongskatt and does not block the file for the Swedish ones', async () => {
+    setup([{ dividend_id: 'd1', party_id: ANNA, amount: 60_000 }, { dividend_id: 'd1', party_id: JOHN, amount: 30_000 }, { dividend_id: 'd1', party_id: KARI, amount: 10_000 }])
+    const status = await loadKu31Status(ctx, 2026)
+    expect(status.recipients.find((r) => r.party_id === JOHN)).toMatchObject({ reported: false, reason: 'foreign_resident', identity: 'XXXXXXX4567' })
+    expect(status.recipients.find((r) => r.party_id === KARI)).toMatchObject({ reported: false, reason: 'foreign_resident' })
+    expect(status.recipients.find((r) => r.party_id === ANNA)).toMatchObject({ reported: true, reason: null })
+    expect(status.blockers).toEqual([])
+    expect(status.ready).toBe(true)
+    vi.mocked(loadFullPersonnummer).mockResolvedValue(new Map([[ANNA, pnr('800101123')]]))
+    const file = await generateKu31File(ctx, 2026)
+    expect(file.ok && !file.dryRun && file.data.recipients).toBe(1)
+  })
+
+  it('leaves out a cancelled dividend (its verifikat reversed by storno)', async () => {
+    const rows = [{ dividend_id: 'd1', party_id: ANNA, amount: 60_000 }, { dividend_id: 'd9', party_id: BO, amount: 40_000 }]
+    setup(rows, [dividendRow('d1'), dividendRow('d9', { status: 'cancelled' })])
+    // Only the dividends asked for, as the .in() filter answers.
+    mock.setTable('dividend_distributions', (chain) => {
+      const ids = (chain.find((c) => c.method === 'in')?.args[1] ?? []) as string[]
+      return { data: rows.filter((r) => ids.includes(r.dividend_id)).map((r) => ({ ...r, share_count: 1, by_class: [] })) }
+    })
+    const status = await loadKu31Status(ctx, 2026)
+    expect(status.recipients.map((r) => r.party_id)).toEqual([ANNA])
+    expect(status.dividends.find((d) => d.dividend_id === 'd9')).toMatchObject({ status: 'cancelled' })
   })
 
   it('says the file is for inkomstår 2026 only (schema 12.0)', async () => {
@@ -160,6 +217,154 @@ describe('loadKu31Status', () => {
     const status = await loadKu31Status(ctx, 2025)
     expect(status.file_supported).toBe(false)
     expect(status.blockers.map((b) => b.code)).toContain('KU31_SCHEMA_YEAR')
+  })
+
+  describe('a dividend paid before it was in the register (D 2898 in the ledger)', () => {
+    const payoutLine = (id: string, amount: number, date: string) => ({
+      journal_entry_id: id,
+      account_number: '2898',
+      debit_amount: String(amount),
+      journal_entries: { id, voucher_series: 'A', voucher_number: 12, entry_date: date, description: 'Utdelning' },
+    })
+
+    it('lists the payout and blocks the file until who received it is recorded, in place of "no dividend"', async () => {
+      setup([], [])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-pay', 50_000, '2026-04-30')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-pay', account_number: '1930' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts).toEqual([{ journal_entry_id: 'je-pay', voucher: 'A12', entry_date: '2026-04-30', description: 'Utdelning', amount: 50_000 }])
+      const codes = status.blockers.map((b) => b.code)
+      expect(codes).toContain('KU31_LEDGER_PAYOUT')
+      expect(codes).not.toContain('KU31_NO_RECIPIENTS')
+      expect(status.blockers.find((b) => b.code === 'KU31_LEDGER_PAYOUT')?.message_sv).toBe(
+        'En utbetalning på 2898 under 2026 saknar mottagare. Ange vem som fick den under Bolaget, Kapital, innan filen skapas.',
+      )
+      expect(status.ready).toBe(false)
+    })
+
+    it('blocks a file that has register recipients too: it would leave the earlier payout out', async () => {
+      setup([{ dividend_id: 'd1', party_id: ANNA, amount: 100_000 }])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-early', 20_000, '2026-02-10'), payoutLine('je-late', 30_000, '2026-11-10')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-early', account_number: '1930' }, { journal_entry_id: 'je-late', account_number: '1930' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts.map((p) => p.journal_entry_id)).toEqual(['je-early', 'je-late'])
+      expect(status.blockers).toEqual([expect.objectContaining({ code: 'KU31_LEDGER_PAYOUT', message_sv: expect.stringContaining('2 utbetalningar på 2898 under 2026') })])
+    })
+
+    it('a decision undone by hand (2898 against eget kapital only) is no payout', async () => {
+      setup([], [])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-undo', 50_000, '2026-04-30')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-undo', account_number: '2098' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts).toEqual([])
+      expect(status.blockers.map((b) => b.code)).toContain('KU31_NO_RECIPIENTS')
+    })
+
+    it('leaves the payout of a booked dividend not yet paid to its pay step: it is reported from the register', async () => {
+      setup([{ dividend_id: 'd1', party_id: ANNA, amount: 100_000 }], [dividendRow('d1', { status: 'booked', paid_on: null })])
+      vi.mocked(fetchEntryLines)
+        .mockResolvedValueOnce([payoutLine('je-bank', 100_000, '2026-05-20')] as never)
+        .mockResolvedValueOnce([{ journal_entry_id: 'je-bank', account_number: '1930' }] as never)
+      const status = await loadKu31Status(ctx, 2026)
+      expect(status.ledger_payouts).toEqual([])
+      expect(status.recipients.map((r) => [r.party_id, r.amount])).toEqual([[ANNA, 100_000]])
+      expect(status.ready).toBe(true)
+    })
+
+    describe('a register dividend paid with a transfer to each holder (the bank feed books one verifikat per transfer)', () => {
+      const holders = [
+        { dividend_id: 'd1', party_id: ANNA, amount: 60_000 },
+        { dividend_id: 'd1', party_id: BO, amount: 40_000 },
+      ]
+      /** The entry-line reads in the order they come; none left over for the next test. */
+      function ledgerReads(...answers: unknown[][]) {
+        const queue = [...answers]
+        vi.mocked(fetchEntryLines).mockImplementation((async () => queue.shift() ?? []) as never)
+      }
+
+      it('booked, not yet marked paid: the transfers are its payout, reported once from the register', async () => {
+        setup(holders, [dividendRow('d1', { status: 'booked', paid_on: null })])
+        ledgerReads(
+          [payoutLine('je-anna', 60_000, '2026-05-20'), payoutLine('je-bo', 40_000, '2026-05-20')],
+          [{ journal_entry_id: 'je-anna', account_number: '1930' }, { journal_entry_id: 'je-bo', account_number: '1930' }],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts).toEqual([])
+        expect(status.recipients.map((r) => [r.party_id, r.amount])).toEqual([[ANNA, 60_000], [BO, 40_000]])
+        expect(status.ready).toBe(true)
+      })
+
+      it('marked paid against one transfer (one verifikat per dividend): the other transfer is its payout too', async () => {
+        setup(holders, [dividendRow('d1', { status: 'paid', payout_entry_id: 'je-anna' })])
+        ledgerReads(
+          // The year's 2898 lines; the dividend names je-anna, so je-bo is the one left.
+          [payoutLine('je-anna', 60_000, '2026-05-20'), payoutLine('je-bo', 40_000, '2026-05-20')],
+          [{ journal_entry_id: 'je-bo', account_number: '1930' }],
+          // The verifikat the dividend is marked paid with.
+          [payoutLine('je-anna', 60_000, '2026-05-20')],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts).toEqual([])
+        expect(status.blockers.map((b) => b.code)).not.toContain('KU31_LEDGER_PAYOUT')
+        expect(status.ready).toBe(true)
+      })
+
+      it('the transfer that paid the rest of last year\'s dividend is not matched again against this year\'s payout of the same amount', async () => {
+        // Paid in 2025 with a transfer each; the same 40 000 kr goes out in 2026 before a 2026 dividend is in the register.
+        setup(holders, [dividendRow('d1', { decided_on: '2025-05-01', record_date: '2025-05-01', payment_date: '2025-05-20', status: 'paid', paid_on: '2025-05-20', payout_entry_id: 'je-anna-25' })])
+        ledgerReads(
+          [payoutLine('je-anna-25', 60_000, '2025-05-20'), payoutLine('je-bo-25', 40_000, '2025-05-20'), payoutLine('je-bo-26', 40_000, '2026-05-20')],
+          [{ journal_entry_id: 'je-bo-25', account_number: '1930' }, { journal_entry_id: 'je-bo-26', account_number: '1930' }],
+          [payoutLine('je-anna-25', 60_000, '2025-05-20')],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts.map((p) => p.journal_entry_id)).toEqual(['je-bo-26'])
+        expect(status.blockers.map((b) => b.code)).toContain('KU31_LEDGER_PAYOUT')
+      })
+
+      it('a transfer beyond what the dividend leaves unpaid is still a payout without recipients', async () => {
+        setup(holders, [dividendRow('d1', { status: 'paid', payout_entry_id: 'je-anna' })])
+        ledgerReads(
+          [payoutLine('je-anna', 60_000, '2026-05-20'), payoutLine('je-other', 25_000, '2026-06-01')],
+          [{ journal_entry_id: 'je-other', account_number: '1930' }],
+          [payoutLine('je-anna', 60_000, '2026-05-20')],
+        )
+        const status = await loadKu31Status(ctx, 2026)
+        expect(status.ledger_payouts.map((p) => p.journal_entry_id)).toEqual(['je-other'])
+        expect(status.blockers.map((b) => b.code)).toContain('KU31_LEDGER_PAYOUT')
+      })
+    })
+  })
+})
+
+describe('loadKu31Status: kontrolluppgifter an earlier file carried', () => {
+  it('lists what the next file withdraws, compared by the recipients already numbered', async () => {
+    setup([{ dividend_id: 'd1', party_id: ANNA, amount: 60_000 }, { dividend_id: 'd1', party_id: BO, amount: 40_000 }])
+    specRows.push({ party_id: ANNA, specification_number: 1 })
+    vi.mocked(loadKuWithdrawals).mockResolvedValue([WITHDRAWAL])
+    const status = await loadKu31Status(ctx, 2026)
+    expect(status.withdrawals).toEqual([WITHDRAWAL])
+    // Bo has no field 570 yet: he is in no earlier file, so nothing of his can be carried again.
+    expect(loadKuWithdrawals).toHaveBeenCalledWith(COMPANY, 'KU31', 2026, [{ party_id: ANNA, specification_number: 1, name: 'Anna Ek' }])
+    expect(status.ready).toBe(true)
+  })
+
+  it('a year whose dividends were all cancelled after a file still gets one, of borttag only', async () => {
+    setup([], [dividendRow('d1', { status: 'cancelled' })])
+    vi.mocked(loadKuWithdrawals).mockResolvedValue([WITHDRAWAL])
+    const status = await loadKu31Status(ctx, 2026)
+    expect(status.blockers.map((b) => b.code)).not.toContain('KU31_NO_RECIPIENTS')
+    expect(status.ready).toBe(true)
+  })
+
+  it('a withdrawal said never filed does not make a file', async () => {
+    setup([], [dividendRow('d1', { status: 'cancelled' })])
+    vi.mocked(loadKuWithdrawals).mockResolvedValue([{ ...WITHDRAWAL, never_filed: true }])
+    const status = await loadKu31Status(ctx, 2026)
+    expect(status.blockers.map((b) => b.code)).toContain('KU31_NO_RECIPIENTS')
   })
 })
 
@@ -214,6 +419,45 @@ describe('generateKu31File', () => {
     vi.mocked(requireCompanyAdmin).mockResolvedValue({ ok: false, code: 'FORBIDDEN' })
     expect(await generateKu31File(ctx, 2026)).toMatchObject({ ok: false, code: 'FORBIDDEN' })
     expect(loadFullPersonnummer).not.toHaveBeenCalled()
+  })
+
+  it('withdraws first what an earlier file carried and the registers no longer give, then records what this file carried', async () => {
+    setup([{ dividend_id: 'd1', party_id: ANNA, amount: 60_000 }])
+    vi.mocked(loadFullPersonnummer).mockResolvedValue(new Map([[ANNA, pnr('800101123')]]))
+    const old = pnr('400101456').replace('-', '')
+    vi.mocked(loadKuBorttag).mockResolvedValue([{ id: 'w1', identity: old, specification_number: 4 }])
+    const outcome = await generateKu31File(ctx, 2026)
+    expect(outcome.ok).toBe(true)
+    if (!outcome.ok || outcome.dryRun) return
+    expect(outcome.data).toMatchObject({ recipients: 1, withdrawals: 1 })
+    const xml = outcome.data.xml
+    const borttag = xml.indexOf('<ku:Borttag faltkod="205">1</ku:Borttag>')
+    expect(borttag).toBeGreaterThan(-1)
+    expect(borttag).toBeLessThan(xml.indexOf('<ku:UtbetaldUtdelning'))
+    expect(xml).toContain(`<ku:Inkomsttagare faltkod="215">${old}</ku:Inkomsttagare>`)
+    expect(loadKuBorttag).toHaveBeenCalledWith(COMPANY, 'KU31', 2026, [{ party_id: ANNA, specification_number: 1, name: 'Anna Ek' }])
+    expect(recordKuFile).toHaveBeenCalledWith(ctx, 'KU31', 2026, [{ party_id: ANNA, specification_number: 1, name: 'Anna Ek' }], ['w1'])
+  })
+
+  it('a file of borttag only when every dividend of the year was cancelled', async () => {
+    setup([], [dividendRow('d1', { status: 'cancelled' })])
+    vi.mocked(loadKuWithdrawals).mockResolvedValue([WITHDRAWAL])
+    vi.mocked(loadKuBorttag).mockResolvedValue([{ id: 'w1', identity: pnr('400101456').replace('-', ''), specification_number: 4 }])
+    const outcome = await generateKu31File(ctx, 2026)
+    expect(outcome.ok).toBe(true)
+    if (!outcome.ok || outcome.dryRun) return
+    expect(outcome.data).toMatchObject({ recipients: 0, withdrawals: 1, total_reported: 0 })
+    expect(outcome.data.xml.match(/<ku:KU31>/g)).toHaveLength(1)
+    expect(outcome.data.xml).not.toContain('UtbetaldUtdelning')
+    expect(recordKuFile).toHaveBeenCalledWith(ctx, 'KU31', 2026, [], ['w1'])
+  })
+
+  it('refuses when a withdrawn kontrolluppgift\'s personnummer does not read, and records nothing', async () => {
+    setup([{ dividend_id: 'd1', party_id: ANNA, amount: 60_000 }])
+    vi.mocked(loadFullPersonnummer).mockResolvedValue(new Map([[ANNA, pnr('800101123')]]))
+    vi.mocked(loadKuBorttag).mockResolvedValue(null)
+    expect(await generateKu31File(ctx, 2026)).toMatchObject({ ok: false, code: 'KU31_NOT_READY', details: { blockers: [{ code: 'KU31_BORTTAG_UNREADABLE' }] } })
+    expect(recordKuFile).not.toHaveBeenCalled()
   })
 })
 

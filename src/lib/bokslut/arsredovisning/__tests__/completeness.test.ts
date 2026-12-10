@@ -13,6 +13,8 @@ import { mapTrialBalancesToK2 } from '../../ixbrl/k2-mapper'
 import { buildBrRows, buildRrRows } from '../statement-rows'
 import { K3_CASH_FLOW_TAX_ALLOCATION_WARNING } from '../build-data'
 import { toK3Presentation } from '../k3-presentation'
+import { cashFlowKronor } from '../../ixbrl/k3-cash-flow-kronor'
+import { cashFlowYear } from '../../ixbrl/__tests__/cash-flow-fixtures'
 
 const eligibility: AnnualReportEligibilityResult = {
   k2_eligible: true,
@@ -171,7 +173,7 @@ describe('validateAnnualReportCompleteness', () => {
     const issue = result.issues.find((item) => item.code === 'AR-COMPANY-REGISTERED-OFFICE')
     expect(issue?.severity).toBe('error')
     // Says where to enter it and that it is not the postal town.
-    expect(issue?.remediation).toContain('Inställningar → Företag')
+    expect(issue?.remediation).toContain('Inställningar → Företaget → Företagsuppgifter')
     expect(issue?.remediation).toContain('orten i postadressen')
     expect(result.ok).toBe(false)
   })
@@ -201,6 +203,71 @@ describe('validateAnnualReportCompleteness', () => {
     expect(result.issues.map((issue) => issue.code)).toEqual(
       expect.arrayContaining(['AR-SIGNATURE-BEFORE-PERIOD-END', 'AR-AGM-BEFORE-PERIOD-END']),
     )
+  })
+
+  // Within six months from the end of the year, counted to the last day of
+  // the sixth month: the limit the deadline calendar draws.
+  it.each([
+    ['2025-07-01', '2026-06-30', '2026-12-31', false],
+    ['2025-10-01', '2026-09-30', '2027-03-31', false],
+    ['2025-05-01', '2026-04-30', '2026-10-31', false],
+    ['2025-09-01', '2026-08-31', '2027-02-28', false],
+    ['2025-01-01', '2025-12-31', '2026-07-01', true],
+    ['2025-07-01', '2026-06-30', '2027-01-01', true],
+  ])('a year from %s to %s holds its stämma on %s late: %s', (start, end, agm, late) => {
+    const value = input('filing')
+    value.todayIso = '2027-06-01'
+    value.report.fiscal_period = { ...value.report.fiscal_period, period_start: start, period_end: end }
+    value.report.forvaltningsberattelse.agm_date = agm
+    value.report.signatures[0].signed_at = agm
+    const codes = validateAnnualReportCompleteness(value).issues.map((issue) => issue.code)
+    if (late) expect(codes).toContain('AR-AGM-DEADLINE-PASSED')
+    else expect(codes).not.toContain('AR-AGM-DEADLINE-PASSED')
+  })
+
+  describe('reads today and each signature on the Swedish calendar', () => {
+    afterEach(() => vi.useRealTimers())
+
+    function codesAt(instant: string, value: ReturnType<typeof input>) {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(new Date(instant))
+      return validateAnnualReportCompleteness({ ...value, todayIso: undefined }).issues.map((issue) => issue.code)
+    }
+
+    it('takes a signature and a stämma dated today as today right after Swedish midnight', () => {
+      // 00:30 on 2026-03-21 in Stockholm is still 2026-03-20 in UTC.
+      const value = input('filing')
+      value.report.signatures[0].signed_at = '2026-03-21'
+      value.report.forvaltningsberattelse.agm_date = '2026-03-21'
+      const codes = codesAt('2026-03-20T23:30:00Z', value)
+      expect(codes).not.toContain('AR-SIGNATURE-IN-FUTURE')
+      expect(codes).not.toContain('AR-AGM-IN-FUTURE')
+    })
+
+    it('still finds a date after the Swedish today in the future', () => {
+      const value = input('filing')
+      value.report.signatures[0].signed_at = '2026-03-22'
+      value.report.forvaltningsberattelse.agm_date = '2026-03-22'
+      const codes = codesAt('2026-03-20T23:30:00Z', value)
+      expect(codes).toEqual(expect.arrayContaining(['AR-SIGNATURE-IN-FUTURE', 'AR-AGM-IN-FUTURE']))
+    })
+
+    it('dates a signature given after Swedish midnight by its Swedish day', () => {
+      // 00:30 on 2026-01-01 in Stockholm: after the year ended, though UTC says 2025-12-31.
+      const value = input('filing')
+      value.report.signatures[0].signed_at = '2025-12-31T23:30:00+00:00'
+      const codes = validateAnnualReportCompleteness(value).issues.map((issue) => issue.code)
+      expect(codes).not.toContain('AR-SIGNATURE-BEFORE-PERIOD-END')
+    })
+
+    it('finds a stämma held the day before a signature given after Swedish midnight', () => {
+      // 00:30 on 2026-03-16 in Stockholm, the day after the stämma.
+      const value = input('filing')
+      value.report.forvaltningsberattelse.agm_date = '2026-03-15'
+      value.report.signatures[0].signed_at = '2026-03-15T23:30:00+00:00'
+      const codes = validateAnnualReportCompleteness(value).issues.map((issue) => issue.code)
+      expect(codes).toContain('AR-AGM-BEFORE-SIGNATURES')
+    })
   })
 
   it('keeps K3 output draft-only until the complete K3 disclosure matrix exists', () => {
@@ -254,6 +321,53 @@ describe('validateAnnualReportCompleteness', () => {
       expect(validateAnnualReportCompleteness(k3Value()).issues.map((issue) => issue.code)).toContain('AR-K3-DRAFT-ONLY')
     })
 
+    it('drops it, with the flag off, for the company the K3 switch names (the profile\'s company) and no other', () => {
+      vi.stubEnv('NEXT_PUBLIC_K3_ARSREDOVISNING_ENABLED', '')
+      vi.stubEnv('K3_ARSREDOVISNING_COMPANY_IDS', 'company-1')
+      const switched = validateAnnualReportCompleteness(k3Value())
+      expect(switched.issues.map((issue) => issue.code)).not.toContain('AR-K3-DRAFT-ONLY')
+      expect(switched.ok).toBe(true)
+
+      const other = k3Value()
+      other.profile = { ...other.profile, company_id: 'company-2' }
+      expect(validateAnnualReportCompleteness(other).issues.map((issue) => issue.code)).toContain('AR-K3-DRAFT-ONLY')
+    })
+
+    it('keeps it for a switched-on förening, whose K3 document is not built', () => {
+      vi.stubEnv('NEXT_PUBLIC_K3_ARSREDOVISNING_ENABLED', '')
+      vi.stubEnv('K3_ARSREDOVISNING_COMPANY_IDS', 'company-1')
+      const value = k3Value()
+      value.report.company = { ...value.report.company, entity_type: 'ekonomisk_forening' }
+      const issue = validateAnnualReportCompleteness(value).issues.find((item) => item.code === 'AR-K3-DRAFT-ONLY')
+      expect(issue?.message).toContain('byggt för aktiebolag')
+    })
+
+    it("raises what is left to state of a comparison year read from an SIE balance file, as a warning per post", () => {
+      const value = k3Value()
+      const posts = [
+        { concept: 'Aktiekapital', label: 'Aktiekapital', unexplained: 5_000, unexplained_exact: 5_000 },
+        { concept: 'BalanseratResultat', label: 'Balanserat resultat', unexplained: -5_000, unexplained_exact: -5_000, stated: { sum: -10_000, ties: false } },
+        { concept: 'Overkursfond', label: 'Fri överkursfond', unexplained: 3_000, unexplained_exact: 3_000, stated: { sum: 3_000, ties: true } },
+        // Less than a krona is rounding: nothing to state.
+        { concept: 'Reservfond', label: 'Reservfond', unexplained: 1, unexplained_exact: 0.6 },
+      ]
+      const withSpecification = (placement: 'separate_statement' | 'management_report') => {
+        value.report.equity_specification = {
+          placement,
+          integrity_issues: [],
+          current: { name: '2025', posts: [], totals: { opening: 0, movements: {}, closing: 0 } },
+          previous: { name: '2024', posts: [], totals: { opening: 0, movements: {}, closing: 0 }, balance_file: { posts } },
+        } as unknown as ArsredovisningData['equity_specification']
+        return validateAnnualReportCompleteness(value).issues.filter((issue) => issue.code.startsWith('AR-K3-EQUITY-PREVIOUS-YEAR-'))
+      }
+      expect(withSpecification('separate_statement')).toEqual([
+        expect.objectContaining({ code: 'AR-K3-EQUITY-PREVIOUS-YEAR-UNSTATED', severity: 'warning', section: 'statements' }),
+        expect.objectContaining({ code: 'AR-K3-EQUITY-PREVIOUS-YEAR-UNTIED', severity: 'warning', section: 'statements' }),
+      ])
+      // The document prints the comparison year only in a statement of its own.
+      expect(withSpecification('management_report')).toEqual([])
+    })
+
     it('blocks an open disclosure requirement and a report the matrix never saw', () => {
       vi.stubEnv('NEXT_PUBLIC_K3_ARSREDOVISNING_ENABLED', 'true')
       const value = k3Value()
@@ -282,9 +396,13 @@ describe('validateAnnualReportCompleteness', () => {
         expect.objectContaining({ code: 'AR-K3-NOTE-EVENTS-AFTER', severity: 'error', section: 'notes' }),
       )
       delete value.report.k3_disclosures
-      expect(validateAnnualReportCompleteness(value).issues.map((issue) => issue.code)).toContain(
-        'AR-K3-DISCLOSURES-NOT-EVALUATED',
+      const notEvaluated = validateAnnualReportCompleteness(value).issues.find(
+        (issue) => issue.code === 'AR-K3-DISCLOSURES-NOT-EVALUATED',
       )
+      expect(notEvaluated).toBeDefined()
+      // A page load evaluates the matrix again; there is no "skapa om" action to point at.
+      expect(notEvaluated?.remediation).toMatch(/^Ladda om sidan/)
+      expect(notEvaluated?.remediation).not.toMatch(/Skapa om/i)
     })
   })
 
@@ -346,6 +464,20 @@ describe('validateAnnualReportCompleteness', () => {
     expect(
       validateAnnualReportCompleteness(value).issues.map((issue) => issue.code),
     ).not.toContain('AR-K3-CASHFLOW-REQUIRED')
+  })
+
+  it('blocks the lock on an included K3 kassaflödesanalys that does not tie to likvida medel', () => {
+    const value = input('draft')
+    value.report.accounting_framework = 'k3'
+    const current = cashFlowYear({ start: '2025-01-01', end: '2025-12-31', ib: 100, ub: 120, lines: { rorelseresultat: 10 } })
+    const statement = { method: 'indirect' as const, current, previous: null, previous_status: 'no_previous_period' as const }
+    value.report.kassaflodesanalys = { period_start: '2025-01-01', period_end: '2025-12-31', statement, kronor: cashFlowKronor(statement) }
+    value.report.kassaflodesanalys_omission = { rule: 'allowed', requested: false, confirmed: false, omitted: false }
+    const result = validateAnnualReportCompleteness(value)
+    expect(result.ok).toBe(false)
+    expect(result.issues).toContainEqual(
+      expect.objectContaining({ code: 'AR-K3-CASHFLOW-NOT-RECONCILED', severity: 'error', section: 'statements' }),
+    )
   })
 
   it('requires the AGM decision and evidence dates at filing stage', () => {
@@ -472,6 +604,31 @@ describe('validateAnnualReportCompleteness', () => {
         expect.objectContaining({ code: 'AR-IXBRL-STATEMENT-MISMATCH' }),
       ]),
     )
+    // Both documents come from one build of the books: support is what can be done, nothing rebuilds them.
+    const mismatch = validateStatementIntegrity(value.report, ixbrl as never).find(
+      (issue) => issue.code === 'AR-IXBRL-STATEMENT-MISMATCH',
+    )
+    expect(mismatch?.remediation).toMatch(/Kontakta supporten\.$/)
+    expect(mismatch?.remediation).not.toMatch(/skapa (sedan )?om/i)
+  })
+
+  it('points an equity specification that does not tie at the books and a page load, never at a rebuild', () => {
+    const value = input('draft')
+    value.report.equity_specification = {
+      placement: 'management_report',
+      current: { name: '2026', posts: [], totals: { closing: 0 } },
+      previous: null,
+      kinds: [],
+      warnings: [],
+      integrity_issues: ['Balanserat resultat 2026: bokföringen 100 kr, balansräkningen 90 kr.'],
+    } as never
+    const mismatch = validateStatementIntegrity(value.report).find(
+      (issue) => issue.code === 'AR-EQUITY-SPECIFICATION-MISMATCH',
+    )
+    expect(mismatch?.message).toContain('bokföringen 100 kr, balansräkningen 90 kr')
+    expect(mismatch?.remediation).toBe(
+      'Kontrollera bokföringen av eget kapital och ladda sedan om sidan: årsredovisningen byggs om ur bokföringen varje gång den läses in.',
+    )
   })
 
   it('rebuilds a K3 report\'s iXBRL rows with K3\'s own posts before comparing them', () => {
@@ -490,14 +647,14 @@ describe('validateAnnualReportCompleteness', () => {
       { account_number: '2240', account_name: 'Uppskjuten skatteskuld', closing_debit: 0, closing_credit: 60 },
       { account_number: '3010', account_name: 'Revenue', closing_debit: 0, closing_credit: 20 },
     ]
-    const mapping = toK3Presentation(mapTrialBalancesToK2({ full, preClosing }, null), full as never, null)
+    const mapping = toK3Presentation(mapTrialBalancesToK2({ full, preClosing }, null), { full, preClosing } as never, null)
     const balanceRows = buildBrRows(mapping)
     value.report.resultatrakning = buildRrRows(mapping)
     value.report.balansrakning.assets = balanceRows.assets
     value.report.balansrakning.equity_liabilities = balanceRows.equityLiabilities
     value.report.balansrakning.total_assets = mapping.totals.tillgangar.current
     value.report.balansrakning.total_equity_liabilities = mapping.totals.egetKapitalSkulder.current
-    expect(balanceRows.equityLiabilities.some((row) => row.label === 'Avsättningar för uppskjutna skatter')).toBe(true)
+    expect(balanceRows.equityLiabilities.some((row) => row.label === 'Uppskjuten skatteskuld')).toBe(true)
 
     const ixbrl = { rr: mapping.rr, br: mapping.br, totals: mapping.totals }
     expect(
@@ -754,5 +911,52 @@ describe('kontrollbalansräkning warning (ABL 25 kap. 13 §)', () => {
 
     expect(warning?.message).toMatch(/\(68\s022 kr\)/)
     expect(warning?.message).toMatch(/\(150\s000 kr\)/)
+  })
+})
+
+describe('a revisor missing from the roster (AR-AUDITOR-SIGNER-MISSING)', () => {
+  const CODE = 'AR-AUDITOR-SIGNER-MISSING'
+
+  function withAuditorRequired(stage: 'draft' | 'signing' | 'filing', required: boolean | null = true) {
+    const value = input(stage)
+    value.profile = { ...value.profile, auditor_report_required: required, auditor_report_included: true }
+    return value
+  }
+
+  it.each(['draft', 'signing'] as const)(
+    'warns at the %s stage, before and at the lock, without refusing it',
+    (stage) => {
+      // Found only at filing (ACC-REVISOR-MISSING), the revisor took a new
+      // lock and the whole board signing again.
+      const result = validateAnnualReportCompleteness(withAuditorRequired(stage))
+      const warning = result.issues.find((issue) => issue.code === CODE)
+      expect(warning).toMatchObject({ severity: 'warning', section: 'signatures' })
+      expect(warning?.remediation).toContain('innan versionen låses')
+      expect(warning?.remediation).toContain('hela styrelsen skriva under igen')
+      expect(result.ok).toBe(true)
+      expect(result.error_count).toBe(0)
+    },
+  )
+
+  it('says nothing when a revisor holds a slot, whatever the case of the role', () => {
+    for (const role of ['Auktoriserad revisor', 'godkänd  revisor', 'Huvudansvarig revisor']) {
+      const value = withAuditorRequired('signing')
+      value.report.signatures = [
+        { role: 'Styrelseledamot', name: 'Anna Andersson', signed_at: null },
+        { role, name: 'Rita Revisor', signed_at: null },
+      ]
+      const issues = validateAnnualReportCompleteness(value).issues
+      expect(issues.some((issue) => issue.code === CODE)).toBe(false)
+    }
+  })
+
+  it.each([false, null])('says nothing when no revisionsberättelse is required (%s)', (required) => {
+    const issues = validateAnnualReportCompleteness(withAuditorRequired('signing', required)).issues
+    expect(issues.some((issue) => issue.code === CODE)).toBe(false)
+  })
+
+  it('leaves the filing stage to the filing check, after the lock', () => {
+    const issues = validateAnnualReportCompleteness(withAuditorRequired('filing')).issues
+    expect(issues.some((issue) => issue.code === CODE)).toBe(false)
   })
 })

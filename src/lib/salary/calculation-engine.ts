@@ -5,10 +5,10 @@ import { calculateAgeAtYearStart, decryptPersonnummer } from './personnummer'
 import { avgiftAgeTier } from './avgift-tier'
 import { TAX_FREE_REIMBURSEMENT_TYPES } from './account-mapping'
 import { resolveVacationPayRate } from './vacation-pay-rate'
-import { sammaloneVariablePay } from './variable-vacation-pay'
-import { roundOre } from '@/lib/money'
+import { sammaloneVariablePay, settledWithSalary, variableVacationPaidWithSalary } from './variable-vacation-pay'
+import { roundOre, truncateToWholeKronor } from '@/lib/money'
 import type { SalaryCalculationPolicy } from './calculation-policy'
-import { groupOneOffBasesByRate, oneOffTaxForGroup, validateOneOffTaxLine } from './one-off-tax'
+import { groupOneOffBasesByRate, oneOffTaxForGroup, splitTaxableIncome, validateOneOffTaxLine } from './one-off-tax'
 import { isBenefitItemType, resolveTaxableBenefits } from './benefit-payments'
 import { degreeAdjustedMonthlySalary } from './work-schedule'
 import { isVaxaStodRefundMonth, VAXA_STOD_CONFIGURED_CAP_FROM, VAXA_STOD_REFUND_STEP_LABEL } from './vaxa-stod'
@@ -144,6 +144,13 @@ export interface CalculationLineItem {
   oneOffTaxPercent?: number | null
   /** On a net_deduction_benefit_payment row: the benefit it pays for (benefit-payments.ts). */
   benefitType?: string | null
+  /**
+   * On a manual semesterersättning row: semesterlön for rörliga lönedelar
+   * paid with this salary under a central kollektivavtal
+   * (variable-vacation-pay.ts). Under sammalöneregeln it lowers Step 9's
+   * accrual of the variable part. Omitted = false.
+   */
+  settlesVariableVacationPay?: boolean
 }
 
 export interface CalculationStep {
@@ -659,11 +666,7 @@ export function calculateSalary(
     })
     if (oneOffError) throw new Error(oneOffError)
   }
-  const oneOffByRate = groupOneOffBasesByRate(input.lineItems)
-  const oneOffBasis = r([...oneOffByRate.values()].reduce((sum, basis) => sum + basis, 0))
-  // Untouched when no line carries a percentage, so the table path is
-  // byte-for-byte the historical one (including a negative taxable income).
-  const regularTaxableIncome = oneOffByRate.size > 0 ? Math.max(0, r(taxableIncome - oneOffBasis)) : taxableIncome
+  const oneOffBases = groupOneOffBasesByRate(input.lineItems)
 
   let taxWithheld: number
   let taxBranch: StatutoryTaxBranch
@@ -711,7 +714,22 @@ export function calculateSalary(
     })
   } else if (input.taxTableNumber) {
     // Normal tax table lookup on the regular part of the income; one-off
-    // bases are taxed per rate group below.
+    // bases are taxed per rate group below. Without a percentage on any line
+    // the regular part is the whole taxable income, so the table path is
+    // byte-for-byte the historical one (including a negative taxable income).
+    // Deductions the regular part cannot absorb come off the engångsbelopp
+    // (lib/salary/one-off-tax.ts splitTaxableIncome).
+    const split = splitTaxableIncome(taxableIncome, oneOffBases)
+    const regularTaxableIncome = split.regular
+    const oneOffByRate = split.oneOffByRate
+    if (split.reduction > 0) {
+      steps.push({
+        label: 'Engångsbelopp efter avdrag',
+        formula: 'engångsbelopp − den del av avdragen som lönen utan engångsbelopp inte räcker till',
+        input: { one_off_amount: split.oneOffAmount, reduction: split.reduction },
+        output: r(split.oneOffAmount - split.reduction),
+      })
+    }
     taxBranch = 'table'
     taxWithheld = lookupTaxAmount(input.taxTableNumber, input.taxColumn, regularTaxableIncome, taxRates)
     steps.push({
@@ -743,6 +761,24 @@ export function calculateSalary(
       input: { taxable_income: taxableIncome },
       output: taxWithheld,
     })
+  }
+
+  // ─── Step 6a: Skatteavdrag only from cash pay (SFL 10 kap. 3 §) ───
+  // "Skatteavdrag ska göras från kontant ersättning för arbete." Benefits
+  // count in the underlag (SFL 11 kap. 4 §), but the tax is taken out of the
+  // cash pay: with no cash nothing is withheld, a bilförmån included
+  // (Skatteverket, SKV 401), and never more than the cash in whole kronor.
+  // The rest is the employee's slutlig skatt; AGI ruta 001 reports what was
+  // withheld. A negative tax (a correction run) is left as it is.
+  const cashPay = Math.max(0, truncateToWholeKronor(grossSalary))
+  if (taxWithheld > cashPay) {
+    steps.push({
+      label: 'Skatteavdrag begränsat till kontant lön',
+      formula: 'skatteavdrag görs bara från kontant ersättning (SFL 10 kap. 3 §)',
+      input: { tax: taxWithheld, cash_pay: cashPay },
+      output: cashPay,
+    })
+    taxWithheld = cashPay
   }
 
   // Signed, as the booking and the förmån resolver read the rows: a positive
@@ -930,15 +966,29 @@ export function calculateSalary(
     // It is paid after the semesterår ends, so until then it is a liability:
     // it accrues here with the tillägg and books on 2920/2940 like it. A run
     // without variable pay accrues exactly what it did before.
+    //
+    // A central kollektivavtal may let it be paid with each salary instead
+    // (2 a § andra stycket): what this payslip pays that way is no
+    // liability, so it lowers the variable part, at most to nothing
+    // (settledWithSalary, the figure the payout after the semesterår and the
+    // year-end liability subtract too; run-calculation refuses a larger one).
     const variablePay = sammaloneVariablePay(input.lineItems)
     if (variablePay !== 0) {
       const variableRate = resolveVacationPayRate(input.vacationDaysPerYear, input.vacationPayRate)
-      const variablePart = roundOre(variablePay * variableRate)
+      const earned = roundOre(variablePay * variableRate)
+      const settled = settledWithSalary(variableVacationPaidWithSalary(input.lineItems), variablePay, variableRate)
+      const variablePart = roundOre(earned - settled)
       vacationAccrual = roundOre(tillagg + variablePart)
       steps.push({
         label: `Semesteravsättning rörliga lönedelar (sammalöneregeln ${fmtPct(variableRate)})`,
-        formula: `rörlig lön (OB, övertid, bonus, provision) × ${fmtPct(variableRate)}`,
-        input: { variable_pay: variablePay, rate: variableRate },
+        formula:
+          settled > 0
+            ? `rörlig lön (OB, övertid, bonus, provision) × ${fmtPct(variableRate)} − utbetalt med lönen enligt kollektivavtal`
+            : `rörlig lön (OB, övertid, bonus, provision) × ${fmtPct(variableRate)}`,
+        input:
+          settled > 0
+            ? { variable_pay: variablePay, rate: variableRate, paid_with_salary: settled }
+            : { variable_pay: variablePay, rate: variableRate },
         output: variablePart,
       })
     }

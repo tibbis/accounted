@@ -31,6 +31,9 @@
  * caller confirmed it (confirmPaymentDateAhead, paymentDateAheadRefusal in
  * lib/salary/payout-date.ts, crm#1216): the salary verifikat credits the
  * net pay to the bank account on that date.
+ * Both refuse, before anything moves, a run whose net pay a bank row has
+ * already booked as a personnel cost (netPayBookedFromBankRefusal): its
+ * salary verifikat would take the payout out of the bank a second time.
  *
  * Bookkeeping-engine errors (period locks, unbalanced entries) and
  * SalaryRunPartiallyBookedError THROW out of both functions: callers map them
@@ -61,11 +64,21 @@ import {
   type SalaryRunRow,
 } from '@/lib/salary/salary-entries'
 import { syncVacationLedgerForEmployees } from '@/lib/salary/vacation-ledger'
+import { loadMonthAvgifterContext, type MonthContextRun } from '@/lib/salary/extra-runs'
+import { snapshotRunVacationBalances } from '@/lib/salary/payslips/vacation-balance-snapshot'
 import { runRemeasuresVacationLiability } from '@/lib/salary/vacation-liability-method'
 import { refreshRunYtd } from '@/lib/salary/ytd'
-import { validateRunForApproval, type ApprovalRosterRow } from '@/lib/salary/approve-run'
+import {
+  negativeNetPayees,
+  negativeNetSentence,
+  validateRunForApproval,
+  type ApprovalRosterRow,
+} from '@/lib/salary/approve-run'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 import { paymentDateAheadRefusal } from '@/lib/salary/payout-date'
+import { findNetPayBookedFromBank, NET_PAY_BOOKED_FROM_BANK } from '@/lib/salary/net-pay-booked-from-bank'
+import { resolvePrimaryBankAccount } from '@/lib/bookkeeping/settlement-account'
+import { sumOre } from '@/lib/money'
 import { eventBus } from '@/lib/events'
 
 export type BookRunResult<T> =
@@ -110,6 +123,22 @@ type RosterRow = SalaryRosterRow & Record<string, unknown> & {
     email: string | null
   } | null
   line_items: Array<Record<string, unknown>> | null
+}
+
+/**
+ * A negative net pay on the roster, as a refusal naming each employee, or
+ * null: the salary verifikat credits the net pay to the bank and would not
+ * balance. Every booking door asks it before anything is posted, whatever
+ * status the run is in (validateRunForApproval stops it at the approval).
+ */
+function negativeNetRefusal(roster: readonly RosterRow[]): Extract<BookRunResult<never>, { ok: false }> | null {
+  const negativeNet = negativeNetPayees(roster as unknown as ApprovalRosterRow[])
+  if (negativeNet.length === 0) return null
+  return {
+    ok: false,
+    code: 'SALARY_RUN_NEGATIVE_NET_PAY',
+    details: { reason: negativeNet.map(negativeNetSentence).join(' '), negative_net: negativeNet },
+  }
 }
 
 async function loadRoster(
@@ -330,6 +359,59 @@ async function bookingPeriodRefusal(
   }
 }
 
+/**
+ * SALARY_RUN_NET_PAY_BOOKED_FROM_BANK before anything moves when a bank row
+ * has already booked the run's net pay as a personnel cost
+ * (lib/salary/net-pay-booked-from-bank.ts): the salary verifikat would take
+ * the same payout out of the bank a second time. The person reverses that
+ * booking, books the run, and links the row to the run's verifikat. A check
+ * that cannot read lets the booking go on, as the categorize door's
+ * duplicate guard does.
+ */
+async function netPayBookedFromBankRefusal(
+  supabase: SupabaseClient,
+  companyId: string,
+  run: Record<string, unknown>,
+  roster: RosterRow[],
+  log: Logger,
+): Promise<BookRunResult<never> | null> {
+  if (isNollkorning(run)) return null
+  try {
+    const bankAccount = await resolvePrimaryBankAccount(supabase, companyId, log)
+    const { salaryLines } = buildSalaryRunEntryLines(
+      salaryRunDataFromRows(run as unknown as SalaryRunRow, roster),
+      '',
+      bankAccount,
+    )
+    const netPayout = sumOre(
+      salaryLines.filter((line) => line.account_number === bankAccount).map((line) => line.credit_amount),
+    )
+    const booked = await findNetPayBookedFromBank(
+      supabase,
+      companyId,
+      { payment_date: run.payment_date as string },
+      bankAccount,
+      netPayout,
+    )
+    if (!booked) return null
+    const which = booked.voucher ? `Verifikat ${booked.voucher}` : 'Ett verifikat'
+    return {
+      ok: false,
+      code: NET_PAY_BOOKED_FROM_BANK,
+      details: {
+        ...booked,
+        bank_account: bankAccount,
+        reason: `${which} den ${booked.entry_date} bokför redan nettolönen från konto ${bankAccount}.`,
+      },
+    }
+  } catch (err) {
+    log.warn('net pay booked-from-bank check failed; the booking goes on', {
+      message: err instanceof Error ? err.message : String(err),
+    })
+    return null
+  }
+}
+
 function bookingClaimRefusal(
   refusal: Exclude<SalaryRunBookingClaim, { ok: true }>,
 ): BookRunResult<never> {
@@ -404,6 +486,23 @@ async function stampPersonnelCategories(
   return { ok: true, data: null }
 }
 
+/**
+ * The payslip's semestersaldo, refreshed now that the run is booked: an
+ * earlier month booked since the approval is counted. Non-fatal, display
+ * only, like the ledger sync before it.
+ */
+async function refreshPayslipVacationBalances(
+  supabase: SupabaseClient,
+  companyId: string,
+  salaryRunId: string,
+  log: BookRunArgs['log'],
+): Promise<void> {
+  const snapshot = await snapshotRunVacationBalances(supabase, { companyId, salaryRunId })
+  if (!snapshot.ok) {
+    log.warn('vacation balance snapshot failed after booking', { salaryRunId, message: snapshot.message })
+  }
+}
+
 async function bookClaimedRun(
   supabase: SupabaseClient,
   args: BookRunArgs,
@@ -458,6 +557,7 @@ async function bookClaimedRun(
     if (!nollSync.ok) {
       log.warn('vacation ledger sync failed after nollkörning booking', { message: nollSync.message })
     }
+    await refreshPayslipVacationBalances(supabase, companyId, salaryRunId, log)
 
     log.info('salary run booked as nollkörning (no journal entries)', { salaryRunId })
     return {
@@ -469,12 +569,13 @@ async function bookClaimedRun(
   // Rows -> engine input through the same mapper the journal preview route
   // uses (overrides, F-skatt avgifter rules, dimensions all live there), so
   // the voucher the user approved on screen is the voucher that posts.
-  const vouchers = await createSalaryRunEntries(
-    supabase,
-    companyId,
-    userId,
-    salaryRunDataFromRows(run as unknown as SalaryRunRow, roster),
-  )
+  const runData = salaryRunDataFromRows(run as unknown as SalaryRunRow, roster)
+  // A month with several runs: 2731 takes this run's share of the month's
+  // declared avgift (loadMonthAvgifterContext). Unread, nothing is posted.
+  const month = await loadMonthAvgifterContext(supabase, companyId, run as unknown as MonthContextRun)
+  if (!month.ok) return { ok: false, code: 'SALARY_RUN_BOOK_FAILED', dbError: month.error }
+  if (month.context) runData.month_avgifter = month.context
+  const vouchers = await createSalaryRunEntries(supabase, companyId, userId, runData)
 
   const flipped = await markClaimedRunBooked(supabase, args, claimId, vouchers)
   if (!flipped.ok) return flipped
@@ -519,6 +620,7 @@ async function bookClaimedRun(
   if (!ledgerSync.ok) {
     log.warn('vacation ledger sync failed after booking', { message: ledgerSync.message })
   }
+  await refreshPayslipVacationBalances(supabase, companyId, salaryRunId, log)
 
   const voucherNumber = (vouchers.salaryEntry as { voucher_number?: string | number | null } | null)?.voucher_number
   return {
@@ -567,6 +669,11 @@ async function loadPaidRunForBooking(
 
   const roster = await loadRoster(supabase, args.salaryRunId)
   if (!roster.ok) return roster
+  // A run approved before negative net pay was stopped at the approval.
+  const negativeNet = negativeNetRefusal(roster.data)
+  if (negativeNet) return negativeNet
+  const bookedFromBank = await netPayBookedFromBankRefusal(supabase, args.companyId, run, roster.data, args.log)
+  if (bookedFromBank) return bookedFromBank
   return { ok: true, data: { run, roster: roster.data } }
 }
 
@@ -683,6 +790,8 @@ export interface AdvanceAndBookData extends BookedRunData {
  *   - missing or invalid bank details (for a positive net payout), missing
  *     email and F-skatt not verified are warnings, not blockers (dashboard
  *     force-approve semantics)
+ *   - a negative net pay is refused at every status (negativeNetPayees), as
+ *     the staging refused it: its verifikat would not balance
  * A payment date in a locked period, or one still ahead without
  * confirmPaymentDateAhead, is refused before any status moves.
  */
@@ -718,6 +827,13 @@ export async function advanceAndBookSalaryRun(
 
   const warnings: string[] = []
 
+  // A negative net pay, whatever the status the run starts from (an approved
+  // or paid run reaches here without the review rules below): the verifikat
+  // credits the net to the bank and would not balance. Refused before any
+  // status moves, naming each employee.
+  const negativeNet = negativeNetRefusal(roster)
+  if (negativeNet) return negativeNet
+
   if (status === 'draft' || status === 'review') {
     // The approval rules every door shares (lib/salary/approve-run.ts). A
     // blocking problem would post a wrong verifikat; bank details and the
@@ -741,6 +857,8 @@ export async function advanceAndBookSalaryRun(
   if (ahead) return ahead
   const periodRefusal = await bookingPeriodRefusal(supabase, companyId, run)
   if (periodRefusal) return periodRefusal
+  const bookedFromBank = await netPayBookedFromBankRefusal(supabase, companyId, run, roster, args.log)
+  if (bookedFromBank) return bookedFromBank
 
   if (status === 'draft') {
     const { data: reviewed, error } = await supabase

@@ -13,13 +13,14 @@ import { defineOperation, type OperationOutcome } from '../types'
 
 const note = vi.hoisted(() => ({ text: null as string | null, asked: [] as unknown[] }))
 vi.mock('@/lib/pending-operations/filed-vat-note', () => ({
-  stagedFiledVatNote: async (_supabase: unknown, _companyId: unknown, op: unknown) => {
+  stagedFiledVatNote: async (_ctx: unknown, op: unknown) => {
     note.asked.push(op)
-    return note.text
+    return note.text ? { text: note.text, periods: [] } : null
   },
 }))
 
 import { stageOperation } from '../stage'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const NOTE =
   'Momsdeklarationen för 2026-Q3 är redan inlämnad (2026-11-11), och rättelsen ändrar underlaget för den. ' +
@@ -50,7 +51,7 @@ const strikeLines = defineOperation({
     title: 'Test',
     stage: {
       pendingType: 'correct_entry_lines_inline',
-      title: () => 'Rättelse av rader i verifikat',
+      title: () => stagedTitle('correct_entry_lines_inline')`Rättelse av rader i verifikat`,
       extras: () => ({ complianceNote: 'Verifikatet är kopplat till en banktransaktion.' }),
     },
   },

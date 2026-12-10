@@ -21,6 +21,7 @@ import { EmailDigestToggle } from '@/components/settings/EmailDigestToggle'
 import { CalendarFeedSettings } from '@/components/settings/CalendarFeedSettings'
 import { AnalyticsConsentRow } from '@/components/settings/AnalyticsConsentRow'
 import { FabVisibilityRow } from '@/components/settings/FabVisibilityRow'
+import { StartPageRow } from '@/components/settings/StartPageRow'
 import {
   SettingsGroup,
   SettingsInput,
@@ -265,9 +266,11 @@ export function AccountSettingsContent() {
         </SettingsRow>
 
         <SettingsRow label={tSettings('section_appearance')}>
-          {mounted && (
+          {/* Drawn unseen until the browser's own choice is known: the rows keep
+              their height, and no wrong choice is shown as picked. */}
+          <div className={mounted ? 'contents' : 'invisible contents'}>
             <SettingsSeg
-              value={theme ?? 'system'}
+              value={mounted ? (theme ?? 'system') : 'system'}
               onChange={setTheme}
               aria-label={tSettings('section_appearance')}
               options={[
@@ -300,7 +303,7 @@ export function AccountSettingsContent() {
                 },
               ]}
             />
-          )}
+          </div>
         </SettingsRow>
 
         <SettingsRow
@@ -308,14 +311,14 @@ export function AccountSettingsContent() {
           help={tSettings('palette_description')}
           align="baseline"
         >
-          {mounted && (
+          <div className={mounted ? 'contents' : 'invisible contents'}>
             <PalettePicker
               value={palette}
               onChange={setPalette}
               labels={paletteLabels}
               aria-label={tSettings('palette_label')}
             />
-          )}
+          </div>
         </SettingsRow>
 
         <SettingsRow
@@ -333,6 +336,10 @@ export function AccountSettingsContent() {
             }))}
           />
         </SettingsRow>
+
+        {/* Where sign-in and a company switch land in the active company:
+            renders nothing without one. */}
+        <StartPageRow />
 
         {/* The floating button in the corner, shown or hidden for this
             person: the built-in assistant's, or the support's where the

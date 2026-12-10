@@ -7,7 +7,7 @@
  * override-account fields from the credit items, numbered self-billed
  * originals after their id and answered 201 with an unbooked credit note.
  */
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 beforeAll(() => {
   if (process.env.NODE_ENV !== 'test') {
@@ -229,6 +229,63 @@ function creditSupabase(original: Original, accountingMethod = 'accrual', compan
   })
 }
 
+const ITEM_UUID = '99999999-9999-4999-8999-999999999999'
+
+/**
+ * The books for a partial credit: 10 h at 1 000 + 25 % moms, sent, booked at
+ * issue. Answers by what each query asks, and applies the writes to the
+ * original and the new credit note.
+ */
+function partialCreditSupabase(overrides: Record<string, unknown> = {}) {
+  const original: Record<string, unknown> = {
+    ...ORIGINAL_SENT_INVOICE,
+    journal_entry_id: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+    remaining_amount: 12500,
+    ore_rounding: true,
+    items: [{ ...ITEM, id: ITEM_UUID, quantity: 10, unit: 'tim', unit_price: 1000 }],
+    ...overrides,
+  }
+  let creditNote: Record<string, unknown> | null = null
+  let creditItems: Array<Record<string, unknown>> = []
+  const eqValue = (chain: { method: string; args: unknown[] }[], column: string) =>
+    chain.find((c) => c.method === 'eq' && c.args[0] === column)?.args[1]
+  const mock = createTableMockSupabase({
+    company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+    invoices: (chain) => {
+      const insert = chain.find((c) => c.method === 'insert')
+      if (insert) {
+        creditNote = { ...(insert.args[0] as Record<string, unknown>), id: CREDIT_ID }
+        return { data: { id: CREDIT_ID } }
+      }
+      const update = chain.find((c) => c.method === 'update')
+      const id = eqValue(chain, 'id')
+      if (update) {
+        Object.assign(id === CREDIT_ID ? creditNote! : original, update.args[0])
+        return { data: [{ id }] }
+      }
+      if (eqValue(chain, 'credited_invoice_id') === INVOICE_ID) {
+        return { data: creditNote ? [{ ...creditNote, items: creditItems }] : [] }
+      }
+      if (id === INVOICE_ID) {
+        return { data: { ...original, credit_notes: creditNote ? [creditNote] : [] } }
+      }
+      if (id === CREDIT_ID) {
+        return { data: { ...creditNote, document_type: 'invoice', customer: original.customer, items: creditItems } }
+      }
+      return { data: null }
+    },
+    invoice_items: (chain) => {
+      const insert = chain.find((c) => c.method === 'insert')
+      if (insert) creditItems = insert.args[0] as Array<Record<string, unknown>>
+      return { data: null }
+    },
+    journal_entries: { data: null },
+    accrual_schedules: { data: null, count: 0 },
+    company_settings: { data: { company_name: 'Test AB', accounting_method: 'accrual', entity_type: 'enskild_firma' } },
+  })
+  return { ...mock, original }
+}
+
 function writes(calls: Array<{ table: string; method: string }>) {
   return calls.filter(
     (c) => c.table !== 'idempotency_keys' && ['insert', 'update', 'delete'].includes(c.method),
@@ -353,7 +410,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
 
   it.each([
     [{ locked: true, reason: 'period_locked_at_set', fiscal_period_id: 'fp-locked' }, 'period_locked_at_set'],
-    [{ locked: false, reason: 'no_fiscal_period' }, 'no_fiscal_period'],
+    [{ locked: true, reason: 'period_is_closed', fiscal_period_id: 'fp-closed' }, 'period_is_closed'],
   ])('returns 400 INVOICE_CREDIT_PERIOD_LOCKED before writing anything (%o)', async (verdict, reason) => {
     mocks.checkPeriodLock.mockResolvedValue(verdict)
     const { supabase, calls } = creditSupabase(ORIGINAL_SENT_INVOICE)
@@ -367,6 +424,37 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
     expect(body.error.details.reason).toBe(reason)
     expect(writes(calls)).toEqual([])
     expect(mocks.createJournalEntry).not.toHaveBeenCalled()
+  })
+
+  // No fiscal year for today answered INVOICE_CREDIT_PERIOD_LOCKED, as if the
+  // books were locked. It is answered as POST /invoices/{id}/book, :mark-sent
+  // and :send answer a date no fiscal year covers, with the date.
+  it('returns 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, when no fiscal year covers today, before writing anything', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2027-01-07T09:00:00Z'))
+    try {
+      mocks.checkPeriodLock.mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+      const { supabase, calls } = creditSupabase(ORIGINAL_SENT_INVOICE)
+      mockServiceClient.mockReturnValue(supabase)
+
+      const res = await creditInvoice(makeRequest(url()), detailParams(COMPANY_ID, INVOICE_ID))
+
+      expect(res.status).toBe(400)
+      const body = await res.json()
+      expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+      expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
+      expect(body.error.message).toBe(
+        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.',
+      )
+      expect(body.error.message_en).toBe(
+        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again.',
+      )
+      expect(body.error.recovery_hint).toContain('gnubok_create_fiscal_period')
+      expect(writes(calls)).toEqual([])
+      expect(mocks.createJournalEntry).not.toHaveBeenCalled()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   // Product decision 2026-10-13: fail closed. It used to answer 201 with the
@@ -499,6 +587,155 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
 
     expect(res.status).toBe(400)
     expect((await res.json()).error.code).toBe('VALIDATION_ERROR')
+  })
+
+  it.each([
+    [{ lines: [] }],
+    [{ lines: [{ line_id: 'not-a-uuid', quantity: 1 }] }],
+    [{ lines: [{ line_id: ITEM_UUID, quantity: 0 }] }],
+    [{ lines: [{ line_id: ITEM_UUID, quantity: -1 }] }],
+  ])('returns 400 VALIDATION_ERROR for invalid lines %o', async (body) => {
+    const { supabase, calls } = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(makeRequest(url(), body), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.code).toBe('VALIDATION_ERROR')
+    expect(calls.some((c) => c.table === 'invoices')).toBe(false)
+  })
+
+  it('credits chosen rows: KR-<original>-1 of those rows, its own entry, the original open for the rest', async () => {
+    const { supabase, calls, original } = partialCreditSupabase()
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(
+      makeRequest(url(), { reason: 'Fyra timmar för mycket', lines: [{ line_id: ITEM_UUID, quantity: 4 }] }),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(201)
+    const body = await res.json()
+    expect(body.data).toMatchObject({
+      invoice_number: 'KR-2026-0042-1',
+      credited_invoice_id: INVOICE_ID,
+      status: 'sent',
+      subtotal: -4000,
+      vat_amount: -1000,
+      total: -5000,
+      journal_entry_id: JE_ID,
+    })
+    const items = calls.find((c) => c.table === 'invoice_items' && c.method === 'insert')?.args[0]
+    expect(items).toEqual([expect.objectContaining({ credited_item_id: ITEM_UUID, quantity: -4, line_total: -4000, vat_amount: -1000 })])
+    expect(original).toMatchObject({ status: 'sent', remaining_amount: 7500 })
+  })
+
+  it('returns 400 INVOICE_CREDIT_QUANTITY_EXCEEDS_REMAINING above what is left of the row, writing nothing', async () => {
+    const { supabase, calls } = partialCreditSupabase()
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(
+      makeRequest(url(), { lines: [{ line_id: ITEM_UUID, quantity: 11 }] }),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('INVOICE_CREDIT_QUANTITY_EXCEEDS_REMAINING')
+    expect(body.error.details).toMatchObject({ line_id: ITEM_UUID, requested: 11, remaining: 10 })
+    expect(writes(calls)).toEqual([])
+  })
+
+  it('returns 400 INVOICE_CREDIT_PARTIAL_NOT_SUPPORTED for a foreign-currency invoice, writing nothing', async () => {
+    const { supabase, calls } = partialCreditSupabase({ currency: 'EUR', exchange_rate: 11.5 })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(
+      makeRequest(url(), { lines: [{ line_id: ITEM_UUID, quantity: 1 }] }),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('INVOICE_CREDIT_PARTIAL_NOT_SUPPORTED')
+    expect(body.error.details).toMatchObject({ reason: 'foreign_currency' })
+    expect(writes(calls)).toEqual([])
+  })
+
+  describe('a partial credit on a day no fiscal year covers', () => {
+    const noYearSv =
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.'
+
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date'] })
+      vi.setSystemTime(new Date('2027-01-07T09:00:00Z'))
+    })
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    it('returns 400 INVOICE_BOOK_NO_FISCAL_PERIOD naming the date, writing nothing', async () => {
+      mocks.checkPeriodLock.mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+      const { supabase, calls } = partialCreditSupabase()
+      mockServiceClient.mockReturnValue(supabase)
+
+      const res = await creditInvoice(
+        makeRequest(url(), { lines: [{ line_id: ITEM_UUID, quantity: 4 }] }),
+        detailParams(COMPANY_ID, INVOICE_ID),
+      )
+
+      expect(res.status).toBe(400)
+      const body = await res.json()
+      expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+      expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
+      expect(body.error.message).toBe(noYearSv)
+      expect(writes(calls)).toEqual([])
+    })
+
+    // The year was there when the credit was checked and gone when its
+    // verifikat was built: the issue step answers the same, and the credit
+    // note is a draft again for the retry that finishes it.
+    it('answers the issue step\'s refusal the same way, the credit note a draft again', async () => {
+      mocks.checkPeriodLock
+        .mockResolvedValueOnce({ locked: false, fiscal_period_id: 'fp-1' })
+        .mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+      mocks.findFiscalPeriod.mockResolvedValue(null)
+      const { supabase, calls } = partialCreditSupabase()
+      mockServiceClient.mockReturnValue(supabase)
+
+      const res = await creditInvoice(
+        makeRequest(url(), { lines: [{ line_id: ITEM_UUID, quantity: 4 }] }),
+        detailParams(COMPANY_ID, INVOICE_ID),
+      )
+
+      expect(res.status).toBe(400)
+      const body = await res.json()
+      expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+      expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
+      expect(body.error.message).toBe(noYearSv)
+      const updates = calls.filter((c) => c.table === 'invoices' && c.method === 'update').map((c) => c.args[0])
+      expect(updates).toContainEqual({ status: 'sent' })
+      expect(updates[updates.length - 1]).toEqual({ status: 'draft' })
+      expect(mocks.createJournalEntry).not.toHaveBeenCalled()
+    })
+  })
+
+  it('returns 404 for a partial credit of a missing invoice', async () => {
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        invoices: { data: null, error: null },
+      }).supabase,
+    )
+
+    const res = await creditInvoice(
+      makeRequest(url(), { lines: [{ line_id: ITEM_UUID, quantity: 1 }] }),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(404)
   })
 
   it('returns 401 when no bearer token is supplied', async () => {

@@ -7,6 +7,15 @@
  */
 export const MAX_BACKFILL_YEARS = 3
 
+/**
+ * How many trailing characters of the consumer key the store's admin shows:
+ * WooCommerce stores truncated_key = substr($consumer_key, -7) when it mints
+ * a key and lists it under REST API keys as "Consumer key ending in". Typing
+ * them proves control of the store after the wc-auth handshake
+ * (POST /verify-store). Lives here so the client panel can name the count.
+ */
+export const KEY_SUFFIX_LENGTH = 7
+
 /** Row shape of public.woocommerce_connections. */
 export interface WooCommerceConnection {
   id: string
@@ -21,9 +30,11 @@ export interface WooCommerceConnection {
   status: 'pending' | 'active' | 'revoked' | 'error'
   oauth_state: string | null
   /**
-   * Set by the session-bound leg (wc-auth return, or manual key entry).
-   * Together with stored credentials it is required for status 'active'
-   * (DB CHECK, migration 20260907143000).
+   * Set when the initiating user proved control of the store under their
+   * session: the consumer key's last characters typed after the wc-auth
+   * handshake (POST /verify-store), or the keys entered manually. Together
+   * with stored credentials it is required for status 'active' (DB CHECK,
+   * migration 20260907143000).
    */
   browser_confirmed_at: string | null
   currency: string | null
@@ -131,7 +142,23 @@ export interface WooOrder {
     last_name?: string
     company?: string
     email?: string
-    /** ISO 3166-1 alpha-2 (e.g. 'SE'); drives the 0%-sale export/EU hint. */
+    /** Street lines, postal code and city; a customer created from the order gets them. */
+    address_1?: string
+    address_2?: string
+    postcode?: string
+    city?: string
+    /**
+     * ISO 3166-1 alpha-2 (e.g. 'SE'): the customer's country, and the one
+     * the order is taxed in when it was placed without a shipping line.
+     */
+    country?: string
+  }
+  /**
+   * The shipping address. Empty when the checkout asked for none: an order
+   * placed without a shipping line, or a local pickup.
+   */
+  shipping?: {
+    /** ISO 3166-1 alpha-2: where the goods go, the country the order is taxed in. */
     country?: string
   }
   line_items?: Array<{
@@ -151,6 +178,8 @@ export interface WooOrder {
     shipping_tax_total: string
   }>
   shipping_lines?: Array<{
+    /** The shipping method: flat_rate, free_shipping, local_pickup, pickup_location, or a plugin's own. */
+    method_id?: string
     method_title?: string
     total: string
     total_tax: string

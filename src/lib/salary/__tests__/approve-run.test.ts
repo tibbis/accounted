@@ -12,10 +12,19 @@ vi.mock('@/lib/events', () => ({
 vi.mock('@/lib/salary/ytd', () => ({
   refreshRunYtd: vi.fn().mockResolvedValue({ ok: true, updated: 0 }),
 }))
+vi.mock('@/lib/salary/payslips/vacation-balance-snapshot', () => ({
+  snapshotRunVacationBalances: vi.fn().mockResolvedValue({ ok: true, updated: 0 }),
+}))
 
-import { approveReviewedSalaryRun, validateRunForApproval, type ApprovalRosterRow } from '../approve-run'
+import {
+  approveReviewedSalaryRun,
+  negativeNetPayees,
+  validateRunForApproval,
+  type ApprovalRosterRow,
+} from '../approve-run'
 import { eventBus } from '@/lib/events'
 import { refreshRunYtd } from '@/lib/salary/ytd'
+import { snapshotRunVacationBalances } from '@/lib/salary/payslips/vacation-balance-snapshot'
 
 const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn(), child: vi.fn() } as never
 const ARGS = { companyId: 'company-1', userId: 'user-1', salaryRunId: 'run-1', log }
@@ -104,6 +113,31 @@ describe('validateRunForApproval', () => {
   it('leaves a run past draft to the row rule', () => {
     expect(validateRunForApproval([], { status: 'review', calculation_params: null }).blocking).toEqual([])
   })
+
+  // A nettolöneavdrag larger than the cash pay left a negative net that the
+  // booking refused only after the approval, as an unbalanced verifikat.
+  it('blocks a negative net pay, naming the employee and the amount', () => {
+    const verdict = validateRunForApproval([
+      row({ net_salary: -1200, tax_withheld: 0 }),
+      row({ employee_id: 'e2' }, { first_name: 'Nils', last_name: 'Nilsson' }),
+    ])
+    expect(verdict.blocking).toHaveLength(1)
+    expect(verdict.blocking[0]).toMatch(/^Anna Svensson: Nettolönen blir negativ \(.1.200,00 kr\)/)
+    expect(verdict.blocking[0]).toContain('minska nettolöneavdragen eller skatten')
+    // No payout, so no bank details are asked for it.
+    expect(verdict.bankDetails).toEqual([])
+  })
+
+  it('counts a tax override into the net it judges', () => {
+    // Net 0 as calculated, 300 kr more tax withheld by override: -300 kr.
+    const negative = negativeNetPayees([row({ net_salary: 0, tax_withheld: 0, tax_withheld_override: 300 })])
+    expect(negative).toEqual([{ employee_id: 'e1', name: 'Anna Svensson', net_salary: -300 }])
+  })
+
+  it('passes a net pay of exactly 0 and judges no uncalculated row', () => {
+    expect(negativeNetPayees([row({ net_salary: 0, tax_withheld: 0 })])).toEqual([])
+    expect(negativeNetPayees([row({ calculation_breakdown: null, net_salary: -50 })])).toEqual([])
+  })
 })
 
 describe('approveReviewedSalaryRun', () => {
@@ -143,6 +177,20 @@ describe('approveReviewedSalaryRun', () => {
     expect(findCall('salary_runs', 'update')).toBeUndefined()
   })
 
+  it('refuses a negative net pay even when forced, and writes nothing', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: { id: 'run-1', status: 'review' } }, { data: [row({ net_salary: -500, tax_withheld: 0 })] }])
+
+    const result = await approveReviewedSalaryRun(supabase as never, ARGS, { force: true })
+
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.code).toBe('SALARY_APPROVE_BLOCKED')
+      expect(result.verdict?.blocking[0]).toMatch(/^Anna Svensson: Nettolönen blir negativ/)
+    }
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
+  })
+
   it('refuses missing bank details unless forced', async () => {
     const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
     enqueueMany([
@@ -177,6 +225,8 @@ describe('approveReviewedSalaryRun', () => {
       expect.objectContaining({ status: 'approved', approved_by: 'user-1' }),
     ])
     expect(refreshRunYtd).toHaveBeenCalledWith(supabase, { companyId: 'company-1', salaryRunId: 'run-1' })
+    // The payslip's semestersaldo is frozen with the approval.
+    expect(snapshotRunVacationBalances).toHaveBeenCalledWith(supabase, { companyId: 'company-1', salaryRunId: 'run-1' })
     expect(eventBus.emit).toHaveBeenCalledWith({
       type: 'salary_run.approved',
       payload: { salaryRunId: 'run-1', approvedBy: 'user-1', userId: 'user-1', companyId: 'company-1' },
@@ -194,6 +244,7 @@ describe('approveReviewedSalaryRun', () => {
       data: { run: null, warnings: [], verdict: { uncalculated: [], blocking: [], bankDetails: [], warnings: [] } },
     })
     expect(findCall('salary_runs', 'update')).toBeUndefined()
+    expect(snapshotRunVacationBalances).not.toHaveBeenCalled()
     expect(eventBus.emit).not.toHaveBeenCalled()
   })
 
@@ -210,5 +261,35 @@ describe('approveReviewedSalaryRun', () => {
     expect(result).toEqual({ ok: false, code: 'SALARY_RUN_APPROVE_NOT_REVIEW', details: { reason: 'race' } })
     expect(findCalls('salary_runs', 'eq')).toContainEqual(['status', 'review'])
     expect(eventBus.emit).not.toHaveBeenCalled()
+  })
+
+  it('approves a calculated draft only when the door asks for it, locked on draft', async () => {
+    const calculatedDraft = { id: 'run-1', status: 'draft', calculation_params: { tax_year: 2026 } }
+    const { supabase, enqueueMany, findCalls } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: calculatedDraft },
+      { data: [row()] },
+      { data: { id: 'run-1', status: 'approved' } },
+    ])
+
+    const result = await approveReviewedSalaryRun(supabase as never, ARGS, { fromDraft: true })
+
+    expect(result).toMatchObject({ ok: true, data: { run: { status: 'approved' } } })
+    expect(findCalls('salary_runs', 'eq')).toContainEqual(['status', 'draft'])
+    expect(eventBus.emit).toHaveBeenCalledWith(expect.objectContaining({ type: 'salary_run.approved' }))
+  })
+
+  it('refuses a draft never calculated even when the door takes drafts', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: { id: 'run-1', status: 'draft', calculation_params: null } }, { data: [] }])
+
+    const result = await approveReviewedSalaryRun(supabase as never, ARGS, { fromDraft: true })
+
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'SALARY_APPROVE_BLOCKED',
+      verdict: { blocking: ['Lönekörningen är inte beräknad: beräkna den först.'] },
+    })
+    expect(findCall('salary_runs', 'update')).toBeUndefined()
   })
 })

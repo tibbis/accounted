@@ -1,8 +1,11 @@
 import { sleep } from '@/lib/utils'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { supportsUnderlagImport, type UnderlagImportProvider } from '@/lib/providers/underlag-import'
 import {
   documentImportRunStartedAfter,
+  MAX_FAILED_SAMPLES,
   type DocumentImportRunStatus,
+  type FailedUnderlagSample,
 } from '@/extensions/general/arcim-migration/lib/document-import-run'
 import type { CustomerInvoiceCopyCounts } from '@/extensions/general/arcim-migration/lib/import-documents'
 
@@ -117,6 +120,8 @@ export interface ArcimDocumentImportResult {
   lockedPeriods: string[]
   dryRun: boolean
   unmatchedSamples: { uploadId: string; voucher: string; date: string }[]
+  /** The files behind `failed`, up to MAX_FAILED_SAMPLES. Absent from older servers. */
+  failedSamples?: FailedUnderlagSample[]
   /** Attachments in the provider's whole list (not just this call). */
   total: number
   /** The server stopped at its time budget; continue after nextCursor. */
@@ -141,7 +146,8 @@ export interface ArcimDocumentImportResult {
 export type ArcimDocumentScope = 'archive' | 'connectfile' | 'supplierinvoice' | 'invoice'
 
 export interface ArcimUnreachableDocumentSource {
-  source: 'supplier_invoice_files' | 'customer_invoice_files'
+  /** voucher_files: the files on the verifikat, held back while the customer invoice copies came. */
+  source: 'supplier_invoice_files' | 'customer_invoice_files' | 'voucher_files'
   scope: ArcimDocumentScope
   reason: 'license' | 'permission' | 'error'
   providerMessage: string | null
@@ -191,6 +197,10 @@ export function mergeArcimDocumentImportResults(
     unmatchedSamples: [...accumulated.unmatchedSamples, ...next.unmatchedSamples].slice(
       0,
       MAX_UNMATCHED_SAMPLES,
+    ),
+    failedSamples: [...(accumulated.failedSamples ?? []), ...(next.failedSamples ?? [])].slice(
+      0,
+      MAX_FAILED_SAMPLES,
     ),
     total: next.total,
     partial: next.partial,
@@ -285,6 +295,12 @@ export interface ArcimDocumentImportState {
   found: number
   result: ArcimDocumentImportResult | null
   problem: ArcimDocumentImportProblem | null
+  /**
+   * The run the server finished on this connection, read with the look that
+   * made the offer (finishedDocumentImport): the offer then leads with it.
+   * Absent or null when there is none.
+   */
+  finished?: FinishedDocumentImportNote | null
 }
 
 export const INITIAL_ARCIM_DOCUMENT_IMPORT_STATE: ArcimDocumentImportState = {
@@ -302,7 +318,12 @@ export type ArcimDocumentImportAction =
       provider: string | null
       migrationSucceeded: boolean
     }
-  | { type: 'discovery-succeeded'; result: ArcimDocumentImportResult }
+  | {
+      type: 'discovery-succeeded'
+      result: ArcimDocumentImportResult
+      /** The run the server finished on this connection (finishedDocumentImport). */
+      finished?: FinishedDocumentImportNote | null
+    }
   | { type: 'discovery-failed'; problem: ArcimDocumentImportProblem }
   | { type: 'dismissed' }
   /**
@@ -385,6 +406,7 @@ export function arcimDocumentImportReducer(
         found: action.result.scanned,
         result: action.result,
         problem: null,
+        finished: action.finished ?? null,
       }
     case 'discovery-failed':
       return {
@@ -480,6 +502,11 @@ export function resumableDocumentImportRun(
   if (typeof run.nextCursor !== 'string' || run.nextCursor.length === 0) return null
   // The server's continuation judges a run by the same rule (crm#1581).
   if (!documentImportRunStartedAfter(run, notBefore)) return null
+  return keptRunTotals(run)
+}
+
+/** A kept run as the totals of an import: where it stands, and its run id. */
+function keptRunTotals(run: DocumentImportRunStatus): ArcimDocumentImportResult {
   return {
     provider: run.provider,
     scanned: run.scanned,
@@ -491,12 +518,12 @@ export function resumableDocumentImportRun(
     lockedPeriods: run.lockedPeriods,
     dryRun: false,
     unmatchedSamples: run.unmatchedSamples,
+    failedSamples: run.failedSamples ?? [],
     total: run.total,
-    partial: true,
-    nextCursor: run.nextCursor,
+    partial: !run.complete,
+    nextCursor: run.complete ? null : run.nextCursor,
     unreachableSources: run.unreachableSources,
-    // Its run id: a retried first slice whose answer is lost still continues
-    // where the server got to.
+    // Its run id: the next slice continues that run where the server got to.
     run: run.startedAt,
   }
 }
@@ -510,6 +537,44 @@ interface ArcimMigrationStatusForResume {
 
 export const ARCIM_MIGRATION_STATUS_ENDPOINT = '/api/extensions/ext/arcim-migration/status'
 
+/** The run the server keeps, read for one connection. */
+export interface KeptDocumentImport {
+  /** The company's latest underlag run; null when none was recorded. */
+  run: DocumentImportRunStatus | null
+  /** The connection's provider. */
+  provider: string
+  /** What a run must have started after to be continued (resumableDocumentImportRun). */
+  notBefore: (string | null | undefined)[]
+}
+
+/**
+ * The run the server keeps, as the status route has it now, for this
+ * connection. Null when the server cannot say: the read failed, or the
+ * connection is not listed (gone, or another company's).
+ */
+export async function fetchKeptDocumentImport(
+  consentId: string,
+  fetcher: typeof fetch = fetch,
+): Promise<KeptDocumentImport | null> {
+  try {
+    const response = await fetcher(ARCIM_MIGRATION_STATUS_ENDPOINT)
+    if (!response.ok) return null
+    const status = (await response.json()) as ArcimMigrationStatusForResume | null
+    const consent = status?.consents?.find((entry) => entry.id === consentId)
+    if (!consent) return null
+    const ledger = status?.latestCompletedSieImport
+    return {
+      run: status?.latestDocumentImport ?? null,
+      provider: consent.provider,
+      notBefore: [consent.createdAt, ledger ? (ledger.imported_at ?? ledger.created_at) : null],
+    }
+  } catch {
+    // Safe to ignore: without the kept run the import goes on from what this
+    // tab knows, as it did before, and the files already linked are skipped.
+    return null
+  }
+}
+
 /**
  * Where the kept run for this connection stands now, read from the server
  * when the import starts rather than from the page's earlier copy: a run
@@ -521,22 +586,79 @@ export async function fetchResumableDocumentImport(
   consentId: string,
   fetcher: typeof fetch = fetch,
 ): Promise<ArcimDocumentImportResult | null> {
-  try {
-    const response = await fetcher(ARCIM_MIGRATION_STATUS_ENDPOINT)
-    if (!response.ok) return null
-    const status = (await response.json()) as ArcimMigrationStatusForResume | null
-    const consent = status?.consents?.find((entry) => entry.id === consentId)
-    if (!consent) return null
-    const ledger = status?.latestCompletedSieImport
-    return resumableDocumentImportRun(status?.latestDocumentImport, consent.provider, [
-      consent.createdAt,
-      ledger ? (ledger.imported_at ?? ledger.created_at) : null,
-    ])
-  } catch {
-    // Safe to ignore: without the kept run the import starts from the top,
-    // as it did before, and the files already linked are skipped by hash.
-    return null
-  }
+  const kept = await fetchKeptDocumentImport(consentId, fetcher)
+  return kept ? resumableDocumentImportRun(kept.run, kept.provider, kept.notBefore) : null
+}
+
+/**
+ * The run the server finished on this connection, as the offer after a look
+ * at the source leads with it: the files are on their verifikat, so that is
+ * the news, and fetching again (for files added in the source since) is the
+ * quiet way on. The offer used to lead with "Hämta N underlag" whatever the
+ * server kept: a customer whose every file had come in fetched them all again
+ * and again, each run downloading every file to find it in place.
+ *
+ * The run counts when it reached the end of a provider's list that held
+ * files (a run over an empty list says nothing about the files there now),
+ * is this provider's and this connection's (a run recorded before runs named
+ * their connection is taken as this one's), and started after the connection
+ * was made and after the latest ledger import, the rule a resume follows: a
+ * ledger import since may have replaced the verifikat the files went on, so
+ * the offer leads with the count again. Null otherwise, and when the server
+ * cannot say.
+ */
+export function finishedDocumentImport(
+  kept: KeptDocumentImport | null,
+  consentId: string,
+): FinishedDocumentImportNote | null {
+  const run = kept?.run
+  if (!kept || !run || !run.complete || run.provider !== kept.provider) return null
+  if (run.consentId !== undefined && run.consentId !== consentId) return null
+  if (!documentImportRunStartedAfter(run, kept.notBefore)) return null
+  const note = documentImportRunNote(run)
+  return note?.kind === 'complete' && note.total > 0 ? note : null
+}
+
+/**
+ * Where an import goes on after a slice whose answer this tab never got: a
+ * phone that slept or lost its connection while the slice ran. The server
+ * keeps every slice it runs, answered or not, and its continuation
+ * (document-import-continuation.ts) finishes a run its tab left silent, but
+ * the page counted only the answers it got: it stood at "0 av N" while the
+ * run moved on and finished. A retried first slice, with no run id to send
+ * yet, also started the run over from the top.
+ *
+ * The kept run is this import's when it is the run the import holds the id
+ * of (`at.run`), or one that started after the import began: its startedAt
+ * is not that of the run the server kept then (`keptBefore`: null when none
+ * was, undefined when that read failed, which leaves only `at.run`). A
+ * finished one ends the import with its totals. An unfinished one past the
+ * tab's cursor is continued from its cursor, with its totals; one behind it
+ * (a slice whose summary the server could not store) is not, or files would
+ * run twice. Null leaves the retry as it was.
+ *
+ * The status route also answers "no run" when it could not read the run, so
+ * a null `keptBefore` may hide an older one. An unfinished run is continued
+ * on it all the same: the resume at the import's start would have continued
+ * it too. A finished one is taken on a run id or a start read that saw a
+ * run only, or an older finished run would end the import before it
+ * fetched anything.
+ */
+export function documentImportAfterLostAnswer(
+  kept: KeptDocumentImport | null,
+  at: { cursor: string | undefined; run: string | undefined },
+  keptBefore: string | null | undefined,
+): ArcimDocumentImportResult | null {
+  const run = kept?.run
+  if (!kept || !run || run.provider !== kept.provider) return null
+  const startedLater =
+    keptBefore !== undefined && run.startedAt !== keptBefore && (keptBefore !== null || !run.complete)
+  const thisImports = run.startedAt === at.run || startedLater
+  if (!thisImports || !documentImportRunStartedAfter(run, kept.notBefore)) return null
+  if (run.complete) return keptRunTotals(run)
+  const resumable = resumableDocumentImportRun(run, kept.provider, kept.notBefore)
+  if (!resumable?.nextCursor) return null
+  return at.cursor === undefined || resumable.nextCursor > at.cursor ? resumable : null
 }
 
 export class ArcimDocumentImportRequestError extends Error {
@@ -605,6 +727,11 @@ type WireDocumentImportResult = Omit<
   >
 
 const DOCUMENT_SCOPES: readonly ArcimDocumentScope[] = ['archive', 'connectfile', 'supplierinvoice', 'invoice']
+const UNREACHABLE_SOURCES: readonly ArcimUnreachableDocumentSource['source'][] = [
+  'supplier_invoice_files',
+  'customer_invoice_files',
+  'voucher_files',
+]
 const UNREACHABLE_REASONS: readonly ArcimUnreachableDocumentSource['reason'][] = [
   'license',
   'permission',
@@ -615,7 +742,7 @@ function isUnreachableSource(value: unknown): value is ArcimUnreachableDocumentS
   if (!value || typeof value !== 'object') return false
   const entry = value as Partial<ArcimUnreachableDocumentSource>
   return (
-    (entry.source === 'supplier_invoice_files' || entry.source === 'customer_invoice_files') &&
+    UNREACHABLE_SOURCES.includes(entry.source as ArcimUnreachableDocumentSource['source']) &&
     DOCUMENT_SCOPES.includes(entry.scope as ArcimDocumentScope) &&
     UNREACHABLE_REASONS.includes(entry.reason as ArcimUnreachableDocumentSource['reason'])
   )
@@ -676,7 +803,22 @@ function normalizeDocumentImportResult(
         ? result.nextCursor
         : null,
     run: typeof result.run === 'string' && result.run.length > 0 ? result.run : undefined,
+    failedSamples: Array.isArray(result.failedSamples) ? result.failedSamples.filter(isFailedSample) : [],
   }
+}
+
+const FAILED_SAMPLE_KINDS: readonly FailedUnderlagSample['kind'][] = ['voucher', 'supplier_invoice', 'customer_invoice']
+
+function isFailedSample(value: unknown): value is FailedUnderlagSample {
+  if (!value || typeof value !== 'object') return false
+  const sample = value as Record<string, unknown>
+  return (
+    typeof sample.uploadId === 'string' &&
+    FAILED_SAMPLE_KINDS.includes(sample.kind as FailedUnderlagSample['kind']) &&
+    typeof sample.label === 'string' &&
+    typeof sample.date === 'string' &&
+    (sample.journalEntryId === null || typeof sample.journalEntryId === 'string')
+  )
 }
 
 /**
@@ -704,7 +846,11 @@ export async function requestArcimDocumentImport(
   const payload = await response.json().catch(() => null)
 
   if (!response.ok) {
-    throw new ArcimDocumentImportRequestError(problemFromPayload(payload), response.status)
+    const problem = problemFromPayload(payload)
+    // The dispatcher refused the slice, or the import stopped part-way at a
+    // write the database refused (import-documents.ts).
+    noteActiveCompanyChanged(problem.code)
+    throw new ArcimDocumentImportRequestError(problem, response.status)
   }
 
   const result = (payload as { result?: unknown } | null)?.result
@@ -717,6 +863,24 @@ export async function requestArcimDocumentImport(
   }
 
   return normalizeDocumentImportResult(result)
+}
+
+/**
+ * A look at the source before an import: the dry run counts what is there,
+ * and the run the server keeps says whether a finished one already put the
+ * files on their verifikat (finishedDocumentImport). Both are read at once;
+ * a status read that fails leaves the offer as it was. Throws as the dry run
+ * does.
+ */
+export async function discoverArcimDocuments(
+  consentId: string,
+  fetcher: typeof fetch = fetch,
+): Promise<Extract<ArcimDocumentImportAction, { type: 'discovery-succeeded' }>> {
+  const [result, kept] = await Promise.all([
+    requestArcimDocumentImport(consentId, true, fetcher),
+    fetchKeptDocumentImport(consentId, fetcher),
+  ])
+  return { type: 'discovery-succeeded', result, finished: finishedDocumentImport(kept, consentId) }
 }
 
 /** Far above any real list: a guard against a server that never completes. */
@@ -743,6 +907,11 @@ export const DOCUMENT_IMPORT_RETRY_DELAYS_MS: readonly number[] = [2_000, 10_000
  * handled file instead of starting over. A server that keeps answering
  * "partial" without advancing (or past the round guard) is reported as a
  * failure, never as a completed import: the retry button resumes safely.
+ *
+ * With `keptRun`, a slice whose answer never came reads the run the server
+ * kept before it is tried again, and goes on from there or ends with it
+ * (documentImportAfterLostAnswer). A slice the server got further than is a
+ * new slice, so its tries start over.
  */
 export async function runArcimDocumentImportToCompletion(
   consentId: string,
@@ -752,31 +921,52 @@ export async function runArcimDocumentImportToCompletion(
     resumeFrom?: ArcimDocumentImportResult | null
     retryDelaysMs?: readonly number[]
     wait?: (ms: number) => Promise<void>
+    /** Reads the run the server keeps for this connection (fetchKeptDocumentImport). */
+    keptRun?: () => Promise<KeptDocumentImport | null>
   } = {},
 ): Promise<ArcimDocumentImportResult> {
   const fetcher = options.fetcher ?? fetch
   const retryDelaysMs = options.retryDelaysMs ?? DOCUMENT_IMPORT_RETRY_DELAYS_MS
   const wait = options.wait ?? sleep
+  const keptRun = options.keptRun
   const resumeFrom = resumableDocumentImport(options.resumeFrom ?? null)
   let accumulated: ArcimDocumentImportResult | null = resumeFrom
   let cursor: string | undefined = resumeFrom?.nextCursor ?? undefined
   // The server's id for this run, from its latest answer: a retried slice
   // whose answer was lost then continues where the server got to (crm#1581).
   let run: string | undefined = resumeFrom?.run ?? undefined
+  // Without an id yet, the run the server keeps as this import begins: one it
+  // keeps later under another startedAt began after it.
+  const keptBefore = keptRun && run === undefined
+    ? await keptRun().then((kept) => (kept ? (kept.run?.startedAt ?? null) : undefined))
+    : undefined
 
-  const requestSlice = async (): Promise<ArcimDocumentImportResult> => {
-    for (let attempt = 0; ; attempt++) {
+  /** The next slice's answer, or the server's finished run when its answer never came. */
+  const requestSlice = async (): Promise<{ slice: ArcimDocumentImportResult } | { finished: ArcimDocumentImportResult }> => {
+    let failures = 0
+    for (;;) {
       try {
-        return await requestArcimDocumentImport(consentId, false, fetcher, cursor, run)
+        return { slice: await requestArcimDocumentImport(consentId, false, fetcher, cursor, run) }
       } catch (error) {
-        if (attempt >= retryDelaysMs.length || !isTransientImportFailure(error)) throw error
-        await wait(retryDelaysMs[attempt])
+        if (failures >= retryDelaysMs.length || !isTransientImportFailure(error)) throw error
+        await wait(retryDelaysMs[failures])
+        failures++
+        const kept = keptRun ? documentImportAfterLostAnswer(await keptRun(), { cursor, run }, keptBefore) : null
+        if (!kept) continue
+        accumulated = kept
+        run = kept.run ?? run
+        if (!kept.partial) return { finished: kept }
+        cursor = kept.nextCursor ?? cursor
+        options.onProgress?.(kept)
+        failures = 0
       }
     }
   }
 
   for (let round = 0; round < MAX_IMPORT_ROUNDS; round++) {
-    const slice = await requestSlice()
+    const answer = await requestSlice()
+    if ('finished' in answer) return answer.finished
+    const slice = answer.slice
     run = slice.run ?? run
     accumulated = mergeArcimDocumentImportResults(accumulated, slice)
     if (!slice.partial) {
@@ -813,8 +1003,10 @@ export type DocumentImportRunNote =
       locked: number
       lockedYears: string
       failed: number
-      /** Fortnox held back the files on supplier invoices. */
-      unreachable: boolean
+      /** The files behind `failed`, up to MAX_FAILED_SAMPLES. */
+      failedSamples: FailedUnderlagSample[]
+      /** The sources the provider held back, each named once. */
+      unreachable: ArcimUnreachableDocumentSource['source'][]
     }
   /**
    * running: a slice answered moments ago. resuming: silent, and the server
@@ -822,8 +1014,17 @@ export type DocumentImportRunNote =
    * "Hämta underlag" moves it.
    */
   | { kind: 'running' | 'resuming' | 'stopped'; date: string; scanned: number; total: number }
+  /**
+   * A run the server started on its own after a register job, moving or
+   * about to, before its first slice counted anything: there is no "x of y"
+   * to show yet.
+   */
+  | { kind: 'queued'; date: string }
   /** The provider refused the connection: nothing moves until it is reconnected (B11). */
   | { kind: 'reconnect'; date: string; provider: string }
+
+/** A run that reached the end of the provider's list, as the page shows it. */
+export type FinishedDocumentImportNote = Extract<DocumentImportRunNote, { kind: 'complete' }>
 
 export function documentImportRunNote(
   run: DocumentImportRunStatus | null | undefined,
@@ -836,6 +1037,7 @@ export function documentImportRunNote(
     // An older server sends no continuesOnServer: such a run only moves again
     // when someone starts it.
     const kind = !run.stalled ? 'running' : run.continuesOnServer === true ? 'resuming' : 'stopped'
+    if (kind !== 'stopped' && run.scanned === 0 && run.total === 0) return { kind: 'queued', date: run.updatedAt }
     return { kind, date: run.updatedAt, scanned: run.scanned, total: run.total }
   }
   return {
@@ -847,6 +1049,7 @@ export function documentImportRunNote(
     locked: run.locked,
     lockedYears: run.lockedPeriods.join(', '),
     failed: run.failed,
-    unreachable: run.unreachableSources.length > 0,
+    failedSamples: run.failedSamples ?? [],
+    unreachable: [...new Set(run.unreachableSources.map((entry) => entry.source))],
   }
 }

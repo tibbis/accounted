@@ -26,6 +26,8 @@ export interface FlerarsRow {
   resultatEfterFinansiellaPoster: number
   /** Percent with one decimal, e.g. 35.5: null when not computable. */
   soliditetPct: number | null
+  /** K3 only: balansomslutning (Tillgangar), whole SEK. Absent for K2. */
+  balansomslutning?: number
 }
 
 export interface EgetKapitalForandring {
@@ -46,8 +48,10 @@ export interface EgetKapitalForandring {
 }
 
 export interface Resultatdisposition {
-  /** Balanserat resultat ONLY (2090-2096 + 2098): must stay value-identical
-   *  to the BalanseratResultat fact in BR/eget kapital (TA §2.7.3). */
+  /** Balanserat resultat ONLY, as the balance sheet beside it has it (K2:
+   *  2090-2096 + 2098; K3 without 2096, fond för verkligt värde): must stay
+   *  value-identical to the BalanseratResultat fact in BR/eget kapital
+   *  (TA §2.7.3). */
   balanseratResultat: number
   /** Fri överkursfond (2097), shown as its own row tagged Overkursfond. */
   overkursfond: number
@@ -76,6 +80,10 @@ export interface IxbrlNote {
    * before it existed.
    */
   depreciationPrinciples?: import('@/lib/bokslut/arsredovisning/types').DepreciationPrinciple[]
+  /** K3: the concept the note's text is tagged with (NoteEntry.concept). */
+  concept?: string
+  /** K3 note 1: its parts and the concept each is tagged with (NoteEntry.conceptTexts). */
+  conceptTexts?: import('@/lib/bokslut/arsredovisning/types').NoteConceptText[]
 }
 
 export interface IxbrlSigner {
@@ -109,7 +117,11 @@ export interface IxbrlArsredovisningInput {
   rr: ConceptAmounts
   /** BR concept-keyed amounts (risbs posts). */
   br: ConceptAmounts
-  /** Computed subtotals/totals from the mapper (same orientation rules). */
+  /**
+   * Computed subtotals/totals from the mapper (same orientation rules). A
+   * K3 input built from the K3 report carries the sums only K3's lists
+   * print as well (K3Subtotals), which the row lists read as StatementTotals.
+   */
   totals: import('./k2-mapper').K2MappingResult['totals']
   /**
    * The year has no closing entry yet: Årets resultat in the balance sheet is
@@ -257,6 +269,18 @@ export interface K3EquityInput {
   placement: 'management_report' | 'separate_statement'
   /** The jämförelseår's posts, when the specification could read that year. */
   previous: K3EquityPost[] | null
+  /**
+   * 'k3' when the specification follows the K3 taxonomy's rows (its
+   * row_labels): the K3 row labels, and the movements K3's eget kapital
+   * matrix has of its own tagged (document/equity-table.ts). Absent on the
+   * K2 document's input and on a K3 version built before those rows.
+   */
+  rowLabels?: 'k3'
+  /**
+   * The user's comment on the changes, printed under the year's table and
+   * tagged ForandringEgetKapitalKommentar (K3 document only).
+   */
+  comment?: string
 }
 
 /** A kassaflödesanalys row (K3 chapter 7 layout), signed cash effect in whole SEK. */

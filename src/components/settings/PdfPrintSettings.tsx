@@ -1,7 +1,7 @@
 'use client'
 
 import { useTranslations, useLocale } from 'next-intl'
-import { useState, useCallback, useRef, type ChangeEvent } from 'react'
+import { useState, useCallback, useEffect, useRef, type ChangeEvent } from 'react'
 import { ArrowUpTrayIcon, SpinnerIcon, TrashIcon } from '@/components/icons'
 import { Switch } from '@/components/ui/switch'
 import { useToast } from '@/components/ui/use-toast'
@@ -10,16 +10,32 @@ import { useViewerLock } from '@/components/ui/viewer-lock'
 import { HelpPopover } from '@/components/ui/help-popover'
 import {
   SettingsGroup,
+  SettingsInput,
   SettingsRow,
   SettingsRowEnd,
   SettingsRowNote,
   SettingsSelect,
   SettingsTextarea,
 } from '@/components/settings/SettingsRows'
-import { INVOICE_FONT_FAMILIES } from '@/lib/invoices/branding-constants'
+import {
+  DEFAULT_INVOICE_ACCENT_COLOR,
+  DEFAULT_INVOICE_PRIMARY_COLOR,
+  INVOICE_FONT_FAMILIES,
+  INVOICE_FOOTER_TEXT_MAX_LENGTH,
+  INVOICE_HEADER_TEXT_MAX_LENGTH,
+  normalizeInvoiceColor,
+} from '@/lib/invoices/branding-constants'
+import { getContrastRatio } from '@/lib/invoices/contrast-check'
 import { getErrorMessage as getUserErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { cn } from '@/lib/utils'
-import { INVOICE_QR_MODES, type CompanySettings, type InvoiceFontFamily, type InvoiceQrMode } from '@/types'
+import {
+  INVOICE_LAYOUTS,
+  INVOICE_QR_MODES,
+  type CompanySettings,
+  type InvoiceFontFamily,
+  type InvoiceLayout,
+  type InvoiceQrMode,
+} from '@/types'
 
 interface PdfPrintSettingsProps {
   settings: CompanySettings
@@ -35,6 +51,7 @@ type PdfToggleField =
   | 'invoice_show_swish'
   | 'invoice_show_logo'
   | 'invoice_show_article_number'
+  | 'invoice_show_project'
 
 /** Compact switch row for the show/hide grid: small label, "?", Switch. */
 function PdfToggleRow({
@@ -64,11 +81,134 @@ function PdfToggleRow({
   )
 }
 
+/** Text on the invoice is 7 to 14 pt on white: WCAG AA for normal text. */
+const INVOICE_TEXT_MIN_CONTRAST = 4.5
+
+/**
+ * One invoice colour: the browser's colour picker beside the hex code, either
+ * of which saves. The picker fires on every step of a drag, so its save waits
+ * until the hand has stopped; the hex field saves on blur or Enter. Saves go
+ * one at a time, the newest choice last, so a save still on its way can
+ * neither swallow a later choice nor land after it. A colour too pale to read
+ * on white is saved, with a note saying so.
+ */
+function InvoiceColorRow({
+  id,
+  label,
+  help,
+  value,
+  defaultColor,
+  onSave,
+}: {
+  id: string
+  label: string
+  help: string
+  value: string
+  defaultColor: string
+  /** Resolves true once the server holds the colour. */
+  onSave: (color: string) => Promise<boolean>
+}) {
+  const t = useTranslations('settings_pdf_print')
+  const [draft, setDraft] = useState(value)
+  const pickerTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // The colour the server holds as far as this row knows, the newest choice
+  // not yet sent, and whether a save is under way.
+  const stored = useRef(value.toLowerCase())
+  const wanted = useRef<string | null>(null)
+  const saving = useRef(false)
+
+  useEffect(() => () => {
+    if (pickerTimer.current) clearTimeout(pickerTimer.current)
+  }, [])
+
+  const normalized = normalizeInvoiceColor(draft)
+  const shown = normalized ?? value
+
+  function cancelPick() {
+    if (pickerTimer.current) clearTimeout(pickerTimer.current)
+    pickerTimer.current = null
+  }
+
+  async function send() {
+    if (saving.current) return
+    saving.current = true
+    while (wanted.current !== null) {
+      const color = wanted.current
+      wanted.current = null
+      if (color !== stored.current && (await onSave(color))) stored.current = color
+    }
+    saving.current = false
+  }
+
+  function commit(next: string) {
+    // The newest choice wins: a picker save still waiting would otherwise
+    // land after a typed code or "Återställ" and put the older colour back.
+    cancelPick()
+    const color = normalizeInvoiceColor(next)
+    if (!color) return
+    setDraft(color)
+    wanted.current = color
+    void send()
+  }
+
+  function pick(next: string) {
+    setDraft(next)
+    cancelPick()
+    pickerTimer.current = setTimeout(() => commit(next), 400)
+  }
+
+  return (
+    <SettingsRow label={label} htmlFor={id} help={help}>
+      <input
+        type="color"
+        aria-label={label}
+        value={shown.toLowerCase()}
+        onChange={(event) => pick(event.target.value)}
+        className="h-8 w-10 shrink-0 cursor-pointer rounded-lg border-hairline bg-transparent p-0.5 disabled:cursor-not-allowed pointer-coarse:h-10"
+      />
+      <SettingsInput
+        id={id}
+        value={draft}
+        maxLength={7}
+        spellCheck={false}
+        autoComplete="off"
+        aria-invalid={normalized ? undefined : true}
+        onChange={(event) => {
+          // Typing over a picked colour: the picker's waiting save is dropped.
+          cancelPick()
+          setDraft(event.target.value)
+        }}
+        onBlur={() => commit(draft)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') commit(draft)
+        }}
+      />
+      {shown.toLowerCase() !== defaultColor && (
+        <SettingsRowEnd>
+          <button
+            type="button"
+            onClick={() => commit(defaultColor)}
+            className="text-xs text-muted-foreground transition-colors duration-150 hover:text-foreground disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            {t('color_reset')}
+          </button>
+        </SettingsRowEnd>
+      )}
+      {!normalized ? (
+        <SettingsRowNote className="basis-full">{t('color_invalid')}</SettingsRowNote>
+      ) : getContrastRatio(normalized, '#ffffff') < INVOICE_TEXT_MIN_CONTRAST ? (
+        <SettingsRowNote className="basis-full">{t('color_low_contrast')}</SettingsRowNote>
+      ) : null}
+    </SettingsRow>
+  )
+}
+
 /**
  * The one QR code invoices print (lib/invoices/payment-qr.ts): a radio list
  * with a short hint under each choice. It fills the control column like the
  * other settings controls. Also the invoice editor's "Betalning och
- * utseende" panel, where the per-invoice list adds "as all invoices".
+ * utseende" panel, where the per-invoice list adds "as all invoices", and
+ * the layout choice below.
  */
 export function QrModeRadioGroup<T extends string = InvoiceQrMode>({
   value,
@@ -127,6 +267,8 @@ export function PdfPrintSettings({ settings, onUpdate }: PdfPrintSettingsProps) 
   const [creditTermsText, setCreditTermsText] = useState(settings.invoice_credit_terms_text || '')
   const [lateFeeTextEn, setLateFeeTextEn] = useState(settings.invoice_late_fee_text_en || '')
   const [creditTermsTextEn, setCreditTermsTextEn] = useState(settings.invoice_credit_terms_text_en || '')
+  const [headerText, setHeaderText] = useState(settings.invoice_header_text || '')
+  const [footerText, setFooterText] = useState(settings.invoice_footer_text || '')
   const [isSavingFont, setIsSavingFont] = useState(false)
   const [isUploadingFont, setIsUploadingFont] = useState(false)
   const [isDeletingFont, setIsDeletingFont] = useState(false)
@@ -145,6 +287,10 @@ export function PdfPrintSettings({ settings, onUpdate }: PdfPrintSettingsProps) 
     if (await saveSettings({ invoice_qr_mode: mode }, { failedTitle })) onUpdate({ invoice_qr_mode: mode })
   }, [onUpdate, saveSettings, failedTitle])
 
+  const saveLayout = useCallback(async (layout: InvoiceLayout) => {
+    if (await saveSettings({ invoice_layout: layout }, { failedTitle })) onUpdate({ invoice_layout: layout })
+  }, [onUpdate, saveSettings, failedTitle])
+
   const saveText = useCallback(async (field: string, value: string) => {
     const update = { [field]: value || null } as Partial<CompanySettings>
     if (await saveSettings(update, { failedTitle })) onUpdate(update)
@@ -157,6 +303,24 @@ export function PdfPrintSettings({ settings, onUpdate }: PdfPrintSettingsProps) 
       if (value !== (settings[field] ?? '')) void saveText(field, value)
     },
     [settings, saveText],
+  )
+
+  // The header and footer line save only a change, like the English texts.
+  const saveBrandingText = useCallback(
+    (field: 'invoice_header_text' | 'invoice_footer_text', value: string) => {
+      if (value !== (settings[field] ?? '')) void saveText(field, value)
+    },
+    [settings, saveText],
+  )
+
+  const saveColor = useCallback(
+    async (field: 'invoice_primary_color' | 'invoice_accent_color', color: string) => {
+      const update = { [field]: color } as Partial<CompanySettings>
+      if (!(await saveSettings(update, { failedTitle }))) return false
+      onUpdate(update)
+      return true
+    },
+    [onUpdate, saveSettings, failedTitle],
   )
 
   const saveFont = useCallback(async (fontFamily: InvoiceFontFamily) => {
@@ -237,6 +401,11 @@ export function PdfPrintSettings({ settings, onUpdate }: PdfPrintSettingsProps) 
       help: t('show_article_number_help'),
       defaultOn: false,
     },
+    // An invoice carries a project only with dimensions on; a switch already
+    // on stays reachable so it can be turned off.
+    ...(settings.dimensions_enabled === true || settings.invoice_show_project === true
+      ? [{ field: 'invoice_show_project' as const, label: t('show_project_label'), help: t('show_project_help'), defaultOn: false }]
+      : []),
     // No company-name switch or placement: the fixed layout always prints the
     // legal name in Från and the footer (and in the logo slot without a
     // logo). The columns stay for API compatibility (DECISIONS 2026-10-02).
@@ -248,8 +417,25 @@ export function PdfPrintSettings({ settings, onUpdate }: PdfPrintSettingsProps) 
     hint: t(`qr_mode_${mode}_hint`),
   }))
 
+  // The PDF's layout (lib/invoices/pdf/styles.ts, INVOICE_LAYOUT_SPECS): the
+  // page's Förhandsgranska shows the saved choice.
+  const layoutOptions = INVOICE_LAYOUTS.map((layout) => ({
+    value: layout,
+    label: t(`layout_${layout}`),
+    hint: t(`layout_${layout}_hint`),
+  }))
+
   return (
     <SettingsGroup label={t('heading')}>
+      <SettingsRow label={t('layout_label')} help={t('layout_help')} align="baseline">
+        <QrModeRadioGroup<InvoiceLayout>
+          value={settings.invoice_layout ?? 'standard'}
+          onChange={(layout) => void saveLayout(layout)}
+          options={layoutOptions}
+          label={t('layout_label')}
+        />
+      </SettingsRow>
+
       <SettingsRow
         label={t('font_label')}
         htmlFor="invoice_font_family"
@@ -317,6 +503,44 @@ export function PdfPrintSettings({ settings, onUpdate }: PdfPrintSettingsProps) 
           accept=".ttf,.woff,font/ttf,font/woff"
           className="hidden"
           onChange={handleFontChange}
+        />
+      </SettingsRow>
+
+      <InvoiceColorRow
+        id="invoice_primary_color"
+        label={t('primary_color_label')}
+        help={t('primary_color_help')}
+        value={settings.invoice_primary_color ?? DEFAULT_INVOICE_PRIMARY_COLOR}
+        defaultColor={DEFAULT_INVOICE_PRIMARY_COLOR}
+        onSave={(color) => saveColor('invoice_primary_color', color)}
+      />
+      <InvoiceColorRow
+        id="invoice_accent_color"
+        label={t('accent_color_label')}
+        help={t('accent_color_help')}
+        value={settings.invoice_accent_color ?? DEFAULT_INVOICE_ACCENT_COLOR}
+        defaultColor={DEFAULT_INVOICE_ACCENT_COLOR}
+        onSave={(color) => saveColor('invoice_accent_color', color)}
+      />
+
+      <SettingsRow label={t('header_text_label')} htmlFor="invoice_header_text" help={t('header_text_help')}>
+        <SettingsInput
+          id="invoice_header_text"
+          maxLength={INVOICE_HEADER_TEXT_MAX_LENGTH}
+          placeholder={t('header_text_placeholder')}
+          value={headerText}
+          onChange={(e) => setHeaderText(e.target.value)}
+          onBlur={() => saveBrandingText('invoice_header_text', headerText)}
+        />
+      </SettingsRow>
+      <SettingsRow label={t('footer_text_label')} htmlFor="invoice_footer_text" help={t('footer_text_help')}>
+        <SettingsInput
+          id="invoice_footer_text"
+          maxLength={INVOICE_FOOTER_TEXT_MAX_LENGTH}
+          placeholder={t('footer_text_placeholder')}
+          value={footerText}
+          onChange={(e) => setFooterText(e.target.value)}
+          onBlur={() => saveBrandingText('invoice_footer_text', footerText)}
         />
       </SettingsRow>
 

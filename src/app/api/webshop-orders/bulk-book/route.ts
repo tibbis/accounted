@@ -19,6 +19,8 @@ import {
 import { getBoxForAccount, type MomsBox } from '@/lib/vat/moms-box-mapping'
 import { isEuMemberCountry } from '@/lib/vat/eu-countries'
 import { bookOrderThroughEngine } from '@/lib/webshop-orders/book-order'
+import { failedForCompanyContext } from '@/lib/company/company-context-refusal'
+import { ACTIVE_COMPANY_CHANGED } from '@/lib/company/active-company-changed'
 import type { WebshopOrder, WebshopStoreSettings } from '@/types'
 
 // Up to 50 sequential draft -> claim -> commit round trips against the
@@ -275,7 +277,7 @@ export const POST = withRouteContext(
 
     // Rate-0 order-context guard (#1912): VAT amounts are unaffected by the
     // 0% slot, but the momsdeklaration is not. Ruta 36 (varuförsäljning
-    // utanför EU) is wrong for a Swedish or EU billing country, ruta 40
+    // utanför EU) is wrong for a Swedish or EU country, ruta 40
     // (tjänster omsatta utom landet) is wrong for Sweden, and the EU boxes
     // 35/38/39 are wrong for Sweden or a non-EU country. The box comes from
     // the chosen account's configured treatment, else the static BAS map;
@@ -283,17 +285,17 @@ export const POST = withRouteContext(
     // gets no context check. The opposite direction, a DOMESTIC 0% account
     // (3004, ruta 42) receiving a foreign order, stays advisory: the dialog
     // already warns (zero_rate_foreign) and refusing it would regress every
-    // untemplated sweep. Checked per order below, because the billing
-    // country is per order and the doctrine is partial failure per row.
-    // Known limitation: for WooCommerce rows customer_country is the BILLING
-    // country (that sync never stores the shipping address), while the goods
-    // boxes 35/36/38 follow where the goods are transported. A Swedish-billed
-    // order shipped to Norway is a legitimate ruta 36 export that this guard
-    // refuses; the error copy therefore says the check is billing-based and
-    // sends the user to the single dialog to confirm rather than to change
-    // the account. Shopify rows store the SHIPPING (destination) country
-    // instead (crm#1032), so for them the check already keys on where the
-    // goods go. Storing WooCommerce's shipping country is a follow-up.
+    // untemplated sweep. Checked per order below, because the country is
+    // per order and the doctrine is partial failure per row. Shopify and
+    // WooCommerce rows store the country the sale is taxed in (crm#1032,
+    // taxedCountryOf), so the check keys on where the goods go. Known
+    // limitation: a WooCommerce row synced before the sync read the shipping
+    // address holds the BILLING country, while the goods boxes 35/36/38
+    // follow where the goods are transported. A Swedish-billed order shipped
+    // to Norway is then a legitimate ruta 36 export that this guard refuses;
+    // the error copy therefore names the country it compared and sends the
+    // user to the single dialog to confirm rather than to change the
+    // account.
     const zeroRateAccount = revenueAccountByRate[0]
     const zeroRateChartRow = zeroRateAccount
       ? chartRowByAccount.get(zeroRateAccount)
@@ -324,7 +326,15 @@ export const POST = withRouteContext(
     // voucher sequence; 50 orders (the schema cap) stay well inside the
     // route budget.
     const results: BulkBookOrderResult[] = []
-    for (const id of ids) {
+    // The session's own client writes the verifikat, so its active company
+    // decides where it may write, and a switch in another tab moves it
+    // mid-batch. An order whose draft failed because the session no longer
+    // writes in this company (failedForCompanyContext) stops the batch: every
+    // order left would fail the same way. That order and the ones after it are
+    // answered ACTIVE_COMPANY_CHANGED, none of them booked, and the answer
+    // says `stopped`.
+    let stopped: typeof ACTIVE_COMPANY_CHANGED | undefined
+    for (const [index, id] of ids.entries()) {
       const order = orderById.get(id)
       if (!order) {
         results.push({
@@ -392,7 +402,31 @@ export const POST = withRouteContext(
           lines,
         },
         log,
+        // The series the store books the order's payment method in, read
+        // with the store settings above.
+        { storeSettings: settingsFor(order) },
       )
+
+      // Only the draft can be refused by a switch: the claim on webshop_orders
+      // and the commit ask for membership, not the active company, so a
+      // failure there keeps its own reason.
+      if (
+        !outcome.ok &&
+        outcome.kind === 'engine_error' &&
+        outcome.stage === 'draft' &&
+        (await failedForCompanyContext(supabase, user.id, companyId, outcome.error))
+      ) {
+        stopped = ACTIVE_COMPANY_CHANGED
+        for (const leftId of ids.slice(index)) {
+          results.push({
+            order_id: leftId,
+            order_number: orderById.get(leftId)?.order_number ?? null,
+            success: false,
+            error: failureFromCode(ACTIVE_COMPANY_CHANGED),
+          })
+        }
+        break
+      }
 
       if (!outcome.ok) {
         results.push({
@@ -402,7 +436,9 @@ export const POST = withRouteContext(
           error:
             outcome.kind === 'claimed_elsewhere'
               ? failureFromCode('WEBSHOP_ORDER_ALREADY_BOOKED')
-              : failureFromError(outcome.error),
+              : outcome.kind === 'not_bookable'
+                ? failureFromCode(outcome.failure.code, outcome.failure.details)
+                : failureFromError(outcome.error),
         })
         continue
       }
@@ -424,6 +460,7 @@ export const POST = withRouteContext(
         results,
         booked_count: bookedCount,
         failed_count: results.length - bookedCount,
+        ...(stopped ? { stopped } : {}),
       },
       success: true,
     })

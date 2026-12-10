@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import { DataListEmpty } from '@/components/ui/data-list'
 import { SegmentedControl } from '@/components/ui/segmented-control'
-import { TH_CLASS, TD_CLASS, QUIET_LINK_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
+import { TH_CLASS, TD_CLASS, QUIET_LINK_CLASS, HOVER_REVEAL_CLASS, SortableTh } from '@/components/ui/dry-table'
 import {
   DropdownMenu,
   DropdownMenuTrigger,
@@ -17,7 +17,7 @@ import {
 import { cn, formatDate, formatRowAmount } from '@/lib/utils'
 import { embeddedVoucherLabel, getLinkedJournalEntryIds } from '@/lib/transactions/is-booked'
 import { isImportedTransaction } from '@/lib/transactions/origin'
-import { getCategoryDisplayName } from '@/lib/tax/expense-warnings'
+import { bankRowCategoryLabel } from '@/lib/transactions/row-category-label'
 import {
   bankRowMatchesHistoryFilter,
   skattekontoRowMatchesHistoryFilter,
@@ -42,6 +42,7 @@ import type { JeUnderlagStatus } from '@/lib/transactions/underlag-status'
 import type { TransactionWithInvoice, HistoryFilter, SourceFilter } from './transaction-types'
 import type { GiroCounterparty } from '@/lib/transactions/giro-counterparty'
 import { bankRowTitle } from '@/lib/transactions/row-title'
+import { compareTxRows, type TxSort, type TxSortColumn } from '@/lib/transactions/list-sort'
 import { useGiroText } from './use-giro-text'
 import type {
   SkattekontoTransactionWithSuggestion,
@@ -49,8 +50,8 @@ import type {
 } from '@/types/skatteverket'
 
 type HistoryRow =
-  | { source: 'bank'; date: string; data: TransactionWithInvoice }
-  | { source: 'skatteverket'; date: string; data: SkattekontoTransactionWithSuggestion }
+  | { source: 'bank'; date: string; amount: number; data: TransactionWithInvoice }
+  | { source: 'skatteverket'; date: string; amount: number; data: SkattekontoTransactionWithSuggestion }
 
 interface TransactionHistoryListProps {
   transactions: TransactionWithInvoice[]
@@ -61,6 +62,9 @@ interface TransactionHistoryListProps {
   searchTerm?: string
   /** Empties the page's search (the no-hits line's "Rensa sökningen"). */
   onClearSearch?: () => void
+  /** The Datum/Belopp sort, held by the page: it also orders the paged window. */
+  sort: TxSort
+  onSort: (column: TxSortColumn) => void
   /** Page-level source chip selection (the toolbar ContextPicker on
    *  /transactions, shared with the inbox mode). */
   sourceFilter: SourceFilter
@@ -75,6 +79,8 @@ interface TransactionHistoryListProps {
   jeUnderlagStatus?: Record<string, JeUnderlagStatus>
   onOpenMatchDialog: (transaction: TransactionWithInvoice) => void
   onOpenCategoryDialog: (transaction: TransactionWithInvoice) => void
+  /** Bokför opens the row on the booking screen, as in Obokförda, when the page hands this (the screen is switched on). */
+  onOpenBookingScreen?: (transaction: TransactionWithInvoice) => void
   /** Open the attach-underlag dialog (pin an inbox doc / fresh upload). */
   onOpenAttachDocument?: (transaction: TransactionWithInvoice) => void
   /** Detach the pinned underlag. Unbooked rows only (see canDetachDocument). */
@@ -109,6 +115,8 @@ export default function TransactionHistoryList({
   exitingIds,
   searchTerm = '',
   onClearSearch,
+  sort,
+  onSort,
   sourceFilter,
   filter,
   onFilterChange,
@@ -116,6 +124,7 @@ export default function TransactionHistoryList({
   jeUnderlagStatus,
   onOpenMatchDialog,
   onOpenCategoryDialog,
+  onOpenBookingScreen,
   onOpenAttachDocument,
   onDetachDocument,
   onOpenMatchVoucher,
@@ -152,18 +161,20 @@ export default function TransactionHistoryList({
   const merged: HistoryRow[] = []
   if (sourceFilter !== 'skatteverket') {
     for (const tx of bankFiltered) {
-      merged.push({ source: 'bank', date: tx.date, data: tx })
+      merged.push({ source: 'bank', date: tx.date, amount: tx.amount, data: tx })
     }
   }
   // Skattekonto rows belong to no cash account: any bank-side narrowing
   // ('bank', 'bank:other', 'acct:<id>') hides them.
   if (sourceFilter === 'all' || sourceFilter === 'skatteverket') {
     for (const r of skvFiltered) {
-      merged.push({ source: 'skatteverket', date: r.transaktionsdatum, data: r })
+      merged.push({ source: 'skatteverket', date: r.transaktionsdatum, amount: r.belopp_skatteverket, data: r })
     }
   }
   merged.sort((a, b) => {
-    if (a.date !== b.date) return b.date.localeCompare(a.date)
+    const bySort = compareTxRows(a, b, sort)
+    if (bySort !== 0) return bySort
+    if (a.source === b.source) return 0
     return a.source === 'bank' ? -1 : 1
   })
 
@@ -205,15 +216,27 @@ export default function TransactionHistoryList({
         />
       ) : (
         /* Negative margin + matching padding: keeps the columns flush with
-           the page edges (mirrors the inbox table on the transactions page). */
-        <div className="-mx-4 overflow-x-auto px-2 md:-mx-6 md:px-4">
+           the page edges (mirrors the inbox table on the transactions page).
+           @container: the row's booking label fits itself to the table's width. */
+        <div className="@container -mx-4 overflow-x-auto px-2 md:-mx-6 md:px-4">
           <table className="w-full border-collapse text-[13px]">
             <thead>
               <tr>
                 <th className={cn(TH_CLASS, 'w-0 !p-0')} aria-hidden="true"></th>
-                <th className={cn(TH_CLASS, '!pl-0')}>{t('th_date')}</th>
+                <SortableTh
+                  label={t('th_date')}
+                  direction={sort.column === 'date' ? sort.direction : null}
+                  onSort={() => onSort('date')}
+                  className="!pl-0"
+                />
                 <th className={cn(TH_CLASS, 'w-full')}>{t('th_description')}</th>
-                <th className={cn(TH_CLASS, 'text-right')}>{t('th_amount')}</th>
+                <SortableTh
+                  label={t('th_amount')}
+                  direction={sort.column === 'amount' ? sort.direction : null}
+                  onSort={() => onSort('amount')}
+                  className="text-right"
+                  align="right"
+                />
                 <th className={cn(TH_CLASS, 'text-right !pr-0')}>{t('th_status')}</th>
               </tr>
             </thead>
@@ -227,6 +250,7 @@ export default function TransactionHistoryList({
                     jeUnderlagStatus={jeUnderlagStatus}
                     onOpenMatchDialog={onOpenMatchDialog}
                     onOpenCategoryDialog={onOpenCategoryDialog}
+                    onOpenBookingScreen={onOpenBookingScreen}
                     onOpenAttachDocument={onOpenAttachDocument}
                     onDetachDocument={onDetachDocument}
                     onOpenMatchVoucher={onOpenMatchVoucher}
@@ -276,6 +300,7 @@ function BankHistoryRow({
   jeUnderlagStatus,
   onOpenMatchDialog,
   onOpenCategoryDialog,
+  onOpenBookingScreen,
   onOpenAttachDocument,
   onDetachDocument,
   onOpenMatchVoucher,
@@ -289,6 +314,7 @@ function BankHistoryRow({
   jeUnderlagStatus?: Record<string, JeUnderlagStatus>
   onOpenMatchDialog: (transaction: TransactionWithInvoice) => void
   onOpenCategoryDialog: (transaction: TransactionWithInvoice) => void
+  onOpenBookingScreen?: (transaction: TransactionWithInvoice) => void
   onOpenAttachDocument?: (transaction: TransactionWithInvoice) => void
   onDetachDocument?: (transaction: TransactionWithInvoice) => void
   onOpenMatchVoucher?: (transaction: TransactionWithInvoice) => void
@@ -329,6 +355,8 @@ function BankHistoryRow({
   const jeStatus = primaryEntryId ? jeUnderlagStatus?.[primaryEntryId] : undefined
   const hasJeDoc = jeStatus === 'has'
   const missingUnderlag = isBooked && !transaction.document_id && jeStatus === 'missing'
+  // An imported verifikat's underlag is kept in the earlier system.
+  const underlagInEarlierSystem = isBooked && !transaction.document_id && jeStatus === 'imported'
   const showAttachItem = canWrite && !!onOpenAttachDocument
   // Detach is narrower than attach: only unbooked rows, and only with a pin.
   const showDetachItem = canDetachDocument({
@@ -345,11 +373,7 @@ function BankHistoryRow({
     hasInvoiceMatch || (canDelete && !!onDelete) || (isBooked && canWrite) || showAttachItem || showDetachItem || showMatchVoucherItem
 
   const isPrivate = transaction.is_business === false
-  const categoryLabel =
-    transaction.is_business === true &&
-    !(transaction.category === 'uncategorized' && transaction.journal_entry_id)
-      ? getCategoryDisplayName(transaction.category)
-      : null
+  const categoryLabel = bankRowCategoryLabel(transaction)
 
   return (
     <tr
@@ -385,6 +409,7 @@ function BankHistoryRow({
             journalEntryId={primaryEntryId}
             hasJeDoc={hasJeDoc}
             missing={missingUnderlag}
+            earlierSystem={underlagInEarlierSystem}
             onAttach={
               showAttachItem ? () => onOpenAttachDocument!(transaction) : undefined
             }
@@ -466,15 +491,19 @@ function BankHistoryRow({
           ) : isPrivate ? (
             <span className="text-muted-foreground">{t('private_badge')}</span>
           ) : (
-            // One signal per row: the Bokför button already says the row is
-            // not booked, so no "Ej bokförd" chip beside it.
+            // One signal per row: the button already says the row is not
+            // booked, so no "Ej bokförd" chip beside it. It opens the booking
+            // screen where it is switched on, else the picker: nothing is
+            // booked on this click, so it is not called a bare "Bokför". In a
+            // narrow table the full label would push the columns sideways.
             <Button
               variant="outline"
-              onClick={() => onOpenCategoryDialog(transaction)}
+              onClick={() => (onOpenBookingScreen ?? onOpenCategoryDialog)(transaction)}
               disabled={!canWrite}
               title={lockedTitle}
             >
-              {t('book')}
+              <span className="@lg:hidden">{t('review')}</span>
+              <span className="hidden @lg:inline">{t('review_and_book')}</span>
             </Button>
           )}
           {showOverflowMenu && (

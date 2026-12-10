@@ -42,6 +42,7 @@ import { ImpairAssetDialog } from './ImpairAssetDialog'
 import { TaxPlanSection } from './TaxPlanSection'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { netWrittenDown } from '@/lib/bokslut/assets/value-adjustments'
+import { takesTaxPlan } from '@/lib/bokslut/assets/building-tax'
 import {
   AssetIdentificationFields,
   identificationFrom,
@@ -73,6 +74,7 @@ const CATEGORY_OPTIONS: { value: AssetCategory; label: string }[] = [
   { value: 'machinery', label: 'Maskiner' },
   { value: 'vehicle', label: 'Fordon' },
   { value: 'building', label: 'Byggnad' },
+  { value: 'leasehold_improvement', label: '' },
   { value: 'land', label: '' },
   { value: 'land_improvement', label: 'Markanläggning' },
   { value: 'immaterial', label: 'Immateriell tillgång' },
@@ -143,7 +145,11 @@ export function EditAssetDialog({
   const isLand = category === 'land'
   const writtenDown = netWrittenDown(asset)
   const optionLabel = (option: { value: AssetCategory; label: string }) =>
-    option.value === 'land' ? t('category_land') : option.label
+    option.value === 'land'
+      ? t('category_land')
+      : option.value === 'leasehold_improvement'
+        ? t('category_leasehold_improvement')
+        : option.label
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   // Building and vehicle identification (Bolaget rollout only): saved
@@ -340,6 +346,9 @@ export function EditAssetDialog({
                 ))}
               </SelectContent>
             </Select>
+            {category === 'leasehold_improvement' && (
+              <p className="text-xs text-muted-foreground">{t('leasehold_improvement_hint')}</p>
+            )}
           </div>
 
           <div className="grid grid-cols-2 gap-4">
@@ -561,7 +570,7 @@ export function EditAssetDialog({
           </div>
           )}
 
-          {!asset.disposed_at && (asset.category === 'building' || asset.category === 'land_improvement') && (
+          {!asset.disposed_at && takesTaxPlan(asset.category) && (
             <TaxPlanSection asset={asset} disabled={!canWrite} onSaved={onSaved} />
           )}
 

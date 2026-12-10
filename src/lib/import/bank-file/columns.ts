@@ -5,6 +5,8 @@
  */
 
 import { parseCSVLine } from './formats/nordea'
+import type { BankFileFormatId, BankFileParseIssue, BankFileParseResult, ParsedBankTransaction } from './types'
+import { sumOre } from '@/lib/money'
 
 const DELIMITERS = [';', '\t', ','] as const
 
@@ -84,10 +86,15 @@ export function headerLikeCells(content: string, scanLines = 20): string[] {
     .map((cell) => (cell.length > MAX_LABEL_LENGTH ? `${cell.slice(0, MAX_LABEL_LENGTH)}…` : cell))
 }
 
-/** The columns a format reads: the date and amount it needs, the rest it uses when present. */
+/**
+ * The columns a format reads: the date and amount it needs, any other column
+ * it cannot know its file without, and the rest it uses when present.
+ */
 export interface ExpectedColumns {
   date: string[]
   amount: string[]
+  /** Each further column the format needs, by its labels (Type, Typ); empty when the date and amount suffice. */
+  required: string[][]
   optional: string[]
 }
 
@@ -107,18 +114,68 @@ export function unrecognizedColumnsMessages(
   columns: UnrecognizedColumns,
 ): { sv: string; en: string } {
   const { found, expected } = columns
+  const required = expected.required.map((labels) => labels.join('/'))
+  const needsSv = [`en datumkolumn (${orList(expected.date, 'eller')})`, `en beloppskolumn (${orList(expected.amount, 'eller')})`]
+  const needsEn = [`a date column (${orList(expected.date, 'or')})`, `an amount column (${orList(expected.amount, 'or')})`]
+  if (required.length > 0) {
+    needsSv.push(`${required.length === 1 ? 'kolumnen' : 'kolumnerna'} ${orList(required, 'och')}`)
+    needsEn.push(`${required.length === 1 ? 'the column' : 'the columns'} ${orList(required, 'and')}`)
+  }
   const optionalSv = expected.optional.length > 0 ? ` ${orList(expected.optional, 'och')} läses om de finns.` : ''
   const optionalEn = expected.optional.length > 0 ? ` ${orList(expected.optional, 'and')} are read when present.` : ''
   return {
     sv:
       `Filens kolumner kändes inte igen som en export från ${formatName}. ` +
       `Kolumner i filen: ${found.length > 0 ? found.join(', ') : 'ingen rubrikrad hittades'}. ` +
-      `Filen behöver en datumkolumn (${orList(expected.date, 'eller')}) ` +
-      `och en beloppskolumn (${orList(expected.amount, 'eller')}).${optionalSv}`,
+      `Filen behöver ${orList(needsSv, 'och')}.${optionalSv}`,
     en:
       `The file's columns were not recognized as a ${formatName} export. ` +
       `Columns found: ${found.length > 0 ? found.join(', ') : 'no header row found'}. ` +
-      `The file needs a date column (${orList(expected.date, 'or')}) ` +
-      `and an amount column (${orList(expected.amount, 'or')}).${optionalEn}`,
+      `The file needs ${orList(needsEn, 'and')}.${optionalEn}`,
+  }
+}
+
+/** A parse that read no row: the issue that says why, and the file's columns when none was recognized. */
+export function emptyParseResult(
+  format: BankFileFormatId,
+  formatName: string,
+  issue: BankFileParseIssue,
+  columns?: UnrecognizedColumns,
+): BankFileParseResult {
+  return {
+    format,
+    format_name: formatName,
+    transactions: [],
+    date_from: null,
+    date_to: null,
+    issues: [issue],
+    ...(columns ? { unrecognized_columns: columns } : {}),
+    stats: { total_rows: 0, parsed_rows: 0, skipped_rows: 0, total_income: 0, total_expenses: 0 },
+  }
+}
+
+/** A parse that read rows: the period and the totals follow from the rows themselves. */
+export function parsedFileResult(
+  format: BankFileFormatId,
+  formatName: string,
+  transactions: ParsedBankTransaction[],
+  issues: BankFileParseIssue[],
+  rows: { total: number; skipped: number },
+): BankFileParseResult {
+  const dates = transactions.map((transaction) => transaction.date).sort()
+  return {
+    format,
+    format_name: formatName,
+    transactions,
+    date_from: dates[0] || null,
+    date_to: dates[dates.length - 1] || null,
+    issues,
+    stats: {
+      total_rows: rows.total,
+      parsed_rows: transactions.length,
+      skipped_rows: rows.skipped,
+      total_income: sumOre(transactions.filter((t) => t.amount > 0).map((t) => t.amount)),
+      total_expenses: sumOre(transactions.filter((t) => t.amount < 0).map((t) => t.amount)),
+    },
   }
 }

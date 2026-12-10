@@ -43,11 +43,14 @@ const seal = vi.hoisted(() => ({ sealSigningRequest: vi.fn() }))
 vi.mock('../seal', () => seal)
 const resolveBrandForCompany = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/branding/resolve', () => ({ resolveBrandForCompany }))
+const notify = vi.hoisted(() => ({ notifySenderOfProgress: vi.fn() }))
+vi.mock('../notify-sender', () => notify)
 
 import {
   cancelSignatureSession,
   declineSignature,
   describeForSigner,
+  noteSignerOpened,
   pollSignature,
   resolveMemberSigner,
   resolveSignerByToken,
@@ -79,15 +82,25 @@ let log: TestLogger
 let services: ReturnType<typeof bankIdServices>
 let request: SigningRequestRow
 let signer: SigningSignerRow
-/** What the signer-table reads answer: the lease update, the guarded start update, a lookup. */
-let leaseRows: Array<{ id: string }>
+/**
+ * What the signer-table reads answer: the lease updates (by the poll lease
+ * they find: none, run out, or held by another poll), the guarded start
+ * update, a lookup.
+ */
+let leaseState: 'free' | 'expired' | 'live'
 let startRows: Array<{ id: string }>
 let lookupSigner: SigningSignerRow | null
 let lookupRequest: SigningRequestRow | null
 let requestUpdateRows: Array<{ id: string }>
+/** Each lease update's own chain of calls, as the resolver saw it when awaited. */
+let leaseChains: Array<Array<{ method: string; args: unknown[] }>>
 
 const signers: TableMockResolver = (calls) => {
-  if (calls.some((c) => c.method === 'or')) return { data: leaseRows }
+  const leaseFilter = calls.find((c) => (c.method === 'is' || c.method === 'lt') && c.args[0] === 'poll_lease_until')
+  if (leaseFilter) {
+    leaseChains.push(calls)
+    return { data: leaseState === (leaseFilter.method === 'is' ? 'free' : 'expired') ? [{ id: SIGNER }] : [] }
+  }
   if (calls.some((c) => c.method === 'update')) return { data: calls.some((c) => c.method === 'select') ? startRows : null }
   if (calls.some((c) => c.method === 'order')) {
     return {
@@ -107,11 +120,12 @@ beforeEach(() => {
   vi.stubEnv('BANKID_ENCRYPTION_KEY', BANKID_TEST_KEY)
   request = requestRow({ document_sha256: SHA, expires_at: iso(NOW + 14 * DAY), created_at: iso(NOW - DAY) })
   signer = signerRow({ bankid_session_id: SESSION, bankid_session_started_at: iso(NOW - 30_000) })
-  leaseRows = [{ id: SIGNER }]
+  leaseState = 'free'
   startRows = [{ id: SIGNER }]
   lookupSigner = signer
   lookupRequest = request
   requestUpdateRows = [{ id: REQ }]
+  leaseChains = []
   db = createTableMockSupabase({
     signing_request_signers: signers,
     signing_requests: requests,
@@ -176,6 +190,63 @@ describe('resolveSignerByToken', () => {
   it('answers the signer and the request', async () => {
     expect(await resolveSignerByToken(db.supabase as never, token)).toEqual({ ok: true, request, signer })
   })
+
+  describe('a link a reminder replaced', () => {
+    const byEarlierHash = (s: SigningSignerRow) => {
+      db.setTable('signing_request_signers', (calls) => (calls.some((c) => c.method === 'eq' && c.args[0] === 'token_hash') ? { data: null } : { data: s }))
+      db.setTable('signing_signer_private', { data: { signer_id: SIGNER } })
+    }
+    // resolveSignerByToken reads the request's state at the real clock.
+    const openNow = () => requestRow({ ...request, expires_at: iso(Date.now() + DAY) })
+
+    it('opens the signer while the request is open and they still have to sign: its hash is among their earlier links', async () => {
+      lookupRequest = openNow()
+      byEarlierHash(signer)
+      expect(await resolveSignerByToken(db.supabase as never, token)).toEqual({ ok: true, request: lookupRequest, signer })
+      expect(db.findCall('signing_signer_private', 'contains')).toEqual(['earlier_token_hashes', [hashSigningToken(token)]])
+      expect(db.findCalls('signing_request_signers', 'eq')).toContainEqual(['id', SIGNER])
+      expect(JSON.stringify(db.calls)).not.toContain(token)
+    })
+
+    it('stops at the end of the signing: a closed request, or a signer who signed or declined, opens on the newest link alone', async () => {
+      lookupRequest = requestRow({ ...request, status: 'completed', completed_at: iso(Date.now()), expires_at: iso(Date.now() + DAY) })
+      byEarlierHash(signer)
+      expect(await resolveSignerByToken(db.supabase as never, token)).toEqual({ ok: false, reason: 'not_found' })
+      lookupRequest = requestRow({ ...request, expires_at: iso(Date.now() - 1) })
+      expect(await resolveSignerByToken(db.supabase as never, token)).toEqual({ ok: false, reason: 'not_found' })
+      lookupRequest = openNow()
+      byEarlierHash(signerRow({ status: 'signed', signed_at: iso(Date.now()) }))
+      expect(await resolveSignerByToken(db.supabase as never, token)).toEqual({ ok: false, reason: 'not_found' })
+    })
+  })
+
+  it('answers not_found for a link that is neither a signer\'s current one nor an earlier one', async () => {
+    lookupSigner = null
+    db.setTable('signing_signer_private', { data: null })
+    expect(await resolveSignerByToken(db.supabase as never, token)).toEqual({ ok: false, reason: 'not_found' })
+  })
+})
+
+describe('noteSignerOpened', () => {
+  it('notes the first time a pending signer opens the document, guarded so it is written once', async () => {
+    await noteSignerOpened(scope({ signer: signerRow() }), NOW)
+    expect(signerUpdates()).toEqual([{ first_opened_at: iso(NOW) }])
+    expect(db.findCalls('signing_request_signers', 'eq')).toEqual(expect.arrayContaining([['id', SIGNER], ['status', 'pending']]))
+    expect(db.findCall('signing_request_signers', 'is')).toEqual(['first_opened_at', null])
+  })
+
+  it('writes nothing for a signer who opened it before, signed or declined', async () => {
+    await noteSignerOpened(scope({ signer: signerRow({ first_opened_at: iso(NOW - DAY) }) }), NOW)
+    await noteSignerOpened(scope({ signer: signerRow({ status: 'signed', signed_at: iso(NOW) }) }), NOW)
+    await noteSignerOpened(scope({ signer: signerRow({ status: 'declined', declined_at: iso(NOW) }) }), NOW)
+    expect(signerUpdates()).toEqual([])
+  })
+
+  it('never stands in the way of the page when the write fails', async () => {
+    db.setTable('signing_request_signers', { data: null, error: { message: 'down', code: '57P01' } })
+    await expect(noteSignerOpened(scope({ signer: signerRow() }), NOW)).resolves.toBeUndefined()
+    expect(log.warn).toHaveBeenCalledWith('signing page open not noted', { signerId: SIGNER, code: '57P01' })
+  })
 })
 
 describe('resolveMemberSigner', () => {
@@ -215,7 +286,7 @@ describe('describeForSigner', () => {
         expires_at: request.expires_at,
         signed_copy: false,
       },
-      signer: { position: 1, name: 'Anna Andersson', role_label: 'VD', status: 'pending', signed_at: null, bankid_name: null, locked: true, last_error_code: null },
+      signer: { position: 1, name: 'Anna Andersson', role_label: 'VD', status: 'pending', signed_at: null, bankid_name: null, locked: true, last_error_code: null, mailed: false },
       signers: [
         { position: 1, name: 'Anna Andersson', role_label: 'VD', status: 'pending', signed_at: null },
         { position: 2, name: 'Erik Eriksson', role_label: null, status: 'signed', signed_at: iso(NOW - HOUR) },
@@ -224,6 +295,14 @@ describe('describeForSigner', () => {
     expect(JSON.stringify(page)).not.toContain('anna@example.se')
     expect(db.findCall('signing_request_signers', 'select')).toEqual(['position, name, role_label, status, signed_at'])
     expect(db.findCalls('company_settings', 'eq')).toEqual([['company_id', request.company_id]])
+  })
+
+  it('says a mail with the link went out only when one did, not because the signer has an address', async () => {
+    const mailed = async (s: SigningSignerRow) => (await describeForSigner(scope({ signer: s }), NOW)).signer.mailed
+    expect(await mailed(signerRow({ link_sent_at: null, last_reminded_at: null }))).toBe(false)
+    expect(await mailed(signerRow({ link_sent_at: iso(NOW - DAY) }))).toBe(true)
+    expect(await mailed(signerRow({ last_reminded_at: iso(NOW - DAY) }))).toBe(true)
+    expect(await mailed(signerRow({ email: null, last_reminded_at: iso(NOW - DAY) }))).toBe(false)
   })
 
   it('names the brand as the platform and draws initials for a company without a logo', async () => {
@@ -403,6 +482,25 @@ describe('pollSignature', () => {
   const poll = (s: SignerScope = scope()) => pollSignature(s, NOW)
   const complete = (signature = collected(boundPayload())) => services.pollBankIdSignature.mockResolvedValue({ ok: true, data: { status: 'complete', signature } })
   const endedWith = (code: string | null) => expect(signerUpdates()).toContainEqual({ bankid_session_id: null, poll_lease_until: null, last_error_code: code })
+  const pendingAtTic = () => services.pollBankIdSignature.mockResolvedValue({ ok: true, data: { status: 'pending', hintCode: null, qrStartToken: null, qrStartSecret: null } })
+  /** The filters on the poll lease, in order: [method, column, value]. */
+  const leaseFilters = () =>
+    db.calls.filter((c) => c.table === 'signing_request_signers' && (c.method === 'is' || c.method === 'lt') && c.args[0] === 'poll_lease_until').map((c) => [c.method, ...c.args])
+  /**
+   * Every lease update, on its own chain: the ten-second lease, exactly the
+   * signer, pending and session guards, and the narrowed select whose row
+   * says the lease was taken. The release also filters on id and session, so
+   * only the chain itself shows a guard or the select is missing.
+   */
+  const expectGuardedLeases = (count: number) => {
+    expect(leaseChains).toHaveLength(count)
+    for (const chain of leaseChains) {
+      const of = (method: string) => chain.filter((c) => c.method === method).map((c) => c.args)
+      expect(of('update')).toEqual([[{ poll_lease_until: iso(NOW + 10_000) }]])
+      expect(of('eq')).toEqual([['id', SIGNER], ['status', 'pending'], ['bankid_session_id', SESSION]])
+      expect(of('select')).toEqual([['id']])
+    }
+  }
 
   it('answers signed for a signer who already signed, without asking BankID', async () => {
     const s = signerRow({ status: 'signed', signed_at: iso(NOW - DAY) })
@@ -424,19 +522,48 @@ describe('pollSignature', () => {
     expect(services.pollBankIdSignature).not.toHaveBeenCalled()
   })
 
-  it('takes a ten second lease, guarded on the session and on no live lease', async () => {
-    services.pollBankIdSignature.mockResolvedValue({ ok: true, data: { status: 'pending', hintCode: null, qrStartToken: null, qrStartSecret: null } })
+  it('takes a free lease for ten seconds with its first update, guarded on the session', async () => {
+    pendingAtTic()
     await poll()
     expect(signerUpdates()[0]).toEqual({ poll_lease_until: iso(NOW + 10_000) })
-    expect(db.findCall('signing_request_signers', 'or')).toEqual([`poll_lease_until.is.null,poll_lease_until.lt.${iso(NOW)}`])
-    expect(db.findCalls('signing_request_signers', 'eq')).toEqual(expect.arrayContaining([['bankid_session_id', SESSION], ['status', 'pending']]))
+    expect(leaseFilters()).toEqual([['is', 'poll_lease_until', null]])
+    expectGuardedLeases(1)
+    expect(services.pollBankIdSignature).toHaveBeenCalledWith(SESSION)
   })
 
-  it('answers pending without asking BankID when another poll holds the lease', async () => {
-    leaseRows = []
+  it('takes a lease that ran out with its second update', async () => {
+    leaseState = 'expired'
+    pendingAtTic()
+    await poll()
+    expect(leaseFilters()).toEqual([['is', 'poll_lease_until', null], ['lt', 'poll_lease_until', iso(NOW)]])
+    expect(signerUpdates()).toEqual([{ poll_lease_until: iso(NOW + 10_000) }, { poll_lease_until: iso(NOW + 10_000) }, { poll_lease_until: null }])
+    expectGuardedLeases(2)
+    expect(services.pollBankIdSignature).toHaveBeenCalledWith(SESSION)
+  })
+
+  it('answers pending without asking BankID when another poll holds a live lease', async () => {
+    leaseState = 'live'
     expect(await poll()).toEqual({ ok: true, data: { state: 'pending', hint_code: null, qr_start_token: null, qr_start_secret: null } })
     expect(services.pollBankIdSignature).not.toHaveBeenCalled()
-    expect(signerUpdates()).toHaveLength(1)
+    expect(leaseFilters()).toEqual([['is', 'poll_lease_until', null], ['lt', 'poll_lease_until', iso(NOW)]])
+    expect(signerUpdates()).toEqual([{ poll_lease_until: iso(NOW + 10_000) }, { poll_lease_until: iso(NOW + 10_000) }])
+    expectGuardedLeases(2)
+  })
+
+  it('filters no update with .or(): PostgREST before v14.4 refuses one beside a narrowed select (PostgREST#3707)', async () => {
+    for (const state of ['free', 'expired', 'live'] as const) {
+      leaseState = state
+      pendingAtTic()
+      await poll()
+      services.pollBankIdSignature.mockResolvedValue({ ok: true, data: { status: 'failed', hintCode: 'userCancel' } })
+      await poll()
+      services.pollBankIdSignature.mockResolvedValue({ ok: false, code: 'TIMEOUT' })
+      await poll()
+      complete()
+      await poll()
+    }
+    expect(rpcArgs()).toBeDefined()
+    expect(db.calls.filter((c) => c.method === 'or')).toEqual([])
   })
 
   it('passes the hint and the QR tokens on while BankID is pending, and lets the lease go', async () => {
@@ -572,6 +699,15 @@ describe('pollSignature', () => {
     complete()
     expect(await poll()).toEqual({ ok: true, data: { state: 'signed', signed_at: iso(NOW - 2000), completed: true } })
     expect(seal.sealSigningRequest).toHaveBeenCalledWith(db.supabase, REQ, log)
+    // The signed copy goes to everyone, the sender included: no separate "one signed" mail.
+    expect(notify.notifySenderOfProgress).not.toHaveBeenCalled()
+  })
+
+  it('tells the sender when one signer signed and others still have to', async () => {
+    complete()
+    expect(await poll()).toMatchObject({ ok: true, data: { state: 'signed', completed: false } })
+    expect(notify.notifySenderOfProgress).toHaveBeenCalledWith({ service: db.supabase, kind: 'signed', request, signer, log })
+    expect(seal.sealSigningRequest).not.toHaveBeenCalled()
   })
 
   it('answers signed even when the seal fails (it is retried on a later read)', async () => {
@@ -621,6 +757,11 @@ describe('declineSignature', () => {
     expect(await decline(scope({ request: requestRow({ ...request, expires_at: iso(NOW - 1) }) }))).toEqual({ ok: false, code: 'SIGNING_REQUEST_CLOSED' })
     expect(await decline(scope({ signer: signerRow({ status: 'signed', signed_at: iso(NOW) }) }))).toEqual({ ok: false, code: 'SIGNING_SIGNER_NOT_PENDING' })
     expect(db.payloads('signing_requests', 'update')).toEqual([])
+  })
+
+  it('tells the sender who declined and why', async () => {
+    expect(await decline(scope(), '  Fel belopp i avtalet  ')).toEqual({ ok: true, data: { declined: true } })
+    expect(notify.notifySenderOfProgress).toHaveBeenCalledWith({ service: db.supabase, kind: 'declined', request, signer, reason: 'Fel belopp i avtalet', log })
   })
 
   it('stops the running session, closes the request first and then the signer, with the reason', async () => {

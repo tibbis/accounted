@@ -25,8 +25,14 @@ import { DEFAULT_LOCALE, LOCALE_COOKIE, isLocale } from '@/i18n/config'
 import { userHasPassword } from '@/lib/auth/has-password'
 import { isEmailOnBrandAllowlist } from '@/lib/auth/brand-signup-gate'
 import { safeReturnTo } from '@/lib/auth/safe-return-to'
+import { isOpenCompanyPath } from '@/lib/company/open-link'
 import { BOOKS_GATE_COOKIE, decideBooksGate } from '@/lib/onboarding/books-gate'
-import { isFormationPath, isNoCompanyDashboardPath } from '@/lib/company/no-company-routes'
+import {
+  EMPLOYEE_HOME_PATH,
+  isEmployeePortalPath,
+  isFormationPath,
+  isNoCompanyDashboardPath,
+} from '@/lib/company/no-company-routes'
 import { normalizeHost, resolveBrandByHost } from '@/lib/branding/resolve'
 import { LEGAL_PATHS } from '@/lib/legal/documents'
 import {
@@ -513,6 +519,15 @@ async function updateSessionInner(
     return supabaseResponse
   }
 
+  // A proposal's BankID link: a person who may approve it opens
+  // /godkann/<token> to approve or reject it with BankID without signing in
+  // (the token is checked server-side against pending_operation_bankid_links,
+  // and the BankID must belong to someone who may approve it). See
+  // app/godkann/[token]/page.tsx.
+  if (pathname.startsWith('/godkann/')) {
+    return supabaseResponse
+  }
+
   // The reminder mail's answer link: a customer opens /invoice-action/<token>
   // to answer "Jag har betalat" or "Något stämmer inte" without an account
   // (the token is resolved server-side against invoice_reminders). See
@@ -807,6 +822,8 @@ async function updateSessionInner(
     pathname.startsWith('/select-company') ||
     isFormationPath(pathname) ||
     isNoCompanyDashboardPath(pathname) ||
+    isEmployeePortalPath(pathname) ||
+    isOpenCompanyPath(pathname) ||
     pathname.startsWith('/api/account/') ||
     pathname.startsWith('/api/company')
 
@@ -855,6 +872,17 @@ async function updateSessionInner(
         return supabaseResponse
       }
       return redirectWithAuthCookies(supabaseResponse, new URL('/byra', request.url))
+    }
+
+    // An employee with their own login for reporting absence is never a
+    // company member: their home is the absence page, never the company
+    // onboarding wizard. caller_has_employee_login() answers one boolean
+    // about the caller (a live, accepted login of an active employee in a
+    // company that is not archived). The query runs only in the no-company
+    // state. A failed read falls through to the redirect below, as before.
+    const { data: hasEmployeeLogin } = await supabase.rpc('caller_has_employee_login')
+    if (hasEmployeeLogin === true) {
+      return redirectWithAuthCookies(supabaseResponse, new URL(EMPLOYEE_HOME_PATH, request.url))
     }
 
     // Enrichment lives in the user-keyed `bankid_enrichment` table (migration

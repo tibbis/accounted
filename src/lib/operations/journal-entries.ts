@@ -27,6 +27,7 @@ import { linkBasisColumns } from '@/lib/links/stamp'
 import {
   correctJournalEntryMetadata,
   getJournalEntryRattelseLog,
+  rattelseMovedDate,
   redateJournalEntry,
   strikeJournalEntryLines,
 } from '@/lib/core/bookkeeping/journal-entry-corrections'
@@ -39,10 +40,14 @@ import {
   NO_DOC_BATCH_MAX,
   batchSetNoDocumentRequired,
   clearNoDocumentRequired,
+  filterSetNoDocumentRequired,
   setNoDocumentRequired,
 } from '@/lib/bookkeeping/no-doc-required'
+import { linkOpenBankRowsToCorrectedVoucher } from '@/lib/reconciliation/voucher-bank-link'
 import type { JournalEntry } from '@/types'
 import { defineOperation } from './types'
+import { stagedTitle, mapTitleText } from '@/lib/pending-operations/staged-title'
+import { setEuSaleBuyer } from '@/lib/reports/eu-sale-buyer'
 
 const META_EXAMPLE = { request_id: 'req_…', api_version: '2026-05-12' }
 
@@ -77,6 +82,7 @@ export const journalEntriesCorrectMetadata = defineOperation({
       'A new date outside the entry\'s own fiscal period answers 409 JOURNAL_RATTELSE_REFUSED: use /redate for a cross-period move.',
       'Storno entries are never corrected; opening-balance, year-end and VAT-settlement entries keep their date (409 JOURNAL_RATTELSE_REFUSED).',
       'Values equal to the current ones succeed with changed=false and write no log row.',
+      "A new date on a booked payroll run's entry returns 409 SALARY_RUN_CORRECTION_OWN_FLOW (error.details.salaryRunId): correct the run through its own correction (error.recovery_hint). Its description alone is still corrected here, and the date once another entry of the run lies in a locked or closed period, or on or before the company lock date.",
     ],
     example: {
       request: { description: 'Hyra lokal september 2026' },
@@ -119,6 +125,7 @@ export const journalEntriesCorrectMetadata = defineOperation({
   errorCodes: [
     'JOURNAL_ENTRY_NOT_FOUND',
     'CANNOT_CORRECT_NON_POSTED',
+    'SALARY_RUN_CORRECTION_OWN_FLOW',
     'JOURNAL_RATTELSE_REFUSED',
     'JOURNAL_RATTELSE_PERIOD_LOCKED',
     'JOURNAL_RATTELSE_FAILED',
@@ -134,12 +141,17 @@ export const journalEntriesCorrectMetadata = defineOperation({
     description:
       'Stage an inline rättelse of a posted verifikat\'s description and/or date within the same fiscal period, logged with who and when (BFL 5 kap 5 §). Open, unlocked periods only; amounts are untouched. For another year use gnubok_redate_entry.',
     keywords: ['rättelse', 'rätta verifikationstext', 'ändra datum verifikat', 'ändra beskrivning', 'verifikationstext'],
-    stage: { pendingType: 'correct_entry_metadata', title: () => 'Rättelse av verifikationstext/datum' },
+    stage: { pendingType: 'correct_entry_metadata', title: () => stagedTitle('correct_entry_metadata')`Rättelse av verifikationstext/datum` },
   },
   run: async (ctx, { journal_entry_id, description, entry_date }, { dryRun }) => {
     const outcome = await correctJournalEntryMetadata(ctx, journal_entry_id, { description, entry_date }, { dryRun })
     if (!outcome.ok || outcome.dryRun) return outcome
     const d = outcome.data
+    // A date moved onto a bank row's: the verifikat meets the open row it now
+    // books (lib/reconciliation/voucher-bank-link.ts).
+    if (rattelseMovedDate(d)) {
+      await linkOpenBankRowsToCorrectedVoucher(ctx.supabase, ctx.companyId, ctx.userId, journal_entry_id, ctx.log)
+    }
     return {
       ...outcome,
       data: {
@@ -167,17 +179,19 @@ export const journalEntriesStrikeLines = defineOperation({
   docs: {
     summary: 'Strike lines of a posted verifikat and add replacement lines inside the same verifikat (inline rättelse).',
     description:
-      'Line rättelse (BFL 5 kap 5 §): removes the listed lines from a posted verifikat and adds replacement lines in the same verifikat, without a rättelseverifikation and without a new voucher number. The correct_entry_lines_inline RPC enforces the envelope (posted, open and unlocked period, after the company lock date, at least two lines left, balanced to the öre, SEK only) and snapshots the struck originals with who and when to the immutable rättelse log, so the original stays readable. Standard BAS accounts missing from the chart are added first. Idempotent. Dry-runnable: the dry run shows the struck, added and resulting lines and writes nothing.',
+      'Line rättelse (BFL 5 kap 5 §): removes the listed lines from a posted verifikat and adds replacement lines in the same verifikat, without a rättelseverifikation and without a new voucher number. The correct_entry_lines_inline RPC enforces the envelope (posted, open and unlocked period, after the company lock date, at least two lines left, balanced to the öre) and snapshots the struck originals with who and when to the immutable rättelse log, so the original stays readable. Amounts are kronor; a replacement line in a foreign currency also carries its currency, amount_in_currency and exchange_rate. Standard BAS accounts missing from the chart are added first. Idempotent. Dry-runnable: the dry run shows the struck, added and resulting lines and writes nothing.',
     useWhen:
-      'A posted verifikat in an open, unlocked period was booked on the wrong account or with a wrong amount split, e.g. 5410 that should have been 5420, and the user wants it fixed inside the verifikat the way Fortnox "ändra verifikat" does.',
+      'A posted verifikat in an open, unlocked period was booked on the wrong account or with a wrong amount split, e.g. 5410 that should have been 5420, or a line\'s kronor are right but its currency, amount in the currency or rate is missing or wrong, and the user wants it fixed inside the verifikat the way Fortnox "ändra verifikat" does.',
     doNotUseFor:
-      'Locked or closed periods (storno: POST /journal-entries/{id}/correct), foreign-currency lines, lines with a linked underlag, storno/year-end/VAT-settlement entries, drafts (PATCH /journal-entries/{id}), or cancelling a whole verifikat (/reverse).',
+      'Locked or closed periods (storno: POST /journal-entries/{id}/correct), lines with a linked underlag, storno/year-end/VAT-settlement entries, drafts (PATCH /journal-entries/{id}), or cancelling a whole verifikat (/reverse).',
     pitfalls: [
       INLINE_ENVELOPE_PITFALL,
       'The resulting verifikat must balance (sum debit = sum credit > 0): 400 JOURNAL_ENTRY_NOT_BALANCED otherwise. Amounts are SEK with at most two decimals; account numbers are 4-digit strings.',
-      'strike_line_ids must be ids of this verifikat\'s lines (GET /journal-entries/{id}); a line in foreign currency or with a linked underlag cannot be struck (409 JOURNAL_RATTELSE_REFUSED).',
+      'strike_line_ids must be ids of this verifikat\'s lines (GET /journal-entries/{id}); a line with a linked underlag cannot be struck (409 JOURNAL_RATTELSE_REFUSED).',
+      'A line in a foreign currency needs currency (three letters), amount_in_currency and exchange_rate, both above zero; a line with no currency, or SEK, is kronor and stores neither. Striking a foreign-currency line needs currency on every added line (its code, or SEK to put it in kronor): 409 JOURNAL_RATTELSE_REFUSED otherwise.',
       'A verifikat linked to a bank transaction may only change its bank-account net to the linked bank amount; linked customer/supplier payments keep their 15xx/24xx net. The dry run flags bank_anchor_check; the commit is authoritative.',
-      'Striking and re-adding identical lines answers 400 MEANINGLESS_CORRECTION.',
+      'Striking and re-adding identical lines, currency facts included, answers 400 MEANINGLESS_CORRECTION.',
+      "A booked payroll run's entry returns 409 SALARY_RUN_CORRECTION_OWN_FLOW (error.details.salaryRunId): correct the run through its own correction (error.recovery_hint). Refused only while that correction can act: once another entry of the run lies in a locked or closed period, or on or before the company lock date, the lines are struck here.",
     ],
     example: {
       request: {
@@ -202,7 +216,9 @@ export const journalEntriesStrikeLines = defineOperation({
         .array(InlineRattelseLineSchema)
         .max(100)
         .default([])
-        .describe('Replacement lines, SEK only: account_number as a 4-digit string, one non-zero side per line.'),
+        .describe(
+          'Replacement lines in kronor: account_number as a 4-digit string, one non-zero side per line; a foreign-currency line adds currency, amount_in_currency and exchange_rate.',
+        ),
     })
     .refine((body) => body.strike_line_ids.length > 0 || body.lines.length > 0, {
       message: 'Rättelsen måste stryka eller lägga till minst en rad',
@@ -221,6 +237,7 @@ export const journalEntriesStrikeLines = defineOperation({
     'ACCOUNTS_NOT_IN_CHART',
     'MEANINGLESS_CORRECTION',
     'IMPORT_VAT_WITHOUT_BASE',
+    'SALARY_RUN_CORRECTION_OWN_FLOW',
     'JOURNAL_RATTELSE_REFUSED',
     'JOURNAL_RATTELSE_PERIOD_LOCKED',
     'JOURNAL_RATTELSE_FAILED',
@@ -234,9 +251,9 @@ export const journalEntriesStrikeLines = defineOperation({
     name: 'gnubok_correct_entry_lines',
     title: 'Correct Voucher Lines (Inline Rättelse)',
     description:
-      'Stage an inline rättelse: strike lines of a posted verifikat and add balanced replacement lines in the same verifikat, originals kept in the rättelse log (BFL 5 kap 5 §). Open, unlocked periods, SEK only. Locked: gnubok_correct_entry.',
+      'Stage an inline rättelse: strike lines of a posted verifikat and add balanced replacement lines in the same verifikat, originals kept in the rättelse log (BFL 5 kap 5 §). Open, unlocked periods; kronor amounts, a foreign line adds its currency facts. Locked: gnubok_correct_entry.',
     keywords: ['rättelse', 'stryk rad', 'ändra verifikat', 'fel konto', 'rätta konto', 'radrättelse'],
-    stage: { pendingType: 'correct_entry_lines_inline', title: () => 'Rättelse av rader i verifikat' },
+    stage: { pendingType: 'correct_entry_lines_inline', title: () => stagedTitle('correct_entry_lines_inline')`Rättelse av rader i verifikat` },
   },
   run: async (ctx, { journal_entry_id, strike_line_ids, lines }, { dryRun }) => {
     const outcome = await strikeJournalEntryLines(
@@ -250,11 +267,18 @@ export const journalEntriesStrikeLines = defineOperation({
           credit_amount: l.credit_amount,
           ...(l.line_description !== undefined ? { line_description: l.line_description } : {}),
           ...(l.dimensions !== undefined ? { dimensions: l.dimensions } : {}),
+          ...(l.currency !== undefined ? { currency: l.currency } : {}),
+          ...(l.amount_in_currency !== undefined ? { amount_in_currency: l.amount_in_currency } : {}),
+          ...(l.exchange_rate !== undefined ? { exchange_rate: l.exchange_rate } : {}),
         })),
       },
       { dryRun },
     )
     if (!outcome.ok || outcome.dryRun) return outcome
+    // The verifikat as the rättelse left it meets an open bank row it books,
+    // as a posting does: a line added on a bank account books one from now on
+    // (lib/reconciliation/voucher-bank-link.ts).
+    await linkOpenBankRowsToCorrectedVoucher(ctx.supabase, ctx.companyId, ctx.userId, journal_entry_id, ctx.log)
     const d = outcome.data
     return {
       ...outcome,
@@ -352,7 +376,7 @@ export const journalEntriesRedate = defineOperation({
     keywords: ['flytta verifikat', 'fel datum', 'fel år', 'byt period', 'ändra datum', 'omdatera'],
     stage: {
       pendingType: 'redate_entry',
-      title: (input) => `Flytta verifikat till ${String(input.new_entry_date ?? '')}`,
+      title: (input) => stagedTitle('redate_entry')`Flytta verifikat till ${String(input.new_entry_date ?? '')}`,
     },
   },
   run: async (ctx, { journal_entry_id, new_entry_date, allow_deep_chain }, { dryRun }) => {
@@ -365,6 +389,9 @@ export const journalEntriesRedate = defineOperation({
     })
     if (!outcome.ok || outcome.dryRun) return outcome
     const { reversal, corrected } = outcome.data
+    // The verifikat posted on its new date meets an open bank row it books
+    // (lib/reconciliation/voucher-bank-link.ts).
+    await linkOpenBankRowsToCorrectedVoucher(ctx.supabase, ctx.companyId, ctx.userId, corrected.id, ctx.log)
     return {
       ...outcome,
       data: {
@@ -567,7 +594,7 @@ export const journalEntriesCancelDraft = defineOperation({
       'Only status draft can be cancelled: a posted entry answers CANNOT_CANCEL_NON_DRAFT with details.currentStatus.',
       'A draft in a locked or closed period, or behind the company lock date, answers PERIOD_LOCKED: the lock is the user\'s decision, never lift it to make a cancel fit.',
       'A draft that is already cancelled is not staged again (JOURNAL_ENTRY_ALREADY_CANCELLED): nothing is left to do.',
-      'A draft that holds underlag is refused with DRAFT_HAS_DOCUMENTS (details.documents lists them): a cancelled draft\'s documents can never be moved to another verifikat, so it must be booked instead.',
+      'A draft that holds underlag is refused with DRAFT_HAS_DOCUMENTS (details.documents lists them): a cancelled draft\'s documents can never be moved to another verifikat. The user deletes the draft in Accounted instead (Bokföring › the verifikat › Fler alternativ › Radera utkast), which keeps the documents so they can be linked to another verifikat, or books it.',
     ],
     example: {
       request: { journal_entry_id: '0e9c…' },
@@ -595,7 +622,7 @@ export const journalEntriesCancelDraft = defineOperation({
     keywords: ['utkast', 'makulera utkast', 'ta bort utkast', 'radera utkast', 'draft', 'delete draft', 'discard draft'],
     stage: {
       pendingType: 'cancel_draft_entry',
-      title: () => 'Makulera utkast till verifikat',
+      title: () => stagedTitle('cancel_draft_entry')`Makulera utkast till verifikat`,
     },
   },
   run: async (ctx, { journal_entry_id }, { dryRun }) => {
@@ -617,12 +644,17 @@ export const journalEntriesCancelDraft = defineOperation({
 
 /** "A142", or "utkast" for a draft that holds no voucher number yet. */
 function voucherLabel(preview: Record<string, unknown>): string {
+  return String(voucherTitleLabel(preview))
+}
+
+/** voucherLabel in a staged title: "utkast" in the approver's language. */
+function voucherTitleLabel(preview: Record<string, unknown>) {
   return preview.voucher_number
     ? formatVoucher({
         voucher_series: preview.voucher_series as string | null | undefined,
         voucher_number: preview.voucher_number as number | null | undefined,
       })
-    : 'utkast'
+    : stagedTitle('draft_voucher')`utkast`
 }
 
 export const journalEntriesSetNote = defineOperation({
@@ -678,8 +710,8 @@ export const journalEntriesSetNote = defineOperation({
       pendingType: 'set_voucher_note',
       title: (_input, preview = {}) =>
         preview.new_notes === null
-          ? `Rensa anteckning på verifikat ${voucherLabel(preview)}`
-          : `Anteckning på verifikat ${voucherLabel(preview)}`,
+          ? stagedTitle('clear_voucher_note')`Rensa anteckning på verifikat ${voucherTitleLabel(preview)}`
+          : stagedTitle('set_voucher_note')`Anteckning på verifikat ${voucherTitleLabel(preview)}`,
       preview: (_input, preview) => ({
         journal_entry_id: preview.journal_entry_id,
         voucher: voucherLabel(preview),
@@ -694,6 +726,80 @@ export const journalEntriesSetNote = defineOperation({
     },
   },
   run: (ctx, { journal_entry_id, notes: note }, { dryRun }) => setJournalEntryNote(ctx, journal_entry_id, note, { dryRun }),
+})
+
+// ---------------------------------------------------------------------------
+// journal-entries.set-eu-sale-buyer
+// ---------------------------------------------------------------------------
+
+export const journalEntriesSetEuSaleBuyer = defineOperation({
+  id: 'journal-entries.set-eu-sale-buyer',
+  kind: 'write',
+  scope: 'bookkeeping:write',
+  risk: 'high',
+  reversible: true,
+  docs: {
+    summary: 'Name the buyer of an EU sale booked without a customer invoice, so the periodisk sammanställning files it.',
+    description:
+      'The periodisk sammanställning lists EU sales per buyer VAT number (SFL 35 kap 2 §) and finds the buyer through the invoice register. A sale booked by hand, imported with SIE or migrated from another system has none, so it is reported as an UNATTRIBUTED_EU_SALE warning. This names a customer (another EU country and a VAT number on the customer card) as the buyer of that verifikat, under kontantmetoden and faktureringsmetoden alike; the sammanställning then files the sale under the customer. The buyer is stored beside the verifikat, which is not changed, on the original of its storno/rättelse chain, so a storno and its correction follow it. null removes the buyer. Idempotent. Dry-runnable.',
+    useWhen: 'An UNATTRIBUTED_EU_SALE warning in the periodisk sammanställning names a verifikat, and the user says who the buyer is.',
+    doNotUseFor:
+      'A sale booked from a customer invoice in Accounted (the invoice\'s customer is the buyer: EU_SALE_BUYER_INVOICE_LINKED), or rebooking the sale: the amounts and the period stay the ledger\'s.',
+    pitfalls: [
+      'Use the journalEntryId of the UNATTRIBUTED_EU_SALE warning.',
+      'The customer needs a country in the EU outside Sweden and a VAT number (EU_SALE_BUYER_CUSTOMER_NOT_EU): set them on the customer first.',
+      'One buyer per sale: a sale that was several buyers\' cannot be split here.',
+      'The buyer belongs to the whole rättelse chain and is stored on its original: when the dry run\'s sale_entry_date is in an earlier period whose sammanställning was filed, tell the user to file a correction for that period too.',
+    ],
+    example: {
+      request: { customer_id: '4f1a…' },
+      response: {
+        data: { journal_entry_id: '0e9c…', sale_journal_entry_id: '0e9c…', customer_id: '4f1a…', customer_name: 'Beispiel GmbH' },
+        meta: META_EXAMPLE,
+      },
+    },
+  },
+  input: z.object({
+    journal_entry_id: JOURNAL_ENTRY_ID,
+    customer_id: z.string().uuid().nullable().describe('The buyer: a customer in another EU country with a VAT number; null removes the buyer.'),
+  }),
+  output: z.object({
+    journal_entry_id: z.string().uuid(),
+    sale_journal_entry_id: z.string().uuid(),
+    customer_id: z.string().uuid().nullable(),
+    customer_name: z.string().nullable(),
+  }),
+  errorCodes: [
+    'JOURNAL_ENTRY_NOT_FOUND',
+    'CUSTOMER_NOT_FOUND',
+    'EU_SALE_BUYER_NOT_POSTED',
+    'EU_SALE_BUYER_INVOICE_LINKED',
+    'EU_SALE_BUYER_NOT_EU_SALE',
+    'EU_SALE_BUYER_CUSTOMER_NOT_EU',
+    'EU_SALE_BUYER_FAILED',
+  ],
+  http: {
+    method: 'PUT',
+    path: '/api/v1/companies/:companyId/journal-entries/:id/eu-sale-buyer',
+    pathParams: { id: 'journal_entry_id' },
+  },
+  mcp: {
+    name: 'gnubok_set_eu_sale_buyer',
+    title: 'Set EU Sale Buyer (Periodisk Sammanställning)',
+    description:
+      'Stage naming the buyer (an EU customer with a VAT number) of an EU sale booked without a customer invoice, so the periodisk sammanställning files it; null removes it. Resolves UNATTRIBUTED_EU_SALE under either accounting method. The verifikat is not changed.',
+    visibility: 'search',
+    keywords: ['periodisk sammanställning', 'köpare', 'eu-försäljning', 'unattributed_eu_sale', 'vat-nummer', 'buyer', 'ec sales list'],
+    hints: { idempotent: true },
+    stage: {
+      pendingType: 'set_eu_sale_buyer',
+      title: (_input, preview = {}) =>
+        preview.new_customer_id === null
+          ? stagedTitle('clear_eu_sale_buyer')`Ta bort köparen på verifikat ${String(preview.voucher ?? '')}`
+          : stagedTitle('set_eu_sale_buyer')`Köpare ${String(preview.new_customer_name ?? '')} på verifikat ${String(preview.voucher ?? '')}`,
+    },
+  },
+  run: (ctx, { journal_entry_id, customer_id }, { dryRun }) => setEuSaleBuyer(ctx, journal_entry_id, customer_id, { dryRun }),
 })
 
 // ---------------------------------------------------------------------------
@@ -830,12 +936,99 @@ export const journalEntriesBatchNoDocumentRequired = defineOperation({
       pendingType: 'mark_no_document_required',
       title: (input) => {
         const n = new Set(Array.isArray(input.journal_entry_ids) ? input.journal_entry_ids : []).size
-        return n === 1 ? 'Inget underlag krävs för 1 verifikat' : `Inget underlag krävs för ${n} verifikat`
+        return n === 1 ? stagedTitle('mark_no_document_required_one')`Inget underlag krävs för 1 verifikat` : stagedTitle('mark_no_document_required')`Inget underlag krävs för ${n} verifikat`
       },
     },
   },
   run: (ctx, { journal_entry_ids, reason }, { dryRun }) =>
     batchSetNoDocumentRequired(ctx, journal_entry_ids, reason ?? null, { dryRun }),
+})
+
+export const journalEntriesFilterNoDocumentRequired = defineOperation({
+  id: 'journal-entries.filter-no-document-required',
+  kind: 'write',
+  scope: 'bookkeeping:write',
+  risk: 'medium',
+  reversible: true,
+  docs: {
+    summary: 'Mark every verifikat missing underlag in a period, series or date range as "Inget underlag krävs", in one call.',
+    description: `${NO_DOC_BASIS} The set is the one the verifikat list shows under Visa saknade underlag, narrowed by period, series and dates and taken across every page: the list's Markera alla utan underlag for an agent, where the id batch takes at most ${NO_DOC_BATCH_MAX} ids. Imported verifikat, whose underlag is expected where the earlier books were kept, are not in the set unless include_imported. At least one of period_id, series, date_from or date_to. Idempotent. Dry-runnable: the dry run counts what would be marked.`,
+    useWhen:
+      'The user has confirmed that every verifikat missing underlag in a range has none by nature (bokslutsposter, periodiseringar, transfers between own accounts) and wants them out of the worklist without approving page after page of ids.',
+    doNotUseFor:
+      'Waiving receipts that are missing (find and attach them), or imported verifikat: their underlag is expected where the earlier books were kept, so they need no mark.',
+    pitfalls: [
+      'Dry-run first and tell the user the count (data.would_exempt) before staging it.',
+      'The write reads the set again when it runs: a verifikat booked into the range after the dry run is marked too.',
+      'Undo per verifikat with DELETE /journal-entries/{id}/no-document-required.',
+    ],
+    example: {
+      request: { period_id: '3f1a…', series: 'C', reason: 'Bokslutsposter, egen handling' },
+      response: { data: { exempted: 42 }, meta: META_EXAMPLE },
+    },
+  },
+  input: z
+    .object({
+      period_id: z.string().uuid().optional().describe('Räkenskapsår (fiscal period id) the verifikat belong to.'),
+      series: z
+        .string()
+        .regex(/^[A-Z]$/, 'One verifikationsserie letter, A-Z')
+        .optional()
+        .describe('One verifikationsserie, A-Z.'),
+      date_from: isoDateSchema.optional().describe('First entry date, YYYY-MM-DD.'),
+      date_to: isoDateSchema.optional().describe('Last entry date, YYYY-MM-DD.'),
+      include_imported: z
+        .boolean()
+        .optional()
+        .describe('Also imported verifikat, whose underlag is expected where the earlier books were kept. Default false: they need no mark.'),
+      reason: NO_DOC_REASON,
+    })
+    .refine((v) => !!(v.period_id || v.series || v.date_from || v.date_to), {
+      message: 'Send at least one of period_id, series, date_from or date_to.',
+    }),
+  output: z.object({ exempted: z.number().int() }),
+  errorCodes: ['NO_DOC_REQUIRED_FAILED', 'VALIDATION_ERROR'],
+  http: { method: 'POST', path: '/api/v1/companies/:companyId/journal-entries/no-document-required/by-filter' },
+  mcp: {
+    name: 'gnubok_mark_no_document_required_by_filter',
+    title: 'Mark Missing Underlag by Filter',
+    description:
+      'Stage "Inget underlag krävs" on every verifikat missing underlag in a period, series or date range, across all pages (dry-run counts them). Only what has no underlag by nature; imported verifikat need no mark.',
+    // The id batch keeps the waiver words (guessed waiver names find it
+    // first); this one is found by range: all of them, a series, a year.
+    keywords: ['markera alla utan underlag', 'alla saknade underlag', 'saknade underlag per serie', 'saknade underlag per räkenskapsår', 'by filter', 'bulk no document required'],
+    stage: {
+      pendingType: 'mark_no_document_required_by_filter',
+      title: (input) => {
+        const series = typeof input.series === 'string' ? stagedTitle('voucher_series')`serie ${input.series}` : null
+        const range =
+          typeof input.date_from === 'string' || typeof input.date_to === 'string'
+            ? mapTitleText(
+                stagedTitle('date_range')`${typeof input.date_from === 'string' ? input.date_from : ''} till ${typeof input.date_to === 'string' ? input.date_to : ''}`,
+                (text) => text.trim(),
+              )
+            : null
+        const title =
+          series && range
+            ? stagedTitle('mark_no_document_required_in_both')`Inget underlag krävs för saknade underlag i ${series}, ${range}`
+            : series || range
+              ? stagedTitle('mark_no_document_required_in')`Inget underlag krävs för saknade underlag i ${series ?? range}`
+              : stagedTitle('mark_no_document_required_in_fiscal_year')`Inget underlag krävs för saknade underlag i räkenskapsåret`
+        // The approver is told when the set also takes the imported
+        // verifikat, whose underlag is in the earlier system.
+        return input.include_imported === true
+          ? stagedTitle('mark_no_document_required_with_imported')`${title}, även importerade verifikat`
+          : title
+      },
+    },
+  },
+  run: (ctx, { period_id, series, date_from, date_to, include_imported, reason }, { dryRun }) =>
+    filterSetNoDocumentRequired(
+      ctx,
+      { periodId: period_id, series, dateFrom: date_from, dateTo: date_to, includeImported: include_imported === true },
+      reason ?? null,
+      { dryRun },
+    ),
 })
 
 // ---------------------------------------------------------------------------

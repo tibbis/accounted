@@ -19,8 +19,10 @@ export interface NEDeclarationRutor {
 /**
  * NE-bilaga balansräkning (sammandrag), B1-B16, at the end of the
  * räkenskapsår. Which BAS accounts feed each one: NE_BALANCE_RANGES in
- * ne-engine.ts (BAS kopplingstabell NE_EJ_K1). B10 is the form's
- * "Eget kapital (tillgångar - skulder)": assets less B11-B16.
+ * ne-engine.ts (BAS kopplingstabell NE_EJ_K1), with the förenklat
+ * årsbokslut's moms, punktskatt and arbetsgivar debts in B14 or B8
+ * (NE_FORENKLAT_TAX_GROUPS, SKV 282). B10 is the form's "Eget kapital
+ * (tillgångar - skulder)": assets less B11-B16.
  */
 export interface NEBalansRutor {
   B1: number   // Immateriella anläggningstillgångar
@@ -36,7 +38,7 @@ export interface NEBalansRutor {
   B11: number  // Obeskattade reserver
   B12: number  // Avsättningar
   B13: number  // Låneskulder
-  B14: number  // Skatteskulder (BAS: nothing is reported here for an enskild firma)
+  B14: number  // Skatteskulder: momsskuld, arbetsgivaravgifter and personalskatt (förenklat årsbokslut; empty under NE_EJ_K1)
   B15: number  // Leverantörsskulder
   B16: number  // Övriga skulder
 }
@@ -161,7 +163,8 @@ export interface NEDeclaration {
 
 // A complete SRU submission: two files (INFO.SRU + BLANKETTER.SRU), ISO 8859-1 encoded by the route.
 export interface SRUSubmission {
-  infoSru: string
+  /** Null without a fileable postnummer and postort: the e-tjänst import reads BLANKETTER.SRU alone. */
+  infoSru: string | null
   blanketterSru: string
   generatedAt: string
 }

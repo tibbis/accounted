@@ -2,7 +2,7 @@
 
 import dynamic from 'next/dynamic'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
-import { Skeleton } from '@/components/ui/skeleton'
+import { ChartCardSkeleton } from '@/components/reports/ChartCardSkeleton'
 import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
 import { KPIFreshness } from '@/components/kpi/KPIFreshness'
 import {
@@ -15,6 +15,8 @@ import {
 import { useReportData } from '@/lib/hooks/use-report-data'
 import { formatAmount } from '@/lib/utils'
 import { NET_RESULT_LABEL } from '@/lib/reports/income-definitions'
+import { incomeStatementLayout, type IncomeStatementClass8Block } from '@/lib/reports/financial-statement-pdf'
+import { RESULT_AFTER_FINANCIAL_LABEL } from '@/lib/reports/class-8-groups'
 import type { MonthlyDataPoint } from '@/components/reports/IncomeExpenseChart'
 import type { DateRangeValue } from '@/components/common/ReportDateRange'
 import type { DimensionFilterValue } from '@/components/reports/DimensionFilter'
@@ -25,10 +27,10 @@ import type { AccountDrilldown } from '@/components/reports/drilldown-click'
 // content) render without waiting for the charting bundle.
 const IncomeExpenseChart = dynamic(
   () => import('@/components/reports/IncomeExpenseChart').then((m) => m.IncomeExpenseChart),
-  { ssr: false, loading: () => <Skeleton className="h-64 w-full" /> },
+  { ssr: false, loading: () => <ChartCardSkeleton titleKey="chart_income_expenses" /> },
 )
 
-export default function IncomeStatementView({ periodId, dateRange, dimensionFilter = null, drilldown }: { periodId: string; dateRange: DateRangeValue; dimensionFilter?: DimensionFilterValue | null; drilldown: AccountDrilldown }) {
+export default function IncomeStatementView({ periodId, dateRange, dimensionFilter = null, drilldown }: { periodId: string; dateRange: DateRangeValue; dimensionFilter?: DimensionFilterValue | null; drilldown?: AccountDrilldown }) {
   const reportQs = reportQuery(periodId, dateRange, dimensionFilter)
   const { data, dataStatus, loading, error, refetch } = useReportData<IncomeStatementReport>(
     `/api/reports/income-statement?${reportQs}`,
@@ -63,6 +65,10 @@ export default function IncomeStatementView({ periodId, dateRange, dimensionFilt
     )
   }
 
+  const layout = incomeStatementLayout(data)
+  const aboveTheLine = layout.class8.filter((block) => block.group.aboveResultAfterFinancial)
+  const belowTheLine = layout.class8.filter((block) => !block.group.aboveResultAfterFinancial)
+
   return (
     <div className="space-y-4">
       <ReportExportMenu
@@ -77,8 +83,12 @@ export default function IncomeStatementView({ periodId, dateRange, dimensionFilt
           Nyckeltal. */}
       {dataStatus && <KPIFreshness status={dataStatus} />}
 
-      {!monthlyLoading && monthlyData.length > 0 && (
-        <IncomeExpenseChart months={monthlyData} />
+      {/* The months are their own read, later than the figures: the chart's
+          card holds its place above the tables until they are here. */}
+      {monthlyLoading ? (
+        <ChartCardSkeleton titleKey="chart_income_expenses" />
+      ) : (
+        monthlyData.length > 0 && <IncomeExpenseChart months={monthlyData} />
       )}
 
       {/* Revenue */}
@@ -110,41 +120,53 @@ export default function IncomeStatementView({ periodId, dateRange, dimensionFilt
         </CardContent>
       </Card>
 
-      {/* Operating result */}
-      <Card>
-        <CardContent className="flex items-baseline justify-between">
-          <span className="text-sm font-medium">Rörelseresultat</span>
-          <span className={`font-display text-xl tabular-nums ${data.total_revenue - data.total_expenses >= 0 ? 'text-success' : 'text-destructive'}`}>
-            {formatAmount(data.total_revenue - data.total_expenses)} kr
-          </span>
-        </CardContent>
-      </Card>
+      <ResultLine label="Rörelseresultat" amount={layout.operatingResult} />
 
-      {/* Financial items */}
-      {data.financial_sections.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Finansiella poster</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <ReportSectionTable
-              sections={data.financial_sections}
-              drilldown={drilldown}
-              footer={{ label: 'Summa finansiella poster', amount: data.total_financial }}
-            />
-          </CardContent>
-        </Card>
+      {/* Class 8 in the uppställningsform's blocks, as the PDF prints it:
+          Finansiella poster, then Resultat efter finansiella poster, then
+          Bokslutsdispositioner and Skatter. */}
+      {aboveTheLine.map((block) => (
+        <Class8BlockCard key={block.group.key} block={block} drilldown={drilldown} />
+      ))}
+      {layout.resultAfterFinancial !== null && (
+        <ResultLine label={RESULT_AFTER_FINANCIAL_LABEL} amount={layout.resultAfterFinancial} />
       )}
+      {belowTheLine.map((block) => (
+        <Class8BlockCard key={block.group.key} block={block} drilldown={drilldown} />
+      ))}
 
-      {/* Net result */}
-      <Card>
-        <CardContent className="flex items-baseline justify-between">
-          <span className="text-sm font-medium">{NET_RESULT_LABEL}</span>
-          <span className={`font-display text-xl tabular-nums ${data.net_result >= 0 ? 'text-success' : 'text-destructive'}`}>
-            {formatAmount(data.net_result)} kr
-          </span>
-        </CardContent>
-      </Card>
+      <ResultLine label={NET_RESULT_LABEL} amount={data.net_result} />
     </div>
+  )
+}
+
+/** A result line between the statement's blocks: Rörelseresultat and the lines after it. */
+function ResultLine({ label, amount }: { label: string; amount: number }) {
+  return (
+    <Card>
+      <CardContent className="flex items-baseline justify-between">
+        <span className="text-sm font-medium">{label}</span>
+        <span className={`font-display text-xl tabular-nums ${amount >= 0 ? 'text-success' : 'text-destructive'}`}>
+          {formatAmount(amount)} kr
+        </span>
+      </CardContent>
+    </Card>
+  )
+}
+
+function Class8BlockCard({ block, drilldown }: { block: IncomeStatementClass8Block; drilldown?: AccountDrilldown }) {
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">{block.group.heading}</CardTitle>
+      </CardHeader>
+      <CardContent>
+        <ReportSectionTable
+          sections={block.sections}
+          drilldown={drilldown}
+          footer={{ label: block.group.totalLabel, amount: block.total }}
+        />
+      </CardContent>
+    </Card>
   )
 }

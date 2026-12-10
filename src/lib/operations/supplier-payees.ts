@@ -12,6 +12,7 @@
 import { z } from 'zod'
 import { decideSupplierPayee } from '@/lib/payments/payee-alerts'
 import { defineOperation } from './types'
+import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 export const supplierPayeesConfirm = defineOperation({
   id: 'supplier-payees.confirm',
@@ -32,7 +33,7 @@ export const supplierPayeesConfirm = defineOperation({
     doNotUseFor: 'Paying the invoice (gnubok_prepare_payments) or editing the supplier (gnubok_update_supplier).',
     pitfalls: [
       'SUPPLIER_PAYEE_NOTHING_TO_DECIDE: the invoice states no account the supplier card lacks.',
-      'Approval happens in Accounted only; gnubok_approve_pending_operation refuses this type.',
+      'Only a person approves it: in Accounted, or with their own BankID through the staged answer\'s bankid_approval.url; gnubok_approve_pending_operation refuses this type.',
       'Changed bank details on an invoice are the classic invoice fraud: never stage this on the invoice\'s own word.',
     ],
     example: {
@@ -77,7 +78,10 @@ export const supplierPayeesConfirm = defineOperation({
       title: (_input, preview) => {
         const supplier = typeof preview?.supplier_name === 'string' && preview.supplier_name ? preview.supplier_name : null
         const account = typeof preview?.invoice_account === 'string' ? preview.invoice_account : null
-        return `Godkänn nya bankuppgifter${supplier ? ` hos ${supplier}` : ''}${account ? `: ${account}` : ''}`
+        const tail = account ? `: ${account}` : ''
+        return supplier
+          ? stagedTitle('confirm_supplier_payee')`Godkänn nya bankuppgifter hos ${supplier}${tail}`
+          : stagedTitle('confirm_supplier_payee_unnamed')`Godkänn nya bankuppgifter${tail}`
       },
     },
   },

@@ -16,6 +16,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
+import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import {
   DEFAULT_REVENUE_ACCOUNT_BY_RATE,
   ROUNDING_ACCOUNT,
@@ -81,8 +82,8 @@ export default function BulkOrderBookingDialog({
   // Client-side mirror of the server's review guards, so the confirmation
   // describes exactly what will book (convention 10) instead of promising a
   // sweep the server then partially refuses:
-  // - empty vat_breakdown: the prefill would be a ratio-inferred GUESS that
-  //   only the single dialog's editable form may show;
+  // - empty vat_breakdown: the prefill would be the order lines' split, or
+  //   none, that only the single dialog's editable form may show;
   // - a destination outside Sweden that the store's country rules do not
   //   cover: the Swedish accounts would book a sale taxed abroad;
   // - no destination country in a store with country rules: unknown, not
@@ -301,8 +302,12 @@ export default function BulkOrderBookingDialog({
           results: BulkBookOrderResult[]
           booked_count: number
           failed_count: number
+          stopped?: string
         }
       }
+      // A batch a company switch in another tab stopped part-way: the tab
+      // guard checks which company is active and raises its dialog.
+      noteActiveCompanyChanged(body.data.stopped)
       if (body.data.failed_count === 0) {
         toast({
           title: t('bulk_success_title'),

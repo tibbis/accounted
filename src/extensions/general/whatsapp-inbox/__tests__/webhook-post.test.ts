@@ -725,6 +725,40 @@ describe('POST /webhook', () => {
       expect(reply.body).toContain('Bolaget AB')
     })
 
+    it.each([
+      ['names the words for the question list when the list reaches the person', 'c0000000-0000-4000-8000-000000000001', true, true],
+      ['leaves the words out when the list is on for none of the person\'s companies', 'c0000000-0000-4000-8000-000000000002', false, true],
+      ['leaves the words out when the company has not said yes to the agent\'s questions', 'c0000000-0000-4000-8000-000000000001', false, false],
+    ])('welcome: %s', async (_name, rollout, named, saidYes) => {
+      process.env.COMPANY_QUESTIONS_COMPANY_IDS = rollout
+      const company = 'c0000000-0000-4000-8000-000000000001'
+      const { enqueue } = mockSupabase()
+      enqueue({ data: null }) // no active link
+      enqueue({ data: { ok: true } }) // quota
+      enqueue({
+        data: { id: 'code-1', user_id: 'user-1', expires_at: new Date(Date.now() + 5 * 60 * 1000).toISOString(), used_at: null },
+      }) // code lookup
+      enqueue({ data: { id: 'code-1' } }) // code claim
+      enqueue({ data: null }) // revoke by phone hash
+      enqueue({ data: null }) // revoke by user
+      enqueue({ data: { id: 'link-9', user_id: 'user-1' } }) // link insert
+      enqueue({ data: { id: 'conv-9' } }) // conversation insert
+      enqueue({ data: null }) // content-free code-message row
+      enqueue({ data: [{ company_id: company }] }) // memberships
+      enqueue({ data: [{ company_id: company, role: 'owner', companies: { name: 'Bolaget AB' } }] }) // memberships with roles: does the list reach the person
+      // The answers to the agent's questions, read only for a company the list is switched on for.
+      if (rollout === company) enqueue({ data: saidYes ? [{ company_id: company }] : [] })
+      enqueue({ data: { name: 'Bolaget AB' } }) // company name
+
+      await route.handler(signedRequest(envelope({ messages: [textMessage('ac-7kp4qf')] })))
+
+      expect(sendTextMock).toHaveBeenCalledTimes(1)
+      const reply = sendTextMock.mock.calls[0][1]
+      expect(reply.template).toBe(TEMPLATE.m3Linked)
+      expect(reply.body).toContain('Bolaget AB')
+      expect(reply.body.includes('*inga frågor*')).toBe(named)
+    })
+
     it('replies M2 to an unknown code', async () => {
       const { enqueue } = mockSupabase()
       enqueue({ data: null })
@@ -951,6 +985,83 @@ describe('POST /webhook', () => {
         ),
       )
       expect(sendTextMock.mock.calls[0][1].template).toBe(TEMPLATE.m15Unsupported)
+    })
+
+    /** What Meta sends when photos go out as an album: a message of type
+     *  'unsupported' naming the album. Its photos may follow as messages of
+     *  their own, or never come. */
+    function albumMarker(overrides: Record<string, unknown> = {}) {
+      return {
+        from: '46701234567',
+        id: 'wamid.ALBUM',
+        timestamp: '1754000000',
+        type: 'unsupported',
+        errors: [
+          {
+            code: 131051,
+            title: 'Message type unknown',
+            message: 'Message type unknown',
+            error_data: { details: 'Message type is currently not supported.' },
+          },
+        ],
+        unsupported: { type: 'album', raw_type: 'album' },
+        ...overrides,
+      }
+    }
+
+    it('an album is kept for the worker, which tells the sender when its photos never come', async () => {
+      const mock = mockSupabase()
+      mock.enqueue({ data: makeLink() })
+      mock.enqueue({ data: { id: 'conv-1' } })
+      mock.enqueue({ data: { id: 'msg-row-1' } })
+      mock.enqueue({ data: null })
+      mock.enqueue({ data: null })
+
+      await route.handler(signedRequest(envelope({ messages: [albumMarker()] })))
+
+      const [row] = mock.findCall('whatsapp_messages', 'insert') as [Record<string, unknown>]
+      expect(row.message_type).toBe('album')
+      expect(row.processing_status).toBe('received')
+      expect(row.error_message).toBeNull()
+      expect(kickMock).toHaveBeenCalledWith(['msg-row-1'])
+      // Nothing yet: the photos usually follow within seconds.
+      expect(sendTextMock).not.toHaveBeenCalled()
+      expect(sendReactionMock).not.toHaveBeenCalled()
+    })
+
+    it('while muted an album is silence like everything else', async () => {
+      const mock = mockSupabase()
+      mock.enqueue({ data: makeLink({ muted_at: '2026-08-01T10:00:00Z' }) })
+      mock.enqueue({ data: { id: 'conv-1' } })
+      mock.enqueue({ data: { id: 'msg-row-1' } })
+      mock.enqueue({ data: null })
+      mock.enqueue({ data: null })
+
+      await route.handler(signedRequest(envelope({ messages: [albumMarker()] })))
+
+      const [row] = mock.findCall('whatsapp_messages', 'insert') as [Record<string, unknown>]
+      expect(row.processing_status).toBe('skipped')
+      expect(kickMock).toHaveBeenCalledWith([])
+      expect(sendTextMock).not.toHaveBeenCalled()
+    })
+
+    it('any other message type Meta cannot deliver stays silent', async () => {
+      const mock = mockSupabase()
+      mock.enqueue({ data: makeLink() })
+      mock.enqueue({ data: { id: 'conv-1' } })
+      mock.enqueue({ data: { id: 'msg-row-1' } })
+      mock.enqueue({ data: null })
+      mock.enqueue({ data: null })
+
+      await route.handler(
+        signedRequest(envelope({ messages: [albumMarker({ unsupported: { type: 'poll', raw_type: 'poll' } })] })),
+      )
+
+      const [row] = mock.findCall('whatsapp_messages', 'insert') as [Record<string, unknown>]
+      expect(row.message_type).toBe('unknown')
+      expect(row.processing_status).toBe('skipped')
+      expect(kickMock).toHaveBeenCalledWith([])
+      expect(sendTextMock).not.toHaveBeenCalled()
     })
   })
 

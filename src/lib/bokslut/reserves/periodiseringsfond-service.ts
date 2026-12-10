@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { fetchEntryLines, type EntryLinesQuery } from '@/lib/bookkeeping/entry-lines'
 import { roundOre } from '@/lib/money'
-import { INK2R_ACCOUNT_MAPPINGS, isAccountInMapping } from '@/lib/reports/ink2/account-mappings'
+import { generateTrialBalance } from '@/lib/reports/trial-balance'
+import { fondMovementsFromTrialBalance } from '@/lib/reports/ink2/periodiseringsfond-uppraekning'
+import type { TrialBalanceRow } from '@/types'
 import type { ProposedDisposition } from '../types'
 import { cohortYearFromAccount } from '@/lib/reports/ink2/periodiseringsfond-cohort'
 
@@ -39,6 +40,7 @@ const SCHABLONINTAKT_RATE_BY_CLOSING_YEAR: Record<number, number> = {
   2024: 0.0262, // SLR 2023-11-30 = 2.62 %
   2025: 0.0196, // SLR 2024-11-30 = 1.96 %
   2026: 0.0255, // SLR 2025-11-30 = 2.55 %
+  2027: 0.0288, // SLR 2026-11-30 = 2.88 %
 }
 
 /**
@@ -92,23 +94,6 @@ export function resolveSchablonintaktRate(
   const hasOpeningBalance = existingFonder.some((f) => f.opening_balance > 0)
   if (!hasOpeningBalance) return 0
   return getSchablonintaktRate(fiscalYear)
-}
-
-/**
- * The accounts that hold periodiseringsfonder: the INK2R 2.29 row of the BAS
- * kopplingstabell (211x-213x), read from the declaration's own mapping so the
- * bokslut's schablonintäkt base and the balance the declaration files as
- * periodiseringsfonder can never cover different accounts.
- */
-const PERIODISERINGSFOND_ACCOUNTS = INK2R_ACCOUNT_MAPPINGS.find(
-  (mapping) => mapping.description === 'Periodiseringsfonder',
-)
-
-function isPeriodiseringsfondAccount(accountNumber: string): boolean {
-  if (!PERIODISERINGSFOND_ACCOUNTS) {
-    throw new Error('INK2R mapping for periodiseringsfonder (2.29) is missing')
-  }
-  return isAccountInMapping(accountNumber, PERIODISERINGSFOND_ACCOUNTS)
 }
 
 /**
@@ -234,112 +219,58 @@ export function proposeAvsattning(input: PfondAvsattningInput): ProposedDisposit
 }
 
 /**
- * List existing periodiseringsfonder by querying the account balance of every
- * 2110-2199 account as of the closing date of the fiscal period, plus the
- * balance at `periodStart` (the schablonintäkt base), and keeping the
- * periodiseringsfond accounts (INK2R 2.29: 211x-213x). IL 30 kap 6a § puts
- * every fond the company has at beskattningsårets ingång in the base,
- * whichever of those accounts it is booked on. Marks any fond whose
- * cohort_year + 6 ≤ closing_year as `must_return_this_year`. Accounts where
- * BOTH balances are zero are dropped; a fond fully återförd during the
- * period is kept (closing 0, opening > 0) so its schablonintäkt survives.
+ * The periodiseringsfonder of one fiscal year, read off the year's trial
+ * balance with every entry included: `opening_balance` is the ingående balans
+ * the trial balance opens each fond account with, `balance` its utgående
+ * balans. The trial balance decides what the year's IB is: the linked IB
+ * verifikat, or for a year without one the balances carried from earlier
+ * years plus a posted IB verifikat on the year's first day that the year does
+ * not link (findUnlinkedOpeningBalance), kept out of the year's movements.
+ * INK2S 4.6a, 4.6d and INK2R 2.29 read the same trial balance rows (4.6d
+ * through fondMovementsFromTrialBalance, as here), so the bokslut's
+ * schablonintäkt, uppräkning and återföringar rest on the fonder the
+ * declaration files.
  *
- * When the period has an opening-balance entry (created by year-end closing
- * of the previous period, dated at period_start), that entry ALREADY carries
- * the accumulated 21xx balances: opening = the OB entry's lines, closing =
- * OB + current-period activity, and pre-period entries are ignored (counting
- * them alongside the OB entry would double every carried fond). Without an
- * OB entry (first fiscal year, plain SIE history) the balances fall back to
- * the full history sum, split at period_start.
+ * This read once summed the fond accounts' lines itself and split them at the
+ * year's first day, which took such an IB verifikat for a movement of the
+ * year: the fond opened at 0, so the bolagsskatt left out the schablonintäkt
+ * INK2S 4.6a declared, and on an account with earlier history it counted
+ * twice.
  */
 export async function listExistingPeriodiseringsfonder(
   supabase: SupabaseClient,
   companyId: string,
-  closingDate: string,
-  periodStart: string,
-  openingBalanceEntryId?: string | null,
+  period: { id: string; period_end: string },
 ): Promise<ExistingFond[]> {
+  const { rows } = await generateTrialBalance(supabase, companyId, period.id, {
+    closingEntry: 'include',
+    // The chart only labels rows; the amounts never depend on it.
+    chart: [],
+  })
+  return existingFonderFromTrialBalance(rows, period.period_end)
+}
+
+/**
+ * The fonder in a fiscal year's trial balance rows (closing entries
+ * included): every INK2R 2.29 account (211x-213x), since IL 30 kap. 6 a §
+ * puts every fond the company has at beskattningsårets ingång in the base,
+ * whichever of those accounts it is booked on. Marks any fond whose
+ * cohort_year + 6 ≤ closing_year as `must_return_this_year`. Accounts where
+ * BOTH balances are zero are dropped; a fond fully återförd during the year
+ * is kept (closing 0, opening > 0) so its schablonintäkt survives.
+ */
+export function existingFonderFromTrialBalance(
+  rows: readonly TrialBalanceRow[],
+  closingDate: string,
+): ExistingFond[] {
   const closingYear = parseInt(closingDate.slice(0, 4), 10)
   if (Number.isNaN(closingYear)) {
     throw new Error(`Invalid closing date: ${closingDate}`)
   }
-  // Full validity parse: '2025-02-31' passes a shape regex but would silently
-  // misclassify every entry in the opening/closing split below.
-  const periodStartParsed = new Date(`${periodStart}T00:00:00Z`)
-  if (
-    !/^\d{4}-\d{2}-\d{2}$/.test(periodStart)
-    || Number.isNaN(periodStartParsed.getTime())
-    || periodStartParsed.toISOString().slice(0, 10) !== periodStart
-  ) {
-    throw new Error(`Invalid period start: ${periodStart}`)
-  }
-
-  // Sum debit/credit per 21xx account up to and including the closing date.
-  // Two-step entry-lines fetch (see lib/bookkeeping/entry-lines.ts): drives
-  // the query from journal_entries and paginates, instead of the old
-  // journal_entries!inner embed that scanned all tenants' lines and silently
-  // truncated at PostgREST's 1000-row cap. The parent entry_date is attached
-  // per line so opening balances need no second query.
-  type Row = {
-    account_number: string
-    debit_amount: number | string | null
-    credit_amount: number | string | null
-    journal_entry_id?: string
-    journal_entries?: { entry_date?: string }
-  }
-  let data: Row[]
-  try {
-    data = await fetchEntryLines<Row>({
-      supabase,
-      entryColumns: 'id, entry_date',
-      lineColumns: 'account_number, debit_amount, credit_amount',
-      filterEntries: (q: EntryLinesQuery) =>
-        q
-          .eq('company_id', companyId)
-          // Storno semantics: a reversed entry stays in the ledger and its
-          // storno cancels it. Counting only 'posted' would see the storno's
-          // debit but not the reversed original's credit, producing a
-          // negative phantom balance on the fond account.
-          .in('status', ['posted', 'reversed'])
-          .lte('entry_date', closingDate),
-      filterLines: (q: EntryLinesQuery) =>
-        q.gte('account_number', '2110').lte('account_number', '2199'),
-    })
-  } catch (err) {
-    throw new Error(
-      `Failed to fetch periodiseringsfond balances: ${err instanceof Error ? err.message : String(err)}`,
-    )
-  }
-
-  const byAccount = new Map<string, { closing: number; opening: number }>()
-  for (const row of data) {
-    const delta =
-      (Number(row.credit_amount) || 0) - (Number(row.debit_amount) || 0)
-    const entryDate = row.journal_entries?.entry_date
-    const rec = byAccount.get(row.account_number) ?? { closing: 0, opening: 0 }
-    if (openingBalanceEntryId) {
-      if (row.journal_entry_id === openingBalanceEntryId) {
-        // The OB entry IS the carried balance: opening and closing both.
-        rec.opening += delta
-        rec.closing += delta
-      } else if (typeof entryDate === 'string' && entryDate >= periodStart) {
-        // Current-period activity on top of the carried balance.
-        rec.closing += delta
-      }
-      // Pre-period entries: ignored, their net effect is inside the OB entry.
-    } else {
-      rec.closing += delta
-      if (typeof entryDate === 'string' && entryDate < periodStart) {
-        rec.opening += delta
-      }
-    }
-    byAccount.set(row.account_number, rec)
-  }
 
   const fonder: ExistingFond[] = []
-  for (const [accountNumber, { closing, opening }] of byAccount) {
+  for (const { accountNumber, opening, closing } of fondMovementsFromTrialBalance(rows)) {
     if (Math.abs(closing) < 0.005 && Math.abs(opening) < 0.005) continue
-    if (!isPeriodiseringsfondAccount(accountNumber)) continue
     const cohortYear = cohortYearFromAccount(accountNumber)
     fonder.push({
       account_number: accountNumber,
@@ -367,25 +298,14 @@ export interface PfondAteforingProposal {
   /** One proposal per individual fond being returned. The wizard renders these
    *  as separate cards; mandatory ones (must_return_this_year) cannot be skipped. */
   proposals: ProposedDisposition[]
-  /** Total schablonintäkt computed on the OPENING balance of all 21xx accounts.
-   *  This is NOT booked: it goes into INK2 as a manual adjustment to taxable
-   *  result. Caller (bolagsskatt-calculator) reads this to add to taxable result. */
-  schablonintaktAmount: number
 }
 
 /**
  * Propose periodiseringsfond reversals. Forces reversal of any fond reaching
- * its 6-year limit; offers optional reversal of newer fonder. Also computes
- * the schablonintäkt on the OPENING balance of all 21xx accounts (per IL 30
- * kap 6a §: the base is the fond balance at beskattningsårets ingång, so a
- * fond avsatt in this year's bokslut yields none and a fond fully återförd
- * during the year still yields it in full): caller adds this to taxable
- * result when computing bolagsskatt.
- *
- * @param schablonintaktRate Statslåneräntan 30 nov året före det kalenderår
- *   beskattningsåret går ut, min 0.5 % (IL 30 kap 6a §). Use
- *   {@link getSchablonintaktRate}; caller passes it in because the rate
- *   changes annually and can be overridden per request.
+ * its 6-year limit; offers optional reversal of newer fonder. The
+ * schablonintäkt on the fonder is not an återföring: the bokslut takes it
+ * from the declaration's computation (fondSchablonintakt in
+ * dispositions-proposal-builder).
  */
 export function proposeAteforing(
   existingFonder: ExistingFond[],
@@ -393,21 +313,14 @@ export function proposeAteforing(
     /** Map from account_number to desired return amount. Omit entries the
      *  user does not want to return (mandatory ones are returned regardless). */
     returns?: Record<string, number>
-    /** Schablonintäkt rate as a decimal (0.03 for 3 %). Applied to the
-     *  opening balance of every 21xx account. */
-    schablonintaktRate: number
-  },
+  } = {},
 ): PfondAteforingProposal {
   const proposals: ProposedDisposition[] = []
-  let schablonintaktAmount = 0
 
   for (const fond of existingFonder) {
     const fondName = fond.cohort_year === null
       ? `konto ${fond.account_number}`
       : String(fond.cohort_year)
-    // Schablonintäkt runs on the opening balance regardless of what happens
-    // to the fond during the year.
-    schablonintaktAmount += Math.max(0, fond.opening_balance) * options.schablonintaktRate
 
     // A fond with no (or negative) closing balance has nothing to return.
     // Negative balances are a data anomaly (e.g. a debit-only view of a
@@ -460,8 +373,5 @@ export function proposeAteforing(
     })
   }
 
-  return {
-    proposals,
-    schablonintaktAmount: Math.round(schablonintaktAmount),
-  }
+  return { proposals }
 }

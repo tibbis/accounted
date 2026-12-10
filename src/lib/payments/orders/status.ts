@@ -47,6 +47,19 @@ export const SIGNED_PAYMENT_ORDER_STATUSES: ReadonlySet<PaymentOrderStatus> = ne
   'accepted',
 ])
 
+/**
+ * The statuses of an order whose payment the bank holds, or may hold:
+ * unsigned ('submitted': created at the bank, or being created) or signed, or
+ * being signed (SIGNED_PAYMENT_ORDER_STATUSES). The status sync reads each of
+ * them at the bank (sync.ts), and the database leaves them to the bank when
+ * their invoice closes (cancel_open_payment_orders_for_closed_invoice, migration
+ * 20261010090000 section 7): it records invoice_closed on them and cancels
+ * none. A signed one still executes on its date; an unsigned one never does,
+ * and the status sync asks the bank to cancel it. checkBankHeldPayments
+ * (signed-payment.ts) tells a person or an agent about them.
+ */
+export const BANK_HELD_PAYMENT_ORDER_STATUSES: readonly PaymentOrderStatus[] = ['submitted', ...SIGNED_PAYMENT_ORDER_STATUSES]
+
 /** Ended without the bank paying it. */
 const ENDED_UNPAID_PAYMENT_ORDER_STATUSES: ReadonlySet<string> = new Set(['rejected', 'cancelled', 'failed'])
 
@@ -176,7 +189,7 @@ export const SCHEDULED_PAYMENT_AHEAD_DAYS = 1
  * status sync, UNANSWERED_SIGNING_MINUTES). Signing it again is
  * restartPaymentSigning on that signing, which reads each payment at the
  * bank first; a stopped signing
- * ('failed') is not offered again.
+ * ('failed') is not offered again (isKeptInStoppedSigning).
  */
 export function isSignableAgain(
   order: { status: PaymentOrderStatus | string; provider_payment_id?: string | null; outcome_unknown_at?: string | null; batch_id?: string | null },
@@ -188,6 +201,31 @@ export function isSignableAgain(
     !order.outcome_unknown_at &&
     Boolean(order.batch_id) &&
     batchStatus === 'created'
+  )
+}
+
+/**
+ * The order's payment waits unsigned at the bank in a signing that stopped
+ * ('failed'): the signing could not go on (a create the bank never answered,
+ * a payee refused) or its BankID ended unsigned, and the bank did not confirm
+ * the cancel the stop asked for, so the order kept its payment id
+ * (stopSigningOrders and endFailedSigning, release.ts). Nothing moves it on
+ * by itself: a stopped signing is not offered again (isSignableAgain), the
+ * bank pays nothing unsigned, and the status sync cancels it only once its
+ * invoice closes. So it is not on its way and never reads as such: a person
+ * cancels it (Avbryt), and a payment the bank will not cancel is let go here
+ * (isReleasableUnsigned, lifecycle.ts).
+ */
+export function isKeptInStoppedSigning(
+  order: { status: PaymentOrderStatus | string; provider_payment_id?: string | null; outcome_unknown_at?: string | null; batch_id?: string | null },
+  batchStatus: string | null | undefined,
+): boolean {
+  return (
+    order.status === 'submitted' &&
+    Boolean(order.provider_payment_id) &&
+    !order.outcome_unknown_at &&
+    Boolean(order.batch_id) &&
+    batchStatus === 'failed'
   )
 }
 

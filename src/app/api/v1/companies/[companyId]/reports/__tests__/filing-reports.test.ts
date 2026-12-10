@@ -93,6 +93,7 @@ import { GET as getKpi } from '../kpi/route'
 import { GET as getDimPnl } from '../dimension-pnl/route'
 import { GET as getAuditTrail } from '../../audit-trail/route'
 import { codedRefusal } from '@/lib/errors/refusal'
+import { getEndpointForOperation } from '@/lib/api/v1/registry'
 
 const mockValidate = validateApiKey as ReturnType<typeof vi.fn>
 const mockServiceClient = createServiceClientNoCookies as ReturnType<typeof vi.fn>
@@ -159,6 +160,7 @@ function ink2Declaration() {
     ink2s: { '7650': 1000 },
     breakdown: {},
     totals: { totalAssets: 1, totalEquityLiabilities: 1, operatingResult: 1, aretsResultat: 1 },
+    arsredovisningUpplysningar: { uppdragstagare: null, revision: null },
     companyInfo: { companyName: 'Testbolaget AB', orgNumber: '556677-8899', entityType: 'aktiebolag', addressLine1: 'Gatan 1', postalCode: '11122', city: 'Stockholm', email: null },
     warnings: [],
     sruBlockers: [],
@@ -364,12 +366,27 @@ describe('GET /reports/ne-bilaga and /reports/ne-bilaga/sru', () => {
     expect(body.error.code).toBe('TAX_DECL_NE_SRU_BLOCKED')
     expect(JSON.stringify(body.error)).toContain('Konto 8470')
   })
+
+  // The blankettblock stops at sida 2 R14, and a filöverförd bilaga counts as
+  // filed before the declaration is signed (Skatteverket, "Teknisk
+  // information om filöverföring"): the docs send the file to the e-tjänst
+  // import, where the owner completes the NE, never to Filöverföring.
+  it('documents the file as a partial NE for the e-tjänst import, not for Filöverföring', () => {
+    const endpoint = getEndpointForOperation('reports.ne-bilaga.sru', 'GET')
+    expect(endpoint).toBeDefined()
+    expect(endpoint!.summary).toContain('Inkomstdeklaration 1')
+    expect(endpoint!.summary).not.toContain('upload')
+    expect(endpoint!.description).toContain('It is not the whole NE')
+    expect(endpoint!.description).toContain('R15-R48')
+    expect(endpoint!.doNotUseFor).toContain('Filöverföring')
+    expect(endpoint!.pitfalls.some((p) => p.startsWith('Do not send these files through Skatteverket\'s e-tjänst Filöverföring'))).toBe(true)
+  })
 })
 
 describe('GET /reports/periodisk-sammanstallning and /csv', () => {
   const report = {
     period: { type: 'quarterly', year: 2026, period: 1, start: '2026-01-01', end: '2026-03-31', label: 'Kvartal 1 2026' },
-    rows: [{ country: 'DE', vatNumber: '123456789', services: 42000, goods: 0, triangulation: 0, customerId: null, customerName: 'Beispiel GmbH', hasBlockingIssue: false }],
+    rows: [{ country: 'DE', vatNumber: '123456789', services: 42000, goods: 0, triangulation: 0, booked: { services: true, goods: false, triangulation: false }, customerId: null, customerName: 'Beispiel GmbH', customers: [], hasBlockingIssue: false }],
     warnings: [],
     totals: { services: 42000, goods: 0, triangulation: 0, grand: 42000, rowCount: 1 },
   }
@@ -419,9 +436,69 @@ describe('GET /reports/periodisk-sammanstallning and /csv', () => {
     const res = await get(getPsCsv, '/reports/periodisk-sammanstallning/csv?period_type=quarterly&year=2026&period=1')
     expect(res.status).toBe(200)
     expect(res.headers.get('Content-Disposition')).toContain('attachment')
+    // Letters and digits only, as Skatteverket's rule for the file name allows.
+    expect(res.headers.get('Content-Disposition')).toContain('filename="PeriodiskSammanstallning26Q1SE556677889901.csv"')
     const text = await res.text()
     expect(text.startsWith('SKV574008;')).toBe(true)
     expect(text).toContain('DE123456789')
+  })
+
+  const psCsv = () => get(getPsCsv, '/reports/periodisk-sammanstallning/csv?period_type=quarterly&year=2026&period=1')
+
+  it('CSV: line 2 opens with the stored momsregistreringsnummer, and services sit in the last column', async () => {
+    useClient({ company_settings: { data: { ...filer.data, vat_number: 'SE556677889901' }, error: null } })
+    m.ps.mockResolvedValue(report)
+    const res = await psCsv()
+    expect(res.status).toBe(200)
+    expect((await res.text()).split('\r\n')).toEqual([
+      'SKV574008;',
+      '556677889901;26-1;Anna;0701234567;a@b.se',
+      'DE123456789;;;42000;',
+      '',
+    ])
+  })
+
+  it('CSV: derives the momsregistreringsnummer from the org number when none is stored', async () => {
+    useClient({ company_settings: filer })
+    m.ps.mockResolvedValue(report)
+    const text = await (await psCsv()).text()
+    expect(text.split('\r\n')[1].startsWith('556677889901;26-1;')).toBe(true)
+  })
+
+  it('CSV: 400 PS_REPORT_MISSING_VAT_NUMBER when neither the settings nor the org number give one, before generating', async () => {
+    useClient({ company_settings: { data: { ...filer.data, org_number: '123', vat_number: null }, error: null } })
+    const res = await psCsv()
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('PS_REPORT_MISSING_VAT_NUMBER')
+    expect(body.error.details.field).toBe('vat_number')
+    expect(m.ps).not.toHaveBeenCalled()
+  })
+
+  it('CSV: 400 PS_REPORT_INVALID_FILER_INFO for a phone Skatteverket refuses, before generating', async () => {
+    useClient({ company_settings: { data: { ...filer.data, tax_contact_phone: '(08) 123 45 67' }, error: null } })
+    const res = await psCsv()
+    expect(res.status).toBe(400)
+    const body = await res.json()
+    expect(body.error.code).toBe('PS_REPORT_INVALID_FILER_INFO')
+    expect(body.error.details.field).toBe('tax_contact_phone')
+    expect(JSON.stringify(body.error)).toContain('08-1234567')
+    expect(m.ps).not.toHaveBeenCalled()
+  })
+
+  it('CSV: 400 PS_REPORT_INVALID_FILER_INFO for a contact name over 35 characters', async () => {
+    useClient({ company_settings: { data: { ...filer.data, tax_contact_name: 'A'.repeat(36) }, error: null } })
+    const res = await psCsv()
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.details.field).toBe('tax_contact_name')
+  })
+
+  it('CSV: no e-mail needed, the field is left empty', async () => {
+    useClient({ company_settings: { data: { ...filer.data, tax_contact_email: null }, error: null } })
+    m.ps.mockResolvedValue(report)
+    const res = await psCsv()
+    expect(res.status).toBe(200)
+    expect((await res.text()).split('\r\n')[1]).toBe('556677889901;26-1;Anna;0701234567;')
   })
 })
 

@@ -90,6 +90,7 @@ vi.mock('@/lib/invoices/settle-invoice-payment', () => ({
 
 import { POST } from '../route'
 import { AccountsNotInChartError } from '@/lib/bookkeeping/errors'
+import { getErrorMessage } from '@/lib/errors/get-error-message'
 
 describe('POST /api/invoices/[id]/mark-sent: PDF archival', () => {
   const mockUser = { id: 'user-1', email: 'test@test.se' }
@@ -270,6 +271,41 @@ describe('POST /api/invoices/[id]/mark-sent: PDF archival', () => {
     expect(mockUploadDocument).not.toHaveBeenCalled()
   })
 
+  // A draft dated after the company's last fiscal year answered 500
+  // INVOICE_MARK_SENT_BOOK_FAILED, the cause only in a log line. It is the
+  // person's to fix, so the answer says what is missing, for which date, and
+  // the two ways on.
+  it('answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, when no fiscal year covers the invoice date', async () => {
+    enqueue({ data: { ...invoice, invoice_date: '2027-01-07' }, error: null })
+    enqueue({ data: company, error: null })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip
+    mockCreateInvoiceJournalEntry.mockResolvedValue(null)
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // restore to draft
+    enqueue({ data: { bookkeeping_locked_through: null }, error: null }) // company lock date
+    enqueue({ data: null, error: null }) // no fiscal period covers the date
+
+    const request = createMockRequest('/api/invoices/inv-1/mark-sent', { method: 'POST' })
+    const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; message_en: string; details: Record<string, unknown> }
+    }>(response)
+
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+    expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
+    expect(body.error.message).toBe(
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet.',
+    )
+    expect(body.error.message_en).toBe(
+      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years, or change the invoice date.',
+    )
+    // What the send dialog shows, in either language.
+    expect(getErrorMessage(body, { locale: 'sv' })).toBe(body.error.message)
+    expect(getErrorMessage(body, { locale: 'en' })).toBe(body.error.message_en)
+    expect(mockUploadDocument).not.toHaveBeenCalled()
+    expect(mockRecordManualInvoiceDelivery).not.toHaveBeenCalled()
+  })
+
   it('still returns 200 when PDF archival itself fails', async () => {
     enqueue({ data: invoice, error: null })
     enqueue({ data: company, error: null })
@@ -437,6 +473,74 @@ describe('POST /api/invoices/[id]/mark-sent: PDF archival', () => {
 
     expect(status).toBe(500)
     expect(mockUploadDocument).not.toHaveBeenCalled()
+  })
+
+  // A credit-note draft made on a day no fiscal year covers answered 500
+  // INVOICE_CREDIT_ISSUE_INCOMPLETE, asking to try again. The issue step says
+  // what is missing, for which date, and the door answers it in both languages.
+  it('answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, for a credit note dated where no fiscal year exists', async () => {
+    const noYearSv =
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.'
+    const noYearEn =
+      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again.'
+    const creditNote = makeInvoice({
+      id: 'credit-1',
+      invoice_number: 'KR-F-2026010',
+      invoice_date: '2027-01-07',
+      status: 'draft',
+      credited_invoice_id: 'inv-1',
+      customer,
+      items: invoice.items,
+    })
+    enqueue({ data: creditNote, error: null })
+    enqueue({ data: company, error: null })
+    enqueue({
+      data: {
+        id: 'inv-1',
+        invoice_number: 'F-2026010',
+        status: 'sent',
+        journal_entry_id: 'original-je-1',
+        paid_at: null,
+        paid_amount: null,
+        total: 12500,
+      },
+      error: null,
+    })
+    enqueue({ data: [{ id: 'credit-1' }], error: null }) // compare-and-set to sent
+    mockIssueCreditNote.mockResolvedValue({
+      complete: false,
+      journalEntryId: null,
+      journalEntryRequired: true,
+      repairRequired: false,
+      failures: [{
+        step: 'journal_entry',
+        code: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
+        details: { invoiceDate: '2027-01-07' },
+        reason: noYearSv,
+        messageSv: noYearSv,
+        messageEn: noYearEn,
+      }],
+    })
+    enqueue({ data: [{ id: 'credit-1' }], error: null }) // restored to draft
+
+    const response = await POST(
+      createMockRequest('/api/invoices/credit-1/mark-sent', { method: 'POST' }),
+      createMockRouteParams({ id: 'credit-1' }),
+    )
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; message_en: string; details: Record<string, unknown> }
+    }>(response)
+
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
+    expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
+    expect(body.error.message).toBe(noYearSv)
+    expect(body.error.message_en).toBe(noYearEn)
+    // What the credit note's page shows, in either language.
+    expect(getErrorMessage(body, { locale: 'sv' })).toBe(noYearSv)
+    expect(getErrorMessage(body, { locale: 'en' })).toBe(noYearEn)
+    expect(mockUploadDocument).not.toHaveBeenCalled()
+    expect(mockRecordManualInvoiceDelivery).not.toHaveBeenCalled()
   })
 
   // accounted#45: under deferred booking an unbooked original is booked
@@ -831,10 +935,25 @@ describe('POST /api/invoices/[id]/mark-sent: kontantfaktura, paid at issue (crm#
     )
   })
 
-  it('returns 400 for a payment account outside 19xx, before anything changes', async () => {
-    enqueue({ data: draft(), error: null })
+  it('returns 400 for a payment account outside 19xx, 1686 and the store accounts, before anything changes', async () => {
+    enqueue({ data: draft(), error: null }) // fetch invoice
+    enqueue({ data: company, error: null }) // settings
+    enqueue({ data: [{ payment_method_account_map: { klarna: { mode: 'book', account: '1517' } } }], error: null }) // stores
 
     const response = await post({ paid_at_issue: { account_number: '1510' } })
+    const { status, body } = await parseJsonResponse<{ error: { code: string; details: unknown } }>(response)
+
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('INVOICE_PAID_AT_ISSUE_ACCOUNT_NOT_ALLOWED')
+    expect(body.error.details).toEqual({ account_number: '1510', provider_accounts: ['1517'] })
+    expect(mockSettleInvoicePayment).not.toHaveBeenCalled()
+    expect(mockEnsureInvoiceNumber).not.toHaveBeenCalled()
+  })
+
+  it('returns 400 for an account that is no account number, before anything changes', async () => {
+    enqueue({ data: draft(), error: null }) // fetch invoice
+
+    const response = await post({ paid_at_issue: { account_number: '19' } })
     const { status } = await parseJsonResponse(response)
 
     expect(status).toBe(400)

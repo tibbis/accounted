@@ -16,7 +16,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 // Whether a credit note is active: mocked so it takes no slot in the Supabase
 // mock; the read is pinned by lib/invoices/__tests__/active-credit-note.test.ts.
 const { mockHasActiveCreditNote } = vi.hoisted(() => ({ mockHasActiveCreditNote: vi.fn(async (..._args: unknown[]) => false) }))
-vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceHasActiveCreditNote: mockHasActiveCreditNote }))
+vi.mock('@/lib/invoices/active-credit-note', () => ({ invoiceCreditedInFull: mockHasActiveCreditNote }))
 
 // The sale-first rule (defer_invoice_booking) has its own suites
 // (lib/invoices/__tests__/sale-first.test.ts and the deferred-door tests);
@@ -71,6 +71,14 @@ vi.mock('@/lib/invoices/settle-invoice-payment', async () => {
   )
   return { settleInvoicePayment: vi.fn(actual.settleInvoicePayment) }
 })
+
+// The settled payment asks the bank matcher for its open bank row. Mocked so
+// it consumes no slot in the queued Supabase mock; that it is asked is pinned
+// by lib/invoices/__tests__/settle-invoice-payment.test.ts.
+vi.mock('@/lib/reconciliation/voucher-bank-link', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/reconciliation/voucher-bank-link')>()),
+  linkOpenBankRowsToVoucher: vi.fn(async () => ({ linked: 0, suggested: 0 })),
+}))
 
 const mockCancelOrphan = vi.fn()
 vi.mock('@/lib/bookkeeping/cancel-orphaned-entry', () => ({

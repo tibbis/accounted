@@ -8,6 +8,7 @@ import {
   UnknownEntityTypeError,
   booksCurrentTax,
   cashFlowStatementRequirement,
+  companyLaw,
   creationFlagReader,
   filesIncomeReturn,
   hasK3ArsredovisningDocument,
@@ -31,11 +32,13 @@ const basNumbers = new Set(BAS_REFERENCE.map((a) => a.account_number))
 function leaves(profile: LegalFormProfile): Record<string, unknown> {
   return {
     'identity.orgId': profile.identity.orgId,
+    'identity.companyLaw': profile.identity.companyLaw,
     'fiscalYear.calendarOnly': profile.fiscalYear.calendarOnly,
     'bookkeeping.defaultMethod': profile.bookkeeping.defaultMethod,
     'bookkeeping.simplifiedRegelverk': profile.bookkeeping.simplifiedRegelverk,
     'bookkeeping.templateColumn': profile.bookkeeping.templateColumn,
     'bookkeeping.skattekontoAccounts': JSON.stringify(profile.bookkeeping.skattekontoAccounts),
+    'bookkeeping.skattekontoMayStayOutsideBooks': profile.bookkeeping.skattekontoMayStayOutsideBooks ?? false,
     'equity.closing': profile.equity.closing,
     'equity.priorYearCarry': profile.equity.priorYearCarry,
     'equity.retained': profile.equity.retained,
@@ -151,6 +154,14 @@ describe('legal forms: capability readers', () => {
     expect(booksCurrentTax('bostadsrattsforening')).toBe(false)
     expect(supportsCorporateTaxDispositions('bostadsrattsforening')).toBe(false)
     expect(hasOwners('bostadsrattsforening')).toBe(false)
+  })
+
+  it('name the company-law act each form is registered under; a bostadsrättsförening is an ekonomisk förening (BRL 1 kap. 1 §)', () => {
+    expect(companyLaw('aktiebolag')).toBe('ABL')
+    expect(companyLaw('ekonomisk_forening')).toBe('EFL')
+    expect(companyLaw('bostadsrattsforening')).toBe('EFL')
+    expect(companyLaw('enskild_firma')).toBeNull()
+    expect(companyLaw('ideell_forening')).toBeNull()
   })
 
   it('prepare the förenklat årsbokslut only where an allmänt råd for it is modelled', () => {

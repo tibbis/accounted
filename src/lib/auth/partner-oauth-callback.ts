@@ -21,7 +21,8 @@
  *   6. the partner's exchange runs, then the conditional activation.
  *
  * WooCommerce is not here: wc-auth delivers its keys server to server and
- * activates when both legs have arrived (woocommerce/lib/connect.ts).
+ * the store goes live only after the initiator proves control of it
+ * (woocommerce/lib/connect.ts).
  */
 import { NextResponse } from 'next/server'
 import { createServiceClient } from '@/lib/supabase/server'
@@ -219,9 +220,12 @@ export async function completePartnerOAuthCallback(
     if (updateError) {
       // 23505 = one of the partial unique indexes: this partner account is
       // already actively connected (to this or another company), or the
-      // company connected in a parallel tab. Both are user-facing conflicts.
+      // company connected in a parallel tab. Both are user-facing conflicts:
+      // the person is told (conflictMessage), so the log says warning, like a
+      // denial at the partner. Any other failure here is ours: an error.
       const isConflict = updateError.code === '23505'
-      log.error('Failed to activate connection', {
+      const logFailure = isConflict ? log.warn.bind(log) : log.error.bind(log)
+      logFailure(isConflict ? 'Partner account already connected' : 'Failed to activate connection', {
         connectionId: pending.id,
         error: { message: updateError.message, code: updateError.code },
       })

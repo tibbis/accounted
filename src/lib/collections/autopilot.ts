@@ -3,6 +3,8 @@ import type { CollectionsFeatures } from '@accounted/connect-contract'
 import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { createLogger, type Logger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
+import { ID_READ_CHUNK } from '@/lib/supabase/read-in-slices'
+import { chunk } from '@/lib/utils'
 import { expireStaleDailyBatches, resolveDailyBatchOwner } from '@/lib/pending-operations/daily-batch-staging'
 import { getRiskLevel } from '@/lib/pending-operations/risk-tiers'
 import { traceIdColumn, writeWithTraceId } from '@/lib/observability/trace-column'
@@ -23,6 +25,8 @@ import { normalizeConnectionRow, type CollectionConnectionRow } from './connecti
 import { collectionsGate, readCollectionsEnv, type CollectionsEnv, type CollectionsGateFacts } from './flags'
 import { HandoverNotFoundError } from './readiness'
 import { resolveStartStep, startStepsFor } from './start-step'
+import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
+import { titleI18nColumn, writeWithTitleMessage } from '@/lib/pending-operations/staged-title-column'
 
 /**
  * The daily collections batch (build spec 3.6): once a day, per company with
@@ -167,14 +171,21 @@ async function loadDecisionCases(db: Pick<SupabaseClient, 'from'>, companyId: st
   if (error) throw new Error(`collection_cases decision lookup failed: ${error.message}`)
   const rows = ((data ?? []) as Record<string, unknown>[]).map(normalizeCaseRow)
   if (rows.length === 0) return []
-  const { data: invoices, error: invoiceError } = await db
-    .from('invoices')
-    .select('id, invoice_number, due_date, customer:customers(name, collections_excluded)')
-    .eq('company_id', companyId)
-    .in('id', rows.map((r) => r.invoice_id))
-  if (invoiceError) throw new Error(`decision invoices lookup failed: ${invoiceError.message}`)
+  // In slices of ID_READ_CHUNK: every open case awaiting a decision is read,
+  // so the list grows with the backlog, and the ids travel in the GET query
+  // string, which the gateway refuses past its limit. Reads by primary key:
+  // a slice answers at most ID_READ_CHUNK rows.
   type InvoiceRow = { id: string; invoice_number: string | null; due_date: string | null; customer: unknown }
-  const byId = new Map(((invoices ?? []) as InvoiceRow[]).map((i) => [i.id, i]))
+  const byId = new Map<string, InvoiceRow>()
+  for (const ids of chunk(rows.map((r) => r.invoice_id), ID_READ_CHUNK)) {
+    const { data: invoices, error: invoiceError } = await db
+      .from('invoices')
+      .select('id, invoice_number, due_date, customer:customers(name, collections_excluded)')
+      .eq('company_id', companyId)
+      .in('id', ids)
+    if (invoiceError) throw new Error(`decision invoices lookup failed: ${invoiceError.message}`)
+    for (const invoice of (invoices ?? []) as InvoiceRow[]) byId.set(invoice.id, invoice)
+  }
   return rows.map((row) => {
     const invoice = byId.get(row.invoice_id)
     const rawCustomer = invoice?.customer
@@ -346,9 +357,11 @@ export interface StageBatchInput {
   now: Date
 }
 
-/** Swedish, as every staged operation's title (the /pending list is in Swedish). */
-export function batchTitle(batchDate: string, count: number): string {
-  return `Inkassoomgång ${batchDate}: ${count} ${count === 1 ? 'faktura' : 'fakturor'} att granska`
+/** The batch's staged title (lib/pending-operations/staged-title.ts): Swedish text, read in the approver's language. */
+export function batchTitle(batchDate: string, count: number): StagedTitle {
+  return count === 1
+    ? stagedTitle('collections_daily_batch_one')`Inkassoomgång ${batchDate}: ${count} faktura att granska`
+    : stagedTitle('collections_daily_batch')`Inkassoomgång ${batchDate}: ${count} fakturor att granska`
 }
 
 /**
@@ -397,14 +410,16 @@ export async function stageDailyBatch(db: Pick<SupabaseClient, 'from'>, input: S
   }
   const counts = { open: 0, start: 0, approve_step: 0 }
   for (const item of gathered.items) counts[item.kind] += 1
-  const { data: inserted, error: insertError } = await writeWithTraceId((traceId) => db
+  const title = batchTitle(gathered.batchDate, gathered.items.length)
+  const { data: inserted, error: insertError } = await writeWithTraceId((traceId) => writeWithTitleMessage(title.message, (titleMessage) => db
     .from('pending_operations')
     .insert({
       company_id: companyId,
       user_id: owner,
       operation_type: COLLECTIONS_BATCH_TYPE,
       status: 'pending',
-      title: batchTitle(gathered.batchDate, gathered.items.length),
+      title: title.text,
+      ...titleI18nColumn(titleMessage),
       params,
       preview_data: {
         batch_date: gathered.batchDate,
@@ -423,7 +438,7 @@ export async function stageDailyBatch(db: Pick<SupabaseClient, 'from'>, input: S
       created_at: now.toISOString(),
     })
     .select('id')
-    .single())
+    .single()))
   if (insertError) {
     // Another run staged it first (one pending batch per company, one per day).
     if ((insertError as { code?: string }).code === '23505') return { status: 'already_staged', expired }

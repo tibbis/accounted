@@ -22,6 +22,8 @@ export interface LinkedTemplateArgs {
   amount?: string | null
   date?: string | null
   minutes?: number
+  /** The welcome names the words for the question list (lib/list-question.ts): it can reach the person. */
+  questionList?: boolean
 }
 
 /** Stable ids stamped into whatsapp_messages.raw_payload.template on every send
@@ -71,6 +73,9 @@ export const TEMPLATE = {
   m29FileTooLarge: 'm29_file_too_large',
   m30ListSettled: 'm30_list_settled',
   m31ListPrepared: 'm31_list_prepared',
+  m32QuestionsOff: 'm32_questions_off',
+  m33QuestionsOn: 'm33_questions_on',
+  m34AlbumMissing: 'm34_album_missing',
 } as const
 
 export type TemplateId = (typeof TEMPLATE)[keyof typeof TEMPLATE]
@@ -98,21 +103,23 @@ function listQuestionMessage({ question, why, company, closing = true }: ListQue
 const SV = {
   m1Unlinked: () =>
     'Hej! Det här är *Accounteds dokumentmottagning*, en automatisk AI-tjänst.\n\n' +
-    'För att koppla ditt nummer: öppna Accounted, gå till *Inställningar -> WhatsApp* och skicka den 6-siffriga koden här.\n\n' +
+    'För att koppla ditt nummer: öppna Accounted, gå till *Inställningar → Kopplingar → WhatsApp* och skicka den 6-siffriga koden här.\n\n' +
     'Skriv *hjälp* för att nå en människa.',
 
   m2BadCode: () =>
-    'Koden stämmer inte eller har gått ut. Hämta en ny under *Inställningar -> WhatsApp* i Accounted och skicka den här inom 10 minuter.',
+    'Koden stämmer inte eller har gått ut. Hämta en ny under *Inställningar → Kopplingar → WhatsApp* i Accounted och skicka den här inom 10 minuter.',
 
-  m3Linked: ({ companyName, companyCount = 1 }: LinkedTemplateArgs) => {
+  m3Linked: ({ companyName, companyCount = 1, questionList = false }: LinkedTemplateArgs) => {
     const intro = companyName
       ? `Klart! Ditt nummer är kopplat till *${companyName}*.`
       : 'Klart! Ditt nummer är kopplat till *Accounted*.'
     const tips =
       'Skicka kvitton, fakturor, avtal och annan post hit som foto eller PDF så lägger jag dem rätt i Accounted: kvitton och fakturor i *Underlag*, resten i *Arkiv*. ' +
       'Två tips: skicka som _dokument_ (gem-ikonen) för bästa skärpa, och en fil per dokument. Flersidiga dokument skickas som PDF.'
-    const outro =
-      'Jag är en AI-assistent. Skriv *hjälp* för mänsklig support, *stopp* för att koppla från.'
+    // The words for the question list only where it can reach the person.
+    const outro = questionList
+      ? 'Jag är en AI-assistent. Skriv *hjälp* för mänsklig support, *stopp* för att koppla från och *inga frågor* för att slippa frågor om bokföringen.'
+      : 'Jag är en AI-assistent. Skriv *hjälp* för mänsklig support, *stopp* för att koppla från.'
     // Two real ways to route a receipt, and the old copy named only one,
     // which read as if the per-receipt path did not exist. Own paragraph:
     // run together with the outro it read as a single sentence.
@@ -207,7 +214,7 @@ const SV = {
   // and the panel shows the paused state as "Pausad": the copy must match.
   m11Stop: () =>
     'Okej, jag pausar och slutar svara här. Numret är kvar kopplat men jag tar inte emot något mer. Dina underlag i Accounted påverkas inte.\n\n' +
-    'Skicka *start* när du vill aktivera igen, eller koppla från numret helt under *Inställningar -> WhatsApp* i Accounted.',
+    'Skicka *start* när du vill aktivera igen, eller koppla från numret helt under *Inställningar → Kopplingar → WhatsApp* i Accounted.',
 
   m12Start: () => 'Välkommen tillbaka! Ditt nummer är aktivt igen, skicka kvitton när du vill.',
 
@@ -240,7 +247,7 @@ const SV = {
   // nothing changes until they act in the app. Honest and actionable beats
   // the old silent parking.
   m19NoCompany: () =>
-    'Jag kunde inte koppla kvittot till något företag. Öppna Accounted och kontrollera WhatsApp-kopplingen under *Inställningar -> WhatsApp*, och skicka sedan kvittot igen.',
+    'Jag kunde inte koppla kvittot till något företag. Öppna Accounted och kontrollera WhatsApp-kopplingen under *Inställningar → Kopplingar → WhatsApp*, och skicka sedan kvittot igen.',
 
   // Receipts parked behind the company question whose media WhatsApp no
   // longer serves (asked per file, not assumed from an age: #2363 saw a file
@@ -316,26 +323,43 @@ const SV = {
   // address.
   m31ListPrepared: ({ url }: { url: string }) =>
     `Jag har förberett bokföringen efter ditt svar. Den väntar på ditt godkännande i appen:\n${url}`,
+
+  // The chat words "inga frågor" (index.ts): no more questions from the
+  // company's question list here. The channel is not paused: receipts and the
+  // questions about a receipt go on as before.
+  m32QuestionsOff: () =>
+    'Okej, jag skickar inga fler frågor om bokföringen här. Kvitton och underlag tar jag emot som vanligt.\n\n' +
+    'Skriv *frågor* när du vill ha dem igen.',
+
+  // The chat word "frågor": the questions are on again. Nothing else goes out
+  // with it; the next question comes at the next moment one may be sent.
+  m33QuestionsOn: () => 'Okej, du får frågor om bokföringen här igen.',
+
+  // Photos sent as an album that WhatsApp delivered only as a notice that an
+  // album was sent, never the photos themselves (process-inbound.ts).
+  m34AlbumMissing: () =>
+    'Bilderna du skickade tillsammans som ett album kom inte fram till mig. Skicka dem en och en, så tar jag emot dem.',
 }
 
 const EN: typeof SV = {
   m1Unlinked: () =>
     'Hi! This is *Accounted document intake*, an automated AI service.\n\n' +
-    'To link your number: open Accounted, go to *Settings -> WhatsApp* and send the 6-character code here.\n\n' +
+    'To link your number: open Accounted, go to *Settings → Connections → WhatsApp* and send the 6-character code here.\n\n' +
     'Type *hjälp* to reach a human.',
 
   m2BadCode: () =>
-    'That code is wrong or has expired. Get a new one under *Settings -> WhatsApp* in Accounted and send it here within 10 minutes.',
+    'That code is wrong or has expired. Get a new one under *Settings → Connections → WhatsApp* in Accounted and send it here within 10 minutes.',
 
-  m3Linked: ({ companyName, companyCount = 1 }: LinkedTemplateArgs) => {
+  m3Linked: ({ companyName, companyCount = 1, questionList = false }: LinkedTemplateArgs) => {
     const intro = companyName
       ? `Done! Your number is linked to *${companyName}*.`
       : 'Done! Your number is linked to *Accounted*.'
     const tips =
       'Send receipts, invoices, agreements and other post here as a photo or PDF and I will file them where they belong in Accounted: receipts and invoices under *Underlag*, the rest in *Arkiv*. ' +
       'Two tips: send as a _document_ (the paperclip icon) for full sharpness, and one file per document. Multi-page documents go as PDF.'
-    const outro =
-      'I am an AI assistant. Type *hjälp* for human support, *stopp* to disconnect.'
+    const outro = questionList
+      ? 'I am an AI assistant. Type *hjälp* for human support, *stopp* to disconnect and *inga frågor* to skip questions about the bookkeeping.'
+      : 'I am an AI assistant. Type *hjälp* for human support, *stopp* to disconnect.'
     const multi =
       companyCount > 1
         ? `You belong to ${companyCount} companies in Accounted. Either pick a default company in the panel, ` +
@@ -418,7 +442,7 @@ const EN: typeof SV = {
 
   m11Stop: () =>
     'Okay, I am pausing and will stop replying here. Your number stays linked but I will not receive anything more. Your documents in Accounted are not affected.\n\n' +
-    'Send *start* whenever you want to activate again, or disconnect the number entirely under *Settings -> WhatsApp* in Accounted.',
+    'Send *start* whenever you want to activate again, or disconnect the number entirely under *Settings → Connections → WhatsApp* in Accounted.',
 
   m12Start: () => 'Welcome back! Your number is active again, send receipts whenever you like.',
 
@@ -445,7 +469,7 @@ const EN: typeof SV = {
     'Something went wrong receiving the file. Try again in a moment, or upload the receipt directly in the app under *Underlag*. Type *hjälp* if it keeps happening.',
 
   m19NoCompany: () =>
-    'I could not assign the receipt to any company. Open Accounted and check the WhatsApp linking under *Settings -> WhatsApp*, then send the receipt again.',
+    'I could not assign the receipt to any company. Open Accounted and check the WhatsApp linking under *Settings → Connections → WhatsApp*, then send the receipt again.',
 
   m20ReceiptsExpired: ({ count }: { count: number }) =>
     count > 1
@@ -483,6 +507,15 @@ const EN: typeof SV = {
 
   m31ListPrepared: ({ url }: { url: string }) =>
     `I have prepared the bookkeeping from your answer. It is waiting for your approval in the app:\n${url}`,
+
+  m32QuestionsOff: () =>
+    'Okay, I will not send any more questions about the bookkeeping here. I still receive receipts and documents as usual.\n\n' +
+    'Type *frågor* when you want them again.',
+
+  m33QuestionsOn: () => 'Okay, you will get questions about the bookkeeping here again.',
+
+  m34AlbumMissing: () =>
+    'The photos you sent together as an album did not reach me. Send them one at a time and I will receive them.',
 }
 
 const COPY: Record<BotLocale, typeof SV> = { sv: SV, en: EN }

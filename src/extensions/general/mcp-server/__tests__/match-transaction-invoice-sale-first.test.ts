@@ -25,7 +25,8 @@ vi.mock('@/lib/invoices/duplicate-payment-detection', () => ({
   detectDuplicatePaymentVoucher: mockDetectCandidate,
   detectExplainingVoucherSetForTransaction: vi.fn(async () => null),
 }))
-vi.mock('@/lib/invoices/invoice-matching', () => ({
+vi.mock('@/lib/invoices/invoice-matching', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/invoices/invoice-matching')>()),
   loadInvoiceMatchPool: vi.fn(async () => ({ invoices: [] })),
   matchInvoiceCandidates: mockMatchInvoiceCandidates,
 }))
@@ -43,6 +44,16 @@ vi.mock('@/lib/invoices/book-customer-bank-match', async (importOriginal) => ({
 // slot in the queue.
 vi.mock('@/lib/invoices/customer-match-expected-lines', () => ({
   customerMatchExpectedLines: vi.fn(async () => null),
+}))
+
+// The filed-momsperiod note (lib/pending-operations/filed-vat-note.ts, tested
+// there) reads the filing record at staging: stubbed, so the queued reads stay
+// the tool's own. So is the auto-match's own question (no date in a filed
+// period), which stages payment rows only for a proposal dated in one.
+vi.mock('@/lib/pending-operations/filed-vat-note', () => ({ stagedFiledVatNote: async () => null }))
+vi.mock('@/lib/vat/filed-period-for-date', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/vat/filed-period-for-date')>()),
+  filedVatPeriodsOfDates: async () => new Map(),
 }))
 
 import { tools } from '../server'
