@@ -26,50 +26,37 @@ These apply to Codex sessions run by Emil (Mattsson) and were added 2026-07-21; 
 - **Never write directly to the `main` branch without Emil's explicit approval.** Do not commit, push, merge, or otherwise update `main`; use a feature branch unless Emil clearly approves the specific main-branch write.
 - **Never open, start, or run Docker locally.** Do not run Docker commands or commands that start Docker-managed services.
 
-The Emil / `erp-base` rules above do **not** apply to a separate self-hosted fork database (for example an Oracle or Docker Supabase stack that is not the hosted `erp-base` project). For those, follow [Fork / self-host: migrations sync](#fork--self-host-migrations-sync) when the operator asks to sync or when schema drift is blocking the live app.
+The Emil / `erp-base` rules above do **not** apply to the tibbis fork. Follow [Fork: Vercel and Supabase](#fork-vercel-and-supabase) when the operator asks to sync the fork or when schema drift is blocking accounting.helle.cc.
 
-## Fork / self-host: migrations sync
+## Fork: Vercel and Supabase
 
-A git merge of `erp-mafia/accounted` into a fork, and a typical self-host app deploy (`docker compose up --build`, image pull, `git pull` of the app), update **application code only**. They do **not** run `supabase/migrations/`. Schema drift is therefore the default failure mode after a fork sync: PostgREST answers with "Could not find the column/function/table in the schema cache", MCP tools fail, and booking/invoice paths break while the UI still looks current.
+`tibbis/accounted` is the fork behind [accounting.helle.cc](https://accounting.helle.cc). The app runs on Vercel Hobby. The database is that deployment's own Supabase project. There is no Oracle VM and no Docker database in this setup. Do not SSH to `accounted-oracle`, and do not run Docker to sync this fork.
 
-`docs/SELF-HOSTING.md` covers a clean first install (bootstrap, then every file in order). This section is the **catch-up** path for a long-lived fork DB that already has data and may have no reliable `supabase_migrations.schema_migrations` history (or only a partial one).
+A git merge and the Vercel deploy update application code only. They do not run `supabase/migrations/`. Schema drift is the usual failure after a fork sync: PostgREST answers with "Could not find the column/function/table in the schema cache", MCP tools fail, and booking and invoice paths break while the UI still looks current.
 
 ### When to run it
 
-- After merging upstream `main` into the fork, or after deploying a newer app image, when the operator asks to sync migrations / fix schema errors.
-- When live errors name missing columns, RPCs, or tables that exist in `supabase/migrations/` on the deployed revision.
+- When the operator asks to sync the fork with upstream.
+- When live errors on accounting.helle.cc name missing columns, RPCs, or tables that exist in `supabase/migrations/` on the deployed revision.
 
-### Hard rules (same as `CLAUDE.md`)
+### Hard rules
 
 - Never edit an existing file under `supabase/migrations/`.
-- Never invent DDL that is not already in a committed migration: apply the repo SQL (or the remainder of a file after an already-applied `ADD COLUMN`).
-- Do not backfill a fake contiguous `schema_migrations` history from a half-applied DB: that lies to future `supabase db push` / branching. Prefer an operator log on the host (for example `~/accounted/ops/applied-migrations.log` with one `OK <filename>` line per successful file).
+- Never invent DDL. Apply the repo SQL.
+- The project ref in `.github/workflows/migrations-production.yml` (`pwxtzglxptnnvjrpixpg`) is upstream production. That workflow does not run on this public fork. Never point a migration, `db push`, or any write at that ref or at the `erp-base` project.
+- The fork database is the Supabase project whose URL is `NEXT_PUBLIC_SUPABASE_URL` in the Vercel production env. Confirm that ref from Vercel or the Supabase dashboard before any write. Do not guess it.
 - Keep local WIP out of the sync commit; stash before merge if needed.
-- Do not mass-apply every missing file blindly when the DB is not a clean prefix of the migration list: probe first, apply in dependency order, continue past independent failures, stop and investigate when a failure is mid-chain (SIE job backbone, bank booking locks, assets).
 
 ### Procedure
 
-1. **Code sync first.** On the fork checkout: `git fetch upstream main` (and `origin`), merge or rebase per the fork's practice, push the fork remote if the operator asked to ship. Confirm the self-host checkout is on the same app revision the container runs (`git rev-parse HEAD` on the host vs deploy).
-2. **Inventory drift.** Against the live Postgres (usually `docker exec … psql` into `supabase-db`), probe for objects that migrations in the deployed tree create: tables (`to_regclass`), functions (`to_regprocedure` / `pg_proc`), and columns (`information_schema.columns`). A practical window is "migrations newer than the oldest missing sentinel" (recently: roughly `20260911` onward when SIE/inbox/invoice columns were absent while later columns like `email_digest_frequency` already existed).
-3. **Apply missing files in filename order**, from the host checkout that matches the running app:
+1. **Code sync.** On the fork checkout: fetch `https://github.com/erp-mafia/accounted.git` `main` and `origin`, then merge into `main` the way earlier syncs did (`merge: sync tibbis/main with erp-mafia/accounted main`). Keep fork-only behaviour: the per-company invoice From, push notifications, the bookkeeping digest, and the Vercel deploy job. Push `origin` when the operator asked to ship. A push that adds or changes `.github/workflows/` needs a GitHub token with the `workflow` scope (`gh auth refresh -s workflow`); a token with only `repo` is rejected.
+2. **App deploy.** Push to `tibbis/accounted` `main` runs the `deploy-vercel` job in `.github/workflows/docker-publish.yml`. It builds on the runner and deploys `--prebuilt` to the Vercel scope `personal-tibbe`. Confirm the deployment for that commit is live before calling the sync done.
+3. **Schema.** When the operator asks to catch the database up, run `supabase db push` against the fork's own Supabase project from step "Hard rules". Probe first (`migration list`, then the missing tables, functions, and columns). Apply in filename order. Stop and investigate a failure in the middle of a chain (SIE job backbone, bank booking locks, assets). If an earlier hand-fix already added some columns, apply the rest of that migration (functions, indexes, grants) rather than re-running the whole file and aborting.
+4. **Verify.** Re-hit the failing path: MCP `accounted_get_agent_briefing`, a report that uses `acquire_sie_period_read`, create or send an invoice, categorize. Confirm HTTP 200 rather than schema-cache errors.
 
-   ```bash
-   # Example shape; keep a durable OK/FAIL log on the host.
-   for f in supabase/migrations/<needed>.sql; do
-     docker exec -i supabase-db psql -U postgres -d postgres -v ON_ERROR_STOP=1 <"$f" \
-       && echo "OK $(basename "$f")" >> ops/applied-migrations.log \
-       || echo "FAIL $(basename "$f")" >> ops/applied-migrations.log
-     docker exec supabase-db psql -U postgres -d postgres -c "NOTIFY pgrst, 'reload schema';"
-   done
-   ```
+### What "done" means
 
-4. **Partial files.** If an earlier hand-fix already added some columns (`ADD COLUMN` without `IF NOT EXISTS`), apply the rest of that migration (functions, indexes, grants) rather than re-running the whole file and aborting. Prefer `CREATE OR REPLACE` only where the migration itself uses it or the object already exists and the file uses bare `CREATE FUNCTION`.
-5. **Verify.** Reload PostgREST (`NOTIFY pgrst, 'reload schema'`). Re-hit the failing path: MCP `accounted_get_agent_briefing`, a report that uses `acquire_sie_period_read`, create/send invoice, categorize. Confirm `is_balanced` / HTTP 200 rather than schema-cache errors.
-6. **Record.** Append a one-line note to `DECISIONS.md` only when the catch-up path itself changed (new host log location, new probe script). Per-file apply noise stays in the host log, not in git.
-
-### What "done" means for a fork sync
-
-Git is merged **and** the live DB has the migrations the new code needs for the workflows in use. Shipping an app image without the SQL catch-up is an incomplete sync. Remaining failures that need an older dependency (for example a column added in an earlier unapplied file) are listed to the operator with the blocking migration name; do not leave the session claiming the fork is synced while schema-cache errors remain on the reported paths.
+Git is merged and pushed, the Vercel deployment of that commit is live, and the fork's Supabase has the migrations that commit's code reads. Remaining failures that need an older migration are listed with the blocking filename. Do not claim the fork is synced while schema-cache errors remain on the reported paths.
 
 ## Path-specific guidance (`.claude/rules/`)
 
