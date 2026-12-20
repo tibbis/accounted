@@ -1,6 +1,7 @@
 'use client'
 
-import { useCallback, useEffect, useId, useState, type ComponentType, type FormEvent, type ReactNode } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ComponentType, type FormEvent, type ReactNode } from 'react'
+import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
 import { CheckIcon, EllipsisHorizontalIcon, Square2StackIcon } from '@/components/icons'
@@ -17,10 +18,12 @@ import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui
 import { DoneChip } from '@/components/ui/done-chip'
 import { RollingCount } from '@/components/ui/rolling-count'
 import { useToast } from '@/components/ui/use-toast'
+import type { BankIdResult } from '@/components/auth/BankIdAuth'
 import { copyInboxAddress, type AddressCopyState } from '@/components/extensions/general/inbox-address-copy'
-import { MAIL_SETTINGS_HREF, summarizeMailboxes } from '@/components/extensions/general/mail-connections'
+import { MAIL_SETTINGS_HREF, readsAutomatically, summarizeMailboxes } from '@/components/extensions/general/mail-connections'
 import { RequestGmailAccessButton } from '@/components/extensions/general/RequestGmailAccessButton'
 import { useMailConnections } from '@/components/extensions/general/use-mail-connections'
+import { isBankIdEnabled } from '@/lib/auth/bankid-flags'
 import type { ConnectionSummary } from '@/lib/digital-mailboxes/connections'
 import { phoneToE164 } from '@/lib/digital-mailboxes/identifiers'
 import type { SyncResult } from '@/lib/digital-mailboxes/receive'
@@ -28,11 +31,20 @@ import type { DigitalMailboxProviderId } from '@/lib/digital-mailboxes/types'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import { getErrorMessage, getResponseErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { digitalMailboxRowView, type DigitalMailboxRowView, type DigitalMailboxSending } from '@/lib/inkorg/digital-mailbox-row'
+import { connectOnceRolesAreRead, kivraBankIdNotice, kivraRefusalNotice, type KivraNotice } from '@/lib/inkorg/kivra-refusal'
 import { billoLeftOutForKivra, mailboxEntries, type DigitalMailboxAnswer, type MailboxDoor } from '@/lib/inkorg/mailboxes'
-import { formatDateTime } from '@/lib/utils'
+import { isSelfHosted } from '@/lib/env/public-flags'
+import { unitPriceOreFor } from '@/lib/usage/kinds'
+import { formatCurrency, formatDateTime } from '@/lib/utils'
+import { useFormat } from '@/lib/hooks/use-format'
 import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
+import { ConnectHeader } from '@/components/connect/connect-header'
+import { ConnectDialogSlot, useConnectDialog, type ConnectStep } from '@/components/connect/use-connect-dialog'
 import { DoorMark } from './door-icon'
 import { useKivraActivation, type KivraActivationEvent, type KivraAsk, type KivraMoment } from './use-kivra-activation'
+
+/** Loaded only when a Kivra connect asks for BankID. */
+const BankIdAuth = dynamic(() => import('@/components/auth/BankIdAuth').then((mod) => mod.BankIdAuth), { ssr: false })
 
 type AddressState =
   | { status: 'loading' }
@@ -43,51 +55,42 @@ type AddressState =
   | { status: 'ready'; address: string; carriesName: boolean | null; previous: string[] }
   /** 404: no address provisioned yet, the one case where creating one retires nothing. */
   | { status: 'none' }
-  /** Any other answer: we do not know whether an address exists, so nothing may create one. */
+  /** The install receives no email (no inbound domain), so there is nothing to create. */
+  | { status: 'unconfigured' }
+  /** A failed or unexpected answer: we do not know whether an address exists, so nothing may create one. */
   | { status: 'failed' }
 
 /**
- * Lägg till brevlåda: every door a document can come in through, with how
- * to connect it, each over the path that already exists (the intake address
- * here, the WhatsApp, Peppol and Gmail pages under Kopplingar) or, for Kivra
- * and Billo, right in the row. Kivra and Billo are coming soon, not
- * clickable, in a deployment without Accounted's credentials for them.
+ * Every door a document can come in through, with how to connect it, each
+ * over the path that already exists (the intake address here, the WhatsApp,
+ * Peppol and Gmail pages) or, for Kivra and Billo, right in the row. Kivra
+ * and Billo are coming soon, not clickable, in a deployment without
+ * Accounted's credentials for them. The onboarding's receipts step lists
+ * them; Källor (components/kallor) lays the same rows out as tiles through
+ * their `Row` frame.
+ *
+ * `doors` limits the list to those ways in.
  */
-export function AddMailboxDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (open: boolean) => void }) {
-  const t = useTranslations('inkorg')
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent size="form">
-        <DialogHeader>
-          <DialogTitle>{t('add_mailbox')}</DialogTitle>
-          <DialogDescription>{t('add_mailbox_intro')}</DialogDescription>
-        </DialogHeader>
-        {/* Radix mounts the body only while open, so each open reads the doors' states anew. */}
-        <MailboxList />
-      </DialogContent>
-    </Dialog>
-  )
-}
-
-/** `doors` limits the list to those ways in (the dialog shows them all). */
 export function MailboxList({
   doors,
   receiveOnly = false,
   connectVariant,
   connectLabel,
   oneDigitalMailbox = false,
+  refusalInRow = false,
   onKivraActivation,
 }: {
   doors?: readonly MailboxDoor[]
   /** Leaves out the sending line of Kivra and Billo: the list is only about what comes in. */
   receiveOnly?: boolean
   /** The look of the buttons that connect Kivra and Billo. */
-  connectVariant?: 'default' | 'outline'
+  connectVariant?: 'default' | 'outline' | 'row'
   /** The words on the buttons that connect Kivra and Billo; each row's own when left out. */
   connectLabel?: string
   /** Kivra and Billo are offered as one choice: Billo is left out for a company Kivra already has (billoLeftOutForKivra). */
   oneDigitalMailbox?: boolean
+  /** A refused Kivra connect stays under its row, with BankID there when that is what is missing; a toast when left out. */
+  refusalInRow?: boolean
   /** Follows Kivra's activation, for a page that draws its own stage around the list. */
   onKivraActivation?: (event: KivraActivationEvent) => void
 } = {}) {
@@ -125,7 +128,7 @@ export function MailboxList({
         ) : entry.door === 'mailbox' ? (
           <GmailRow key={entry.door} />
         ) : entry.door === 'kivra' ? (
-          <KivraRow key={entry.door} {...digital.rowProps('kivra')} receiveOnly={receiveOnly} connectVariant={connectVariant} connectLabel={connectLabel} onActivation={onKivraActivation} />
+          <KivraRow key={entry.door} {...digital.rowProps('kivra')} receiveOnly={receiveOnly} connectVariant={connectVariant} connectLabel={connectLabel} refusalInRow={refusalInRow} onActivation={onKivraActivation} />
         ) : entry.door === 'billo' ? (
           <BilloRow key={entry.door} {...digital.rowProps('billo')} receiveOnly={receiveOnly} connectVariant={connectVariant} connectLabel={connectLabel} />
         ) : (
@@ -169,7 +172,53 @@ function MailboxRow({
   )
 }
 
-function IntakeAddressRow() {
+/**
+ * What a door's row hands the frame that lays it out: the list row of
+ * MailboxList, or a tile on Källor. The row owns the state, the
+ * buttons and the dialogs; the frame only places them.
+ */
+export interface DoorRowFrameProps {
+  door: MailboxDoor
+  /** The door's state in one line (the address, a linked number); the door's own description when absent. */
+  status?: ReactNode
+  /** The door is in use. */
+  connected?: boolean
+  /** Lines under the state: an earlier address, a failed copy. */
+  notes?: ReactNode
+  /** A line under the row, spanning the text and the actions. */
+  extra?: ReactNode
+  /** The row's buttons. */
+  children?: ReactNode
+}
+
+/** The list's frame: the state and its notes take the place of the door's description. */
+function ListDoorRow({ door, status, notes, extra, children }: DoorRowFrameProps) {
+  const detail =
+    status || notes ? (
+      <>
+        {status ? <div>{status}</div> : null}
+        {notes}
+      </>
+    ) : undefined
+  return (
+    <MailboxRow door={door} detail={detail} extra={extra}>
+      {children}
+    </MailboxRow>
+  )
+}
+
+/**
+ * The company's intake address: copy it, create it on a company that has
+ * none, rename it after the company's name changed, and stop an earlier one.
+ * `line` is one more line under the address (Vägar in's "forward here").
+ * `actionVariant` is the look of its button where a frame wants it quiet (a
+ * tile on Källor).
+ */
+export function IntakeAddressRow({
+  Row = ListDoorRow,
+  line,
+  actionVariant,
+}: { Row?: ComponentType<DoorRowFrameProps>; line?: ReactNode; actionVariant?: 'row' } = {}) {
   const t = useTranslations('inkorg')
   const tCommon = useTranslations('common')
   const locale = useLocale()
@@ -181,29 +230,30 @@ function IntakeAddressRow() {
   const [renaming, setRenaming] = useState(false)
 
   const load = useCallback(async () => {
+    let next: AddressState = { status: 'failed' }
     try {
       const res = await fetch('/api/extensions/ext/invoice-inbox/inbox/address')
       if (res.ok) {
-        const json = (await res.json()) as {
-          data?: { address?: string; carries_company_name?: boolean | null; previous?: string[] | null }
+        const { data } = (await res.json()) as {
+          data?: { address?: string | null; configured?: boolean; carries_company_name?: boolean | null; previous?: string[] | null }
         }
-        const data = json.data
-        setState(
-          data?.address
-            ? {
-                status: 'ready',
-                address: data.address,
-                carriesName: data.carries_company_name ?? null,
-                previous: data.previous ?? [],
-              }
-            : { status: 'failed' },
-        )
-        return
+        if (data?.configured === false) {
+          next = { status: 'unconfigured' }
+        } else if (data?.address) {
+          next = {
+            status: 'ready',
+            address: data.address,
+            carriesName: data.carries_company_name ?? null,
+            previous: data.previous ?? [],
+          }
+        }
+      } else if (res.status === 404) {
+        next = { status: 'none' }
       }
-      setState(res.status === 404 ? { status: 'none' } : { status: 'failed' })
     } catch {
-      setState({ status: 'failed' })
+      next = { status: 'failed' }
     }
+    setState(next)
   }, [])
 
   useEffect(() => {
@@ -284,30 +334,35 @@ function IntakeAddressRow() {
   }
 
   if (state.status === 'loading') {
-    return (
-      <MailboxRow door="intake_email" detail={<Skeleton className="mt-1 h-4 w-48 rounded-sm" />} />
-    )
+    return <Row door="intake_email" status={<Skeleton className="mt-1 h-4 w-48 rounded-sm" />} />
   }
   if (state.status === 'failed') {
-    return <MailboxRow door="intake_email" detail={<AttnLine>{t('address_load_failed')}</AttnLine>} />
+    return <Row door="intake_email" status={<AttnLine>{t('address_load_failed')}</AttnLine>} />
+  }
+  if (state.status === 'unconfigured') {
+    return <Row door="intake_email" status={t('address_unconfigured')} />
   }
   if (state.status === 'none') {
     return (
-      <MailboxRow door="intake_email">
-        <Button onClick={() => void onCreate()} loading={creating}>
+      <Row door="intake_email">
+        <Button variant={actionVariant} onClick={() => void onCreate()} loading={creating}>
           {t('address_create')}
         </Button>
-      </MailboxRow>
+      </Row>
     )
   }
   return (
-    <MailboxRow
+    <Row
       door="intake_email"
-      detail={
+      connected
+      status={
+        <code data-ph-mask="" className="break-all text-xs text-foreground">
+          {state.address}
+        </code>
+      }
+      notes={
         <>
-          <code data-ph-mask="" className="break-all text-xs text-foreground">
-            {state.address}
-          </code>
+          {line ? <p className="text-xs text-muted-foreground">{line}</p> : null}
           {copy === 'failed' && <AttnLine>{t('address_copy_failed')}</AttnLine>}
           {state.previous.map((previous) => (
             <p key={previous} className="mt-0.5 text-xs">
@@ -336,7 +391,7 @@ function IntakeAddressRow() {
         </>
       }
     >
-      <Button variant="outline" onClick={() => void onCopy(state.address)}>
+      <Button variant={actionVariant ?? 'outline'} onClick={() => void onCopy(state.address)}>
         {copy === 'copied' ? <CheckIcon className="h-3.5 w-3.5" /> : <Square2StackIcon className="h-3.5 w-3.5" />}
         {copy === 'copied' ? t('copied') : t('copy')}
       </Button>
@@ -344,11 +399,12 @@ function IntakeAddressRow() {
         {copy === 'copied' ? t('copied') : ''}
       </span>
       <DestructiveConfirmDialog {...dialogProps} />
-    </MailboxRow>
+    </Row>
   )
 }
 
-function WhatsAppRow() {
+/** WhatsApp: the linked number, and the WhatsApp page that links one. `actionVariant` as on IntakeAddressRow. */
+export function WhatsAppRow({ Row = ListDoorRow, actionVariant }: { Row?: ComponentType<DoorRowFrameProps>; actionVariant?: 'row' } = {}) {
   const t = useTranslations('inkorg')
   const [linked, setLinked] = useState<{ linked: boolean; phoneMasked?: string } | null>(null)
 
@@ -370,14 +426,16 @@ function WhatsAppRow() {
   }, [])
 
   return (
-    <MailboxRow
+    <Row
       door="whatsapp"
-      detail={linked?.linked ? t('whatsapp_linked', { phone: linked.phoneMasked ?? '' }) : undefined}
+      // Unknown until the read is in: a frame says "not connected" only when it knows.
+      connected={linked ? linked.linked : undefined}
+      status={linked?.linked ? t('whatsapp_linked', { phone: linked.phoneMasked ?? '' }) : undefined}
     >
-      <Button asChild variant={linked?.linked ? 'outline' : 'default'}>
+      <Button asChild variant={actionVariant ?? (linked?.linked ? 'outline' : 'default')}>
         <Link href="/settings/whatsapp">{linked?.linked ? t('open') : t('connect')}</Link>
       </Button>
-    </MailboxRow>
+    </Row>
   )
 }
 
@@ -401,8 +459,14 @@ function GmailRow() {
       </MailboxRow>
     )
   }
+  // No mailbox yet: what connecting one brings, the line Vägar in gives its Koppla Gmail.
+  const detail = connected
+    ? t('gmail_connected', { count: summary.active.length })
+    : readsAutomatically(mail.view) && mail.view?.connections.length === 0
+      ? tMail('connect_line_auto')
+      : undefined
   return (
-    <MailboxRow door="mailbox" detail={connected ? t('gmail_connected', { count: summary.active.length }) : undefined}>
+    <MailboxRow door="mailbox" detail={detail}>
       <Button asChild variant={connected ? 'outline' : 'default'}>
         <Link href={MAIL_SETTINGS_HREF}>{connected ? t('open') : t('connect')}</Link>
       </Button>
@@ -425,7 +489,7 @@ type DigitalSlot = { status: 'loading' } | { status: 'failed' } | { status: 'rea
 
 /**
  * What a Kivra or Billo row hands the frame that lays it out: this dialog's
- * list row, or a connection row on Inställningar › Kopplingar. The row owns
+ * list row, or a tile on Källor. The row owns
  * the state, the buttons and the dialogs; the frame only places them.
  */
 export interface DigitalMailboxRowFrameProps {
@@ -436,8 +500,10 @@ export interface DigitalMailboxRowFrameProps {
   connected?: boolean
   /** Lines under the state: Billo's scanning address, the last failure. */
   notes?: ReactNode
-  /** The sending switch. */
+  /** What a connect answered under the row: why Kivra refused, with the BankID step where that is what is missing. */
   extra?: ReactNode
+  /** The sending switch, its price and its state. */
+  sending?: ReactNode
   /** The row's buttons. */
   children?: ReactNode
 }
@@ -450,16 +516,22 @@ export interface DigitalRowProps {
   reload: () => void
   /** The frame the row is laid out in; this dialog's list row when left out. */
   Row?: ComponentType<DigitalMailboxRowFrameProps>
-  /** The look of the button that connects: the dialog's primary when left out, `outline` in a list of connections. */
-  connectVariant?: 'default' | 'outline'
+  /** The look of the button that connects: the dialog's primary when left out, `outline` in a list of connections, `row` on a tile. */
+  connectVariant?: 'default' | 'outline' | 'row'
   /** The words on the button that connects: the row's own when left out. */
   connectLabel?: string
   /** Leaves out the sending line: only what comes in is shown. */
   receiveOnly?: boolean
+  /**
+   * The connect press first says what connecting means (Kivra: the connect
+   * dialog; Billo: the picture on its own create dialog). Källor asks for
+   * it; the onboarding's list keeps its rows as they are.
+   */
+  explained?: boolean
 }
 
 /** The frame in this dialog: the state and its notes take the place of the door's description. */
-function DialogDigitalRow({ door, status, notes, extra, children }: DigitalMailboxRowFrameProps) {
+function DialogDigitalRow({ door, status, notes, extra, sending, children }: DigitalMailboxRowFrameProps) {
   const detail =
     status || notes ? (
       <>
@@ -467,8 +539,17 @@ function DialogDigitalRow({ door, status, notes, extra, children }: DigitalMailb
         {notes}
       </>
     ) : undefined
+  // A refusal over the sending switch, as one block under the row.
+  const under = extra && sending ? (
+    <div className="space-y-3">
+      {extra}
+      {sending}
+    </div>
+  ) : (
+    (extra ?? sending)
+  )
   return (
-    <MailboxRow door={door} detail={detail} extra={extra}>
+    <MailboxRow door={door} detail={detail} extra={under}>
       {children}
     </MailboxRow>
   )
@@ -669,8 +750,10 @@ function KivraMomentLine({ moment }: { moment: KivraMoment }) {
 /** The state of a mailbox that is read or waits, in one line. */
 function DigitalStatus({ provider, view }: { provider: DigitalMailboxProviderId; view: DigitalMailboxRowView }) {
   const t = useTranslations('inkorg')
+  // The day, as the Gmail rows say when a mailbox was last searched.
+  const { formatDateLong } = useFormat()
   if (view.receive === 'pending') return <>{t(provider === 'kivra' ? 'kivra_pending' : 'billo_pending')}</>
-  return <>{view.lastSyncedAt ? t('digital_synced', { time: formatDateTime(view.lastSyncedAt) }) : t('digital_never_synced')}</>
+  return <>{view.lastSyncedAt ? t('digital_synced', { time: formatDateLong(view.lastSyncedAt) }) : t('digital_never_synced')}</>
 }
 
 /** Whether the mailbox has lines to show under its state. */
@@ -725,6 +808,10 @@ function SendingLine({
     state === 'pending' ? t('digital_sending_pending', { provider: name })
     : state === 'rejected' ? t('digital_sending_rejected', { provider: name })
     : null
+  // What a send costs, stated before sending is switched on (Kivra 3 kr, Billo
+  // nothing). The provider's price never depends on the company. A
+  // self-hosted instance bills nothing, so it states no price.
+  const priceOre = isSelfHosted() ? null : unitPriceOreFor(`${provider}_send`, { peppolInPlan: false })
   return (
     <div className="space-y-1">
       <div className="flex items-center justify-between gap-4">
@@ -739,6 +826,7 @@ function SendingLine({
           aria-label={t('digital_sending_aria', { provider: name })}
         />
       </div>
+      {priceOre ? <p className="text-xs text-muted-foreground">{t('digital_sending_price', { price: formatCurrency(priceOre / 100) })}</p> : null}
       {note && (state === 'rejected' ? <AttnLine>{note}</AttnLine> : <p className="text-xs text-muted-foreground">{note}</p>)}
     </div>
   )
@@ -760,6 +848,39 @@ function DigitalRowMenu({ provider, onDisconnect }: { provider: DigitalMailboxPr
   )
 }
 
+/** Why Kivra could not be connected, with the BankID step in place where that is what is missing. */
+function KivraNoticeLine({ notice, onBankId }: { notice: KivraNotice; onBankId: (result: BankIdResult) => void }) {
+  const t = useTranslations('inkorg')
+  if (notice.kind === 'checking') {
+    return (
+      <p role="status" className="text-xs text-muted-foreground">
+        {t('kivra_checking_register')}
+      </p>
+    )
+  }
+  const sentence =
+    notice.kind === 'refused' ? notice.message
+    : notice.kind === 'register_late' ? t('kivra_register_late')
+    : notice.kind === 'other_account' ? t('kivra_bankid_other_account')
+    : t(`kivra_bankid_${notice.why}`)
+  return (
+    <div className="animate-rise space-y-3">
+      <div role="alert">
+        <AttnLine>{sentence}</AttnLine>
+      </div>
+      {notice.kind === 'bankid' ? (
+        <>
+          {/* Whoever identifies here gets their BankID linked to this account, so it says so before the press. */}
+          <p className="text-xs text-muted-foreground">{t('kivra_bankid_own_account')}</p>
+          <div className="max-w-xs">
+            <BankIdAuth mode="link" startLabel={t('kivra_bankid_start')} onComplete={onBankId} />
+          </div>
+        </>
+      ) : null}
+    </div>
+  )
+}
+
 /**
  * Kivra: the company activates Accounted at Kivra (the onboarding page opens
  * in a new tab); the row waits until Kivra confirms, by its webhook, the
@@ -767,6 +888,11 @@ function DigitalRowMenu({ provider, onDisconnect }: { provider: DigitalMailboxPr
  * activation page is open the row watches by itself (use-kivra-activation),
  * and when Kivra confirms it plays the connect moment: the confirmation
  * chip, then the documents the first run filed, rolling in.
+ *
+ * With `refusalInRow` a refused connect says why under the row and stays
+ * there until the next answer. When what is missing is the person's BankID,
+ * the BankID step takes the place of the button that connects, and the
+ * connect is repeated once it is done (lib/inkorg/kivra-refusal.ts).
  */
 export function KivraRow({
   slot,
@@ -776,8 +902,12 @@ export function KivraRow({
   connectVariant,
   connectLabel,
   receiveOnly = false,
+  refusalInRow = false,
+  explained = false,
   onActivation,
 }: DigitalRowProps & {
+  /** Keeps a refused connect under the row; a toast when left out. */
+  refusalInRow?: boolean
   /** Follows the activation, for a page that draws its own stage around the row (the onboarding step). */
   onActivation?: (event: KivraActivationEvent) => void
 }) {
@@ -785,42 +915,72 @@ export function KivraRow({
   const { t, busy, locale } = actions
   // Kivra's activation page from the last connect answer, reopened without another round trip.
   const [onboardingUrl, setOnboardingUrl] = useState<string | null>(null)
+  // `nr` counts the answers: each one lands anew, also when it says the same as the last.
+  const [refusal, setRefusal] = useState<{ nr: number; notice: KivraNotice } | null>(null)
+  // The connect after BankID runs on its own for a while: closing the dialog ends it.
+  const gone = useRef(false)
+  useEffect(() => {
+    gone.current = false
+    return () => {
+      gone.current = true
+    }
+  }, [])
   const view = slot.status === 'ready' ? digitalMailboxRowView(slot.answer.available, slot.answer.connection) : null
   const ask = useCallback<KivraAsk>(async () => {
     const answer = await mailboxRequest<SyncResult>('kivra/sync', 'POST', locale)
     if (answer.ok) return { ok: true, result: answer.data }
-    return { ok: false, waiting: answer.code === 'DIGITAL_MAILBOX_NOT_CONNECTED', message: answer.message }
+    return { ok: false, waiting: answer.code === 'DIGITAL_MAILBOX_NOT_CONNECTED', code: answer.code, message: answer.message }
   }, [locale])
   const activation = useKivraActivation({ receive: view?.receive ?? null, reload, ask, onEvent: onActivation })
+  const connectDialog = useConnectDialog()
 
   if (slot.status !== 'ready' || !view) return <DigitalPlaceholderRow door="kivra" status={slot.status === 'ready' ? 'loading' : slot.status} Row={Row} />
   const status = <DigitalStatus provider="kivra" view={view} />
   const notes = hasDigitalNotes(view) ? <DigitalNotes provider="kivra" view={view} /> : undefined
 
-  async function connect() {
+  function showNotice(notice: KivraNotice) {
+    setRefusal((prev) => ({ nr: (prev?.nr ?? 0) + 1, notice }))
+  }
+
+  function refused(title: string, answer: { code: string | null; message: string }, afterBankId = false) {
+    if (refusalInRow) showNotice(kivraRefusalNotice(answer, { canBankId: isBankIdEnabled(), afterBankId }))
+    else actions.toast({ title, description: answer.message, variant: 'destructive' })
+  }
+
+  /**
+   * Activates the mailbox. From the connect dialog (`fromDialog`) a refusal
+   * that is only a sentence is said in the dialog's footer; one that needs
+   * the BankID step, or a later check, closes the dialog and is said under
+   * the row, where that step lives.
+   */
+  async function connect({ afterBankId = false, fromDialog = false }: { afterBankId?: boolean; fromDialog?: boolean } = {}): Promise<ConnectStep> {
     // Opened on the click itself, so the browser allows it, and pointed at
     // Kivra once the answer is in. No 'noopener' feature: with it
-    // window.open returns null; the opener link is cut by hand.
-    const tab = window.open('', '_blank')
+    // window.open returns null; the opener link is cut by hand. The connect
+    // repeated after BankID has no click of its own, so it opens none.
+    const tab = afterBankId ? null : window.open('', '_blank')
     if (tab) tab.opener = null
     actions.setBusy('connect')
-    const answer = await mailboxRequest<{ connection: ConnectionSummary; onboarding_url: string | null }>(
-      'kivra/receive',
-      'POST',
-      actions.locale,
-    )
+    const request = () =>
+      mailboxRequest<{ connection: ConnectionSummary; onboarding_url: string | null }>('kivra/receive', 'POST', actions.locale)
+    const answer = await (afterBankId ? connectOnceRolesAreRead(request, () => gone.current) : request())
     actions.setBusy(null)
     if (!answer.ok) {
       tab?.close()
-      actions.toast({ title: t('digital_connect_failed', { provider: actions.name }), description: answer.message, variant: 'destructive' })
-      return
+      if (fromDialog) {
+        const notice = kivraRefusalNotice(answer, { canBankId: isBankIdEnabled(), afterBankId })
+        if (notice.kind === 'refused') return { text: notice.message }
+      }
+      refused(t('digital_connect_failed', { provider: actions.name }), answer, afterBankId)
+      return 'done'
     }
+    setRefusal(null)
     onConnection(answer.data.connection)
     // Already active at Kivra: nothing to open, the moment plays at once.
     if (answer.data.connection.receive_state === 'active') {
       tab?.close()
       void activation.celebrate()
-      return
+      return 'done'
     }
     const url = httpsUrl(answer.data.onboarding_url)
     setOnboardingUrl(url)
@@ -830,6 +990,15 @@ export function KivraRow({
       tab.location.href = url
       activation.arm()
     } else tab?.close()
+    return 'done'
+  }
+
+  /** The BankID step ended: connect again, or say what kept it from going through. */
+  function onBankId(result: BankIdResult) {
+    if (gone.current) return
+    const notice = kivraBankIdNotice(result.error)
+    showNotice(notice)
+    if (notice.kind === 'checking') void connect({ afterBankId: true })
   }
 
   function openKivra() {
@@ -844,10 +1013,13 @@ export function KivraRow({
     actions.setBusy('sync')
     const outcome = await activation.askNow()
     actions.setBusy(null)
-    if (outcome.status === 'waiting') actions.toast({ title: t('kivra_not_active_yet') })
-    else if (outcome.status === 'failed') {
-      actions.toast({ title: t('digital_sync_failed'), description: outcome.message ?? undefined, variant: 'destructive' })
+    if (outcome.status === 'failed') {
+      refused(t('digital_sync_failed'), outcome)
+      return
     }
+    // Still waiting says nothing about the BankID step beside it, which may be running.
+    setRefusal((prev) => (outcome.status === 'waiting' && prev?.notice.kind === 'bankid' ? prev : null))
+    if (outcome.status === 'waiting') actions.toast({ title: t('kivra_not_active_yet') })
   }
 
   const companyMailboxLine =
@@ -865,29 +1037,42 @@ export function KivraRow({
       onChange={(on) => void actions.setSending(on)}
     />
   ) : undefined
+  const refusalLine = refusal ? <KivraNoticeLine key={refusal.nr} notice={refusal.notice} onBankId={onBankId} /> : undefined
+  // BankID takes the place of the button that connects while it is what is missing.
+  const bankIdFirst = refusal?.notice.kind === 'bankid'
 
   if (activation.moment) {
     return (
-      <Row door="kivra" status={<KivraMomentLine moment={activation.moment} />} connected extra={sending}>
+      <Row door="kivra" status={<KivraMomentLine moment={activation.moment} />} connected sending={sending}>
         <DoneChip>{t('kivra_activated')}</DoneChip>
       </Row>
     )
   }
   if (view.receive === 'off') {
     return (
-      <Row door="kivra" status={companyMailboxLine} extra={sending}>
-        <Button variant={connectVariant} loading={busy === 'connect'} onClick={() => void connect()}>
-          {connectLabel ?? t('connect_kivra')}
-        </Button>
+      <Row door="kivra" status={companyMailboxLine} connected={false} extra={refusalLine} sending={sending}>
+        {bankIdFirst ? null : (
+          <Button
+            variant={connectVariant}
+            loading={busy === 'connect' && !connectDialog.busy}
+            onClick={() => (explained ? connectDialog.ask() : void connect())}
+          >
+            {connectLabel ?? t('connect_kivra')}
+          </Button>
+        )}
+        <ConnectDialogSlot dialog={connectDialog} service="kivra" onContinue={() => connect({ fromDialog: true })} />
       </Row>
     )
   }
   if (view.receive === 'pending') {
     return (
-      <Row door="kivra" status={activation.watching ? t('kivra_watching') : status} notes={notes} extra={sending}>
-        <Button variant="outline" loading={busy === 'connect'} onClick={openKivra}>
-          {t('kivra_open')}
-        </Button>
+      <Row door="kivra" status={activation.watching ? t('kivra_watching') : status} notes={notes} extra={refusalLine} sending={sending}>
+        {bankIdFirst ? null : (
+          <Button variant="outline" loading={busy === 'connect'} onClick={openKivra}>
+            {t('kivra_open')}
+          </Button>
+        )}
+        {/* Asks about the one who connected, who may be someone else: it stays. */}
         <Button variant="outline" loading={busy === 'sync'} onClick={() => void check()}>
           {t('kivra_check')}
         </Button>
@@ -895,11 +1080,18 @@ export function KivraRow({
     )
   }
   return (
-    <Row door="kivra" status={status} connected notes={notes} extra={sending}>
+    <Row door="kivra" status={status} connected notes={notes} sending={sending}>
       <Button variant="outline" loading={busy === 'sync'} onClick={() => void actions.sync()}>
         {t('digital_fetch_now')}
       </Button>
-      <DigitalRowMenu provider="kivra" onDisconnect={() => void actions.disconnect()} />
+      <DigitalRowMenu
+        provider="kivra"
+        onDisconnect={() => {
+          // What a connect was once refused for is over: the row starts anew.
+          setRefusal(null)
+          void actions.disconnect()
+        }}
+      />
       <DestructiveConfirmDialog {...actions.dialogProps} />
     </Row>
   )
@@ -909,7 +1101,7 @@ export function KivraRow({
  * Billo: the company's business mailbox is created from here, with the
  * admin (BankID) as its representative, and read from then on.
  */
-export function BilloRow({ slot, onConnection, reload, Row = DialogDigitalRow, connectVariant, connectLabel, receiveOnly = false }: DigitalRowProps) {
+export function BilloRow({ slot, onConnection, reload, Row = DialogDigitalRow, connectVariant, connectLabel, receiveOnly = false, explained = false }: DigitalRowProps) {
   const actions = useDigitalMailboxActions('billo', { onConnection, reload })
   const { t, busy } = actions
   const [creating, setCreating] = useState(false)
@@ -928,12 +1120,13 @@ export function BilloRow({ slot, onConnection, reload, Row = DialogDigitalRow, c
 
   if (view.receive === 'off') {
     return (
-      <Row door="billo" extra={sending}>
+      <Row door="billo" connected={false} sending={sending}>
         <Button variant={connectVariant} onClick={() => setCreating(true)}>
           {connectLabel ?? t('billo_create')}
         </Button>
         <BilloCreateDialog
           open={creating}
+          explained={explained}
           onOpenChange={setCreating}
           onCreated={(connection) => {
             setCreating(false)
@@ -950,7 +1143,7 @@ export function BilloRow({ slot, onConnection, reload, Row = DialogDigitalRow, c
       status={<DigitalStatus provider="billo" view={view} />}
       connected={view.receive === 'active'}
       notes={hasDigitalNotes(view) ? <DigitalNotes provider="billo" view={view} /> : undefined}
-      extra={sending}
+      sending={sending}
     >
       {view.receive === 'active' && (
         <Button variant="outline" loading={busy === 'sync'} onClick={() => void actions.sync()}>
@@ -965,10 +1158,13 @@ export function BilloRow({ slot, onConnection, reload, Row = DialogDigitalRow, c
 
 function BilloCreateDialog({
   open,
+  explained = false,
   onOpenChange,
   onCreated,
 }: {
   open: boolean
+  /** Wears the connect dialog's picture over its title (DigitalRowProps.explained). */
+  explained?: boolean
   onOpenChange: (open: boolean) => void
   onCreated: (connection: ConnectionSummary) => void
 }) {
@@ -976,6 +1172,7 @@ function BilloCreateDialog({
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="confirm">
+        {explained ? <ConnectHeader service="billo" /> : null}
         <DialogHeader>
           <DialogTitle>{t('billo_dialog_title')}</DialogTitle>
           <DialogDescription>{t('billo_dialog_intro')}</DialogDescription>

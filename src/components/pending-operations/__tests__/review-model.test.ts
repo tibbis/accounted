@@ -8,6 +8,8 @@
 import { describe, expect, it } from 'vitest'
 import type { PendingOperation } from '@/types'
 import { formatCurrency } from '@/lib/utils'
+import en from '@/messages/en.json'
+import sv from '@/messages/sv.json'
 import {
   APPROVAL_PREVIEW_ROWS,
   approvalPreviewOf,
@@ -105,6 +107,14 @@ describe('proposalFacts: the typed fields per operation type', () => {
     expect(voucherFacts(data)[2].value).toEqual({ kind: 'code', text: 'A' })
     // A toEntryPreview payload states no series: the engine picks it at commit.
     expect(labels(voucherFacts(data, false))).toEqual(['Datum', 'Beskrivning'])
+    // A räkenskapsår the approval opens is stated beside the date that opens it.
+    const opens = voucherFacts({ ...data, opens_fiscal_year: { start: '2027-01-01', end: '2027-12-31' } }, false)
+    expect(labels(opens)).toEqual(['Datum', 'preview_opens_fiscal_year', 'Beskrivning'])
+    expect(opens[1].value).toEqual({
+      kind: 'message',
+      key: 'preview_opens_fiscal_year_value',
+      values: { from: '2027-01-01', to: '2027-12-31' },
+    })
     const withVat = { ...data, vat_declaration: { summary: 'Ruta 48 ökar med 600 kr', status: 'ok', counted: true, rutor_change: { '48': 600 } } }
     expect(labels(voucherFacts(withVat))).toContainEqual('preview_vat_declaration')
     expect(vatDeclarationSummary({ summary: 'x', status: 'ok', counted: true, rutor_change: {} })).toBeNull()
@@ -117,6 +127,39 @@ describe('proposalFacts: the typed fields per operation type', () => {
       'Datum',
       'Banktransaktion',
     ])
+  })
+
+  // The approval adds a standard BAS account the chart lacks: the card says
+  // which, for every proposal that names one.
+  it.each(['categorize_transaction', 'bulk_book_transactions', 'create_voucher'])('%s: the accounts the approval adds, by number and name', (type) => {
+    const lines = [
+      { account_number: '2645', account_name: 'Beräknad ingående moms', debit_amount: 25, credit_amount: 0 },
+      { account_number: '6990', account_name: 'Övriga externa kostnader', debit_amount: 100, credit_amount: 0 },
+      { account_number: '1930', debit_amount: 0, credit_amount: 125 },
+    ]
+    const added = (accounts: unknown) => proposalFacts(type, { lines, will_activate_accounts: accounts })![0].find((fact) => fact.id === 'added_accounts')
+    expect(added(['6990'])).toEqual({
+      id: 'added_accounts',
+      label: { key: 'preview_added_accounts' },
+      value: { kind: 'message', key: 'preview_added_accounts_value', values: { count: 1, accounts: '6990 Övriga externa kostnader' } },
+    })
+    expect(added(['2645', '6990'])?.value).toMatchObject({ values: { count: 2, accounts: '2645 Beräknad ingående moms, 6990 Övriga externa kostnader' } })
+    expect(added(undefined)).toBeUndefined()
+    expect(added([])).toBeUndefined()
+  })
+
+  it('says in Swedish and English that the account is added', async () => {
+    const { createTranslator } = await import('next-intl')
+    const say = (locale: 'sv' | 'en', count: number, accounts: string) => {
+      const t = createTranslator({ locale, messages: { sv, en }[locale], namespace: 'pending' as never }) as unknown as (
+        key: string,
+        values: Record<string, string | number>,
+      ) => string
+      return t('preview_added_accounts_value', { count, accounts })
+    }
+    expect(say('sv', 1, '6990 Övriga externa kostnader')).toBe('Kontot 6990 Övriga externa kostnader läggs till i kontoplanen')
+    expect(say('sv', 2, '2645 Moms, 6990 Övrigt')).toBe('Kontona 2645 Moms, 6990 Övrigt läggs till i kontoplanen')
+    expect(say('en', 1, '6990 Other')).toBe('Account 6990 Other is added to the chart of accounts')
   })
 
   it('a samlingsverifikat: a date range when the rows span several days', () => {
@@ -569,7 +612,10 @@ describe('reviewHistory', () => {
     expect(reviewHistory(expired).at(-1)).toEqual({ kind: 'expired', at })
     expect(
       reviewHistory(op({ status: 'rejected', resolved_at: at, result_data: { auto_rejected: true, reason: 'already_booked' } })).at(-1),
-    ).toEqual({ kind: 'handled_elsewhere', at })
+    ).toEqual({ kind: 'handled_elsewhere', at, reason: 'already_booked' })
+    expect(
+      reviewHistory(op({ status: 'rejected', resolved_at: at, result_data: { auto_rejected: true, reason: 'account_exists' } })).at(-1),
+    ).toEqual({ kind: 'handled_elsewhere', at, reason: 'account_exists' })
     expect(reviewHistory(op({ status: 'failed_partial', resolved_at: at })).at(-1)).toEqual({ kind: 'failed_partial', at })
   })
 })

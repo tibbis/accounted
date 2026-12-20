@@ -27,7 +27,9 @@ import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Currency } from '@/types'
 import type { CreateJournalEntryInput, CreateJournalEntryLineInput } from '@/types'
-import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
+import { fiscalPeriodForBooking, fiscalPeriodForPreview } from '@/lib/bookkeeping/booking-period'
+import { bookedEntryOf } from '@/lib/bookkeeping/booked-entry-of'
+import { readOrphanOutcome } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { resolveReceiptVoucherSeries } from '@/lib/bookkeeping/receipt-voucher-series'
 import { linkToJournalEntry } from '@/lib/core/documents/document-service'
 import {
@@ -38,8 +40,9 @@ import {
 import { fetchExchangeRate } from '@/lib/currency/riksbanken'
 import { findPayslipLineForClaim } from '@/lib/salary/expense-claim-lines'
 import type { PayslipLineForClaim } from '@/lib/salary/expense-claim-lines'
-import { withExpenseClaimPayoutState, type ExpenseClaimPayoutState } from '@/lib/salary/expense-claim-payout-state'
-import { invalidateRunCalculation } from '@/lib/salary/invalidate-calculation'
+import { readLiveBankPaymentsForClaims, withExpenseClaimPayoutState, type ExpenseClaimPayoutState } from '@/lib/salary/expense-claim-payout-state'
+import { invalidateRunCalculation, invalidateRunCalculationAgain } from '@/lib/salary/invalidate-calculation'
+import { runNoLongerOpen, whileRunOpen } from '@/lib/salary/open-run'
 import { roundOre, sumOre } from '@/lib/money'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
 import { ownerSettlementAccount, parseEntityType } from '@/lib/company/entity-type'
@@ -57,7 +60,9 @@ import type { BusinessEventDraft } from '@/lib/posting/types'
 import type { SqlBusinessEventLink } from '@/lib/bookkeeping/business-event-link'
 import { expensePayoutBusinessEvent, type PayoutClaimFacts } from '@/lib/bookkeeping/sql-posting-business-events'
 import { chunk } from '@/lib/utils'
+import { hintedRefusalCode } from '@/lib/errors/get-structured-error'
 import { refuseWhenPairBooked } from '@/lib/operations/inbox-pair-guard'
+import { dbError } from '@/lib/errors/db-error'
 
 const log = createLogger('expenses/claims')
 
@@ -74,6 +79,8 @@ const RESULT_ACCOUNT_RE = /^[3-8]/
 export interface ExpenseClaimRow {
   id: string
   company_id: string
+  /** Who registered the claim. */
+  user_id: string
   employee_id: string | null
   claimant_name: string
   description: string
@@ -109,6 +116,14 @@ export interface RegisterExpenseClaimInput {
   claimant_name?: string
   document_id?: string
   inbox_item_id?: string
+  /**
+   * The employee's expense report this claim is registered from, and the
+   * approval claim it is registered under: set by that approval only
+   * (employee-expense-reports.ts). stillOnTime is the approval's own write
+   * window (lib/salary/report-claim.ts), asked again right before the
+   * verifikat is posted.
+   */
+  employee_expense_report?: { id: string; claimed_at: string; stillOnTime?: () => boolean }
   /**
    * Kostnadsställe/projekt ({sie_dim_no: code}) for the claim's cost lines:
    * the generated expense line, or with `lines` every result-account (class
@@ -160,6 +175,10 @@ export type RegisterExpenseClaimResult =
         | 'INBOX_ITEM_PAIR_BOOKED'
       detail?: string
     }
+  /** The claim and its verifikat stand, but their underlag was not settled on them. */
+  | { ok: false; code: 'INBOX_ITEM_NOT_SETTLED'; claim: ExpenseClaimRow; detail?: string }
+  /** The booking failed and the books could not be asked whether it was posted: the claim is kept. */
+  | { ok: false; code: 'KEPT_UNREAD'; claimId: string; detail?: string }
 
 export type RegisterExpenseClaimFailure = Extract<RegisterExpenseClaimResult, { ok: false }>
 
@@ -199,23 +218,27 @@ export async function planExpenseClaim(
   // account, same resolver as the privately-paid supplier-invoice path:
   // AB owners are creditors (2893), enskild firma owners make egna
   // insättningar (2018); employees are 2820 regardless of entity type.
-  const { data: company } = await supabase
+  // A failed read throws, as the account read below does: read as no company
+  // or no employee, the claim would be refused for a reason that is not true.
+  const { data: company, error: companyError } = await supabase
     .from('companies')
     .select('entity_type')
     .eq('id', companyId)
-    .single()
+    .maybeSingle()
+  if (companyError) throw dbError(companyError, 'Failed to read the company')
   if (!company?.entity_type) return { ok: false, code: 'COMPANY_NOT_FOUND' }
   const ownerLiability = ownerSettlementAccount(parseEntityType(company.entity_type), 'contribution')
   let claimantName = input.claimant_name?.trim() ?? ''
   let employeeId: string | null = null
   let liability: string = ownerLiability
   if (input.employee_id) {
-    const { data: emp } = await supabase
+    const { data: emp, error: empError } = await supabase
       .from('employees')
       .select('id, first_name, last_name')
       .eq('id', input.employee_id)
       .eq('company_id', companyId)
       .maybeSingle()
+    if (empError) throw dbError(empError, 'Failed to read the employee')
     if (!emp) return { ok: false, code: 'EMPLOYEE_NOT_FOUND' }
     employeeId = emp.id
     // The employee row is the authority: a caller must not be able to pair
@@ -284,8 +307,9 @@ export async function planExpenseClaim(
     : sekOfForeign(input.vat_amount, rate)
   const netSek = roundOre(amountSek - vatSek)
 
-  const fiscalPeriodId = await findFiscalPeriod(supabase, companyId, input.expense_date)
-  if (!fiscalPeriodId) return { ok: false, code: 'FISCAL_PERIOD_NOT_FOUND' }
+  const findPeriod = options.dryRun ? fiscalPeriodForPreview : fiscalPeriodForBooking
+  const fiscalPeriodId = await findPeriod(supabase, companyId, input.expense_date)
+  if (fiscalPeriodId === null) return { ok: false, code: 'FISCAL_PERIOD_NOT_FOUND' }
 
   const desc = `Utlägg: ${input.description} (${claimantName})`
 
@@ -543,7 +567,15 @@ export async function registerExpenseClaim(
       expense_account: input.expense_account,
       liability_account: plan.liabilityAccount,
       document_id: input.document_id ?? null,
-      metadata: { inbox_item_id: input.inbox_item_id ?? null },
+      metadata: {
+        inbox_item_id: input.inbox_item_id ?? null,
+        ...(input.employee_expense_report
+          ? {
+              employee_expense_report_id: input.employee_expense_report.id,
+              employee_expense_report_claimed_at: input.employee_expense_report.claimed_at,
+            }
+          : {}),
+      },
       status: 'registered',
     })
     .select('*')
@@ -570,7 +602,21 @@ export async function registerExpenseClaim(
     ...(voucherSeries ? { voucher_series: voucherSeries } : {}),
   }
 
-  let journalEntryId: string
+  const removeUnpostedClaim = async () => {
+    const { error: undoError } = await supabase.from('expense_claims').delete().eq('id', claim.id).eq('company_id', companyId)
+    if (undoError) {
+      log.error('expense claim row left without a verifikat: its removal failed', new Error(undoError.message), { claim_id: claim.id })
+    }
+  }
+  // An approval of an employee's report posts only inside its own write
+  // window: past it the approval's claim on the report may have lapsed, and
+  // the row is taken out again instead of posted.
+  if (input.employee_expense_report?.stillOnTime?.() === false) {
+    await removeUnpostedClaim()
+    return { ok: false, code: 'CLAIM_INSERT_FAILED', detail: 'the approval ran out of time before its verifikat was posted' }
+  }
+
+  let journalEntryId: string | null
   try {
     // Posting port (step 2): the engine gets entryInput unchanged; while
     // POSTING_EVENTS is shadow or strict the expense.claimed event is
@@ -585,22 +631,45 @@ export async function registerExpenseClaim(
     })
     journalEntryId = entry.id
   } catch (err) {
-    await supabase.from('expense_claims').delete().eq('id', claim.id).eq('company_id', companyId)
-    throw err
+    // The engine can throw after the verifikat was posted, so the books are
+    // asked before the claim goes. Posted, the registration goes on with it.
+    try {
+      journalEntryId = (await bookedEntryOf(supabase, companyId, 'expense_claim', claim.id as string))?.id ?? null
+    } catch (lookupError) {
+      log.error('expense claim kept: whether its verifikat was posted could not be read', lookupError as Error, {
+        claim_id: claim.id,
+        booking_error: err instanceof Error ? err.message : String(err),
+      })
+      return { ok: false, code: 'KEPT_UNREAD', claimId: claim.id as string, detail: `claim ${claim.id}: ${err instanceof Error ? err.message : String(err)}` }
+    }
+    if (!journalEntryId) {
+      await removeUnpostedClaim()
+      throw err
+    }
+    log.warn('expense claim booked although its booking threw', {
+      claim_id: claim.id,
+      journal_entry_id: journalEntryId,
+      error: err instanceof Error ? err.message : String(err),
+    })
   }
 
-  const { error: linkError } = await supabase
+  const { data: linked, error: linkError } = await supabase
     .from('expense_claims')
     .update({ journal_entry_id: journalEntryId })
     .eq('id', claim.id)
     .eq('company_id', companyId)
-  if (linkError) {
+    .select('id')
+  // A claim registered from an employee's report whose row is gone by now
+  // (its approval lapsed while the verifikat was posted) is answered like a
+  // link that failed: the verifikat stands without its claim.
+  const rowGone = !linkError && Boolean(input.employee_expense_report) && !(linked as unknown[] | null)?.length
+  if (linkError || rowGone) {
     // The verifikat is posted and immutable; without the back-link the claim
     // cannot be storno-deleted or paid out safely, so surface it loudly.
     return {
       ok: false,
       code: 'LINK_WRITE_FAILED',
-      detail: `claim ${claim.id} posted as entry ${journalEntryId}: ${linkError.message}`,
+      detail: `claim ${claim.id} posted as entry ${journalEntryId}: ${linkError?.message ?? 'the claim row is gone'}`,
     }
   }
 
@@ -614,6 +683,16 @@ export async function registerExpenseClaim(
     const itemClaim = await claimInboxItemForEntry(supabase, companyId, input.inbox_item_id, journalEntryId, {
       expected: replacesEntryId,
     })
+    if (itemClaim.status === 'unsettled') {
+      // Nobody is known to hold the receipt: the claim and its verifikat may
+      // be its only booking, so nothing is taken back on a guess.
+      return {
+        ok: false,
+        code: 'INBOX_ITEM_NOT_SETTLED',
+        claim: { ...(claim as ExpenseClaimRow), journal_entry_id: journalEntryId },
+        detail: `claim ${claim.id} posted as entry ${journalEntryId}, its inbox item was not settled: ${itemClaim.error.message}`,
+      }
+    }
     if (itemClaim.status !== 'claimed') {
       if (itemClaim.status === 'failed') {
         await releaseInboxItemClaim(supabase, companyId, input.inbox_item_id, journalEntryId, replacesEntryId)
@@ -635,6 +714,14 @@ export async function registerExpenseClaim(
           inbox_item_id: input.inbox_item_id,
           detail: undone.detail,
         })
+        if ((await readOrphanOutcome(supabase, companyId, journalEntryId)) === 'stands') {
+          return {
+            ok: false,
+            code: 'INBOX_ITEM_NOT_SETTLED',
+            claim: { ...(claim as ExpenseClaimRow), journal_entry_id: journalEntryId },
+            detail: `claim ${claim.id} posted as entry ${journalEntryId}, its inbox item was not won and the claim could not be removed`,
+          }
+        }
       }
       return itemClaim.status === 'taken'
         ? { ok: false, code: 'INBOX_ITEM_BOOKED' }
@@ -646,12 +733,13 @@ export async function registerExpenseClaim(
   // the legally significant part.
   if (input.document_id) {
     try {
-      const { data: doc } = await supabase
+      const { data: doc, error: docError } = await supabase
         .from('document_attachments')
         .select('journal_entry_id, user_id, storage_path, file_name, file_size_bytes, mime_type, sha256_hash, uploaded_by, upload_source')
         .eq('id', input.document_id)
         .eq('company_id', companyId)
         .maybeSingle()
+      if (docError) throw docError
       const anchoredTo = (doc?.journal_entry_id as string | null) ?? null
       if (doc && anchoredTo === null) {
         // The claim's verifikat was booked from this receipt.
@@ -692,7 +780,7 @@ export async function registerExpenseClaim(
         claim_id: claim.id,
         document_id: input.document_id,
         journal_entry_id: journalEntryId,
-        error: err instanceof Error ? err.message : String(err),
+        error: (err as { message?: string } | null)?.message ?? String(err),
       })
     }
   }
@@ -742,7 +830,7 @@ export type DeleteExpenseClaimResult =
   | { ok: true; reversal_entry_id: string | null }
   | {
       ok: false
-      code: 'NOT_FOUND' | 'ALREADY_PAID' | 'ON_PAYSLIP' | 'DELETE_FAILED'
+      code: 'NOT_FOUND' | 'ALREADY_PAID' | 'ON_PAYSLIP' | 'IN_BANK_PAYMENT' | 'DELETE_FAILED'
       detail?: string
     }
 
@@ -791,6 +879,17 @@ export async function deleteExpenseClaim(
   if (!claim) return { ok: false, code: 'NOT_FOUND' }
   if (claim.status === 'paid') return { ok: false, code: 'ALREADY_PAID' }
 
+  // Held by a bank payment (migration 20261213235400): the database refuses
+  // the delete, so refuse before the storno rather than after it.
+  try {
+    const payment = (await readLiveBankPaymentsForClaims(supabase, companyId, [claimId])).get(claimId)
+    if (payment) {
+      return { ok: false, code: 'IN_BANK_PAYMENT', detail: `claim ${claimId} is paid by bank payment ${payment.payment_order_id} (${payment.status})` }
+    }
+  } catch (lookupError) {
+    return { ok: false, code: 'DELETE_FAILED', detail: lookupError instanceof Error ? lookupError.message : String(lookupError) }
+  }
+
   // Scheduled on a payslip (#2331). The FK is ON DELETE RESTRICT, so the
   // database refuses while a line references the claim. A run that has left
   // draft has the line in its stored totals: refuse. On a draft run the line
@@ -808,12 +907,17 @@ export async function deleteExpenseClaim(
   if (payslip) {
     const invalidated = await invalidateRunCalculation(supabase, companyId, { salaryRunId: payslip.salary_run_id })
     if (invalidated) return { ok: false, code: 'DELETE_FAILED', detail: invalidated.details.message }
-    const { error: lineError } = await supabase
-      .from('salary_line_items')
-      .delete()
-      .eq('id', payslip.line_id)
-      .eq('company_id', companyId)
-    if (lineError) return { ok: false, code: 'DELETE_FAILED', detail: lineError.message }
+    const { error: lineError } = await whileRunOpen(
+      supabase.from('salary_line_items').delete().eq('id', payslip.line_id).eq('company_id', companyId),
+    )
+    if (lineError) {
+      const status = runNoLongerOpen(lineError)
+      if (status) {
+        return { ok: false, code: 'ON_PAYSLIP', detail: `claim ${claimId} is on salary run ${payslip.salary_run_id} (${status})` }
+      }
+      return { ok: false, code: 'DELETE_FAILED', detail: lineError.message }
+    }
+    await invalidateRunCalculationAgain(supabase, companyId, { salaryRunId: payslip.salary_run_id })
   }
 
   let entryId = claim.journal_entry_id as string | null
@@ -824,16 +928,14 @@ export async function deleteExpenseClaim(
     // (ON DELETE SET NULL) cleared the column. journal_entries keeps the
     // reverse link, so let it decide: storno the entry that is still there,
     // hard-delete the row whose entry is gone. Nothing is orphaned either way.
-    const { data: sourced, error: sourcedError } = await supabase
-      .from('journal_entries')
-      .select('id')
-      .eq('company_id', companyId)
-      .eq('source_type', 'expense_claim')
-      .eq('source_id', claimId)
-      .maybeSingle()
-    if (sourcedError) return { ok: false, code: 'DELETE_FAILED', detail: sourcedError.message }
+    let sourced: Awaited<ReturnType<typeof bookedEntryOf>>
+    try {
+      sourced = await bookedEntryOf(supabase, companyId, 'expense_claim', claimId)
+    } catch (sourcedError) {
+      return { ok: false, code: 'DELETE_FAILED', detail: sourcedError instanceof Error ? sourcedError.message : String(sourcedError) }
+    }
 
-    if (!sourced?.id) {
+    if (!sourced) {
       const { error: orphanError } = await supabase
         .from('expense_claims')
         .delete()
@@ -842,20 +944,21 @@ export async function deleteExpenseClaim(
       if (orphanError) return { ok: false, code: 'DELETE_FAILED', detail: orphanError.message }
       return { ok: true, reversal_entry_id: null }
     }
-    // The client is untyped, so say what the guard above already proved:
-    // without this the variable stays `string | null` for the storno below.
-    entryId = sourced.id as string
+    entryId = sourced.id
   }
   // Retry safety: if a previous attempt posted the storno but failed to
   // delete the register row, the entry is already 'reversed' and
   // reverseEntry would refuse it (CannotReverseNonPostedError). Reuse the
   // existing reversal and finish the delete instead of dead-ending the row.
-  const { data: entry } = await supabase
+  const { data: entry, error: entryError } = await supabase
     .from('journal_entries')
     .select('status, reversed_by_id')
     .eq('id', entryId)
     .eq('company_id', companyId)
     .maybeSingle()
+  // Unread, a storno already posted would read as none. Everything before
+  // this is safe to run again (the payslip line is gone or never was).
+  if (entryError) return { ok: false, code: 'DELETE_FAILED', detail: entryError.message }
 
   let reversalEntryId: string | null
   if (entry?.status === 'reversed') {
@@ -882,6 +985,13 @@ export async function deleteExpenseClaim(
     .eq('id', claimId)
     .eq('company_id', companyId)
   if (deleteError) {
+    // A bank payment took the claim after the check above: the database
+    // refuses the delete (expense_claim_bank_payment_hold), and the payment
+    // is refused when it is approved, since the claim's verifikat is
+    // reversed. Ta bort again, once the payment is cancelled, finishes this.
+    if (hintedRefusalCode(deleteError) === 'EXPENSE_CLAIM_IN_BANK_PAYMENT') {
+      return { ok: false, code: 'IN_BANK_PAYMENT', detail: deleteError.message }
+    }
     // The storno is already posted; report the register desync loudly rather
     // than pretending nothing happened.
     return { ok: false, code: 'DELETE_FAILED', detail: deleteError.message }
@@ -908,7 +1018,6 @@ export type CreatePayoutBatchFailureCode =
   | 'CLAIMS_NOT_FOUND'
   | 'ALREADY_PAID'
   | 'MIXED_CLAIMANTS'
-  | 'MIXED_LIABILITY'
   | 'FISCAL_PERIOD_NOT_FOUND'
   | 'PERIOD_LOCKED'
   | 'ACCOUNT_NOT_IN_CHART'
@@ -919,6 +1028,7 @@ export type CreatePayoutBatchFailureCode =
   | 'TX_CURRENCY'
   | 'TX_AMOUNT_MISMATCH'
   | 'ON_PAYSLIP'
+  | 'IN_BANK_PAYMENT'
   | 'BATCH_INSERT_FAILED'
 
 export type CreatePayoutBatchResult =
@@ -943,7 +1053,6 @@ const PAYOUT_RPC_CODES: ReadonlySet<string> = new Set<CreatePayoutBatchFailureCo
   'CLAIMS_NOT_FOUND',
   'ALREADY_PAID',
   'MIXED_CLAIMANTS',
-  'MIXED_LIABILITY',
   'FISCAL_PERIOD_NOT_FOUND',
   'PERIOD_LOCKED',
   'ACCOUNT_NOT_IN_CHART',
@@ -954,6 +1063,7 @@ const PAYOUT_RPC_CODES: ReadonlySet<string> = new Set<CreatePayoutBatchFailureCo
   'TX_CURRENCY',
   'TX_AMOUNT_MISMATCH',
   'ON_PAYSLIP',
+  'IN_BANK_PAYMENT',
 ])
 
 interface PayoutRpcRow {

@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { usePublishNeedCount } from './need-count'
-import { countThings } from './need-model'
+import { countThings, countUrgentThings } from './need-model'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
@@ -24,13 +24,17 @@ import { useFormat } from '@/lib/hooks/use-format'
 import { switchDeepLink } from '@/lib/bank-feed/switch-link'
 import { useBookingScreenEnabled, useCompany } from '@/contexts/CompanyContext'
 import type { AiTaskCategory } from '@/lib/worklist/ai-task'
+import { pickHemStep, type HemNextStepFacts } from '@/lib/worklist/hem-step'
 import type { DocumentToSignDue, PaymentFailedDue, PaymentsVerificationDue, SuggestedMatch, SupplierPayeeChangeDue } from '@/lib/worklist/types'
 import type { AllocationTransaction } from '@/components/transactions/MatchAllocationDialog'
+import { HEM_HREF } from '@/lib/navigation/hem-address'
 import { PAYMENTS_PAGE_PATH } from '@/lib/payments/orders/page-path'
 import { failedPaymentReasonText, type BankPaymentsTranslator } from '@/lib/payments/orders/failed-payment-reason'
 import type { MissingUnderlagSample } from '@/lib/worklist/missing-underlag'
 import { NO_AI_CONNECTION, type AiClient, type AiConnection } from '@/lib/onboarding/ai-clients'
 import { attGoraEmptyState } from '@/lib/onboarding/checklist'
+import { unfinishedBank, unfinishedBankHref, type CompanyBankState } from '@/lib/bank-sync/company-bank-state'
+import { BankStateLine } from '@/components/bank-feed/BankStateLine'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import { AiTaskAction } from './AiTaskAction'
 import { KopplingarChips } from './KopplingarChips'
@@ -109,6 +113,8 @@ interface ExpiringBankConnection {
   bank_name: string
   days_left: number
 }
+
+export type { HemNextStepFacts }
 
 interface AttGoraSectionProps {
   worklist: WorklistCounts
@@ -190,13 +196,13 @@ interface AttGoraSectionProps {
   grantReview?: GrantReview | null
   expiringBankConnections?: ExpiringBankConnection[]
   /**
-   * True while the setup checklist is open and the company has zero posted
-   * journal entries. An empty ledger is not an achievement: the all-clear
+   * True while the setup checklist is open and the company has booked nothing
+   * here (imported books do not count). That is not an achievement: the all-clear
    * state then says "nothing here yet" instead of a false "all caught up".
    */
   emptyLedger?: boolean
   /**
-   * True once the checklist is closed while nothing is booked and no bank row
+   * True once the checklist is closed while nothing is booked here and no bank row
    * can arrive (no active connection, no row ever imported). The all-clear
    * state then says how the first rows get here instead of "all done"
    * (lib/onboarding/checklist attGoraEmptyState).
@@ -210,6 +216,8 @@ interface AttGoraSectionProps {
    * degrades to the ordinary all-clear copy, never to a wrong nag.
    */
   hasActiveBankConnection?: boolean
+  /** How far the company has come with connecting its bank; null when it could not be read. */
+  bankState?: CompanyBankState | null
   /**
    * This user's agent connection over MCP OAuth (lib/onboarding/ai-clients).
    * `connected` drives the kopplingar chip; the row's AI action hands work
@@ -242,6 +250,18 @@ interface AttGoraSectionProps {
    * steps itself, and the row would repeat them.
    */
   showKopplingar?: boolean
+  /**
+   * What Hem's next step is read from where it is switched on
+   * (lib/env/hem-next-step-switch.ts, lib/worklist/hem-step.ts); null keeps
+   * Hem as it is.
+   */
+  nextStep?: HemNextStepFacts | null
+  /**
+   * Open bank rows a waiting proposal would already take off the list, where
+   * the next step is switched on; 0 counts every row as before. Read for Hem
+   * and Börja alike, so both publish one number to the sidebar.
+   */
+  preparedBankRows?: number
   /** Which face of the rows to draw: Hem (the summary), Behöver dig (the list), Börja (one at a time). */
   view?: HemView
   /** Börja: the step to open on. */
@@ -357,6 +377,7 @@ export default function AttGoraSection({
   emptyLedger = false,
   noBankFeed = false,
   hasActiveBankConnection = true,
+  bankState = null,
   aiConnection = NO_AI_CONNECTION,
   firstTaskClient = null,
   missingUnderlag,
@@ -364,6 +385,8 @@ export default function AttGoraSection({
   skvOmbudEnabled = false,
   skvOmbudWaiting = false,
   showKopplingar = false,
+  nextStep = null,
+  preparedBankRows = 0,
   view = 'hem',
   initialStep = null,
   todayIso,
@@ -377,6 +400,7 @@ export default function AttGoraSection({
   const tCommon = useTranslations('common')
   const { toast } = useToast()
   const t = useTranslations('dashboard')
+  const tBankState = useTranslations('bank_state')
   const tCollections = useTranslations('collections')
   const tReminders = useTranslations('reminders')
   const tAttest = useTranslations('att_gora_attest')
@@ -493,6 +517,8 @@ export default function AttGoraSection({
         setCounts(json.data.counts)
         setOverdueInvoices(json.data.overdueInvoices ?? null)
         setCountsIncomplete(json.data.incomplete === true)
+        // What the next step is picked from comes with the page: read it with the new counts.
+        if (nextStep) router.refresh()
       }
     } catch (err) {
       // Stale counts self-correct on the next page load: never block the
@@ -578,6 +604,7 @@ export default function AttGoraSection({
       openQuestions,
       bookingScreen,
       toBook: worklist.toBook,
+      preparedBankRows,
     }).map((spec) => [spec.key, spec]),
   )
   // A step that is many things names them: its heading says how many of what
@@ -596,12 +623,13 @@ export default function AttGoraSection({
       icon,
       label: t(spec.labelKey),
       hint: spec.hintKey ? t(spec.hintKey) : undefined,
+      detail: spec.prepared ? tHem('row_prepared', { count: spec.prepared }) : undefined,
       href: spec.href,
       count: spec.count,
       things: spec.things,
       // The documents have a one-at-a-time view of their own: the primary opens it at the first one.
       ...stepWords(key, spec.count, key === 'inbox-documents' && spec.href === INKORG_HREF ? `${INKORG_HREF}?${INKORG_FOCUS_QUERY}=${INKORG_FOCUS_FIRST}` : undefined),
-      stepBody: spec.items ? <StepItems kind={spec.items} total={spec.count} href={spec.href} /> : undefined,
+      stepBody: spec.items ? <StepItems kind={spec.items} total={spec.count} href={spec.href} onActed={() => void refetchCounts()} /> : undefined,
       stepEarliestLabel: spec.earliest ? tHem(spec.earliest === 'due' ? 'fact_due' : 'fact_oldest') : undefined,
       extra: spec.category === 'verifikat_missing_document' ? aiActionFor(spec.category, spec.count) : undefined,
       ...more,
@@ -708,16 +736,22 @@ export default function AttGoraSection({
       group: 'pay',
       icon: BuildingLibraryIcon,
       label: t('row_skattekonto_payment'),
-      detail: skattekontoPayment.ocr
-        ? t('row_skattekonto_payment_detail', { bankgiro: skattekontoPayment.bankgiro, ocr: skattekontoPayment.ocr, date: formatDate(skattekontoPayment.due) })
-        : t('row_skattekonto_payment_detail_no_ocr', { bankgiro: skattekontoPayment.bankgiro, date: formatDate(skattekontoPayment.due) }),
+      // A saldo below zero is due now: there is no last day to name.
+      detail:
+        skattekontoPayment.kind === 'negative_balance'
+          ? skattekontoPayment.ocr
+            ? t('row_skattekonto_payment_detail_negative', { bankgiro: skattekontoPayment.bankgiro, ocr: skattekontoPayment.ocr })
+            : t('row_skattekonto_payment_detail_negative_no_ocr', { bankgiro: skattekontoPayment.bankgiro })
+          : skattekontoPayment.ocr
+            ? t('row_skattekonto_payment_detail', { bankgiro: skattekontoPayment.bankgiro, ocr: skattekontoPayment.ocr, date: formatDate(skattekontoPayment.due) })
+            : t('row_skattekonto_payment_detail_no_ocr', { bankgiro: skattekontoPayment.bankgiro, date: formatDate(skattekontoPayment.due) }),
       href: '/skattekonto?betala=1',
       due: skattekontoPayment.due,
       amount: { value: skattekontoPayment.amount },
       facts: [
         ...fact('bankgiro', skattekontoPayment.bankgiro),
         ...fact('ocr', skattekontoPayment.ocr),
-        ...fact('due', formatDate(skattekontoPayment.due)),
+        ...fact('due', skattekontoPayment.kind === 'charge' ? formatDate(skattekontoPayment.due) : null),
       ],
     })
   }
@@ -890,7 +924,7 @@ export default function AttGoraSection({
       icon: LightBulbIcon,
       label: s.title,
       detail: s.reason ?? undefined,
-      href: '/#decide',
+      href: `${HEM_HREF}#decide`,
       embed: (
         <ViewerLock>
           <SuggestionCards
@@ -918,7 +952,7 @@ export default function AttGoraSection({
       group: 'review',
       icon: ShieldCheckIcon,
       label: t('band_grant_postings'),
-      href: '/#review',
+      href: `${HEM_HREF}#review`,
       count: grantReview.postings.length,
       embed: (
         <div>
@@ -1072,9 +1106,12 @@ export default function AttGoraSection({
 
   // What the all-clear state says under the headline: the product's own lines
   // for a new ledger, a company without a bank feed, and all caught up.
+  const unfinished = unfinishedBank(bankState)
   const clearBody: ReactNode =
     emptyState === 'new_ledger' ? (
       t('att_gora_new_body')
+    ) : emptyState === 'no_bank_feed' && unfinished ? (
+      <span><BankStateLine state={unfinished} /></span>
     ) : emptyState === 'no_bank_feed' ? (
       // Both ways to a first row to book, in the line itself: this company
       // finished the books act without a bank.
@@ -1101,18 +1138,44 @@ export default function AttGoraSection({
   // importing is a write, so a read-only member is offered neither.
   const lead: LeadAction | null =
     emptyState === 'no_bank_feed' && canWrite
-      ? hasBankingExtension
+      ? unfinished
+        ? { label: tBankState(`action_${unfinished.kind}`), href: unfinishedBankHref(unfinished, hasBankingExtension ? '/import?mode=psd2' : '/import?mode=bank') }
+        : hasBankingExtension
         ? { label: tHem('lead_connect_bank'), href: '/import?mode=psd2' }
         : { label: tHem('lead_import_statement'), href: '/import?mode=bank' }
+      : null
+
+  // Where the work stands and what moves it on, from the counts above.
+  const bankRows = worklist.toBook ? worklist.toBook.bankRows : counts.book_transaction
+  const step =
+    nextStep && view === 'hem'
+      ? pickHemStep({
+          urgent: countUrgentThings(rows, todayIso),
+          proposals: counts.pending_operations,
+          bankRows,
+          preparedRows: preparedBankRows,
+          client: nextStep.client,
+          agentConnected: aiConnection.connected,
+          preparation: nextStep.preparation,
+          weeklyAnsweredAt: nextStep.weeklyAnsweredAt,
+          now: new Date(nextStep.now),
+          canWrite,
+          incomplete: countsIncomplete,
+          setupOpen: !showKopplingar,
+          notStarted,
+        })
       : null
 
   const connections =
     showKopplingar || firstTaskClient ? (
       <KopplingarChips
         aiConnection={aiConnection}
-        firstTask={firstTaskClient}
+        // The next step asks the same client for the same first run.
+        firstTask={step?.kind === 'prepare' ? null : firstTaskClient}
+        agentAsked={step?.kind === 'connect_ai'}
         firstTaskOnly={!showKopplingar}
         hasBank={hasActiveBankConnection}
+        bankState={bankState}
         hasSkatteverket={hasSkatteverketConnection}
         skvOmbudEnabled={skvOmbudEnabled}
         skvOmbudWaiting={skvOmbudWaiting}
@@ -1129,6 +1192,8 @@ export default function AttGoraSection({
       ) : (
         <HemCalm
           rows={rows}
+          step={step}
+          approveHref={nextStep?.approveHref}
           todayIso={todayIso}
           pendingCount={counts.pending_operations}
           // Under the headline the Kom igång steps follow at once while they

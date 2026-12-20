@@ -239,6 +239,15 @@ describe('get_task: unattended (a routine, no one present)', () => {
     assertNoOneIsAsked(shared, UNATTENDED_INSTRUCTION)
   })
 
+  it('says how to mail the summary when the routine asks for it, and only on a scheduled run', async () => {
+    for (const text of [UNATTENDED_INSTRUCTION, UNATTENDED_ANALYSIS_INSTRUCTION]) {
+      expect(text).toContain('asks for the summary by email')
+      expect(text).toContain('gnubok_stage_tool({tool: "gnubok_email_summary"')
+    }
+    const attended = await getAccountingTask({ kind: 'month-close' }, 'company-a', db() as never)
+    expect(attended.instructions.join('\n')).not.toContain('gnubok_email_summary')
+  })
+
   it('builds an analysis without a question and changes nothing', async () => {
     vi.mocked(loadCatalogSkill).mockResolvedValue(analysisSkills[1])
     const task = await getAccountingTask({ kind: 'skill:analys-kassaprognos', unattended: true }, 'company-a', db() as never)
@@ -282,6 +291,23 @@ describe('get_task: an own item runs in the company that owns it', () => {
     vi.mocked(resolveMcpCompanyContext).mockResolvedValue({ companyId: 'company-b', companyName: 'Bolag B AB', role: 'viewer', isDefault: false, keyAccess: 'write' })
     const task = await getAccountingTask({ kind: `skill:own/${OWN}` }, 'company-a', db({ company_skills: { company_id: 'company-b' }, companies: { name: 'Bolag B AB' } }) as never, { userId: 'user-1' })
     expect(task).toMatchObject({ company_id: 'company-b', goal: 'Build Kassalikviditet for Bolag B AB now; ask only if data is missing.' })
+  })
+
+  it('throws a failed read of the own item, not NOT_FOUND', async () => {
+    vi.mocked(loadAgentBundle).mockResolvedValue(null)
+    const supabase = db()
+    supabase.from = (table: string) => {
+      const chain: Record<string, unknown> = {}
+      for (const method of ['select', 'eq']) chain[method] = () => chain
+      chain.maybeSingle = async () =>
+        table === 'company_skills'
+          ? { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } }
+          : { data: null, error: null }
+      return chain
+    }
+    const run = getAccountingTask({ kind: `agent:own/${OWN}` }, 'company-a', supabase as never, { userId: 'user-1' })
+    await expect(run).rejects.toMatchObject({ code: '57014' })
+    expect(resolveMcpCompanyContext).not.toHaveBeenCalled()
   })
 
   it('stays not found, with a hint, when the user is not a member of the owning company', async () => {

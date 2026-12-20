@@ -1526,6 +1526,41 @@ describe('expected-condition log levels', () => {
     expect(errorSpy).toHaveBeenCalled()
   })
 
+  // The answer every disconnect got once Enable Banking, retired as a
+  // provider, no longer let our application in.
+  it('logs a 403 "Application is not active" at info: no session of ours is usable there', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
+    fetchSpy.mockResolvedValue(
+      new Response('{"code":403,"message":"Application is not active"}', { status: 403 })
+    )
+
+    // Still a refusal for the revocation claim: it is never recorded as revoked.
+    await expect(deleteSession('session-1')).rejects.toThrow('Failed to revoke session')
+
+    expect(infoSpy).toHaveBeenCalledWith(
+      '[enable-banking] deleteSession: application not active at Enable Banking, session treated as gone',
+      expect.objectContaining({ status: 403, sessionId: 'session-1' }),
+    )
+    expect(errorSpy).not.toHaveBeenCalled()
+    expect(warnSpy).not.toHaveBeenCalled()
+    infoSpy.mockRestore()
+  })
+
+  it.each([
+    ['another 403 message', '{"code":403,"message":"Forbidden"}', 403],
+    ['the same message on another status', '{"code":401,"message":"Application is not active"}', 401],
+    ['the words outside the message field', '{"code":403,"message":"Denied","detail":"Application is not active"}', 403],
+  ])('still logs %s at error', async (_label, body, status) => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
+    fetchSpy.mockResolvedValue(new Response(body, { status }))
+
+    await expect(deleteSession('session-1')).rejects.toThrow('Failed to revoke session')
+
+    expect(errorSpy).toHaveBeenCalled()
+    expect(infoSpy).not.toHaveBeenCalled()
+    infoSpy.mockRestore()
+  })
+
   describe('parseRetryAfter', () => {
     const now = Date.parse('2026-09-20T10:00:00Z')
 
@@ -1634,6 +1669,15 @@ describe('PSU headers', () => {
     expect(fetchSpy).toHaveBeenCalledTimes(2)
     expect(sentHeaders(0).get('Psu-User-Agent')).toBe('Mozilla/5.0 test')
     expect(sentHeaders(1).get('Psu-User-Agent')).toBeNull()
+  })
+
+  it('makes no background balances read when the caller has none due and the bank refuses the PSU headers', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    fetchSpy.mockResolvedValueOnce(new Response('{"code":422,"error":"PSU_HEADER_INVALID"}', { status: 422 }))
+
+    await expect(getAccountBalance('acc-1', PSU, 'SEK', false)).rejects.toThrow('(422)')
+
+    expect(fetchSpy).toHaveBeenCalledTimes(1)
   })
 
   it('sends no PSU header on a background balances read', async () => {

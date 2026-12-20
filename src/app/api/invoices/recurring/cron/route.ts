@@ -1,7 +1,9 @@
 import { NextResponse } from 'next/server'
-import { withCronContext } from '@/lib/api/with-cron-context'
+import { cronCommitActor, withCronContext } from '@/lib/api/with-cron-context'
+import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { createServiceClient } from '@/lib/supabase/server'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { ofLiveCompanies } from '@/lib/company/live-company'
 import {
   computeNextRunDate,
   rollNextRunDateForward,
@@ -37,6 +39,9 @@ export const maxDuration = 300
  *    occurrence WITHOUT generating anything.
  *  - Paused schedules are ignored (status filter). Existing schedules were
  *    paused on deploy so nothing resumes sending behind the user's back.
+ *  - Never bill for an archived (deleted) company: its schedules are left as
+ *    they are (lib/company/live-company.ts). Taken back from the archive, a
+ *    missed date rolls forward like any other.
  *  - Never bill after the schedule's end_date, the last day a run may create
  *    an invoice (runDateAfterEnd): a run dated after it creates nothing and
  *    pauses the schedule. The run that bills the last date on or before it
@@ -87,7 +92,9 @@ function heldReportDue(
   return now.getUTCHours() === hour
 }
 
-export const GET = withCronContext('cron.recurring_invoices', async (_request, ctx) => {
+const OPERATION = 'cron.recurring_invoices'
+
+export const GET = withCronContext(OPERATION, async (_request, ctx) => {
   const supabase = createServiceClient()
 
   const now = new Date()
@@ -103,9 +110,11 @@ export const GET = withCronContext('cron.recurring_invoices', async (_request, c
   let schedules: DueSchedule[]
   try {
     schedules = await fetchAllRows<DueSchedule>(({ from, to }) =>
-      supabase
-        .from('recurring_invoice_schedules')
-        .select('*, items:recurring_invoice_schedule_items(*)')
+      ofLiveCompanies(
+        supabase
+          .from('recurring_invoice_schedules')
+          .select('*, items:recurring_invoice_schedule_items(*), companies!inner(archived_at)'),
+      )
         .eq('status', 'active')
         .lte('next_run_date', todayStockholm)
         .order('next_run_date', { ascending: true })
@@ -328,14 +337,19 @@ export const GET = withCronContext('cron.recurring_invoices', async (_request, c
     //    after retries today: a deterministic error (bad VAT rate, missing
     //    items) fails every retry and the stale roll then says no invoice was
     //    created. A later successful run overwrites the warning.
-    const outcome = await runRecurringSchedule(supabase, schedule, {
-      now,
-      suppressAutoSend,
-      service: supabase,
-      nextRunDate: computeNextRunDate(stockholmToday, schedule.day_of_month, schedule.interval_months),
-      givenBackWarning: (reason) => retryWarning(todayStockholm, reason),
-      log: itemCtx.log,
-    })
+    //    The first invoice of a year not recorded yet opens it for the person
+    //    who set up the schedule, while they may issue the company's invoices
+    //    (next-fiscal-year.ts); the verifikat is the job's, as before.
+    const outcome = await runWithActor({ ...cronCommitActor(OPERATION), opensFiscalYearFor: schedule.user_id }, () =>
+      runRecurringSchedule(supabase, schedule, {
+        now,
+        suppressAutoSend,
+        service: supabase,
+        nextRunDate: computeNextRunDate(stockholmToday, schedule.day_of_month, schedule.interval_months),
+        givenBackWarning: (reason) => retryWarning(todayStockholm, reason),
+        log: itemCtx.log,
+      }),
+    )
     if (!outcome.claimed) {
       itemCtx.log.info('schedule claimed by a concurrent run; skipping')
       results.push({

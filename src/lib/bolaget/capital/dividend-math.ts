@@ -17,7 +17,7 @@
  * holder without shares in them gets nothing; a holder whose part rounds to
  * 0 öre is left out (a distribution row is always a positive amount).
  */
-import { roundOre, sumOre } from '@/lib/money'
+import { multiplyOre, roundOre, sumOre } from '@/lib/money'
 
 export interface DividendHolder {
   party_id: string
@@ -67,7 +67,7 @@ export function splitDividend(
 
   if (amount.kind === 'per_share') {
     const rows = counted
-      .map((h) => ({ ...h, amount: roundOre(amount.amount_per_share * h.share_count) }))
+      .map((h) => ({ ...h, amount: multiplyOre(amount.amount_per_share, h.share_count) }))
       .filter((r) => r.amount > 0)
     return {
       total: sumOre(rows.map((r) => r.amount)),
@@ -107,4 +107,16 @@ export function splitDividend(
     amount_per_share: null,
     rows,
   }
+}
+
+/**
+ * Whether these payouts, offered as the ones that pay a dividend
+ * (dividendPayoutCandidates), do it but for their rounding: a guess the person
+ * confirms. Of several, one link does not settle the others then: KU31 and K10
+ * match to the öre. Payouts of the whole amount are one each, never a set.
+ */
+export function paidByRoundedTransfers(payouts: ReadonlyArray<{ amount: number }>, total: number): boolean {
+  if (payouts.some((p) => p.amount === roundOre(total))) return false
+  const off = Math.abs(roundOre(sumOre(payouts.map((p) => p.amount)) - total))
+  return off > 0 && off < payouts.length
 }

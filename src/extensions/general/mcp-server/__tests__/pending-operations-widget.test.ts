@@ -122,14 +122,19 @@ describe('Pending operations widget', () => {
       expect(widget.html).toContain(`'<div class="op-type">' + numberLabel(op) + esc(op.operation_type || '')`)
     })
 
-    it('the widget calls the approve and reject tools and arms confirmed=true for high risk', () => {
+    it('the widget calls the approve and reject tools and sends confirmed=true from a click', () => {
       const widget = findUiWidget('ui://pending-operations/app.html')!
       expect(widget.html).toContain('gnubok_approve_pending_operation')
       expect(widget.html).toContain('gnubok_reject_pending_operation')
-      // High-risk approvals send confirmed=true only from the armed second
-      // click: the human acknowledgment, never a default.
+      // High-risk approvals send confirmed=true only from a person's click,
+      // never a default.
       expect(widget.html).toContain('args.confirmed = true')
       expect(widget.html).toContain("risk_level === 'high'")
+      // Only what cannot be taken back arms the button for a second click;
+      // a booking approves on one.
+      expect(widget.html).toContain('isFinal(op) && !op._armed')
+      expect(widget.html).toContain('op.cannot_be_undone === true')
+      expect(widget.html).not.toContain('O\\u00e5terkallelig enligt BFL')
     })
   })
 
@@ -247,7 +252,7 @@ describe('Pending operations widget', () => {
         throw new Error(`no ${name} in the widget`)
       }
       const esc = (s: unknown) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-      const body = ['reviewHtml', 'warnings', 'isPostingLines', 'postingLines', 'money'].map(source).join('\n')
+      const body = ['reviewHtml', 'addedAccounts', 'warnings', 'isPostingLines', 'postingLines', 'money'].map(source).join('\n')
       return new Function('esc', `${body}\nreturn { reviewHtml, postingLines }`)(esc) as {
         reviewHtml: (op: Record<string, unknown>) => string
         postingLines: (data: unknown) => unknown[]
@@ -291,6 +296,13 @@ describe('Pending operations widget', () => {
       const out = helpers().reviewHtml({ preview_data: bulkBook.preview_data })
       expect(out).not.toContain('Varför')
       expect(out).toContain('Kontering')
+    })
+
+    it('says which accounts the approval adds to the kontoplan, as the app review does', () => {
+      const added = (accounts: string[]) => helpers().reviewHtml({ preview_data: { ...bulkBook.preview_data, will_activate_accounts: accounts } })
+      expect(added(['5410'])).toContain('<div>Kontot 5410 Förbrukningsinventarier läggs till i kontoplanen</div>')
+      expect(added(['5410', '2641'])).toContain('<div>Kontona 5410 Förbrukningsinventarier, 2641 Ingående moms läggs till i kontoplanen</div>')
+      expect(helpers().reviewHtml(bulkBook)).not.toContain('i kontoplanen')
     })
 
     it('finds lines one level down, the way the app review does', () => {

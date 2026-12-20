@@ -315,6 +315,21 @@ describe('company migration reset RPCs (pg)', () => {
       count: 1,
     })
 
+    // So is a connected Nyehandel store (20261216193500); a disconnected one
+    // is history.
+    const webshop = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.nyehandel_connections
+         (company_id, user_id, store_identifier, status, client_id_encrypted, client_secret_encrypted)
+       VALUES ($1, $2, $3, 'active', 'enc:id', 'enc:secret'), ($1, $2, $4, 'revoked', NULL, NULL)`,
+      [webshop.companyId, webshop.userId, `reset-${randomUUID()}`, `reset-${randomUUID()}`],
+    )
+    const webshopPreview = await preview(webshop.userId, webshop.companyId)
+    expect(webshopPreview.eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 1,
+    })
+
     // A pending Zettle connection is an integration too (20260909100400 wraps
     // the snapshot instead of re-issuing its body).
     const pos = await seedCompany()
@@ -421,6 +436,38 @@ describe('company migration reset RPCs (pg)', () => {
       code: 'active_integrations_or_schedules',
       count: 1,
     })
+
+    // A payment feed connection that is not disconnected (20261214210500)
+    // folds into the same blocker, also while it waits for a person to
+    // connect again; an ended one does not count, with or without a handle
+    // whose end at Connect is still owed.
+    const feeds = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.payment_feed_connections
+         (company_id, provider, provider_name, merchant_ref, feeds, connection_handle, status, ended_at)
+       VALUES ($1, 'examplepay', 'Examplepay', 'M100', ARRAY['transactions', 'payouts'], 'pf_' || repeat('h', 40), 'active', NULL),
+              ($1, 'examplepay', 'Examplepay', 'M200', ARRAY['payouts'], 'pf_' || repeat('i', 40), 'reconnect_required', NULL),
+              ($1, 'examplepay', 'Examplepay', 'M300', ARRAY['payouts'], NULL, 'disconnected', now()),
+              ($1, 'examplepay', 'Examplepay', 'M400', ARRAY['payouts'], 'pf_' || repeat('j', 40), 'disconnected', now())`,
+      [feeds.companyId],
+    )
+    const feedsPreview = await preview(feeds.userId, feeds.companyId)
+    expect(feedsPreview.eligibility?.eligible).toBe(false)
+    expect(feedsPreview.eligibility?.blockers).toContainEqual({
+      code: 'active_integrations_or_schedules',
+      count: 2,
+    })
+    const endedFeeds = await seedCompany()
+    await getPool().query(
+      `INSERT INTO public.payment_feed_connections
+         (company_id, provider, provider_name, merchant_ref, feeds, connection_handle, status, ended_at)
+       VALUES ($1, 'examplepay', 'Examplepay', 'M100', ARRAY['payouts'], NULL, 'disconnected', now()),
+              ($1, 'examplepay', 'Examplepay', 'M200', ARRAY['payouts'], 'pf_' || repeat('k', 40), 'disconnected', now())`,
+      [endedFeeds.companyId],
+    )
+    expect((await preview(endedFeeds.userId, endedFeeds.companyId)).eligibility?.blockers).not.toContainEqual(
+      expect.objectContaining({ code: 'active_integrations_or_schedules' }),
+    )
 
     const busy = await seedCompany()
     await getPool().query(

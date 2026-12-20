@@ -116,12 +116,33 @@ export interface LegalFormProfile {
   filings: {
     /** The income return the product prepares for the form; null when none is modelled. */
     incomeReturn: 'INK2' | 'NE' | 'INK3' | null
+    /**
+     * Whether the form's duty to file an inkomstdeklaration depends on its
+     * income, so the company answers whether it files one
+     * (company_settings.income_return_required): an ideell förening files
+     * only above the grundavdrag, or from 200 kronor of taxable income when
+     * it is not allmännyttig, or with underlag for fastighetsskatt and the
+     * like (SFL 30 kap. 4 § 2-4, tax-free income not counted, 5 §). False: the
+     * deadlines take the return as due every year (an aktiebolag or ekonomisk
+     * förening files whatever its income, 30 kap. 4 § 1).
+     */
+    incomeReturnDependsOnIncome: boolean
     /** Whether the year-end books the year's income tax as a liability (AB 2510/8910). */
     booksCurrentTax: boolean
     /** Periodiseringsfond and överavskrivningar proposals in the year-end wizard. */
     corporateTaxDispositions: boolean
     /** Whether the product prepares an årsredovisning for the form. */
     arsredovisning: boolean
+    /**
+     * Whether the product writes the form's årsredovisning as an ekonomisk
+     * förening's under lagen (2018:672) om ekonomiska föreningar: adopted at
+     * the föreningsstämma (EFL 6 kap. 9 §), a proposed dividend weighed by
+     * EFL 12 kap. 4 §, the förvaltningsberättelse with the member disclosures
+     * of ÅRL 6 kap. 3 §, and "föreningen" where the document names the
+     * company. False: the aktiebolag wording (årsstämma, ABL 17 kap. 3 §,
+     * "bolaget").
+     */
+    eflArsredovisning: boolean
     /** Frameworks the product offers the form. */
     frameworks: ReadonlyArray<'K1' | 'K2' | 'K3'>
     /** Whether a Bolagsverket iXBRL taxonomy covers the form's årsredovisning (K2 AB only today). */
@@ -163,6 +184,15 @@ export interface LegalFormProfile {
      * for four years (ÅRL 6 kap. 3 a §, K3 38.3-38.11).
      */
     housingKeyRatios: boolean
+  }
+  payroll: {
+    /**
+     * Whether an employee may be paid idrottsersättning without skatteavdrag
+     * and avgifter below half a prisbasbelopp a year (SAL 2 kap. 19 §, SFL 10
+     * kap. 4 § 4): only an ideell förening that promotes sport. Whether this
+     * one does is the association's own answer, given per employee.
+     */
+    sportsCompensation: boolean
   }
   /**
    * Swedish nouns that differ by law, for labels that name the thing on its

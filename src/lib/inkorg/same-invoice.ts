@@ -13,7 +13,10 @@
  * Read-time only: nothing is merged, moved or deleted. Each item still open in
  * such a group names the others, and the one of them already registered or
  * booked when there is exactly one, so the list and the agent tools say so
- * before a second booking. An item handled already names nothing.
+ * before a second booking. An item handled already names nothing. An item
+ * whose purchase is booked through its other half (its receipt, by the pair
+ * rule) counts as handled for the others: the invoice it reads as is paid
+ * and in the books, so a copy of it is never asked to be paid again.
  *
  * The reading decides, never the declared kind: a photo uploaded as a receipt
  * that reads as a supplier invoice is one. An invoice and its receipt are one
@@ -23,11 +26,8 @@
  *
  * Pure: no client, no I/O, no React.
  */
-import type { InvoiceExtractionResult } from '@/types'
-import { resolveInboxKind } from '@/lib/documents/inbox-kind'
-import { ISO_DATE_RE } from '@/lib/invariants/iso-date'
 import { itemStage, type StageFields } from '@/lib/documents/inbox-item-state'
-import { normaliseInvoiceNumber, normaliseSupplierName } from './pairs'
+import { readsAsSameInvoice, supplierInvoiceReadingKey } from '@/lib/documents/same-invoice-reading'
 
 /** The item columns the rule reads: a wire row, or the table row a server door reads. */
 export type SameInvoiceItem = StageFields & {
@@ -44,17 +44,13 @@ export interface SameInvoice {
   handled_item_id: string | null
 }
 
-/** Supplier and invoice number as one key, or null when the item is no supplier invoice or lacks either. */
+/** Supplier and invoice number as one key for an item (lib/documents/same-invoice-reading.ts). */
 function invoiceKey(item: SameInvoiceItem): { key: string; date: string | null } | null {
-  const data = (item.extracted_data ?? null) as InvoiceExtractionResult | null
-  if (data?.documentKind !== 'supplier_invoice') return null
-  if (resolveInboxKind({ kind_hint: null, extracted_data: data }) !== 'supplier_invoice') return null
-  const supplier = normaliseSupplierName(data.supplier?.name)
-  const number = normaliseInvoiceNumber(data.invoice?.invoiceNumber)
-  if (!supplier || !number) return null
-  const raw = typeof data.invoice?.invoiceDate === 'string' ? data.invoice.invoiceDate.slice(0, 10) : ''
-  return { key: JSON.stringify([supplier, number]), date: ISO_DATE_RE.test(raw) ? raw : null }
+  return supplierInvoiceReadingKey(item.extracted_data)
 }
+
+/** True when two readings are one supplier invoice by this rule (lib/documents/same-invoice-reading.ts). */
+export { readsAsSameInvoice }
 
 /** Still waiting in the inbox: the items a person or an agent is about to act on. */
 function open(item: SameInvoiceItem): boolean {
@@ -66,7 +62,14 @@ function open(item: SameInvoiceItem): boolean {
  * The same-invoice groups among `items`, by open item id. Items in no group,
  * and items handled already, are absent.
  */
-export function sameInvoiceItems(items: readonly SameInvoiceItem[]): Map<string, SameInvoice> {
+export function sameInvoiceItems(
+  items: readonly SameInvoiceItem[],
+  options: {
+    /** The item's purchase is booked through its other half (./pairs.ts, a booked_companion). */
+    bookedPurchase?: (itemId: string) => boolean
+  } = {},
+): Map<string, SameInvoice> {
+  const bookedPurchase = options.bookedPurchase ?? (() => false)
   const groups = new Map<string, Array<{ item: SameInvoiceItem; date: string | null }>>()
   const seen = new Set<string>()
   for (const item of items) {
@@ -84,12 +87,13 @@ export function sameInvoiceItems(items: readonly SameInvoiceItem[]): Map<string,
     const ordered = [...group].sort(
       (a, b) => String(a.item.created_at ?? '').localeCompare(String(b.item.created_at ?? '')) || a.item.id.localeCompare(b.item.id),
     )
-    const handled = ordered.filter((g) => !open(g.item))
+    const handled = ordered.filter((g) => !open(g.item) || bookedPurchase(g.item.id))
     for (const { item } of ordered) {
       if (!open(item)) continue
+      const handledOthers = handled.filter((g) => g.item.id !== item.id)
       out.set(item.id, {
         item_ids: ordered.filter((g) => g.item.id !== item.id).map((g) => g.item.id),
-        handled_item_id: handled.length === 1 ? handled[0]!.item.id : null,
+        handled_item_id: handledOthers.length === 1 ? handledOthers[0]!.item.id : null,
       })
     }
   }

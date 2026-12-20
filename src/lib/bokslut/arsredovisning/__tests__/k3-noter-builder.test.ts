@@ -3,21 +3,24 @@ import {
   buildK3RedovisningsPrinciper,
   depreciatesPerComponent,
   depreciationPrincipleAssets,
+  financialInstrumentHoldings,
+  K3_CURRENT_TAX_PRINCIPLE,
   K3_DEFERRED_TAX_PRINCIPLE,
+  type FinancialInstrumentHoldings,
 } from '../k3-noter-builder'
 import { depreciationPrinciples } from '../anlaggningstillgangar-note'
+import { k3BrPostForAccount, toK3Presentation } from '../k3-presentation'
+import { mapTrialBalancesToK2, type TrialBalanceRowLike } from '@/lib/bokslut/ixbrl/k2-mapper'
 import type { Asset, AssetComponent } from '@/types'
 
-/** Default: no komponentavskrivning, no leased assets. */
+/** Default: no komponentavskrivning. */
 function principles(
   overrides: Partial<{
     hasComponents: boolean
-    hasCapitalizedLease: boolean
   }> = {},
 ) {
   return buildK3RedovisningsPrinciper({
     hasComponents: false,
-    hasCapitalizedLease: false,
     ...overrides,
   })
 }
@@ -28,10 +31,29 @@ describe('buildK3RedovisningsPrinciper', () => {
     expect(note.number).toBe(1)
     expect(note.title).toBe('Redovisnings- och värderingsprinciper')
     expect(note.body).toContain('BFNAR 2012:1')
+    expect(note.body).toContain('Aktuell skatt')
     expect(note.body).toContain('Uppskjuten skatt')
-    expect(note.body).toContain('Intäktsredovisning')
-    expect(note.body).toContain('Leasing')
     expect(note.body).toContain('Finansiella instrument')
+  })
+
+  // The intäkter principle is the matrix's (pr.intakter), built from the
+  // person's answer: the builder claims no recognition rule for every
+  // business (K3 23.8's risker och fördelar are a rule for varor only).
+  it('states no intäkter principle of its own', () => {
+    const note = principles()
+    expect(note.body).not.toMatch(/Intäktsredovisning|risker och förmåner|risker och fördelar/)
+    expect(note.conceptTexts?.some((part) => part.concept === 'RedovisningsprinciperIntakter')).toBe(false)
+  })
+
+  it('states the K3 chapter 29 principle for aktuell skatt right before uppskjuten skatt', () => {
+    const paragraphs = principles().body.split('\n\n')
+    expect(paragraphs).toContain(K3_CURRENT_TAX_PRINCIPLE)
+    expect(paragraphs.indexOf(K3_CURRENT_TAX_PRINCIPLE) + 1).toBe(paragraphs.indexOf(K3_DEFERRED_TAX_PRINCIPLE))
+    // 29.3, 29.4, 29.8 and 29.9.
+    expect(K3_CURRENT_TAX_PRINCIPLE).toContain('Skattekostnaden består av aktuell skatt och uppskjuten skatt.')
+    expect(K3_CURRENT_TAX_PRINCIPLE).toContain('den del av tidigare räkenskapsårs inkomstskatt som ännu inte har redovisats')
+    expect(K3_CURRENT_TAX_PRINCIPLE).toContain('till det sannolika beloppet enligt de skattesatser och skatteregler som gäller på balansdagen och nuvärdeberäknas inte')
+    expect(K3_CURRENT_TAX_PRINCIPLE).toContain('redovisas direkt mot eget kapital')
   })
 
   it('states the K3 chapter 29 principle for uppskjuten skatt, in K3\'s own terms', () => {
@@ -65,45 +87,24 @@ describe('buildK3RedovisningsPrinciper', () => {
     expect(note.body).not.toMatch(/balansräkningsmetoden/)
   })
 
-  it('puts the deferred tax paragraph between the asset principles and Intäktsredovisning', () => {
+  it('puts the tax paragraphs between the asset principles and Finansiella instrument', () => {
     const paragraphs = principles({ hasComponents: true }).body.split('\n\n')
     const at = (prefix: string) => paragraphs.findIndex((paragraph) => paragraph.startsWith(prefix))
-    expect(at('Komponentavskrivning:')).toBeLessThan(at('Uppskjuten skatt:'))
-    expect(at('Uppskjuten skatt:')).toBeLessThan(at('Intäktsredovisning:'))
+    expect(at('Komponentavskrivning:')).toBeLessThan(at('Aktuell skatt:'))
+    expect(at('Aktuell skatt:')).toBeLessThan(at('Uppskjuten skatt:'))
+    expect(at('Uppskjuten skatt:')).toBeLessThan(at('Finansiella instrument:'))
   })
 
-  it('describes leasing as expensed operational leases under the K3 20.29 juridisk-person exemption', () => {
-    const note = principles()
-    expect(note.body).toContain('operationella leasingavtal')
-    expect(note.body).toContain('kostnadsförs linjärt')
-    // The blanket operational treatment is only available to a juridisk
-    // person (K3 punkt 20.29); it is not the general K3 rule, so the note
-    // must state the basis it relies on.
-    expect(note.body).toContain('juridisk person')
-    expect(note.body).toContain('K3 punkt 20.29')
-    // It must NOT assert anything about the entity's group obligations: the
-    // same document emits a Koncernforhallanden note when a parent is set.
-    expect(note.body).not.toMatch(/koncernredovisning upprättas inte/)
-    // No code capitalizes leases, so the note must not assert that finance
-    // leases are recognized as assets with a corresponding liability.
-    expect(note.body).not.toMatch(/anläggningstillgång med motsvarande skuld/)
-  })
-
-  it('drops the blanket operational claim when the books carry leased assets', () => {
-    const note = principles({ hasCapitalizedLease: true })
-    // A balansrakning carrying an anlaggningskonto the company's own chart
-    // names as leased contradicts "samtliga leasingavtal redovisas som
-    // operationella", so that claim and the 20.29 basis for it must both
-    // disappear; the paragraph describes what is booked instead.
-    expect(note.body).not.toMatch(/Samtliga leasingavtal/)
-    expect(note.body).not.toMatch(/20\.29/)
-    expect(note.body).toContain('leasade tillgångar')
-    expect(note.body).toContain('kostnadsförs linjärt')
+  it('leaves leasing to the disclosure matrix, which knows the books, the register and the answer', () => {
+    // disclosures/k3-leasing.ts (pr.leasing, pr.leasing_bokforing) appends
+    // the paragraph to this note (applyK3Disclosures).
+    expect(principles().body).not.toMatch(/Leasing/)
+    expect(principles().conceptTexts?.some((part) => part.concept === 'RedovisningsprinciperLeasing')).toBe(false)
   })
 
   it('says mark is not depreciated when the books hold mark, and only then', () => {
     expect(principles().body).not.toContain('Mark skrivs inte av.')
-    expect(buildK3RedovisningsPrinciper({ hasComponents: false, hasCapitalizedLease: false, holdsLand: true }).body).toContain(
+    expect(buildK3RedovisningsPrinciper({ hasComponents: false, holdsLand: true }).body).toContain(
       'Avskrivning sker linjärt över tillgångens bedömda nyttjandeperiod. Mark skrivs inte av.',
     )
   })
@@ -126,16 +127,15 @@ describe('buildK3RedovisningsPrinciper', () => {
       ['RedovisningsVarderingsprinciper', 'Värderingsprinciper: Tillgångar'],
       ['RedovisningsprinciperAvskrivningMateriellaAnlaggningstillgangar', 'Materiella anläggningstillgångar'],
       ['RedovisningsprinciperAvskrivningMateriellaAnlaggningstillgangar', 'Komponentavskrivning: Materiella'],
+      ['RedovisningsprinciperSkatter', 'Aktuell skatt:'],
       ['RedovisningsprinciperSkatter', 'Uppskjuten skatt:'],
-      ['RedovisningsprinciperIntakter', 'Intäktsredovisning: Intäkter'],
-      ['RedovisningsprinciperLeasing', 'Leasing: Samtliga'],
       ['RedovisningsprinciperFinansiellaInstrument', 'Finansiella instrument:'],
     ])
     expect(note.body).toBe(note.conceptTexts?.map((part) => part.text).join('\n\n'))
   })
 
   it('tags the framework and the general valuation sentence as the general principles and the depreciation of materiella anläggningstillgångar with its own concept, as K3 example 3 does', () => {
-    const note = buildK3RedovisningsPrinciper({ hasComponents: false, hasCapitalizedLease: false, holdsLand: true })
+    const note = buildK3RedovisningsPrinciper({ hasComponents: false, holdsLand: true })
     const textsOf = (concept: string) =>
       note.conceptTexts?.filter((part) => part.concept === concept).map((part) => part.text)
     expect(textsOf('RedovisningsVarderingsprinciper')).toEqual([
@@ -147,12 +147,122 @@ describe('buildK3RedovisningsPrinciper', () => {
     ])
   })
 
-  it('carries the deferred tax principle as its one Skatter part, whatever the books hold', () => {
-    const note = principles({ hasCapitalizedLease: true })
+  it('carries aktuell and uppskjuten skatt as its two Skatter parts, side by side, whatever the books hold', () => {
+    const note = principles({ hasComponents: true })
     expect(note.conceptTexts?.filter((part) => part.concept === 'RedovisningsprinciperSkatter').map((part) => part.text)).toEqual([
+      K3_CURRENT_TAX_PRINCIPLE,
       K3_DEFERRED_TAX_PRINCIPLE,
     ])
     expect(note.body).toBe(note.conceptTexts?.map((part) => part.text).join('\n\n'))
+  })
+})
+
+describe('the finansiella instrument principle (K3 kapitel 11)', () => {
+  const none: FinancialInstrumentHoldings = {
+    tradeReceivables: false,
+    shortTermInvestments: false,
+    longTermSecurities: false,
+    longTermReceivables: false,
+    longTermLiabilities: false,
+  }
+  const paragraph = (held?: Partial<FinancialInstrumentHoldings>) =>
+    buildK3RedovisningsPrinciper({
+      hasComponents: false,
+      ...(held ? { financialInstruments: { ...none, ...held } } : {}),
+    }).conceptTexts?.find((part) => part.concept === 'RedovisningsprinciperFinansiellaInstrument')?.text
+
+  it('states chapter 11 and when an instrument is taken up, and nothing of what the books do not hold', () => {
+    for (const text of [paragraph(), paragraph({})]) {
+      expect(text).toBe(
+        'Finansiella instrument: Finansiella instrument värderas utifrån anskaffningsvärdet enligt K3 kapitel 11. En finansiell tillgång eller finansiell skuld tas upp i balansräkningen när företaget blir part i instrumentets avtalsmässiga villkor.',
+      )
+      // The old text said every other instrument was at upplupet anskaffningsvärde.
+      expect(text).not.toMatch(/upplupet anskaffningsvärde|Kundfordringar|transaktionskostnader/)
+    }
+  })
+
+  it('names each kind of instrument the books hold, with what chapter 11 and ÅRL 4 kap. say of it', () => {
+    expect(paragraph({ tradeReceivables: true })).toContain('Kundfordringar värderas till det belopp som beräknas inflyta, med hänsyn till befarade förluster.')
+    expect(paragraph({ shortTermInvestments: true })).toContain(
+      'Kortfristiga placeringar värderas till det lägsta av anskaffningsvärdet och nettoförsäljningsvärdet på balansdagen.',
+    )
+    expect(paragraph({ longTermSecurities: true })).toContain(
+      'Långfristiga värdepappersinnehav värderas utifrån anskaffningsvärdet med avdrag för eventuella nedskrivningar.',
+    )
+    expect(paragraph({ longTermReceivables: true })).toContain('Långfristiga fordringar värderas till upplupet anskaffningsvärde.')
+    expect(paragraph({ longTermLiabilities: true })).toContain('Långfristiga skulder värderas till upplupet anskaffningsvärde.')
+    expect(paragraph({ longTermReceivables: true, longTermLiabilities: true })).toContain(
+      'Långfristiga fordringar och långfristiga skulder värderas till upplupet anskaffningsvärde.',
+    )
+  })
+
+  const row = (account_number: string, opening: number, closing: number) => ({
+    account_number,
+    opening_debit: opening > 0 ? opening : 0,
+    opening_credit: opening < 0 ? -opening : 0,
+    closing_debit: closing > 0 ? closing : 0,
+    closing_credit: closing < 0 ? -closing : 0,
+  })
+
+  // The balance sheet as the K3 report prints it: this year's balances and
+  // the previous year's, whose closing is this year's opening.
+  const holdings = (rows: ReturnType<typeof row>[]) => {
+    const year = (amount: (r: ReturnType<typeof row>) => number) => ({
+      full: rows.map(
+        (r): TrialBalanceRowLike => ({
+          account_number: r.account_number,
+          account_name: `Konto ${r.account_number}`,
+          closing_debit: Math.max(amount(r), 0),
+          closing_credit: Math.max(-amount(r), 0),
+          period_debit: 0,
+          period_credit: 0,
+        }),
+      ),
+      preClosing: [],
+    })
+    const current = year((r) => r.closing_debit - r.closing_credit)
+    const previous = year((r) => r.opening_debit - r.opening_credit)
+    const k3 = toK3Presentation(mapTrialBalancesToK2(current, previous, { legalForm: 'aktiebolag' }), current, previous)
+    return financialInstrumentHoldings(rows, {
+      postOfAccount: (account) => k3BrPostForAccount(account, 'aktiebolag'),
+      post: (concept) => k3.br[concept],
+    })
+  }
+
+  it('reads the holdings from the balance sheet posts at the start or the end of the year', () => {
+    expect(holdings([])).toEqual(none)
+    expect(
+      holdings([
+        row('1510', 0, 12_000),
+        row('1810', 5_000, 0),
+        row('1351', 0, 0),
+        row('1380', 0, 1),
+        row('2350', -200_000, -150_000),
+      ]),
+    ).toEqual({ ...none, tradeReceivables: true, shortTermInvestments: true, longTermReceivables: true, longTermLiabilities: true })
+    expect(holdings([row('1354', 10_000, 10_000)]).longTermSecurities).toBe(true)
+    expect(holdings([row('2321', 0, -500_000)]).longTermLiabilities).toBe(true)
+  })
+
+  // The reviewer's repro: each sentence names a post the balance sheet has.
+  it('names a kind only when the balance sheet prints its post', () => {
+    // 1580 is an övrig fordran and 1560 a fordran hos koncernföretag: no Kundfordringar post.
+    expect(holdings([row('1580', 0, 8_000)]).tradeReceivables).toBe(false)
+    expect(holdings([row('1560', 0, 8_000)]).tradeReceivables).toBe(false)
+    // Andelar i koncernföretag held short term are outside chapter 11 (K3 11.2 a).
+    expect(holdings([row('1860', 0, 40_000)]).shortTermInvestments).toBe(false)
+    // A balance the post rounds to 0 kronor prints no post.
+    expect(holdings([row('1510', 0, 0.3)]).tradeReceivables).toBe(false)
+    // K3's own post for uppskjuten skattefordran is no långfristig fordran.
+    expect(holdings([row('1370', 0, 10_000)]).longTermReceivables).toBe(false)
+  })
+
+  it('leaves derivat and kapitalförsäkring out of what is at upplupet anskaffningsvärde (K3 11.2 k, 11.22, 11.23)', () => {
+    expect(holdings([row('1384', 1_000, 1_000), row('1385', 50_000, 60_000)]).longTermReceivables).toBe(false)
+    expect(holdings([row('1360', 0, 25_000)]).longTermReceivables).toBe(true)
+    expect(holdings([row('2396', -3_000, -2_000)]).longTermLiabilities).toBe(false)
+    // Beside a fordran the sentence describes, the post prints and the sentence follows.
+    expect(holdings([row('1385', 50_000, 60_000), row('1380', 0, 2_000)]).longTermReceivables).toBe(true)
   })
 })
 

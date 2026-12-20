@@ -2,7 +2,8 @@
  * What the settings section "Attest" reads and writes beside the policy: the
  * members who can be picked as attesters, their attest limits
  * (company_attest_limits), the company's projects for the förattest per
- * project and the substitutes that have not ended (#192), whether the
+ * project and the substitutes that have not ended (#192), the company's
+ * suppliers for the attest per supplier, whether the
  * signed-in user may edit the policy, and the user's own switch for the
  * attest mail (notification_settings.attest_request_email_enabled, per
  * person, default on).
@@ -12,7 +13,15 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { isCompanyAdmin } from '@/lib/auth/require-write'
 import { createServiceClient } from '@/lib/supabase/server'
 import { todayIsoStockholm } from '@/lib/dates/iso'
-import { loadAttestLimits, loadAttestPolicy, loadAttestSubstitutes, loadProjectValues, type AttestProjectValue } from './attest-policy-read'
+import {
+  loadAttestLimits,
+  loadAttestPolicy,
+  loadAttestSubstitutes,
+  loadAttestSuppliers,
+  loadProjectValues,
+  type AttestProjectValue,
+  type AttestSupplierValue,
+} from './attest-policy-read'
 import type { AttestPolicy } from './attest-policy'
 import { loadAttestPeople } from './attest-service'
 import { isAttestRole } from '@/lib/auth/invoicer-role'
@@ -32,6 +41,8 @@ export interface AttestSettingsView {
   limits: Record<string, number | null>
   /** The company's projects (dimension 6), for the förattest per project. */
   projects: AttestProjectValue[]
+  /** The company's suppliers, by name, for the attest per supplier. */
+  suppliers: AttestSupplierValue[]
   /** Substitutes that run now or later, soonest first. */
   substitutes: Array<{ id: string; user_id: string; substitute_user_id: string; starts_on: string; ends_on: string; active: boolean }>
   /** The signed-in user: anyone names their own substitute. */
@@ -51,19 +62,23 @@ export async function loadAttestSettingsView(
 ): Promise<AttestSettingsView> {
   const service = createServiceClient()
   const today = todayIsoStockholm()
-  const [policy, limits, substitutes, projects, canEdit, { data: members, error: membersError }, { data: prefs }, { data: settings }] = await Promise.all([
+  // read-error-ignored: the user's own mail switch as the page shows it; unread, it shows on, the default
+  const [policy, limits, substitutes, projects, suppliers, canEdit, { data: members, error: membersError }, { data: prefs }, { data: settings, error: settingsError }] = await Promise.all([
     loadAttestPolicy(supabase, companyId, today),
     loadAttestLimits(supabase, companyId),
     loadAttestSubstitutes(supabase, companyId, today),
     loadProjectValues(supabase, companyId),
+    loadAttestSuppliers(supabase, companyId),
     isCompanyAdmin(supabase, companyId),
     service.from('company_members').select('user_id, role').eq('company_id', companyId),
     supabase.from('notification_settings').select('attest_request_email_enabled').eq('user_id', userId).maybeSingle(),
     supabase.from('company_settings').select('accounting_method').eq('company_id', companyId).maybeSingle(),
   ])
   if (membersError) throw membersError
+  // Kontantmetoden hides the policy form: unread, a cash company would be offered one.
+  if (settingsError) throw settingsError
   const attesters = ((members ?? []) as Array<{ user_id: string; role: string }>).filter((m) => isAttestRole(m.role))
-  const people = await loadAttestPeople(service, attesters.map((m) => m.user_id))
+  const people = await loadAttestPeople(service, companyId, attesters.map((m) => m.user_id))
   return {
     policy,
     candidates: attesters.map((m) => ({
@@ -72,6 +87,7 @@ export async function loadAttestSettingsView(
     })),
     limits: Object.fromEntries(limits),
     projects,
+    suppliers,
     substitutes: substitutes.map((row) => ({
       id: row.id,
       user_id: row.user_id,

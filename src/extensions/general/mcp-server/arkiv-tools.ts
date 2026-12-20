@@ -1,11 +1,13 @@
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { chartAccountNamesLoader } from '@/lib/bookkeeping/chart-vat-treatments'
 import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
 import { RECORD_KIND_DETAIL_SCOPES, scopeSatisfied, type ApiKeyScope } from '@/lib/auth/scope-catalog'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { DOCUMENT_TEXT_NOTICE, fenceDocumentText, fenceNullable } from '@/lib/arkiv/untrusted'
 import { dbError } from '@/lib/errors/db-error'
 import { codedRefusal } from '@/lib/errors/refusal'
+import { storageFailure } from './storage-failure'
 import { toSameOriginStorageRequest } from '@/lib/core/documents/storage-proxy'
 import { signDocumentObject } from '@/lib/core/documents/storage-key'
 import { documentAppUrl } from './file-links'
@@ -593,8 +595,9 @@ async function ledgerPart(
 
 const JE_HEADER_COLUMNS = 'id, voucher_series, voucher_number, entry_date, description'
 // The lines ride along in the same read, as in the v1 GET of a verifikat.
+const JE_LINE_COLUMNS = 'id, account_number, debit_amount, credit_amount, line_description, currency, amount_in_currency, sort_order'
 const JE_LEDGER_COLUMNS =
-  'id, voucher_series, voucher_number, entry_date, description, status, reverses_id, reversed_by_id, correction_of_id, lines:journal_entry_lines(id, account_number, debit_amount, credit_amount, line_description, currency, amount_in_currency, sort_order)'
+  `id, voucher_series, voucher_number, entry_date, description, status, reverses_id, reversed_by_id, correction_of_id, lines:journal_entry_lines(${JE_LINE_COLUMNS})`
 
 /**
  * A verifikat as a record. `ledger` (the key holds the journal_entry detail
@@ -611,7 +614,11 @@ async function journalEntryRecord(supabase: SupabaseClient, companyId: string, j
     .maybeSingle()
   if (error) throw dbError(error)
   if (!entry) return null
-  const lineRows = (opts.ledger ? ((entry as unknown as { lines?: JournalEntryLineRow[] | null }).lines ?? []) : [])
+  // All of them: an agent corrects a verifikat by sending back the lines it read here.
+  const ledgerLines = opts.ledger
+    ? (await withAllLines(supabase, entry as unknown as { id: string; lines?: JournalEntryLineRow[] | null }, JE_LINE_COLUMNS)).lines
+    : null
+  const lineRows = (ledgerLines ?? [])
     .slice()
     .sort((a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   const [names, { data: docs, error: docError }] = await Promise.all([
@@ -1184,7 +1191,7 @@ export function createArkivTools(deps: Deps): McpTool[] {
         }
         const ttlSeconds = 300
         const { data: signed, error: signError } = await signDocumentObject(supabase, d.storage_path, companyId, ttlSeconds)
-        if (signError || !signed) throw new Error(`Failed to create signed URL: ${signError?.message ?? 'unknown error'}`)
+        if (signError || !signed) throw storageFailure(signError, 'Failed to create signed URL')
         // The token travels in signed_url_headers, never in signed_url.
         const file = toSameOriginStorageRequest(signed.signedUrl)
         return {
@@ -1300,11 +1307,14 @@ export function createArkivTools(deps: Deps): McpTool[] {
         if (pagesError) throw dbError(pagesError)
         let pageCount = d.page_count
         if (read.status === 'read') {
-          const { data: again } = await supabase.from('document_attachments').select('page_count').eq('id', documentId).maybeSingle()
+          // After ensureDocumentRead wrote the pages: a failed re-read keeps the count read before, logged.
+          const { data: again, error: againError } = await supabase.from('document_attachments').select('page_count').eq('id', documentId).maybeSingle()
+          if (againError) receiptLog.warn('page count re-read failed after reading the document', { documentId, error: againError.message })
           pageCount = (again as { page_count: number | null } | null)?.page_count ?? pageCount
         }
         if (((pages ?? []) as unknown[]).length === 0) {
           // Said plainly, so an agent never takes an empty answer for an empty document.
+          // read-error-ignored: only names why no text came back; the answer says unreadable either way
           const { data: stamp } = await supabase.from('document_attachments').select('read_error').eq('id', documentId).maybeSingle()
           const reason = (stamp as { read_error: string | null } | null)?.read_error ?? (read.status === 'skipped' ? read.reason : read.status === 'read' ? null : read.status)
           unreadable = !reason || reason === 'already_read' ? 'no_text' : reason

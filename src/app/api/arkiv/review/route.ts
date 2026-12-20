@@ -1,5 +1,4 @@
 import { NextResponse } from 'next/server'
-import { reviewSince } from '@/lib/worklist/categories'
 import { documentTitle } from '@/lib/arkiv/documents/title'
 import type { FieldReviewDocument, ReviewDocument } from '@/lib/arkiv/questions'
 import type { Payload } from '@/lib/documents/extract/fields'
@@ -7,6 +6,11 @@ import type { CheckFailure } from '@/lib/documents/extract/merge'
 import { withRouteContext } from '@/lib/api/with-route-context'
 import { isArkivBrainEnabled, isArkivSectionEnabled } from '@/lib/arkiv/flag'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { documentsHeldByOpenExpenseReports } from '@/lib/documents/expense-report-hold'
+import { filterTypeQuestions } from '@/lib/documents/type-questions'
+
+/** What a card says of the model's reading. */
+const READING = 'document_id, doc_type, confidence, relevance, relevance_reason, addressed_to, summary, suggested_type'
 
 /**
  * GET /api/arkiv/review
@@ -35,38 +39,46 @@ export const GET = withRouteContext('arkiv.review', async (_request, ctx) => {
     .limit(100)
   if (heldError) return NextResponse.json({ error: getErrorMessage(heldError) }, { status: 500 })
 
-  const { data: unsure, error: unsureError } = await ctx.supabase
-    .from('document_classifications')
-    .select('document_id, doc_type, confidence, relevance, relevance_reason, addressed_to, summary, suggested_type')
-    .eq('company_id', ctx.companyId)
-    .eq('is_current', true)
-    .eq('decided_by', 'model')
-    .or('relevance.neq.relevant,doc_type.eq.other,confidence.lt.0.6')
-    .limit(200)
-  if (unsureError) return NextResponse.json({ error: getErrorMessage(unsureError) }, { status: 500 })
-
-  const byDoc = new Map<string, Record<string, unknown>>()
-  for (const c of (unsure ?? []) as Array<Record<string, unknown>>) byDoc.set(c.document_id as string, c)
-
-  const heldRows = ((held ?? []) as Array<Record<string, unknown>>).map((d) => toReview(d, byDoc.get(d.id as string)))
-  const heldIds = new Set(heldRows.map((r) => r.document_id))
-  const unsureIds = [...byDoc.keys()].filter((id) => !heldIds.has(id))
-  let unclassifiedRows: ReviewDocument[] = []
-  if (unsureIds.length) {
-    const { data: docs, error: docsError } = await ctx.supabase
-      .from('document_attachments')
-      .select('id, file_name, created_at, page_count, doc_type')
+  // What the model said of each held document: the reason its card gives.
+  const heldDocuments = (held ?? []) as Array<Record<string, unknown>>
+  const readingOf = new Map<string, Record<string, unknown>>()
+  if (heldDocuments.length) {
+    const { data: readings, error: readingsError } = await ctx.supabase
+      .from('document_classifications')
+      .select(READING)
       .eq('company_id', ctx.companyId)
-      .eq('admission_state', 'admitted')
-      .in('id', unsureIds)
-      .is('journal_entry_id', null)
-      .is('journal_entry_line_id', null)
-      .gte('created_at', reviewSince())
-      .order('created_at', { ascending: false })
-    if (docsError) return NextResponse.json({ error: getErrorMessage(docsError) }, { status: 500 })
-    unclassifiedRows = ((docs ?? []) as Array<Record<string, unknown>>).map((d) => toReview(d, byDoc.get(d.id as string))).filter((r) => r.relevance === 'relevant')
+      .eq('is_current', true)
+      .eq('decided_by', 'model')
+      .in('document_id', heldDocuments.map((d) => d.id as string))
+    if (readingsError) return NextResponse.json({ error: getErrorMessage(readingsError) }, { status: 500 })
+    for (const c of (readings ?? []) as Array<Record<string, unknown>>) readingOf.set(c.document_id as string, c)
   }
-  if (!brain) return NextResponse.json({ data: { held: heldRows, unclassified: unclassifiedRows, fields: [] } })
+  const heldRows = heldDocuments.map((d) => toReview(d, readingOf.get(d.id as string)))
+
+  const { data: untyped, error: untypedError } = await filterTypeQuestions(
+    ctx.supabase
+      .from('document_classifications')
+      .select(`${READING}, document_attachments!inner(id, file_name, created_at, page_count, doc_type)`)
+      .eq('company_id', ctx.companyId),
+  )
+    .order('document_attachments(created_at)', { ascending: false })
+    .limit(200)
+  if (untypedError) return NextResponse.json({ error: getErrorMessage(untypedError) }, { status: 500 })
+  const unclassifiedRows = ((untyped ?? []) as unknown as Array<Record<string, unknown> & { document_attachments: Record<string, unknown> }>).map((c) =>
+    toReview(c.document_attachments, c),
+  )
+
+  // The receipt of an expense an employee sent in is decided under Utlägg while its report is open: it is asked
+  // about in none of the queues here (lib/documents/expense-report-hold.ts). Read once the queues are, and only
+  // when one of them holds something; a failed read leaves the queues whole.
+  const asked = async (queues: { held: ReviewDocument[]; unclassified: ReviewDocument[]; fields: FieldReviewDocument[] }) => {
+    if (queues.held.length + queues.unclassified.length + queues.fields.length === 0) return queues
+    const decidedUnderUtlagg = await documentsHeldByOpenExpenseReports(ctx.supabase, ctx.companyId).catch(() => new Set<string>())
+    const left = <T extends { document_id: string }>(rows: T[]): T[] => rows.filter((row) => !decidedUnderUtlagg.has(row.document_id))
+    return { held: left(queues.held), unclassified: left(queues.unclassified), fields: left(queues.fields) }
+  }
+
+  if (!brain) return NextResponse.json({ data: await asked({ held: heldRows, unclassified: unclassifiedRows, fields: [] }) })
   const { data: pending, error: pendingError } = await ctx.supabase
     .from('document_extractions')
     .select('document_id, schema_type, review_fields, payload, validation')
@@ -105,7 +117,7 @@ export const GET = withRouteContext('arkiv.review', async (_request, ctx) => {
       })),
     }))
   }
-  return NextResponse.json({ data: { held: heldRows, unclassified: unclassifiedRows, fields: fieldRows } })
+  return NextResponse.json({ data: await asked({ held: heldRows, unclassified: unclassifiedRows, fields: fieldRows }) })
 })
 
 function toReview(d: Record<string, unknown>, c: Record<string, unknown> | undefined): ReviewDocument {

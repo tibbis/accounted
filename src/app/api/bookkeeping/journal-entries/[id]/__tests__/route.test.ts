@@ -53,6 +53,7 @@ vi.mock('@/lib/core/documents/supplier-invoice-underlag', () => ({
 }))
 
 import { reanchorOrphanedSupplierInvoiceDocuments } from '@/lib/core/documents/supplier-invoice-underlag'
+import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { loadPaymentEntryLinks, syncInvoiceStatusFromPaymentEntry } from '@/lib/bookkeeping/payment-sync'
 
 import { DELETE } from '../route'
@@ -181,6 +182,23 @@ describe('DELETE /api/bookkeeping/journal-entries/[id]', () => {
     expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
   })
 
+  // A verifikat dated on or before the company's lock date stays (migration
+  // 20261211075112): the sentence names the lock date and the way out, and
+  // must reach the user as written.
+  it('answers 400 with the RPC refusal verbatim behind the lock date', async () => {
+    const refusal = 'Bokföringen är låst t.o.m. 2026-03-31: använd rättelseverifikat (storno).'
+    enqueue({ data: { id: 'je-1', source_type: 'manual', source_id: null } })
+    enqueue({ data: [{ id: 'doc-1' }] })
+    enqueue({ error: { message: refusal, code: 'P0001' } })
+
+    const { status, body } = await parseJsonResponse<{ error: string }>(await run())
+
+    expect(status).toBe(400)
+    expect(body.error).toBe(refusal)
+    expect(getErrorMessage(body, { context: 'journal_entry' })).toBe(refusal)
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+  })
+
   // The verifikat a K3 transition was booked with is undone by storno, which
   // opens the transition again: the RPC refuses the delete by its registered
   // name (PT409, migration 20261210060512), and the route answers that code,
@@ -210,6 +228,103 @@ describe('DELETE /api/bookkeeping/journal-entries/[id]', () => {
     expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
     expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
     expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'JOURNAL_ENTRY_DELETE_K3_TRANSITION')).toBe(true)
+  })
+
+  // A card expense's verifikat (migration 20261214161513): the RPC refuses
+  // the one a card expense booked before is linked to, and a storno that
+  // released one, by their registered names (PT409); the route answers each
+  // as an expected refusal that says what to do instead.
+  const spendRefusal = (message: string) => ({
+    error: { code: 'PT409', message, hint: '...', details: 'je-1' },
+  })
+  type RefusalBody = { error: { code: string; message: string; details?: { entry_id?: string }; remediation?: { tool?: string } } }
+
+  // A register's foreign key (ON DELETE RESTRICT) refuses the delete: an
+  // expected refusal in the register's own words, never an error log.
+  it.each([
+    [
+      'the verifikat a periodisering starts from',
+      'accrual_schedules_origin_journal_entry_id_fkey',
+      'accrual_schedules',
+      'accrual_origin',
+      'En periodisering utgår från verifikatet, så det kan inte raderas. Om verifikatet bokför en faktura krediterar du fakturan, annars återför du verifikatet med storno. Ligger en periodisering som lagts upp för hand kvar ångrar du den under Periodiseringar.',
+    ],
+    [
+      "a periodisering's month",
+      'accrual_schedule_installments_journal_entry_id_fkey',
+      'accrual_schedule_installments',
+      'accrual_release',
+      'Verifikatet löser upp en periodisering och kan inte raderas. Gör en rättelse (storno) i stället.',
+    ],
+    [
+      'a planned depreciation',
+      'depreciation_schedules_journal_entry_id_fkey',
+      'depreciation_schedules',
+      'depreciation',
+      'Verifikatet bokför en avskrivning i anläggningsregistret och kan inte raderas. Gör en rättelse (storno) i stället.',
+    ],
+  ])('answers a typed 409 for %s', async (_label, constraint, table, register, sentence) => {
+    enqueue({ data: { id: 'je-1', source_type: 'manual', source_id: null, import_batch_id: null, reverses_id: null } })
+    enqueue({ data: [] })
+    enqueue({
+      error: {
+        code: '23503',
+        message: `update or delete on table "journal_entries" violates foreign key constraint "${constraint}" on table "${table}"`,
+        details: `Key (id)=(je-1) is still referenced from table "${table}".`,
+        hint: null,
+      },
+    })
+
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; details?: Record<string, unknown> }
+    }>(await run())
+
+    expect(status).toBe(409)
+    expect(body.error).toMatchObject({
+      code: 'JOURNAL_ENTRY_DELETE_BLOCKED_BY_REGISTER',
+      message: sentence,
+      details: { entry_id: 'je-1', register },
+    })
+    expect(getErrorMessage(body, { context: 'journal_entry' })).toBe(sentence)
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+    expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+  })
+
+  it('answers a typed 409 naming the storno for the verifikat a card expense is linked to', async () => {
+    enqueue({ data: { id: 'je-1', source_type: 'manual', source_id: null, import_batch_id: null, reverses_id: null } })
+    enqueue({ data: [] })
+    enqueue(spendRefusal('JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK'))
+
+    const { status, body } = await parseJsonResponse<RefusalBody>(await run())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK')
+    expect(body.error.message).toMatch(/^Verifikatet bokför en kortutgift i Kortköp och kan inte raderas/)
+    expect(body.error.message).toContain('Återför det med storno')
+    expect(body.error.details?.entry_id).toBe('je-1')
+    expect(body.error.remediation?.tool).toBe('gnubok_reverse_journal_entry')
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
+    expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+    expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'JOURNAL_ENTRY_DELETE_SPEND_ITEM_LINK')).toBe(true)
+  })
+
+  it('answers a typed 409 for a storno that released a card expense, pointing at the linked verifikat, never at this storno', async () => {
+    enqueue({ data: { id: 'je-1', source_type: 'storno', source_id: null, import_batch_id: null, reverses_id: 'je-0' } })
+    // The SIE pre-check reads the reversed verifikat: no SIE import.
+    enqueue({ data: { import_batch_id: null, status: 'reversed' } })
+    enqueue({ data: [] })
+    enqueue(spendRefusal('JOURNAL_ENTRY_DELETE_SPEND_ITEM_STORNO'))
+
+    const { status, body } = await parseJsonResponse<RefusalBody>(await run())
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('JOURNAL_ENTRY_DELETE_SPEND_ITEM_STORNO')
+    expect(body.error.message).toContain('Stornot står kvar')
+    expect(body.error.message).toContain('återför verifikatet som utgiften är kopplad till')
+    expect(body.error.message).not.toContain('Återför det med storno')
+    expect(body.error.details?.entry_id).toBe('je-1')
+    expect(logRecords.filter((r) => r.level === 'error')).toEqual([])
+    expect(logRecords.some((r) => r.level === 'warn' && r.msg === 'JOURNAL_ENTRY_DELETE_SPEND_ITEM_STORNO')).toBe(true)
   })
 
   // The payment row and bank rows are linked by ON DELETE SET NULL FKs, so the
@@ -260,6 +375,31 @@ describe('DELETE /api/bookkeeping/journal-entries/[id]', () => {
     expect(status).toBeGreaterThanOrEqual(500)
     expect(mockSupabase.rpc).not.toHaveBeenCalled()
     expect(syncInvoiceStatusFromPaymentEntry).not.toHaveBeenCalled()
+  })
+
+  // Read as missing, a customer payment's verifikat would be deleted with no
+  // payment sync after it: the invoice would stay paid with no verifikat.
+  it('refuses the delete when the verifikat itself cannot be read', async () => {
+    enqueue({ data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } })
+
+    const { status } = await parseJsonResponse(await run())
+
+    expect(status).toBeGreaterThanOrEqual(500)
+    expect(mockSupabase.rpc).not.toHaveBeenCalled()
+    expect(loadPaymentEntryLinks).not.toHaveBeenCalled()
+    expect(syncInvoiceStatusFromPaymentEntry).not.toHaveBeenCalled()
+  })
+
+  // Read as none, the documents the delete orphans would never be re-anchored.
+  it('refuses the delete when the linked documents cannot be read', async () => {
+    enqueue({ data: { id: 'je-1', source_type: 'manual', source_id: null } })
+    enqueue({ data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } })
+
+    const { status } = await parseJsonResponse(await run())
+
+    expect(status).toBeGreaterThanOrEqual(500)
+    expect(mockSupabase.rpc).not.toHaveBeenCalled()
+    expect(reanchorOrphanedSupplierInvoiceDocuments).not.toHaveBeenCalled()
   })
   // PH 212, crm#1438: the database never deletes an SIE-imported verifikat
   // (retain_sie_batch_entry, 55000) nor the storno of an undone SIE import

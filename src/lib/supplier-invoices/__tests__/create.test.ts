@@ -113,6 +113,33 @@ describe('createSupplierInvoice dry run', () => {
     expectNothingWritten()
   })
 
+  it('warns, and still previews, when a line is on a balance sheet account a purchase rarely lands on', async () => {
+    setTable('company_settings', { data: { accounting_method: 'accrual', vat_registered: true } })
+
+    const result = await createSupplierInvoice(
+      ctx(),
+      body({
+        items: [
+          { description: 'Material', amount: 1000, account_number: '4010', vat_rate: 0.25 },
+          { description: 'Lån', amount: 500, account_number: '2893', vat_rate: 0 },
+        ],
+      }),
+      { dryRun: true },
+    )
+
+    if (!result.ok || !result.dryRun) throw new Error(`expected a dry-run preview: ${JSON.stringify(result)}`)
+    expect(result.warnings.map((w) => w.code)).toEqual(['SI_LINE_ON_BALANCE_ACCOUNT'])
+    expect(result.warnings[0]!.message_sv).toContain('konto 2893')
+    expectNothingWritten()
+  })
+
+  it('has no warning for an invoice of cost lines', async () => {
+    setTable('company_settings', { data: { accounting_method: 'accrual', vat_registered: true } })
+    const result = await createSupplierInvoice(ctx(), body(), { dryRun: true })
+    if (!result.ok || !result.dryRun) throw new Error('expected a dry-run preview')
+    expect(result.warnings).toEqual([])
+  })
+
   it('would not create a registration verifikat under kontantmetoden', async () => {
     setTable('company_settings', { data: { accounting_method: 'cash', vat_registered: true } })
 
@@ -171,6 +198,57 @@ describe('createSupplierInvoice dry run', () => {
       remaining_amount: 0,
       would_create_registration_journal_entry: true,
     })
+    expectNothingWritten()
+  })
+
+  describe('a failed read on the privately paid path stops before an ankomstnummer is drawn', () => {
+    const timeout = { message: 'canceling statement due to statement timeout', code: '57014' }
+
+    it('the entity type (it picks the owner account) unread is SI_CREATE_FAILED with the error', async () => {
+      setTable('company_settings', { data: { accounting_method: 'accrual' } })
+      setTable('companies', { data: null, error: timeout })
+
+      const result = await createSupplierInvoice(ctx(), body({ paid_with_private_funds: true }))
+
+      expect(result).toMatchObject({ ok: false, code: 'SI_CREATE_FAILED', error: { code: '57014' }, details: { step: 'entity_type' } })
+      expectNothingWritten()
+    })
+
+    it('the employee unread is SI_CREATE_FAILED, never EMPLOYEE_NOT_FOUND', async () => {
+      setTable('company_settings', { data: { accounting_method: 'accrual' } })
+      setTable('companies', { data: { entity_type: 'aktiebolag' } })
+      setTable('employees', { data: null, error: timeout })
+
+      const result = await createSupplierInvoice(
+        ctx(),
+        body({ paid_with_private_funds: true, employee_id: '660e8400-e29b-41d4-a716-446655440000' } as Partial<CreateSupplierInvoiceInput>),
+      )
+
+      expect(result).toMatchObject({ ok: false, code: 'SI_CREATE_FAILED', error: { code: '57014' }, details: { step: 'employee' } })
+      expectNothingWritten()
+    })
+
+    it('the inbox item unread is SI_CREATE_FAILED, never inbox_item_not_found', async () => {
+      setTable('company_settings', { data: { accounting_method: 'accrual' } })
+      setTable('companies', { data: { entity_type: 'aktiebolag' } })
+      setTable('invoice_inbox_items', { data: null, error: timeout })
+
+      const result = await createSupplierInvoice(
+        ctx(),
+        body({ paid_with_private_funds: true, inbox_item_id: '770e8400-e29b-41d4-a716-446655440000' } as Partial<CreateSupplierInvoiceInput>),
+      )
+
+      expect(result).toMatchObject({ ok: false, code: 'SI_CREATE_FAILED', error: { code: '57014' }, details: { step: 'inbox_item_lookup' } })
+      expectNothingWritten()
+    })
+  })
+
+  it('the supplier unread is SI_CREATE_FAILED, never SUPPLIER_NOT_FOUND, and nothing is written', async () => {
+    setTable('suppliers', { data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } })
+
+    const result = await createSupplierInvoice(ctx(), body())
+
+    expect(result).toMatchObject({ ok: false, code: 'SI_CREATE_FAILED', error: { code: '57014' }, details: { step: 'supplier_lookup' } })
     expectNothingWritten()
   })
 

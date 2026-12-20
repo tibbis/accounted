@@ -50,10 +50,9 @@ import { createServiceClient } from '@/lib/supabase/server'
 import { requireCompanyWriter } from './access'
 import { defineOperation } from './types'
 import { stagedTitle } from '@/lib/pending-operations/staged-title'
+import { isoDateSchema } from '@/lib/invariants/zod'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
-
-const DATE = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Expected YYYY-MM-DD')
 
 const DocumentOut = z.object({
   document_id: z.string().uuid(),
@@ -112,14 +111,15 @@ export const documentsList = defineOperation({
   docs: {
     summary: 'List documents in the archive, linked or not, newest upload first.',
     description:
-      'Returns document metadata (file name, MIME type, size, SHA-256, version, upload source and time), what each document is (doc_type) and whether it is the underlag of a verifikat (linked, journal_entry_id). Filter by doc_type (a type such as supplier_invoice, a folder of Dokument such as agreements, or untyped), linked, journal_entry_id or upload date range (uploaded_from/uploaded_to, YYYY-MM-DD, UTC). Current versions only unless current_only=false. Cursor pagination: pass next_cursor back as cursor; null on the last page. Never returns file bytes or extracted text.',
+      'Returns document metadata (file name, MIME type, size, SHA-256, version, upload source and time), what each document is (doc_type) and whether it is the underlag of a verifikat (linked, journal_entry_id). Filter by doc_type (a type such as supplier_invoice, a folder of Dokument such as agreements, or untyped), linked, journal_entry_id, fiscal_period_id (the underlag of the verifikat in one räkenskapsår) or upload date range (uploaded_from/uploaded_to, YYYY-MM-DD, UTC). Current versions only unless current_only=false. Cursor pagination: pass next_cursor back as cursor; null on the last page. Never returns file bytes or extracted text.',
     useWhen:
-      'You need the documents not yet attached to anything (linked=false) before matching receipts, the documents of one verifikat, every document of a kind (doc_type=agreements, doc_type=minutes.board), or an inventory for a period.',
+      'You need the documents not yet attached to anything (linked=false) before matching receipts, the documents of one verifikat, the underlag of every verifikat in a fiscal year (fiscal_period_id), every document of a kind (doc_type=agreements, doc_type=minutes.board), or an inventory for a period.',
     doNotUseFor:
       'Downloading a file (GET /documents/{id}/download), reading its text (the Arkiv tools), or the inbox work queue with its extracted totals (GET /inbox-items).',
     pitfalls: [
-      'linked=false still includes documents pinned to a bank transaction or held by an inbox item: GET /documents/{id} shows what holds one.',
+      'linked=false still includes documents pinned to a bank transaction or held by an inbox item: GET /documents/{id} shows what holds one. It leaves out the receipt of an expense an employee sent in that waits for a decision under Utlägg.',
       'Dates filter the upload time in UTC, not the invoice date on the document.',
+      'fiscal_period_id lists the documents whose verifikat (journal_entry_id) is in that period, whatever their upload date: an unlinked document is in no period, so with linked=false the list is empty. A verifikat\'s underlag uploaded after the year end is in its year. The document of a cancelled draft is in no period, as the draft is not in GET /journal-entries.',
       'doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.',
       'A type is a person\'s (PUT /documents/{id}/type, Dokument) or the reading\'s, which can be wrong: check the text (GET /documents/{id}?include=text) before acting on it.',
       'The page is in data.documents with data.next_cursor; a cursor that no longer decodes starts from the first page.',
@@ -136,8 +136,13 @@ export const documentsList = defineOperation({
       .optional()
       .describe('true = only documents linked to a verifikat, false = only unlinked ones. Default: both.'),
     journal_entry_id: z.string().uuid().optional().describe('Only the documents of this verifikat.'),
-    uploaded_from: DATE.optional().describe('Uploaded on or after this date (UTC).'),
-    uploaded_to: DATE.optional().describe('Uploaded on or before this date (UTC).'),
+    fiscal_period_id: z
+      .string()
+      .uuid()
+      .optional()
+      .describe('Only the underlag of verifikat in this fiscal period (räkenskapsår, id from GET /fiscal-periods).'),
+    uploaded_from: isoDateSchema.optional().describe('Uploaded on or after this date (UTC).'),
+    uploaded_to: isoDateSchema.optional().describe('Uploaded on or before this date (UTC).'),
     current_only: z
       .enum(['true', 'false'])
       .optional()
@@ -590,7 +595,7 @@ export const transactionsAttachDocument = defineOperation({
     pitfalls: [
       'A document that asks for more than the transaction paid AND names another seller, or that names its seller and whose money goes the other way (a purchase on money in, a refund or credit note on money out), returns 409 DOC_ROW_MISMATCH with both sides in details; send mismatch_reason when it belongs anyway (an invoice paid in parts, a statement covering several payments).',
       'A document already underlag of ANOTHER verifikat, or held by another transaction that is booked (details.held_by_transaction_id), returns 409 DOC_ATTACH_OTHER_VERIFIKAT: it is never taken off a booked transaction. Details name that verifikat (journal_entry_id) and the one the transaction is booked on (transaction_journal_entry_id, null while unbooked). When one document backs both, send copy: true.',
-      'A dry run lists the transactions the document would leave in moves_from_transaction_ids. One document behind several payments (a statement covering several fees, an invoice paid in parts) does not stay on two transactions: send copy: true, and each gets a byte-identical copy of its own (transactions already booked on one verifikat share the copy on it). A document nothing else holds, or already on the verifikat that books this transaction, is attached itself (copy_of_document_id null), so copy is safe on every call. Never re-upload or alter the file to get a second one. A copy is pinned like any document: one moved by hand to another unbooked transaction comes back when the same call is sent again while another transaction or verifikat still holds the source, named in moved_from_transaction_ids in the answer, not in the dry run; when nothing else holds the source, the source itself is pinned here and the copy stays where it is. The copy reads as its source did when it was attached (a correction on the source\'s inbox item before the source\'s own extracted_data, which can lag behind it), refreshed by a repeat call while the transaction is unbooked; a copy on a verifikat keeps the reading it has.',
+      'A dry run lists the transactions the document would leave in moves_from_transaction_ids. One document behind several payments (a statement covering several fees, an invoice paid in parts) does not stay on two transactions: send copy: true, and each gets a byte-identical copy of its own (transactions already booked on one verifikat share the copy on it). A document nothing else holds, or already on the verifikat that books this transaction, is attached itself (copy_of_document_id null), unless this transaction already holds its own copy, which it keeps, so copy is safe on every call. Never re-upload or alter the file to get a second one. A copy is pinned like any document: one moved by hand to another unbooked transaction comes back when the same call is sent again while another transaction or verifikat still holds the source, named in moves_from_transaction_ids in the dry run and moved_from_transaction_ids in the answer; when nothing else holds the source, the source itself is pinned here and the copy stays where it is. The copy reads as its source did when it was attached (a correction on the source\'s inbox item before the source\'s own extracted_data, which can lag behind it), refreshed by a repeat call while the transaction is unbooked; a copy on a verifikat keeps the reading it has.',
       'A pinned document linked to a verifikat other than the transaction\'s own booking is never replaced: 409 DOC_ATTACH_REPLACES_POSTED. On the transaction\'s own verifikat the new document is added beside it (preview adds_to_verifikat; answer previous_document_id null).',
       'On a booked transaction in a locked period the pin is saved but the verifikat link is refused: 409 DOC_ATTACH_PERIOD_LOCKED. Adding beside a pin in a locked period writes nothing: PERIOD_LOCKED, as does a document that would have moved from another transaction (it stays where it is). A dry run, and so staging, answers PERIOD_LOCKED in all three cases.',
       'Check date, amount and counterparty on both sides first: once the transaction is booked the link is immutable.',
@@ -709,7 +714,11 @@ export const transactionsAttachDocument = defineOperation({
           // that copy: true keeps it on both (one statement, several fees).
           description: `${
             preview.copy_of_document_id
-              ? 'Once approved, this transaction gets a byte-identical copy of the document; the original stays where it is.'
+              ? `Once approved, this transaction gets a byte-identical copy of the document; the original stays where it is.${
+                  Array.isArray(preview.moves_from_transaction_ids) && preview.moves_from_transaction_ids.length > 0
+                    ? ' That copy was moved to the transactions in preview.moves_from_transaction_ids, which are left without it.'
+                    : ''
+                }`
               : Array.isArray(preview.moves_from_transaction_ids) && preview.moves_from_transaction_ids.length > 0
                 ? 'Once approved, the document moves here: the transactions in preview.moves_from_transaction_ids held it and are left without it. If they need it too (one statement covering several payments), withdraw this proposal with gnubok_withdraw_pending_operation and stage it again with copy: true.'
                 : typeof preview.shared_document_warning === 'string'

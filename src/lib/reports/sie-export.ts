@@ -10,8 +10,10 @@ import { getOpeningBalances } from './opening-balances'
 import { excludeYearEndChain, fetchYearEndEntryIds, generateTrialBalance } from './trial-balance'
 import { resolvePreviousFiscalPeriod } from '@/lib/core/bookkeeping/period-service'
 import { isAretsResultatAccount, isResultatkonto } from '@/lib/bookkeeping/bas-data/result-accounts'
+import { isResultClosingDay } from '@/lib/bookkeeping/result-closing-day'
 import type { SIEExportOptions, JournalEntry, JournalEntryLine, BASAccount } from '@/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { requireFiscalPeriod } from '@/lib/bookkeeping/fiscal-period-row'
 
 const log = createLogger('reports:sie-export')
 
@@ -68,27 +70,27 @@ export async function generateSIEExport(
 async function generateSIEExportSnapshot(supabase: SupabaseClient,companyId: string,options: SIEExportOptions): Promise<string> {
 
   // Fetch fiscal period
-  const { data: period } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', options.fiscal_period_id)
     .eq('company_id', companyId)
     .single()
+  const period = requireFiscalPeriod(periodRead)
 
-  if (!period) {
-    throw new Error('Fiscal period not found')
-  }
+  // Part of the year (chosen dates or series) is a transaction file, SIE 4I:
+  // verifikat alone, which another bookkeeping program adds to a ledger of
+  // its own. The format allows no balance record in it, and the year's #IB
+  // and #UB could not be reached from some of its verifikat anyway.
+  const selection = options.selection ?? null
 
   // The previous fiscal year for #RAR -1 (per SIE spec, both years should be
   // present) and its #IB -1 / #UB -1 / #RES -1 balances below: the year ending
   // the day before this one starts. A year across a gap is not year -1 (its
   // UB is not this year's IB), so the file then announces no previous year.
-  const prevPeriod = await resolvePreviousFiscalPeriod<{
-    id: string
-    period_start: string
-    period_end: string
-    opening_balance_entry_id: string | null
-  }>(supabase, companyId, period, 'id, period_start, period_end, opening_balance_entry_id')
+  const prevPeriod = selection
+    ? null
+    : await resolvePreviousFiscalPeriod<PriorPeriod>(supabase, companyId, period, 'id, period_start, period_end, opening_balance_entry_id')
 
   // Fetch all accounts
   const accounts = await fetchAllRows(({ from, to }) =>
@@ -127,6 +129,11 @@ async function generateSIEExportSnapshot(supabase: SupabaseClient,companyId: str
 
     if (options.exclude_year_end_closing) {
       q = excludeYearEndChain(q, yearEndEntryIds)
+    }
+
+    if (selection) {
+      q = q.gte('entry_date', selection.from_date).lte('entry_date', selection.to_date)
+      if (selection.voucher_series) q = q.in('voucher_series', selection.voucher_series)
     }
 
     // Stable TOTAL order: voucher_series + voucher_number is unique per
@@ -249,96 +256,27 @@ async function generateSIEExportSnapshot(supabase: SupabaseClient,companyId: str
   // IB entry once prior posted activity exists), the compute_prior_opening_
   // balances RPC derives IB from earlier journal lines instead of silently
   // emitting zero #IB records and producing wrong #UB values.
-  const openingBalancesByAccount = new Map<string, number>()
   const { balances: obBalances, obEntryId } = await getOpeningBalances(supabase, companyId, {
     period_start: period.period_start,
     opening_balance_entry_id: period.opening_balance_entry_id ?? null,
   })
 
-  for (const [accountNumber, { debit, credit }] of obBalances) {
-    const amount = Math.round(((Number(debit) || 0) - (Number(credit) || 0)) * 100) / 100
-    if (amount === 0) continue
-    lines.push(`#IB 0 ${accountNumber} ${formatAmount(amount)}`)
-    openingBalancesByAccount.set(accountNumber, amount)
-  }
-
-  // The previous year's balances. #RAR -1 alone announces a year the file
-  // then says nothing about, and importers (årsredovisning programs) read an
-  // empty prior-year income statement and balance sheet from it.
-  // exclude_year_end_closing never applies here: it shapes year 0 for a
-  // receiver that closes that year itself, while year -1 is already closed and
-  // its closing is part of #IB 0. See computePriorYearBalances for the rules.
-  const priorYear = prevPeriod
-    ? await computePriorYearBalances(supabase, companyId, prevPeriod, (accounts as BASAccount[]) || [])
-    : null
-  if (priorYear) {
-    for (const [accountNumber, amount] of priorYear.openingBalances) {
-      lines.push(`#IB -1 ${accountNumber} ${formatAmount(amount)}`)
-    }
-  }
-
   // Exclude the OB entry from VER/TRANS and from movement calculations to
-  // prevent double-counting: it is already represented by the #IB records above.
+  // prevent double-counting: it is already represented by the #IB records.
+  // A selection leaves it out too: the receiving ledger has its own IB.
   const periodEntries = (entries as JournalEntry[])?.filter(e => e.id !== obEntryId) ?? []
 
-  // === Closing balances (UB for balance sheet, RES for income statement) ===
-  // Written with the other balance items, before the verifications, which is
-  // the record order SIE 4 prescribes (#IB, #UB, #RES, then #VER).
-  // Movement balances from journal entries
-  const movementBalances = calculateBalances(periodEntries)
-  // #RES 0 is the year's result per account before the resultatavslut, the
-  // same rule as #RES -1 (computePriorYearBalances) and the årsredovisning:
-  // after the closing every result account reads 0 and a receiver got an
-  // all-zero resultaträkning (crm#1727). #UB and #VER keep the closing.
-  // Which verifikat that is, is netOfClosingEntries' to say, for both years.
-  const resultClosingNet = await resultClosingNetOf(supabase, companyId, period, periodEntries)
-
-  // Merge all accounts that have either IB or movements
-  const allAccountNumbers = new Set([
-    ...openingBalancesByAccount.keys(),
-    ...movementBalances.keys(),
-  ])
-
-  const closingRecords: string[] = []
-  const resultRecords: string[] = []
-  for (const accountNumber of [...allAccountNumbers].sort()) {
-    const accountClass = parseInt(accountNumber[0])
-    const ib = openingBalancesByAccount.get(accountNumber) || 0
-    const movement = movementBalances.get(accountNumber) || 0
-
-    if (accountClass <= 2) {
-      // Balance sheet: UB = IB + movements during period
-      const ub = Math.round((ib + movement) * 100) / 100
-      closingRecords.push(`#UB 0 ${accountNumber} ${formatAmount(ub)}`)
-    } else {
-      // Income statement: RES = movements only (IB should be zero), less the
-      // resultatavslut.
-      const result = resultBeforeClosing(accountNumber, movement, resultClosingNet)
-      resultRecords.push(`#RES 0 ${accountNumber} ${formatAmount(result)}`)
-    }
+  if (!selection) {
+    lines.push(
+      ...(await buildBalanceRecords(supabase, companyId, {
+        period,
+        prevPeriod,
+        chart: (accounts as BASAccount[]) || [],
+        obBalances,
+        periodEntries,
+      })),
+    )
   }
-
-  const priorClosingRecords: string[] = []
-  const priorResultRecords: string[] = []
-  if (priorYear) {
-    const priorAccountNumbers = new Set([
-      ...priorYear.openingBalances.keys(),
-      ...priorYear.movements.keys(),
-    ])
-    for (const accountNumber of [...priorAccountNumbers].sort()) {
-      const accountClass = parseInt(accountNumber[0])
-      if (accountClass <= 2) {
-        const ib = priorYear.openingBalances.get(accountNumber) || 0
-        const movement = priorYear.movements.get(accountNumber) || 0
-        priorClosingRecords.push(`#UB -1 ${accountNumber} ${formatAmount(Math.round((ib + movement) * 100) / 100)}`)
-      } else {
-        const result = priorYear.resultMovements.get(accountNumber) || 0
-        priorResultRecords.push(`#RES -1 ${accountNumber} ${formatAmount(result)}`)
-      }
-    }
-  }
-
-  lines.push(...closingRecords, ...priorClosingRecords, ...resultRecords, ...priorResultRecords)
 
   // === Journal entries (VER + TRANS) ===
   for (const entry of periodEntries) {
@@ -375,6 +313,120 @@ async function generateSIEExportSnapshot(supabase: SupabaseClient,companyId: str
   }
 
   return lines.join('\r\n') + '\r\n'
+}
+
+type PriorPeriod = {
+  id: string
+  period_start: string
+  period_end: string
+  opening_balance_entry_id: string | null
+}
+
+/**
+ * The complete file's balance items in SIE 4's record order: #IB, #UB and
+ * #RES of the year, each with the previous year's.
+ */
+async function buildBalanceRecords(
+  supabase: SupabaseClient,
+  companyId: string,
+  {
+    period,
+    prevPeriod,
+    chart,
+    obBalances,
+    periodEntries,
+  }: {
+    period: { id: string; period_end: string }
+    prevPeriod: PriorPeriod | null
+    chart: BASAccount[]
+    obBalances: Awaited<ReturnType<typeof getOpeningBalances>>['balances']
+    periodEntries: JournalEntry[]
+  },
+): Promise<string[]> {
+  const lines: string[] = []
+  const openingBalancesByAccount = new Map<string, number>()
+  for (const [accountNumber, { debit, credit }] of obBalances) {
+    const amount = roundOre((Number(debit) || 0) - (Number(credit) || 0))
+    if (amount === 0) continue
+    lines.push(`#IB 0 ${accountNumber} ${formatAmount(amount)}`)
+    openingBalancesByAccount.set(accountNumber, amount)
+  }
+
+  // The previous year's balances. #RAR -1 alone announces a year the file
+  // then says nothing about, and importers (årsredovisning programs) read an
+  // empty prior-year income statement and balance sheet from it.
+  // exclude_year_end_closing never applies here: it shapes year 0 for a
+  // receiver that closes that year itself, while year -1 is already closed and
+  // its closing is part of #IB 0. See computePriorYearBalances for the rules.
+  const priorYear = prevPeriod
+    ? await computePriorYearBalances(supabase, companyId, prevPeriod, chart)
+    : null
+  if (priorYear) {
+    for (const [accountNumber, amount] of priorYear.openingBalances) {
+      lines.push(`#IB -1 ${accountNumber} ${formatAmount(amount)}`)
+    }
+  }
+
+  // === Closing balances (UB for balance sheet, RES for income statement) ===
+  // Written with the other balance items, before the verifications, which is
+  // the record order SIE 4 prescribes (#IB, #UB, #RES, then #VER).
+  // Movement balances from journal entries
+  const movementBalances = calculateBalances(periodEntries)
+  // #RES 0 is the year's result per account before the resultatavslut, the
+  // same rule as #RES -1 (computePriorYearBalances) and the årsredovisning:
+  // after the closing every result account reads 0 and a receiver got an
+  // all-zero resultaträkning (crm#1727). #UB and #VER keep the closing.
+  // Which verifikat that is, is netOfClosingEntries' to say, for both years.
+  const resultClosingNet = await resultClosingNetOf(supabase, companyId, period, periodEntries)
+
+  // Merge all accounts that have either IB or movements
+  const allAccountNumbers = new Set([
+    ...openingBalancesByAccount.keys(),
+    ...movementBalances.keys(),
+  ])
+
+  const closingRecords: string[] = []
+  const resultRecords: string[] = []
+  for (const accountNumber of [...allAccountNumbers].sort()) {
+    const accountClass = parseInt(accountNumber[0])
+    const ib = openingBalancesByAccount.get(accountNumber) || 0
+    const movement = movementBalances.get(accountNumber) || 0
+
+    if (accountClass <= 2) {
+      // Balance sheet: UB = IB + movements during period
+      const ub = roundOre(ib + movement)
+      closingRecords.push(`#UB 0 ${accountNumber} ${formatAmount(ub)}`)
+    } else {
+      // Income statement: RES = movements only (IB should be zero), less the
+      // resultatavslut.
+      const result = resultBeforeClosing(accountNumber, movement, resultClosingNet)
+      resultRecords.push(`#RES 0 ${accountNumber} ${formatAmount(result)}`)
+    }
+  }
+
+  const priorClosingRecords: string[] = []
+  const priorResultRecords: string[] = []
+  if (priorYear) {
+    const priorAccountNumbers = new Set([
+      ...priorYear.openingBalances.keys(),
+      ...priorYear.movements.keys(),
+    ])
+    for (const accountNumber of [...priorAccountNumbers].sort()) {
+      const accountClass = parseInt(accountNumber[0])
+      if (accountClass <= 2) {
+        const ib = priorYear.openingBalances.get(accountNumber) || 0
+        const movement = priorYear.movements.get(accountNumber) || 0
+        priorClosingRecords.push(`#UB -1 ${accountNumber} ${formatAmount(roundOre(ib + movement))}`)
+      } else {
+        const result = priorYear.resultMovements.get(accountNumber) || 0
+        priorResultRecords.push(`#RES -1 ${accountNumber} ${formatAmount(result)}`)
+      }
+    }
+  }
+
+  lines.push(...closingRecords, ...priorClosingRecords, ...resultRecords, ...priorResultRecords)
+
+  return lines
 }
 
 /**
@@ -426,7 +478,7 @@ async function computePriorYearBalances(
   ])
   const openingBalances = new Map<string, number>()
   for (const [accountNumber, { debit, credit }] of balances) {
-    const amount = Math.round(((Number(debit) || 0) - (Number(credit) || 0)) * 100) / 100
+    const amount = roundOre((Number(debit) || 0) - (Number(credit) || 0))
     if (amount === 0) continue
     openingBalances.set(accountNumber, amount)
   }
@@ -498,9 +550,9 @@ async function fetchResultClosingEntryIds(
 
 /**
  * Net (debit - credit) per account of the export year's resultatavslut among
- * the entries the file writes. A resultatavslut is dated on the year's last
- * day (Accounted's own and the shape rule alike), so a year without a posted
- * entry on that day has none and the lookup is skipped. With
+ * the entries the file writes. A resultatavslut is dated on a day a closing can
+ * be (isResultClosingDay; Accounted's own is on the year's last day), so a year
+ * without a posted entry on such a day has none and the lookup is skipped. With
  * exclude_year_end_closing the closing is not among the entries: nothing to
  * subtract.
  */
@@ -510,7 +562,7 @@ async function resultClosingNetOf(
   period: { id: string; period_end: string },
   entries: JournalEntry[],
 ): Promise<Map<string, number>> {
-  if (!entries.some((e) => e.entry_date === period.period_end && e.status === 'posted')) return new Map()
+  if (!entries.some((e) => e.status === 'posted' && isResultClosingDay(e.entry_date, period.period_end))) return new Map()
   const ids = new Set(await fetchResultClosingEntryIds(supabase, companyId, period.id))
   return netOfClosingEntries(entries.filter((e) => ids.has(e.id)).map((e) => (e.lines as JournalEntryLine[]) || []))
 }
@@ -571,7 +623,7 @@ function dateStringToSIE(dateStr: string): string {
  * Format amount for SIE (no thousands separator, . as decimal)
  */
 function formatAmount(amount: number): string {
-  const rounded = Math.round(amount * 100) / 100
+  const rounded = roundOre(amount)
   return rounded.toFixed(2)
 }
 
@@ -816,7 +868,7 @@ function calculateBalances(
     for (const line of lines) {
       const current = balances.get(line.account_number) || 0
       const netAmount = (Number(line.debit_amount) || 0) - (Number(line.credit_amount) || 0)
-      balances.set(line.account_number, Math.round((current + netAmount) * 100) / 100)
+      balances.set(line.account_number, roundOre(current + netAmount))
     }
   }
 

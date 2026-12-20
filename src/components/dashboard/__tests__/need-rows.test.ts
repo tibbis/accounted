@@ -33,6 +33,14 @@ describe('countRowSpecs: with the booking screen switched on', () => {
     expect(countRowSpecs(on({ inbox_document: 9 }, { toBook: { bankRows: 3, foundPairs: 2 } }))[0]).toMatchObject({ count: 3 + 7 })
   })
 
+  it('counts a feed\'s rows as one per cash account where the decision inbox gathers them so', () => {
+    // 346 open bank rows, 295 of them one provider's events on one account: the list holds 52.
+    const folded = countRowSpecs(on({ book_skattekonto: 1 }, { toBook: { bankRows: 346, foundPairs: 0, feedRowsFolded: 294 } }))[0]
+    expect(folded).toMatchObject({ key: 'to-book', count: 52 + 1, things: 52 + 1 })
+    // Without the figure every bank row counts, as before.
+    expect(countRowSpecs(on({}, { toBook: { bankRows: 346, foundPairs: 0 } }))[0]).toMatchObject({ count: 346 })
+  })
+
   it('counts the skattekonto events in the same row', () => {
     const specs = countRowSpecs(on({ book_transaction: 498, book_skattekonto: 4, inbox_document: 43 }))
     expect(specs.map((s) => s.key)).toEqual(['to-book'])
@@ -42,6 +50,20 @@ describe('countRowSpecs: with the booking screen switched on', () => {
   it('keeps the suggested matches where they were', () => {
     const hrefs = Object.fromEntries(countRowSpecs(on({ suggested_match: 3 })).map((s) => [s.key, s.href]))
     expect(hrefs).toEqual({ 'suggested-matches': '/transactions' })
+  })
+})
+
+describe('countRowSpecs: bank rows a waiting proposal already covers', () => {
+  it('keeps the number its list shows, and counts only the rest as things to do', () => {
+    expect(countRowSpecs(input({ book_transaction: 17 }, { preparedBankRows: 11 }))[0]).toMatchObject({ count: 17, things: 6, prepared: 11 })
+    expect(
+      countRowSpecs(input({ book_transaction: 17, inbox_document: 4 }, { bookingScreen: true, toBook: { bankRows: 20, foundPairs: 1 }, preparedBankRows: 11 }))[0],
+    ).toMatchObject({ key: 'to-book', count: 23, things: 12, prepared: 11 })
+  })
+
+  it('never takes off more than the bank rows the row counts', () => {
+    expect(countRowSpecs(input({ book_transaction: 3 }, { preparedBankRows: 9 }))[0]).toMatchObject({ count: 3, things: 0 })
+    expect(countRowSpecs(input({ book_skattekonto: 2, book_transaction: 3 }, { bookingScreen: true, preparedBankRows: 9 }))[0]).toMatchObject({ count: 5, things: 2 })
   })
 })
 

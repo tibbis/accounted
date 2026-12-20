@@ -1,5 +1,6 @@
 /**
- * Webshop orders (Shopify, WooCommerce, Zettle): the synced order and refund
+ * Webshop orders (Shopify, WooCommerce, Nyehandel, Zettle, and stores whose own system
+ * sends them over the API): the order and refund rows, sending a store's
  * rows, one order with the booking the dialog would prefill, booking one
  * order with the caller's own lines, booking a day and payment method as one
  * verifikat with the server's lines, and the OSS underlag the booked orders
@@ -8,9 +9,15 @@
  * order link and the orderunderlag exactly like one from the Orders page.
  */
 import { z } from 'zod'
-import { BookWebshopOrderSchema, CreateInvoiceFromWebshopOrderSchema, OssUnderlagQuerySchema } from '@/lib/api/schemas'
+import {
+  BookWebshopOrderSchema,
+  CreateInvoiceFromWebshopOrderSchema,
+  OssUnderlagQuerySchema,
+  WebshopPlatformSchema,
+} from '@/lib/api/schemas'
 import { scopeSatisfied } from '@/lib/auth/scope-catalog'
 import { isoDateSchema } from '@/lib/invariants/zod'
+import { WEBSHOP_IMPORT_MAX_ROWS, WebshopOrdersImportSchema, importWebshopOrders } from '@/lib/webshop-orders/api-import'
 import { buildOrderBookingLines } from '@/lib/webshop-orders/booking-lines'
 import { webshopOrderBookingStatus } from '@/lib/webshop-orders/booking-status'
 import type { WebshopOrder } from '@/types'
@@ -64,7 +71,7 @@ const SuggestedLine = z.object({
 
 const OrderSummary = z.object({
   webshop_order_id: z.string().uuid(),
-  platform: z.enum(['woocommerce', 'shopify', 'zettle', 'kustom']),
+  platform: WebshopPlatformSchema,
   store_scope: z.string(),
   store_label: z.string().nullable(),
   row_type: z.enum(['order', 'refund']),
@@ -128,7 +135,7 @@ function orderOut(order: WebshopOrder, released: boolean): z.infer<typeof OrderS
 }
 
 const COUNTRY_PITFALL =
-  'customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify and WooCommerce store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again.'
+  'customer_country is ISO 3166-1 alpha-2, the country the sale is taxed in. Shopify, WooCommerce and Nyehandel store the shipping (destination) country, or the billing country when nothing on the order ships (Shopify: digital products, services; Nyehandel: digital lines only; WooCommerce: an order without a shipping line). It is null for a local pickup or when a Shopify store withholds addresses. A WooCommerce row synced before the sync read the shipping address holds the billing country until the order is fetched again. A row sent over the API (platform api) holds the taxed_country its sender stated.'
 
 const EXAMPLE_ORDER = {
   webshop_order_id: '3f2a…',
@@ -178,21 +185,21 @@ export const webshopOrdersList = defineOperation({
   docs: {
     summary: 'The order and refund rows synced from the company\'s webshops, newest first.',
     description:
-      'Lists the rows the Shopify, WooCommerce and Zettle syncs store: one per paid order and one per refund (a negative row under its order), with amounts, the VAT split per rate, the country, the payment method and where each row stands (booking_status: to_book, booked, marked_booked, voided, invoiced, hidden, in_transactions, cancelled, unpaid). Filter by booked or unbooked, platform, row type, order date and country. Paginated with limit and offset; total is the full count. Read-only.',
+      'Lists the rows the Shopify, WooCommerce, Nyehandel and Zettle syncs store, and the ones sent with PUT /webshop-orders (platform api): one per paid order and one per refund (a negative row under its order), with amounts, the VAT split per rate, the country, the payment method and where each row stands (booking_status: to_book, booked, marked_booked, voided, invoiced, hidden, in_transactions, cancelled, unpaid). Filter by booked or unbooked, platform, row type, order date and country. Paginated with limit and offset; total is the full count. Read-only.',
     useWhen: 'To find the orders to book, or to see which orders a period holds per country.',
     doNotUseFor: 'One order with its line items and suggested booking (GET /webshop-orders/{orderId}).',
     pitfalls: [
       COUNTRY_PITFALL,
       'booked=unbooked also returns unpaid, invoiced and cancelled rows. A to_book row can be booked. A cancelled row (the store cancelled the order, platform_status cancelled) with refunded_total 0 is left out of the day booking and books only one at a time, when the customer paid and kept no refund; otherwise a person voids it on the Orders page.',
       'voided: marked makulerad on the Orders page after the store cancelled the order. Nothing is booked, and booked=booked leaves it out.',
-      'hidden: a person hid the open row on the Orders page (Dölj, for a test order or one that is never booked). Nothing is booked or marked; booked=unbooked and the day booking leave it out, and booking it is refused (WEBSHOP_ORDER_HIDDEN) until a person shows it again there.',
+      'hidden: a person hid the open row on the Orders page (Dölj, for a test order or one that is never booked), or its store sets the payment method to Bokförs inte här (the orders are booked some other way, such as a till\'s daily report), which hides new rows as they arrive but never a refund of an order booked or invoiced here. Nothing is booked or marked; booked=unbooked and the day booking leave it out, and booking it is refused (WEBSHOP_ORDER_HIDDEN) until a person shows it again there.',
       'An order whose verifikat a storno reversed (no rättelse in its place) reads as never booked (booking_status to_book, or cancelled when the store cancelled it) and unbooked while journal_entry_id still names the reversed verifikat; booking it again moves journal_entry_id to the new verifikat, which lands in the reversed one\'s series and fiscal year.',
     ],
     example: { request: { booked: 'unbooked', country: 'DK' }, response: { data: { orders: [EXAMPLE_ORDER], total: 1 }, meta: META } },
   },
   input: z.object({
     booked: z.enum(['booked', 'unbooked']).optional().describe('booked: booked here or marked as booked outside; unbooked: neither booked nor marked, and not hidden. A voided or hidden row is in neither.'),
-    platform: z.enum(['woocommerce', 'shopify', 'zettle', 'kustom']).optional(),
+    platform: WebshopPlatformSchema.optional().describe('api: the rows sent with PUT /webshop-orders.'),
     row_type: z.enum(['order', 'refund']).optional(),
     from: isoDateSchema.optional().describe('First order date, inclusive.'),
     to: isoDateSchema.optional().describe('Last order date, inclusive.'),
@@ -211,13 +218,13 @@ export const webshopOrdersList = defineOperation({
     name: 'gnubok_list_webshop_orders',
     title: 'List Webshop Orders (Shopify, WooCommerce)',
     description:
-      'Synced webshop order and refund rows (Shopify, WooCommerce, Zettle): amounts, VAT per rate, country (Shopify, WooCommerce: destination), payment method and booking status. Filter by booked/unbooked, platform, date and country.',
+      'Synced webshop order and refund rows (Shopify, WooCommerce, Nyehandel, Zettle): amounts, VAT per rate, country (destination where known), payment method and booking status. Filter by booked/unbooked, platform, date and country.',
     // The words an agent searched for synced shop orders and found nothing
     // (crm#1931) are here too: keywords are matched, never listed.
     keywords: [
       'webshop', 'webbutik', 'webbshop', 'nätbutik', 'e-handel', 'e-commerce', 'ecommerce', 'online store',
       'order', 'ordrar', 'butiksorder', 'ordernummer', 'order number', 'synkade ordrar',
-      'shopify', 'woocommerce', 'zettle', 'kustom', 'oss', 'leveransland',
+      'shopify', 'woocommerce', 'nyehandel', 'zettle', 'kustom', 'oss', 'leveransland',
     ],
   },
   run: async (ctx, input) => {
@@ -254,7 +261,7 @@ export const webshopOrdersGet = defineOperation({
     doNotUseFor: 'Listing orders (GET /webshop-orders) or booking (POST /webshop-orders/{orderId}/book).',
     pitfalls: [
       COUNTRY_PITFALL,
-      'For a Shopify or WooCommerce order shipped outside Sweden the suggested lines use the store\'s accounts for that country and VAT rate when the store has set them (Settings > Connections, the store\'s panel), e.g. 3106/2670 for OSS; an order shipped to Sweden uses the store\'s own sales account for Sweden when it has set one. Otherwise they use Swedish accounts (3001-3004, 2611-2631): for an OSS, export or VOEC sale choose the accounts yourself. The account choice is the caller\'s.',
+      'For a Shopify, WooCommerce or Nyehandel order shipped outside Sweden the suggested lines use the store\'s accounts for that country and VAT rate when the store has set them (Settings > Connections, the store\'s panel), e.g. 3106/2670 for OSS; an order shipped to Sweden uses the store\'s own sales account for Sweden when it has set one. Otherwise they use Swedish accounts (3001-3004, 2611-2631): for an OSS, export or VOEC sale choose the accounts yourself. The account choice is the caller\'s.',
       'suggestion.lines is null while a non-SEK order has no exchange rate; booking resolves the rate once more and refuses with WEBSHOP_ORDER_FX_UNRESOLVED if it still cannot.',
     ],
     example: {
@@ -299,7 +306,7 @@ export const webshopOrdersGet = defineOperation({
     name: 'gnubok_get_webshop_order',
     title: 'Get Webshop Order',
     description:
-      'One webshop order: line items, VAT per rate, country (Shopify, WooCommerce: destination), and the booking the Orders page would prefill (date, period, lines on Swedish accounts) with warnings, e.g. a country outside Sweden, or vat_breakdown_gap for a gap no single VAT rate fits.',
+      'One webshop order: line items, VAT per rate, country (destination where known), and the booking the Orders page would prefill (date, period, lines on Swedish accounts) with warnings, e.g. a country outside Sweden, or vat_breakdown_gap for a gap no single VAT rate fits.',
     keywords: [
       'webshop', 'webbshop', 'order', 'orderrader', 'orderdetaljer', 'order details', 'orderunderlag', 'ordernummer',
       'shopify', 'woocommerce', 'kontering order', 'oss', 'voec', 'leveransland',
@@ -333,8 +340,139 @@ export const webshopOrdersGet = defineOperation({
 })
 
 // ---------------------------------------------------------------------------
+// Import (orders and refunds sent by the store's own system)
+// ---------------------------------------------------------------------------
+
+const ImportRow = z.object({
+  kind: z.enum(['order', 'refund']),
+  index: z.number().int().describe('The row\'s position in orders or refunds, from 0.'),
+  source_id: z.string().describe('Its order_id or refund_id, as sent.'),
+  external_id: z.string().describe('The key the row is stored under: api_{store_key}_order_{order_id} or api_{store_key}_refund_{refund_id}.'),
+  outcome: z.enum(['inserted', 'updated', 'unchanged', 'frozen', 'held_elsewhere']),
+  webshop_order_id: z
+    .string()
+    .uuid()
+    .nullable()
+    .describe('The stored row, for GET /webshop-orders/{orderId} and booking. Null for a held row and for a row a dry run would insert.'),
+  remote_changed_after_freeze: z
+    .boolean()
+    .optional()
+    .describe('On a frozen row: true when the figures sent differ from the ones it was booked with.'),
+  warnings: z
+    .array(z.enum(['taxed_country_unknown', 'foreign_country_without_rules', 'payment_method_unmapped', 'fx_unresolved']))
+    .optional()
+    .describe('What is left to settle before the row is booked; each code is explained once in meta.warnings.'),
+})
+
+const IMPORT_EXAMPLE_REQUEST = {
+  store_key: 'exempelbutiken',
+  store_label: 'Exempelbutiken',
+  source: 'egen-butik',
+  orders: [
+    {
+      order_id: 'ord-1042',
+      order_number: '#1042',
+      order_date: '2026-12-01T09:12:00+01:00',
+      paid: true,
+      paid_date: '2026-12-01',
+      currency: 'SEK',
+      total: 1299,
+      taxed_country: 'SE',
+      payment_method: 'card',
+      payment_method_title: 'Kortbetalning',
+      lines: [
+        { name: 'Skidglasögon', quantity: 1, net: 1000, tax: 250, vat_rate: 25 },
+        { name: 'Frakt', net: 39.2, tax: 9.8, vat_rate: 25 },
+      ],
+    },
+  ],
+  refunds: [
+    {
+      refund_id: 'ref-7',
+      order_id: 'ord-1042',
+      refund_date: '2026-12-03',
+      total: 1250,
+      vat_breakdown: [{ rate: 25, net: 1000, tax: 250 }],
+    },
+  ],
+}
+
+export const webshopOrdersImport = defineOperation({
+  id: 'webshop-orders.import',
+  kind: 'write',
+  scope: 'transactions:write',
+  risk: 'low',
+  // A stored row is not taken back over the API: it is booked, voided or hidden on the Orders page.
+  reversible: false,
+  docs: {
+    summary: 'Send a store\'s orders and refunds, to be listed and booked like a connected store\'s.',
+    description:
+      `Stores up to ${WEBSHOP_IMPORT_MAX_ROWS} orders and refunds of one store (store_key) as rows of the Orders page, platform api: the rows GET /webshop-orders lists and POST /webshop-orders/{orderId}/book and /book-day book, with the store's payment-method mapping, its accounts per country and the OSS underlag, exactly as for a Shopify, WooCommerce or Nyehandel store. Nothing is booked here. A row is keyed by store_key and your order_id or refund_id, so sending it again updates the same row and an identical request changes nothing; no Idempotency-Key is needed. Each row answers with its outcome: inserted, updated, unchanged, frozen (the row is booked, invoiced or marked by hand: its figures stay, and remote_changed_after_freeze says whether yours differ) or held_elsewhere (the order is new here and a WooCommerce or Shopify row of the company already has it, by order number with or without a leading #, currency and total: not written, so the sale is not counted twice; an order that is already stored here is never held). The checks are all or nothing: one row that fails refuses the request with 400 WEBSHOP_ORDERS_IMPORT_INVALID and details.rows (kind, index, source_id, code, field), and nothing is written. Amounts are in the order's currency with at most two decimals; a currency other than SEK gets Riksbanken's rate for the paid day (else the order day), never a rate you state. Dry-runnable: the dry run answers the same rows and writes nothing.`,
+    useWhen:
+      'The orders live in your own system, or on a platform without a connection here: send them, then book them with POST /webshop-orders/book-day or per order.',
+    doNotUseFor:
+      'Booking (POST /webshop-orders/{orderId}/book, POST /webshop-orders/book-day), the payment provider\'s payouts and fees (book those from the bank row), or a store connected with Shopify, WooCommerce or Nyehandel, whose orders already arrive.',
+    pitfalls: [
+      'Dates are Swedish calendar days: send YYYY-MM-DD, or a timestamp with its UTC offset (2026-12-31T23:30:00Z is 1 January in Sweden). A timestamp without an offset is refused (date_without_offset): the wrong day can move a sale to another VAT period or year.',
+      'taxed_country is required on every order: where the goods are sent, or where the buyer lives when nothing ships. An order taxed outside Sweden books on the store\'s accounts for that country once a person has chosen them in Accounted (Import and migration > Orders over the API); until then it is suggested on the Swedish accounts (warning foreign_country_without_rules). An order sent with taxed_country null is suggested on the Swedish accounts too (warning taxed_country_unknown).',
+      'A payment method the store has no account for answers the warning payment_method_unmapped: a person chooses the account per payment method in Accounted (Import and migration > Orders over the API) before the orders are booked.',
+      'VAT comes as vat_breakdown (rate, net, tax per rate) or as lines that each carry vat_rate; never both, and a rate is never inferred. Each tax must be its rate of its net within rounding (tax_rate_mismatch: one öre, half an öre more per unit of a line with a whole quantity, or 0.2 % of the net), VAT at rate 0 is refused (tax_without_rate), and total must be the sum of net and tax within 1.00 for an order in SEK and within 0.05 in any other currency (sum_mismatch). Shipping, fees and discounts are lines or buckets of their own; a discount is negative.',
+      'A refund is a row of its own, under its order: total and VAT as positive amounts, dated the day the money went back. Its order must be in the same request or sent before (refund_parent_unknown). An order that answered held_elsewhere is not stored: send its refunds with order_number and currency, and each answers held_elsewhere as well (the connected store delivers it); without them the request is refused. A refund that states a currency other than its order\'s is refused (currency_mismatch).',
+      'A store uses one way in. Once a WooCommerce, Shopify or Nyehandel integration is connected for a store, stop sending that store here: an order sent here first and imported by the integration afterwards is stored twice.',
+      'An order with total 0 is refused (total_not_positive): it is no money event, so leave it out.',
+      'A frozen row is never refused and never changed: it keeps the figures it was booked with. When yours differ, the row is flagged (remote_changed_after_freeze) on the Orders page and a person corrects the booking there.',
+      'status cancelled with refunded_total 0 reads as cancelled with no money moved: it is left out of the day booking and can be voided on the Orders page. Send refunded_total when money was paid back.',
+      'A non-SEK row stored before Riksbanken has a rate for its day cannot be booked (row warning fx_unresolved); send it again later.',
+      'The write is not one transaction: 500 WEBSHOP_ORDERS_IMPORT_FAILED may leave some rows stored. Send the same request again; stored rows answer unchanged.',
+      'order_id and refund_id are yours to choose and permanent: a changed id is a new row. store_key takes lower-case letters, digits, dot and hyphen, never an underscore. Unknown fields and control characters in any text are refused.',
+    ],
+    example: {
+      request: IMPORT_EXAMPLE_REQUEST,
+      response: {
+        data: {
+          store_key: 'exempelbutiken',
+          inserted: 2,
+          updated: 0,
+          unchanged: 0,
+          frozen: 0,
+          held_elsewhere: 0,
+          rows: [
+            { kind: 'order', index: 0, source_id: 'ord-1042', external_id: 'api_exempelbutiken_order_ord-1042', outcome: 'inserted', webshop_order_id: '3f2a…' },
+            { kind: 'refund', index: 0, source_id: 'ref-7', external_id: 'api_exempelbutiken_refund_ref-7', outcome: 'inserted', webshop_order_id: '7c1d…' },
+          ],
+        },
+        meta: META,
+      },
+    },
+  },
+  input: WebshopOrdersImportSchema,
+  output: z.object({
+    store_key: z.string(),
+    inserted: z.number().int(),
+    updated: z.number().int(),
+    unchanged: z.number().int(),
+    frozen: z.number().int(),
+    held_elsewhere: z.number().int(),
+    rows: z.array(ImportRow),
+  }),
+  errorCodes: ['WEBSHOP_ORDERS_IMPORT_INVALID', 'WEBSHOP_ORDERS_IMPORT_FAILED'],
+  http: {
+    method: 'PUT',
+    path: '/api/v1/companies/:companyId/webshop-orders',
+    // Keyed by store_key and the row's own id: a repeat converges on the same rows.
+    requireIdempotencyKey: false,
+    idempotentWithoutKey: true,
+  },
+  run: (ctx, input, { dryRun }) => importWebshopOrders(ctx, input, { dryRun }),
+})
+
+// ---------------------------------------------------------------------------
 // Book
 // ---------------------------------------------------------------------------
+
+/** The same order from Kustom and from the shop's feed (lib/webshop-orders/same-order.ts), for every door that books or invoices an order. */
+const SAME_ORDER_PITFALL =
+  'A shop selling through Kustom Checkout gets each order twice, from its own feed (woocommerce, shopify, nyehandel, api) and from the Kustom settlement report (kustom), with the same order_number: it books from one of them only. Once a row of the order is posted from one (a verifikat, an invoice), the other\'s rows are refused (WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE): book a return only such a row has with your own verifikat. With nothing posted, the side whose row was first marked as booked decides the same way; while nothing of it is booked, the shop\'s row books it and the Kustom row is refused (WEBSHOP_ORDER_BOOKS_FROM_SHOP_FEED). Booked from both already: WEBSHOP_ORDER_BOOKED_FROM_BOTH_SOURCES until one is reversed.'
 
 const { lines, voucher_series, notes, description, entry_date, fiscal_period_id } = BookWebshopOrderSchema.shape
 
@@ -347,7 +485,7 @@ export const webshopOrdersBook = defineOperation({
   docs: {
     summary: 'Book one webshop order or refund with your own lines, linked to the order with its orderunderlag.',
     description:
-      'Posts one verifikat for the order row through the bookkeeping engine (source_type webshop_order, linked to the order) with the lines you send, exactly as the Orders page books it: the order stops showing as unbooked, and the orderunderlag (line items, VAT, country, payment method) is archived on the verifikat. entry_date defaults to the paid date (else the order date), fiscal_period_id to the open period covering it, description to the Orders page\'s. With transaction_id, the bank row that paid the order is linked to the verifikat once it is posted, in the same call. Refused when the order is booked, invoiced, marked as booked, hidden, unpaid or already in the transactions feed. Dry-runnable.',
+      'Posts one verifikat for the order row through the bookkeeping engine (source_type webshop_order, linked to the order) with the lines you send, exactly as the Orders page books it: the order stops showing as unbooked, and the orderunderlag (line items, VAT, country, payment method) is archived on the verifikat. entry_date defaults to the paid date (else the order date), fiscal_period_id to the open period covering it, description to the Orders page\'s. With transaction_id, the bank row that paid the order is linked to the verifikat once it is posted, in the same call. Refused when the order is booked, invoiced, marked as booked, hidden, unpaid, already in the transactions feed, or booked from its other source (the Kustom settlement report and the shop\'s own feed). Dry-runnable.',
     useWhen: 'An order has booking_status to_book and you know its accounts, e.g. OSS or VOEC accounts picked from its country and VAT rate.',
     doNotUseFor: 'Orders that should become a customer invoice, booking a payout from the payment provider (book that against the clearing account from the bank row), or correcting a booked order (storno).',
     pitfalls: [
@@ -356,6 +494,7 @@ export const webshopOrdersBook = defineOperation({
       COUNTRY_PITFALL,
       'A posted verifikat is permanent: undo it with storno (POST /journal-entries/{id}/reverse), never by editing.',
       'An order with booking_status cancelled books only when money moved and stayed: the store cancelled it, so ask the person before booking it as a sale. A voided one is refused (WEBSHOP_ORDER_VOIDED), and so is a refund of a voided order (WEBSHOP_ORDER_REFUND_PARENT_VOIDED).',
+      SAME_ORDER_PITFALL,
       'transaction_id links the bank row that paid the order (a Swish payment on the bank account, a Stripe charge on 1686) to the verifikat in the same approval. Refused before anything is posted unless the row is unbooked and unlinked, its amount is the order total in its currency (negative for a refund) and the lines book exactly that amount on the row\'s account. A link refused after posting leaves the booking standing: transaction_link.linked is false with the refusal; link the row with POST /transactions/{id}/link-journal-entry.',
     ],
     example: {
@@ -423,6 +562,9 @@ export const webshopOrdersBook = defineOperation({
     'WEBSHOP_ORDER_NOT_PAID',
     'WEBSHOP_ORDER_LEGACY_TRANSACTION_OPEN',
     'WEBSHOP_ORDER_LEGACY_TRANSACTION_BOOKED',
+    'WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE',
+    'WEBSHOP_ORDER_BOOKED_FROM_BOTH_SOURCES',
+    'WEBSHOP_ORDER_BOOKS_FROM_SHOP_FEED',
     'WEBSHOP_ORDER_FX_UNRESOLVED',
     'JOURNAL_ENTRY_NOT_BALANCED',
     'FISCAL_PERIOD_NOT_FOUND',
@@ -506,6 +648,7 @@ export const webshopOrdersCreateInvoice = defineOperation({
       'Issuing it paid with POST /invoices/{id}/mark-sent needs paid_at_issue.account_number: the account the customer paid to, usually the one the store books the order\'s payment method to (1686 for a card payment provider, 19xx for a bank account).',
       'A new customer gets the order\'s billing address when the store sent one; a scraped organisation number is never written to the customer card.',
       'Creating that customer is a customer write: a key without customers:write gets 403 INSUFFICIENT_SCOPE (details.required_scope customers:write), dry run too, unless customer_id is given or a customer already has the order\'s email.',
+      SAME_ORDER_PITFALL,
     ],
     example: {
       request: { paid_at_issue: true },
@@ -553,6 +696,9 @@ export const webshopOrdersCreateInvoice = defineOperation({
     'WEBSHOP_ORDER_NOT_PAID',
     'WEBSHOP_ORDER_LEGACY_TRANSACTION_BOOKED',
     'WEBSHOP_ORDER_LEGACY_TRANSACTION_OPEN',
+    'WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE',
+    'WEBSHOP_ORDER_BOOKED_FROM_BOTH_SOURCES',
+    'WEBSHOP_ORDER_BOOKS_FROM_SHOP_FEED',
     'CUSTOMER_NOT_FOUND',
     'INSUFFICIENT_SCOPE',
     'CONFLICT',
@@ -619,14 +765,15 @@ export const webshopOrdersBookDay = defineOperation({
   docs: {
     summary: 'Book a store\'s orders and refunds of one day and one payment method as one verifikat, with a day summary as underlag.',
     description:
-      'Posts one verifikat (source_type webshop_order, dated the day) for every unbooked, paid order and refund of the store whose paid date (else order date) is the day and whose payment method is the one given. The lines are the server\'s, never the caller\'s: each order\'s lines are derived exactly as the Orders page\'s bulk booking derives them (the store\'s payment-method mapping and country rules), then summed per account and side, so sales and refunds are separate lines. Every order is linked to the verifikat and stops showing as unbooked, and a dagssammanställning listing each order (number, date, country, amount, VAT) is archived on it. An order that cannot be booked without review (no VAT split, a country no store rule covers, an unknown destination, a non-Swedish rate on the Swedish accounts, an invoice-flow payment method, a rounding gap over 1 kr, cancelled in the store with nothing refunded) is left out, listed in skipped with the reason, and stays unbooked. Dry-runnable.',
+      'Posts one verifikat (source_type webshop_order, dated the day) for every unbooked, paid order and refund of the store whose paid date (else order date) is the day and whose payment method is the one given. The lines are the server\'s, never the caller\'s: each order\'s lines are derived exactly as the Orders page\'s bulk booking derives them (the store\'s payment-method mapping and country rules), then summed per account and side, so sales and refunds are separate lines. Every order is linked to the verifikat and stops showing as unbooked, and a dagssammanställning listing each order (number, date, country, amount, VAT) is archived on it. An order that cannot be booked without review (no VAT split, a country no store rule covers, an unknown destination, a non-Swedish rate on the Swedish accounts, an invoice-flow payment method, one the store sets to Bokförs inte här, a rounding gap over 1 kr, cancelled in the store with nothing refunded, the same order booked from its other source: the Kustom settlement report or the shop\'s own feed) is left out, listed in skipped with the reason, and stays unbooked. Dry-runnable.',
     useWhen: 'The company books its webshop sales per day and payment method (e.g. one verifikat for Shopify Payments and one for PayPal), not per order.',
     doNotUseFor: 'Payouts and fees from the payment provider (book those against the clearing account from the bank row), one order (POST /webshop-orders/{orderId}/book), or correcting a booked day (storno, then book the orders again).',
     pitfalls: [
       'Pass order_ids and lines_sha256 from the dry run as expected_order_ids and expected_lines_sha256: an order booked or changed since answers 409 WEBSHOP_DAY_CHANGED instead of booking figures you did not review.',
       'payment_method is the order\'s payment_method from GET /webshop-orders, e.g. shopify_payments or paypal. Orders without one cannot be booked per day.',
       'Orders that sync after the day is booked stay unbooked: booking the day again posts a second verifikat for them.',
-      'skipped orders stay in Att bokföra: book them one by one with POST /webshop-orders/{orderId}/book.',
+      'skipped orders stay in Att bokföra: book them one by one with POST /webshop-orders/{orderId}/book. Not one skipped with WEBSHOP_ORDER_NOT_BOOKED_HERE_METHOD before the user has said that the sale is not already booked: the store books that payment method some other way.',
+      'Hidden orders are neither booked nor listed in skipped. A day where every order is hidden answers WEBSHOP_DAY_EMPTY, or WEBSHOP_DAY_CHANGED when expected_order_ids are passed.',
       'A posted verifikat is permanent: undo it with storno (POST /journal-entries/{id}/reverse), never by editing.',
     ],
     example: {
@@ -649,7 +796,7 @@ export const webshopOrdersBookDay = defineOperation({
     },
   },
   input: z.object({
-    platform: z.enum(['woocommerce', 'shopify', 'zettle', 'kustom']),
+    platform: WebshopPlatformSchema,
     store_scope: z.string().min(1).describe('The store, store_scope from GET /webshop-orders, e.g. exempel.myshopify.com.'),
     date: isoDateSchema.describe('The day: the orders\' paid date, else their order date.'),
     payment_method: z.string().min(1).describe('The orders\' payment_method from GET /webshop-orders, e.g. shopify_payments or paypal.'),
@@ -735,26 +882,28 @@ export const webshopOrdersOssUnderlag = defineOperation({
   docs: {
     summary: 'Underlag for the OSS declaration (unionsordningen): a quarter\'s sales to consumers in other EU countries, per country and VAT rate, in euro.',
     description:
-      'Adds up what is booked on the OSS accounts (VAT code oss, the OSS output VAT account, accounts a store\'s country rule names for OSS, and 26xx accounts that name an OSS country) in a calendar quarter: per country and VAT rate the sales without VAT and the VAT, in euro at the ECB rate for the last day of the quarter (the next publication day when the ECB published none) and in kronor as booked. A verifikat that books a webshop order takes country and rate from the order. One that books no order takes them from its accounts, when the sales account names a country and a rate (accounts.oss-countries): the VAT follows the sales it is booked with. Refunds of an earlier quarter\'s orders, and stornos and rättelser of an earlier quarter\'s verifikat, are corrections of that quarter (country, quarter, VAT). unaccounted lists the verifikat with neither an order nor a country on their accounts: they count in ledger_vat_sek but in no row or total. accounts lists the OSS accounts that name a country, those a verifikat waits for (blocks_vouchers) and what their names suggest. warnings names what is missing or needs a look. Read-only; nothing is filed.',
+      'Adds up what is booked on the OSS accounts (VAT code oss, the OSS output VAT account, accounts a store\'s country rule names for OSS, and 26xx accounts that name an OSS country) in a calendar quarter: per country, goods or services, and VAT rate the sales without VAT and the VAT, in euro at the ECB rate for the last day of the quarter (the next publication day when the ECB published none) and in kronor as booked. A verifikat that books a webshop order takes country and rate from the order, and goods or services from what the order\'s store states (supply: services when it says that nothing on the order ships, goods when it says that every line does, null when it does not say or the order holds both). One that books no order takes country and rate from its accounts, when the sales account names both (accounts.oss-countries), with supply null: the VAT follows the sales it is booked with. Refunds of an earlier quarter\'s orders, and stornos and rättelser of an earlier quarter\'s verifikat, are corrections of that quarter (country, quarter, VAT). unaccounted lists the verifikat with neither an order nor a country on their accounts: they count in ledger_vat_sek but in no row or total. accounts lists the OSS accounts that name a country, those a verifikat waits for (blocks_vouchers) and what their names suggest. warnings names what is missing or needs a look. Read-only; nothing is filed.',
     useWhen: 'Before filing the quarterly OSS declaration in Skatteverket\'s e-tjänst, or to check what the OSS accounts hold per country.',
     doNotUseFor: 'The Swedish momsdeklaration (OSS sales are outside it), EU sales taxed in Sweden below the distance-selling threshold, or invoices (they carry Swedish VAT only).',
     pitfalls: [
-      'Only booked orders count, in the quarter of the verifikat that books them: book the quarter\'s orders first (warnings unbooked_orders).',
+      'Only booked orders count, in the quarter of the verifikat that books them: book the quarter\'s orders first (warnings unbooked_orders). Orders hidden on the Orders page are named on their own (warnings hidden_orders): they may be booked some other way, and whether they belong in the declaration is for a person to check.',
       'Euro amounts are null until the ECB has published the rate for the last day of the quarter (warnings rate_unavailable); the kronor amounts are final.',
       'The VAT is declared with two decimals, never rounded. A nil_return quarter still needs a declaration.',
       'nil_return is true only when nothing is left outside the underlag: no unaccounted verifikat, no warning about a missing order, no VAT on the OSS accounts. Empty rows with nil_return false is NOT a nil return: a sale booked as a manual voucher on an account that names no country has nothing to take its country from (warnings vouchers_without_order), so the account is given its country or the sale is declared by hand from the sales records.',
       'A correction uses the ECB rate of the quarter it corrects, so a full refund takes back exactly what was declared.',
-      'refund_vouchers are refunds booked as verifikat of their own, placed by their accounts: they are taken off the quarter they are booked in (warnings refund_vouchers_netted). One that belongs to an earlier quarter is declared as a correction of that quarter instead.',
+      'refund_vouchers are refunds booked as verifikat of their own, placed by their accounts: they are taken off the quarter they are booked in, on the row with supply null for their country and rate (warnings refund_vouchers_netted). When the sale is on the goods or services row, take the refund off there instead. One that belongs to an earlier quarter is declared as a correction of that quarter instead.',
       'rate_mismatch on a row (warnings vat_rate_mismatch): the VAT its verifikat book is not the row\'s rate of their sales. A wrong rate on the account, a wrong VAT amount, or VAT booked on an account that names no OSS country.',
+      'The declaration lists goods and services separately (ML 22 kap. 37 §). supply is what the order\'s store states: a Shopify or Nyehandel order says goods when every line of it ships and services when none does, an order sent over the API says services when ships_nothing is true and never says goods. So a service set up as a physical product in Shopify says goods: check the store\'s products before filing.',
+      'supply null on a row (warnings supply_not_stated): its orders or verifikat do not say which. A WooCommerce order, an order sent over the API without ships_nothing true, an order that holds both, a Shopify order fetched before its answer was stored and a verifikat placed by its accounts say neither. Split the row from the sales records, never by assumption, and take a negative one off the goods or services row it is for, at the same VAT rate. The warning names the orders in order_numbers when they are at most 100; a verifikat placed by its accounts has no order number there.',
     ],
     example: {
       request: { year: 2026, quarter: 3 },
       response: {
         data: {
           period: { year: 2026, quarter: 3, start: '2026-07-01', end: '2026-09-30', label: 'Q3 2026', deadline: '2026-10-31' },
-          rows: [{ country: 'DE', vat_rate: 19, net_eur: 88.26, vat_eur: 16.77, net_sek: 1000, vat_sek: 190, order_count: 1, voucher_count: 0, rate_mismatch: false }],
+          rows: [{ country: 'DE', supply: 'goods', vat_rate: 19, net_eur: 88.25, vat_eur: 16.77, net_sek: 1000, vat_sek: 190, order_count: 1, voucher_count: 0, rate_mismatch: false }],
           corrections: [],
-          totals: { net_eur: 88.26, vat_eur: 16.77, corrections_vat_eur: 0, net_sek: 1000, vat_sek: 190, corrections_vat_sek: 0 },
+          totals: { net_eur: 88.25, vat_eur: 16.77, corrections_vat_eur: 0, net_sek: 1000, vat_sek: 190, corrections_vat_sek: 0 },
           rates: [{ currency: 'SEK', for_date: '2026-09-30', rate: 11.331, rate_date: '2026-09-30', unavailable: false }],
           ledger_vat_sek: 190,
           unaccounted: [],
@@ -773,6 +922,7 @@ export const webshopOrdersOssUnderlag = defineOperation({
     rows: z.array(
       z.object({
         country: z.string(),
+        supply: z.enum(['goods', 'services']).nullable(),
         vat_rate: z.number(),
         net_eur: z.number().nullable(),
         vat_eur: z.number().nullable(),

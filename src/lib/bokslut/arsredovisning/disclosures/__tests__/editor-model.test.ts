@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  amountFieldText,
   answersAfterRead,
   baseAfterSave,
   contentApplies,
@@ -18,6 +19,8 @@ import {
   statedEquityPostsAsked,
   statedEquityRowsOf,
   takesText,
+  typedAmountsAfterRead,
+  withAmountText,
   withLossCoverChoice,
 } from '../editor-model'
 import { DISCLOSURE_REQUIREMENTS, evaluateDisclosures, evaluateRequirement, type DisclosureFacts } from '..'
@@ -61,6 +64,54 @@ describe('editableDisclosures', () => {
     expect(ids).not.toContain('pr.varulager')
     expect(ids).not.toContain('not.medelantal')
   })
+
+  // A question the books or a register answer is not asked again: the
+  // document already says it (from_facts).
+  it('does not ask what the books or a register answer', () => {
+    const asked = (overrides: Partial<DisclosureFacts>) =>
+      editableDisclosures(evaluateDisclosures({ framework: 'k3', size: 'smaller', facts: { ...facts, ...overrides }, answers: {} })).map(
+        (e) => e.id,
+      )
+    expect(asked({ pensions: 'other' })).toContain('pr.ersattningar')
+    // Premiums alone do not say whether a plan is avgiftsbestämd (K3 28.14 b, 28.18).
+    expect(asked({ pensions: 'premiums' })).toContain('pr.ersattningar')
+    expect(asked({ capitalizedDevelopment: 5000 })).toContain('pr.utveckling')
+    // The setting and the register's own development answer it; a balance on 1010-1019 does not.
+    expect(asked({ developmentModel: 'aktiveringsmodellen', ownDevelopment: true })).not.toContain('pr.utveckling')
+    expect(asked({ capitalizedDevelopment: 5000, developmentModel: 'aktiveringsmodellen' })).toContain('pr.utveckling')
+    expect(asked({ contractsInProgress: 1 })).toContain('pr.intakter_uppdrag')
+    expect(
+      asked({
+        contractsInProgress: 1,
+        contractRevenue: {
+          method: 'successiv',
+          fixedPrice: true,
+          runningAccount: false,
+          completionMethods: ['utgifter'],
+          unreliableOutcome: false,
+          lossProvision: false,
+        },
+      }),
+    ).not.toContain('pr.intakter_uppdrag')
+    const fromRegister = evaluateRequirement(DISCLOSURE_REQUIREMENTS.find((r) => r.id === 'pr.intakter_uppdrag')!, {
+      framework: 'k3',
+      size: 'smaller',
+      facts: {
+        ...facts,
+        contractRevenue: {
+          method: 'fardigstallande',
+          fixedPrice: true,
+          runningAccount: false,
+          completionMethods: [],
+          unreliableOutcome: false,
+          lossProvision: false,
+        },
+      },
+      answers: {},
+    })
+    expect(fromRegister.from_facts).toBe(true)
+    expect(evaluate('pr.intakter_uppdrag').from_facts).toBeUndefined()
+  })
 })
 
 describe('a blocked answer', () => {
@@ -103,6 +154,25 @@ describe('the save patches', () => {
         { 'fb.agare': { applies: false }, 'not.rattelse': { text: '  ' }, 'not.avvikelser': { applies: true, text: 'Skäl' } },
       ),
     ).toEqual({ 'not.rattelse': null, 'not.avvikelser': { applies: true, text: 'Skäl' } })
+  })
+
+  it('sends the stated amounts with the answer, the same amounts in another order as no change', () => {
+    const saved = { 'not.operationella_leasingavtal': { applies: true, amounts: { inom_ett_ar: 100, senare_an_fem_ar: 0 } } }
+    expect(
+      disclosureAnswersPatch(saved, {
+        'not.operationella_leasingavtal': { applies: true, amounts: { senare_an_fem_ar: 0, inom_ett_ar: 100 } },
+      }),
+    ).toEqual({})
+    expect(
+      disclosureAnswersPatch(saved, {
+        'not.operationella_leasingavtal': { applies: true, amounts: { inom_ett_ar: 100, mellan_ett_och_fem_ar: 250, senare_an_fem_ar: 0 } },
+      }),
+    ).toEqual({
+      'not.operationella_leasingavtal': { applies: true, amounts: { inom_ett_ar: 100, mellan_ett_och_fem_ar: 250, senare_an_fem_ar: 0 } },
+    })
+    expect(disclosureAnswersPatch(saved, { 'not.operationella_leasingavtal': { applies: true, amounts: {} } })).toEqual({
+      'not.operationella_leasingavtal': { applies: true },
+    })
   })
 
   it('sends only changed classifications', () => {
@@ -313,5 +383,46 @@ describe("the comparison year's stated movements in equity (a year read from an 
     const base = statedEquityBaseAfterSave(SAVED, patch)
     expect(base).toEqual(stored)
     expect(statedEquityAfterRead(stored, statedEquityDraft(stored), base)).toEqual(statedEquityDraft(stored))
+  })
+})
+
+describe('the amount fields', () => {
+  const answer = { applies: true, text: 'Lokaler.', amounts: { inom_ett_ar: 120_000 } }
+
+  it('shows what is being typed, else the stated amount, else nothing', () => {
+    expect(amountFieldText(answer, 'inom_ett_ar', '120 0')).toBe('120 0')
+    expect(amountFieldText(answer, 'inom_ett_ar', undefined)).toBe('120000')
+    expect(amountFieldText(answer, 'senare_an_fem_ar', undefined)).toBe('')
+    expect(amountFieldText(undefined, 'inom_ett_ar', undefined)).toBe('')
+  })
+
+  it('takes an amount of zero or more as typed in Swedish, and a blank field as none', () => {
+    expect(withAmountText(answer, 'mellan_ett_och_fem_ar', '360 000,50')).toEqual({
+      applies: true,
+      text: 'Lokaler.',
+      amounts: { inom_ett_ar: 120_000, mellan_ett_och_fem_ar: 360_000.5 },
+    })
+    expect(withAmountText(answer, 'senare_an_fem_ar', '0')?.amounts).toEqual({ inom_ett_ar: 120_000, senare_an_fem_ar: 0 })
+    expect(withAmountText(answer, 'inom_ett_ar', '  ')).toEqual({ applies: true, text: 'Lokaler.' })
+    expect(withAmountText(undefined, 'inom_ett_ar', '5')).toEqual({ amounts: { inom_ett_ar: 5 } })
+  })
+
+  it('reads nothing from text that is not one amount, or a negative one', () => {
+    expect(withAmountText(answer, 'inom_ett_ar', '12 kr 5')).toBeNull()
+    expect(withAmountText(answer, 'inom_ett_ar', '-100')).toBeNull()
+  })
+
+  it('lets a typed amount go once a read replaces it, keeping one the answer holds and one that is not an amount', () => {
+    // 100 typed and saved; another editor stored 200, which the read adopts.
+    const draft = { 'not.leasing': { applies: true, amounts: { inom_ett_ar: 200, senare_an_fem_ar: 50 } } }
+    expect(
+      typedAmountsAfterRead(
+        { 'not.leasing|inom_ett_ar': '100', 'not.leasing|senare_an_fem_ar': '50', 'not.leasing|mellan_ett_och_fem_ar': '-' },
+        draft,
+      ),
+    ).toEqual({ 'not.leasing|senare_an_fem_ar': '50', 'not.leasing|mellan_ett_och_fem_ar': '-' })
+    // A field cleared and still blank stays; one cleared while the read brought an amount goes.
+    expect(typedAmountsAfterRead({ 'not.leasing|mellan_ett_och_fem_ar': '' }, draft)).toEqual({ 'not.leasing|mellan_ett_och_fem_ar': '' })
+    expect(typedAmountsAfterRead({ 'not.leasing|inom_ett_ar': '' }, draft)).toEqual({})
   })
 })

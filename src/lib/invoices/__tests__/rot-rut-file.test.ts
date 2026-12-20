@@ -5,12 +5,16 @@ import { encryptPersonnummer } from '@/lib/salary/personnummer'
 import { proposeSendLines } from '@/lib/bookkeeping/propose-send-lines'
 import { computeLineDeductions } from '@/lib/bookkeeping/rot-rut-rules'
 import {
+  begaranHours,
   buildRotRutFile,
+  checkClaimBuyer,
   evaluateInvoiceForFile,
   isPastRequestDeadline,
   normalizeBrfOrgNr,
+  paidToKassaAccount,
   type HusFileItem,
 } from '@/lib/invoices/rot-rut-file'
+import { luhnCheckDigit } from '@/lib/bankgiro/luhn'
 
 // Personnummer from Skatteverket's official example files (synthetic test
 // identities published by the agency: never real people).
@@ -165,8 +169,8 @@ describe('buildRotRutFile: rot', () => {
       today: TODAY,
     }).xml!
 
-    // 3 + 2.4 h VVS → 5 (whole hours per XSD long)
-    expect(xml).toMatch(/<ns2:Vvs>\s*<ns2:AntalTimmar>5<\/ns2:AntalTimmar>/)
+    // 3 + 2.4 h VVS → 6: whole hours (XSD long), rounded up (SKV 4551, SKV 4552)
+    expect(xml).toMatch(/<ns2:Vvs>\s*<ns2:AntalTimmar>6<\/ns2:AntalTimmar>/)
     expect(xml).toMatch(/<ns2:El>\s*<ns2:AntalTimmar>2<\/ns2:AntalTimmar>/)
     // El precedes Vvs in the XSD sequence
     expect(xml.indexOf('<ns2:El>')).toBeLessThan(xml.indexOf('<ns2:Vvs>'))
@@ -174,7 +178,7 @@ describe('buildRotRutFile: rot', () => {
 
   it('uses lägenhetsnummer + normalized BRF orgnr for bostadsrätt', () => {
     const items = [
-      makeItem({ housing_designation: null, apartment_number: '1101', brf_org_number: '769600-0000' }),
+      makeItem({ housing_designation: null, apartment_number: '1101', brf_org_number: '769600-1234' }),
     ]
     const xml = buildRotRutFile({
       type: 'rot',
@@ -185,7 +189,7 @@ describe('buildRotRutFile: rot', () => {
 
     expect(xml).not.toContain('Fastighetsbeteckning')
     expect(xml).toContain('<ns2:LagenhetsNr>1101</ns2:LagenhetsNr>')
-    expect(xml).toContain('<ns2:BrfOrgNr>167696000000</ns2:BrfOrgNr>')
+    expect(xml).toContain('<ns2:BrfOrgNr>167696001234</ns2:BrfOrgNr>')
   })
 
   it('escapes XML special characters and clamps NamnPaBegaran to 16 chars', () => {
@@ -1224,3 +1228,296 @@ describe('buildRotRutFile: material and övrig kostnad from the rows without avd
     expect(result.arenden[0]).toMatchObject({ material_kostnad: 2850, ovrig_kostnad: 570 })
   })
 })
+
+/**
+ * From 2027-01-01 a rot or rut begäran is Begaran.xsd V1.1
+ * (skattered/begaran/1.1), laid out as Skatteverket's examples Rot_V1.1.xml
+ * and Rut_V1.1.xml, with the two answers lag 2009:194 9 § 6 asks for (SFS
+ * 2026:1905), mandatory in every Arende.
+ */
+describe('buildRotRutFile: Begaran.xsd V1.1 from 2027-01-01', () => {
+  const V11_DAY = '2027-01-04'
+  const UTFORARE = '165566778899'
+  const answered = (invoice: Invoice, underentreprenor = true, bemanningsforetag = false) => [
+    { invoice_id: invoice.id, underentreprenor, bemanningsforetag },
+  ]
+  const rutInvoice = (items: InvoiceItem[]) =>
+    makeRotInvoice({ deduction_personnummer_encrypted: encryptPersonnummer(PNR_B) }, items)
+
+  it("lays out a rot ärende as Skatteverket's Rot_V1.1 example, the answers last", () => {
+    const invoice = makeRotInvoice()
+    const result = buildRotRutFile({
+      type: 'rot',
+      name: 'ROT 2027-01-04',
+      invoices: [invoice],
+      today: V11_DAY,
+      utforare: UTFORARE,
+      answers: answered(invoice),
+    })
+
+    expect(result.blockers).toEqual([])
+    expect(result.xml).toBe(
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<Begaran xmlns="http://xmls.skatteverket.se/se/skatteverket/skattered/begaran/1.1">',
+        '\t<NamnPaBegaran>ROT 2027-01-04</NamnPaBegaran>',
+        '\t<TypAvBegaran>ROT</TypAvBegaran>',
+        `\t<Utforare>${UTFORARE}</Utforare>`,
+        '\t<Arende>',
+        '\t\t<FakturaNr>F-2024001</FakturaNr>',
+        `\t\t<Kopare>${PNR_A}</Kopare>`,
+        '\t\t<Fastighet>',
+        '\t\t\t<Fastighetsbeteckning>Stockholm Vasastan 1:23</Fastighetsbeteckning>',
+        '\t\t</Fastighet>',
+        '\t\t<UtfortArbete>',
+        '\t\t\t<TypAvUtfortArbete>BYGG</TypAvUtfortArbete>',
+        '\t\t\t<AntalTimmar>25</AntalTimmar>',
+        '\t\t\t<Kostnad>0</Kostnad>',
+        '\t\t</UtfortArbete>',
+        '\t\t<OvrigKostnad>0</OvrigKostnad>',
+        '\t\t<Betalningsdatum>2026-06-20</Betalningsdatum>',
+        '\t\t<Arbetskostnad>12500</Arbetskostnad>',
+        '\t\t<BetaltBelopp>9500</BetaltBelopp>',
+        '\t\t<BegartBelopp>3000</BegartBelopp>',
+        '\t\t<Underentreprenor>true</Underentreprenor>',
+        '\t\t<Bemanningsforetag>false</Bemanningsforetag>',
+        '\t</Arende>',
+        '</Begaran>',
+      ].join('\n'),
+    )
+    expect(result.arenden[0].answers).toEqual({ underentreprenor: true, bemanningsforetag: false })
+    expect(result.requested_total).toBe(3000)
+  })
+
+  it("states material as Kostnad per arbetsområde and övrig kostnad, as V6 does (#4814's split)", () => {
+    const material: HusFileItem = {
+      ...makeItem({
+        id: 'material',
+        sort_order: 1,
+        line_total: 8000,
+        unit_price: 8000,
+        vat_amount: 2000,
+        deduction_type: null,
+        deduction_amount: 0,
+        labor_hours: null,
+        work_type: null,
+        housing_designation: null,
+      }),
+      article: { type: 'vara' },
+    }
+    const travel = makeItem({
+      id: 'travel',
+      sort_order: 2,
+      line_total: 400,
+      unit_price: 400,
+      vat_amount: 100,
+      deduction_type: null,
+      deduction_amount: 0,
+      labor_hours: null,
+      work_type: null,
+      housing_designation: null,
+    })
+    const invoice = makeRotInvoice({}, [makeItem(), material, travel])
+    const result = buildRotRutFile({
+      type: 'rot',
+      name: 'ROT',
+      invoices: [invoice],
+      today: V11_DAY,
+      utforare: UTFORARE,
+      answers: answered(invoice),
+    })
+
+    expect(result.blockers).toEqual([])
+    expect(result.xml).toContain('<TypAvUtfortArbete>BYGG</TypAvUtfortArbete>\n\t\t\t<AntalTimmar>25</AntalTimmar>\n\t\t\t<Kostnad>10000</Kostnad>')
+    expect(result.xml).toContain('<OvrigKostnad>500</OvrigKostnad>')
+  })
+
+  it('writes a schablontjänst by its type alone, and a lägenhet as LagenhetsNr and BrfOrgNr', () => {
+    const tvatt = makeItem({ id: 't', deduction_type: 'rut', work_type: 'TVATT', labor_hours: null, housing_designation: null, line_total: 1952, vat_amount: 488, deduction_amount: 610 })
+    const rut = rutInvoice([tvatt])
+    const rutXml = buildRotRutFile({ type: 'rut', name: 'RUT', invoices: [rut], today: V11_DAY, utforare: UTFORARE, answers: answered(rut, false, false) }).xml
+    expect(rutXml).toContain('<TypAvBegaran>RUT</TypAvBegaran>')
+    expect(rutXml).toContain('<UtfortArbete>\n\t\t\t<TypAvUtfortArbete>TVATT_VID_TVATTINRATTNING</TypAvUtfortArbete>\n\t\t</UtfortArbete>')
+    expect(rutXml).toContain('<Arbetskostnad>1220</Arbetskostnad>')
+    expect(rutXml).not.toContain('<Fastighet>')
+
+    const brf = makeRotInvoice({}, [makeItem({ housing_designation: null, apartment_number: '1101', brf_org_number: '769600-1234' })])
+    const rotXml = buildRotRutFile({ type: 'rot', name: 'ROT', invoices: [brf], today: V11_DAY, utforare: UTFORARE, answers: answered(brf) }).xml
+    expect(rotXml).toContain('<Fastighet>\n\t\t\t<LagenhetsNr>1101</LagenhetsNr>\n\t\t\t<BrfOrgNr>167696001234</BrfOrgNr>\n\t\t</Fastighet>')
+  })
+
+  // The values Begaran.xsd V1.1 lists for TypAvUtfortArbete, per TypAvBegaran.
+  it.each([
+    ['rot', 'BYGG', 'BYGG'],
+    ['rot', 'EL', 'EL'],
+    ['rot', 'GLAS_PLAT', 'GLASARBETE'],
+    ['rot', 'MARK_DRAN', 'MARKARBETE'],
+    ['rot', 'MURNING', 'MURNING'],
+    ['rot', 'MALNING', 'MALNING_TAPETSERING'],
+    ['rot', 'VVS', 'VVS'],
+    ['rut', 'STAD', 'STADNING'],
+    ['rut', 'KLAD', 'KLAD_TEXTILVARD'],
+    ['rut', 'SNOSKOTTNING', 'SNOSKOTTNING'],
+    ['rut', 'TRADGARD', 'TRADGARDSARBETE'],
+    ['rut', 'BARNPASS', 'BARNPASSNING'],
+    ['rut', 'PERSONLIG_OMS', 'PERSONLIG_OMSORG'],
+    ['rut', 'FLYTT', 'FLYTTJANSTER'],
+    ['rut', 'IT', 'IT_TJANSTER'],
+    ['rut', 'REPARATION', 'REPARATION_VITVAROR'],
+    ['rut', 'MOBLERING', 'MOBLERING'],
+    ['rut', 'TILLSYN', 'TILLSYN_AV_BOSTAD'],
+    ['rut', 'TRANSPORT', 'TRANSPORT_TILL_FORSALJNING'],
+    ['rut', 'TVATT', 'TVATT_VID_TVATTINRATTNING'],
+  ] as const)('%s %s is TypAvUtfortArbete %s', (type, workType, v11) => {
+    const schablonType = workType === 'TVATT' || workType === 'TRANSPORT'
+    const item = makeItem({
+      deduction_type: type,
+      work_type: workType,
+      labor_hours: schablonType ? null : 4,
+      housing_designation: type === 'rot' ? 'Stockholm Vasastan 1:23' : null,
+      deduction_amount: schablonType ? 610 : type === 'rot' ? 3000 : 5000,
+      line_total: schablonType ? 1952 : 10000,
+      vat_amount: schablonType ? 488 : 2500,
+    })
+    const invoice = type === 'rot' ? makeRotInvoice({}, [item]) : rutInvoice([item])
+    const result = buildRotRutFile({ type, name: 'X', invoices: [invoice], today: V11_DAY, utforare: UTFORARE, answers: answered(invoice) })
+    expect(result.blockers).toEqual([])
+    expect(result.xml).toContain(`<TypAvUtfortArbete>${v11}</TypAvUtfortArbete>`)
+  })
+
+  it('refuses an invoice without both answers, naming heder och samvete, and makes no file', () => {
+    const invoice = makeRotInvoice()
+    const result = buildRotRutFile({ type: 'rot', name: 'ROT', invoices: [invoice], today: V11_DAY, utforare: UTFORARE })
+    expect(result.xml).toBeNull()
+    expect(result.blockers).toEqual([expect.objectContaining({ invoice_id: invoice.id, code: 'MISSING_ANSWERS' })])
+    expect(result.blockers[0].message).toContain('heder och samvete')
+  })
+
+  it('needs the utförare for a V1.1 file', () => {
+    const invoice = makeRotInvoice()
+    expect(() =>
+      buildRotRutFile({ type: 'rot', name: 'ROT', invoices: [invoice], today: V11_DAY, answers: answered(invoice) }),
+    ).toThrow(/utförare/)
+  })
+
+  it('stays V6 without answers before 2027-01-01, even when they are given', () => {
+    const invoice = makeRotInvoice()
+    const result = buildRotRutFile({
+      type: 'rot',
+      name: 'ROT',
+      invoices: [invoice],
+      today: '2026-12-31',
+      answers: answered(invoice),
+    })
+    expect(result.xml).toContain('ht/begaran/6.0')
+    expect(result.xml).not.toContain('Underentreprenor')
+    expect(result.arenden[0].answers).toBeNull()
+  })
+})
+
+/**
+ * AntalTimmar: whole hours (AntalTimmarTYPE, xs:long 0-999), rounded up as
+ * Skatteverket's instructions for the begäran say: "Ange hela timmar och
+ * avrunda uppåt" (SKV 4551) and "Note that the number of hours is rounded
+ * up" (SKV 4552).
+ */
+describe('begaranHours: whole hours rounded up', () => {
+  it('rounds any part of an hour up', () => {
+    expect(begaranHours(5.4)).toBe(6)
+    expect(begaranHours(5.01)).toBe(6)
+    expect(begaranHours(0.4)).toBe(1)
+  })
+
+  it('keeps a whole hour, also when the sum of parts floats a hair above it', () => {
+    expect(begaranHours(5)).toBe(5)
+    expect(begaranHours(2.1 + 2.9)).toBe(5)
+    expect(begaranHours(0.1 + 0.2 + 0.7)).toBe(1)
+  })
+
+  it('states 0 for no hours (a schablontjänst)', () => {
+    expect(begaranHours(0)).toBe(0)
+  })
+
+  it('files 0,4 hours as 1 hour instead of refusing it, in V6 and V1.1', () => {
+    const invoice = makeRotInvoice({}, [makeItem({ labor_hours: 0.4 })])
+    const v6 = buildRotRutFile({ type: 'rot', name: 'ROT', invoices: [invoice], today: TODAY })
+    expect(v6.blockers).toEqual([])
+    expect(v6.xml).toMatch(/<ns2:Bygg>\s*<ns2:AntalTimmar>1<\/ns2:AntalTimmar>/)
+
+    const v11 = buildRotRutFile({
+      type: 'rot',
+      name: 'ROT',
+      invoices: [invoice],
+      today: '2027-01-04',
+      utforare: '165566778899',
+      answers: [{ invoice_id: invoice.id, underentreprenor: false, bemanningsforetag: false }],
+    })
+    expect(v11.blockers).toEqual([])
+    expect(v11.xml).toContain('<AntalTimmar>1</AntalTimmar>')
+  })
+})
+
+describe("Skatteverket's e-tjänst checks, run before the file is made", () => {
+  // Skatteverket's test identity born 2012-12-12 (TEST_IDENTITIES).
+  const BORN_2012 = '201212121212'
+  /** A personnummer born 2008-12-31, its check digit computed so no valid number is written here. */
+  const born2008 = () => `20081231123${luhnCheckDigit('081231123')}`
+
+  it('refuses a buyer who does not turn 18 in the payment year ("Köparen ska fylla minst 18 år under betalningsåret")', () => {
+    const young = makeRotInvoice({ deduction_personnummer_encrypted: encryptPersonnummer(BORN_2012) })
+    const result = evaluateInvoiceForFile('rot', young, { today: TODAY })
+    expect(result).toMatchObject({ ok: false, blocker: { code: 'BUYER_UNDER_18' } })
+    if (!result.ok) expect(result.blocker.message).toContain('2026')
+  })
+
+  it('takes a buyer who turns 18 on the last day of the payment year', () => {
+    expect(checkClaimBuyer(born2008(), '2026-01-05', null)).toEqual({ ok: true, value: null })
+    expect(checkClaimBuyer(born2008(), '2025-12-31', null)).toMatchObject({ ok: false, code: 'BUYER_UNDER_18' })
+  })
+
+  it("refuses a buyer whose personnummer is the utförare's own (a sole trader's)", () => {
+    const result = evaluateInvoiceForFile('rot', makeRotInvoice(), { today: TODAY, utforare: PNR_A })
+    expect(result).toMatchObject({ ok: false, blocker: { code: 'BUYER_IS_UTFORARE' } })
+  })
+
+  it('takes the buyer when the utförare is a company, or its identity is not known (the e-tjänst checks it)', () => {
+    expect(evaluateInvoiceForFile('rot', makeRotInvoice(), { today: TODAY, utforare: '165566778899' }).ok).toBe(true)
+    expect(evaluateInvoiceForFile('rot', makeRotInvoice(), { today: TODAY, utforare: null }).ok).toBe(true)
+  })
+
+  it('refuses a BRF org number with a wrong check digit ("formellt korrekt")', () => {
+    const items = [makeItem({ housing_designation: null, apartment_number: '1101', brf_org_number: '769600-1235' })]
+    const result = evaluateInvoiceForFile('rot', makeRotInvoice({}, items), { today: TODAY })
+    expect(result).toMatchObject({ ok: false, blocker: { code: 'INVALID_BRF_ORGNR' } })
+    if (!result.ok) expect(result.blocker.message).toContain('kontrollsiffra')
+  })
+
+  it('refuses the utförare as buyer in the file too, and names the invoice', () => {
+    const invoice = makeRotInvoice()
+    const result = buildRotRutFile({ type: 'rot', name: 'ROT', invoices: [invoice], today: TODAY, utforare: PNR_A })
+    expect(result.xml).toBeNull()
+    expect(result.blockers).toEqual([expect.objectContaining({ code: 'BUYER_IS_UTFORARE', invoice_id: invoice.id })])
+  })
+
+  const paidThrough = (account: string) => ({
+    payments: [{ journal_entry: { lines: [{ account_number: account, debit_amount: 9500 }, { account_number: '1510', debit_amount: 0 }] } }],
+  })
+
+  it('warns, without refusing, when the payment was booked to a kassa account (IL 67 kap. 15 a §)', () => {
+    const cash = makeRotInvoice(paidThrough('1910') as unknown as Partial<Invoice>)
+    expect(paidToKassaAccount(cash)).toBe(true)
+    const result = buildRotRutFile({ type: 'rot', name: 'ROT', invoices: [cash], today: TODAY })
+    expect(result.blockers).toHaveLength(0)
+    expect(result.arenden).toHaveLength(1)
+    expect(result.warnings).toEqual([expect.stringContaining('kassakonto (191x)')])
+    expect(result.warnings[0]).toContain('IL 67 kap. 15 a §')
+  })
+
+  it('says nothing for a payment to the bank, or an invoice read without its payments', () => {
+    expect(paidToKassaAccount(makeRotInvoice(paidThrough('1930') as unknown as Partial<Invoice>))).toBe(false)
+    expect(paidToKassaAccount(makeRotInvoice())).toBe(false)
+    const credited = { payments: [{ journal_entry: [{ lines: [{ account_number: '1910', debit_amount: 0 }] }] }] }
+    expect(paidToKassaAccount(makeRotInvoice(credited as unknown as Partial<Invoice>))).toBe(false)
+  })
+})
+

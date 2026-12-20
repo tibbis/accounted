@@ -54,6 +54,8 @@ import {
 import { createLogger } from '@/lib/logger'
 import { learnFromBankLink } from '@/lib/transactions/link-learning'
 import { conflictCode } from '@/lib/errors/structured-errors'
+import { dbError } from '@/lib/errors/db-error'
+import { isLockNotAvailable } from '@/lib/supabase/retry-while-locked'
 import type { Invoice, Transaction } from '@/types'
 import { getActor } from '@/lib/bookkeeping/actor-context'
 import { isPersonReview, matchBookingOfRows } from '@/lib/booking-review/check'
@@ -98,6 +100,8 @@ export type LinkTransactionJournalEntryErrorCode =
   | 'MATCH_INVOICE_RECORD_PAYMENT_FAILED'
   | 'BANK_BOOKING_CURRENCY_MISMATCH'
   | 'LINK_TX_DB_ERROR'
+  /** The write met a row lock held for a moment (55P03) before anything was written: the same link goes through shortly. */
+  | 'TRANSIENT_ERROR'
 
 export interface LinkTransactionJournalEntryParams {
   transactionId: string
@@ -158,6 +162,12 @@ function linkRefusal(
   switch (prepared.code) {
     case 'TRANSACTION_NOT_FOUND':
       return { ok: false, code: 'TX_CATEGORIZE_TX_NOT_FOUND' }
+    // A read behind the link (the bank account, the verifikat's lines or
+    // links) failed before anything was written: no answer about the pair,
+    // so the same link is tried again (an approval stays pending), never a
+    // changed settlement.
+    case 'WRITE_FAILED':
+      return { ok: false, code: 'TRANSIENT_ERROR' }
     case 'TRANSACTION_ALREADY_LINKED':
       return {
         ok: false,
@@ -235,12 +245,24 @@ export async function linkTransactionToJournalEntry(
   // linked); a person linking it in the app has the verifikat in front of them.
   const linkActor = getActor()
   if (linkActor && !isPersonReview(linkActor)) {
-    const rules = await loadActiveBookingReviewRules(supabase, companyId)
+    // No commit follows to hold the rules in the database (the verifikat is
+    // posted already), so an unread rule or line refuses the link here.
+    const rulesRead = await loadActiveBookingReviewRules(supabase, companyId, { failClosed: true })
+      .then((loaded) => ({ ok: true as const, rules: loaded }), (error: unknown) => ({ ok: false as const, error }))
+    if (!rulesRead.ok) {
+      log.error('link refused: the booking review rules could not be read', rulesRead.error, { companyId, transactionId })
+      return { ok: false, code: 'TRANSIENT_ERROR' }
+    }
+    const { rules } = rulesRead
     if (rules.length > 0) {
-      const { data: entryLines } = await supabase
+      const { data: entryLines, error: entryLinesError } = await supabase
         .from('journal_entry_lines')
         .select('account_number, debit_amount, credit_amount')
         .eq('journal_entry_id', journalEntryId)
+      if (entryLinesError) {
+        log.error('link refused: the lines its booking review rules are judged on could not be read', entryLinesError, { companyId, transactionId })
+        return { ok: false, code: 'TRANSIENT_ERROR' }
+      }
       const matched = await matchBookingOfRows(
         supabase,
         companyId,
@@ -287,9 +309,14 @@ export async function linkTransactionToJournalEntry(
       )
       .eq('id', invoiceId)
       .eq('company_id', companyId)
-      .single()
+      .maybeSingle()
 
-    if (fetchInvError || !invoiceRow) {
+    if (fetchInvError && fetchInvError.code !== '22P02') {
+      // Read before anything is written: retried, not answered as a missing invoice.
+      log.error('link: invoice read failed', dbError(fetchInvError, 'invoice read'), { invoiceId })
+      return { ok: false, code: 'TRANSIENT_ERROR' }
+    }
+    if (!invoiceRow) {
       return { ok: false, code: 'LINK_TX_INVOICE_NOT_FOUND' }
     }
 
@@ -476,7 +503,13 @@ export async function linkTransactionToJournalEntry(
     const { error } = written
     return {
       ok: false,
-      code: error.code === 'PT409' ? conflictCode(error.message) : 'LINK_TX_DB_ERROR',
+      // A verifikat whose year an SIE import of the company holds for a
+      // moment (55P03, lib/supabase/retry-while-locked.ts): retryable, not
+      // a database fault, when nothing was written yet. A sale this call
+      // booked keeps the database fault, as before.
+      code: error.code === 'PT409'
+        ? conflictCode(error.message)
+        : isLockNotAvailable(error) && saleJournalEntryId === null ? 'TRANSIENT_ERROR' : 'LINK_TX_DB_ERROR',
       details: { reason: error.message },
     }
   }
@@ -657,12 +690,17 @@ export async function linkTransactionToJournalEntry(
     // it is re-read on this transition only. Same-currency only (guarded
     // above), so the applied amount is in the invoice currency.
     if (newStatus === 'paid') {
-      const { data: committedInvoice } = await supabase
+      const { data: committedInvoice, error: committedError } = await supabase
         .from('invoices')
         .select('*')
         .eq('id', invoiceId)
         .eq('company_id', companyId)
         .maybeSingle()
+      // The link has committed, so invoice.paid still goes out, on the narrow
+      // row; said, since a subscriber may miss a column it needs.
+      if (committedError) {
+        log.warn('committed invoice re-read failed; invoice.paid carries the narrow row', { invoiceId, error: committedError.message })
+      }
       await emitInvoicePaidIfSettled({
         newStatus,
         invoice: (committedInvoice as Invoice | null) ?? settledInvoice,

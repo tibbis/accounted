@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest'
 import { ALL_STARTABLE, MAX_DECISION_ACTIONS, UNDO_OF, bookedOnAccount, canUndo, focusDecision, nothingRead, offersRemoval, removalPutsBack, rowStatus, type DecisionAction, type InkorgStartable } from '../decision'
 import { ownSalesReading } from '@/lib/documents/inbox-kind'
 import { makeItem, reading } from './fixtures'
+import type { CardPayment, CardPaymentCandidate } from '../card-payment'
+import type { InkorgItem } from '../items'
 
 describe('focusDecision', () => {
   it('asks how an unpaid invoice is paid: register it, pay it in the bank, or it was paid and gets its bank row', () => {
@@ -18,7 +20,7 @@ describe('focusDecision', () => {
   it('keeps the removal (Ta bort ur Inkorgen) for an unpaid invoice as a quiet link once it falls off the three', () => {
     const d = focusDecision(makeItem({ extracted_data: reading({ documentKind: 'supplier_invoice' }) }))
     expect(d.actions).not.toContain('not_underlag')
-    expect(d.quietActions).toEqual(['not_underlag', 'mark_self_billed'])
+    expect(d.quietActions).toEqual(['not_underlag', 'mark_own_invoice'])
   })
 
   it('never marks an invoice paid without a bank row: "already paid" is the picker', () => {
@@ -182,7 +184,7 @@ describe('focusDecision: the bank was checked on arrival', () => {
     const d = focusDecision(makeItem({ extracted_data: reading({ documentKind: 'supplier_invoice' }) }), { bankMatch: MATCH })
     expect(d.actions).toEqual(['register_and_settle', 'match_purchase', 'register_invoice'])
     // Dropping it falls off the three and stays a quiet link.
-    expect(d.quietActions).toEqual(['not_underlag', 'mark_self_billed'])
+    expect(d.quietActions).toEqual(['not_underlag', 'mark_own_invoice'])
     // The supplier ledger sees the invoice: it is never booked straight off the bank row.
     expect(d.actions).not.toContain('accept_bank_match')
   })
@@ -246,7 +248,7 @@ describe('focusDecision: what the company has switched off', () => {
     const d = focusDecision(invoice(), { startable: SOLE_TRADER })
     expect(d.question).toBe('invoice_paid')
     expect(d.actions).toEqual(['pay_in_bank_unregistered', 'match_purchase', 'owner_paid'])
-    expect(d.quietActions).toEqual(['not_underlag', 'mark_self_billed'])
+    expect(d.quietActions).toEqual(['not_underlag', 'mark_own_invoice'])
   })
 
   it('a paid-looking invoice without Leverantörsfakturor is linked and booked with its row, or waits for its payment', () => {
@@ -549,6 +551,173 @@ describe('focusDecision: the same file is booked on a verifikat already', () => 
   })
 })
 
+describe('focusDecision: a copy of an invoice already registered or booked', () => {
+  const copy = makeItem({
+    extracted_data: reading({ documentKind: 'supplier_invoice', invoice: { invoiceNumber: '1006', dueDate: '2026-10-23' } }),
+    same_invoice: { item_ids: ['registered'], handled_item_id: 'registered' },
+  })
+
+  it('is never asked to be paid: taking the copy out is the one answer, the editor one link away', () => {
+    const d = focusDecision(copy, { today: '2026-12-20' })
+    expect(d.question).toBe('same_invoice_handled')
+    expect(d.actions).toEqual(['not_underlag'])
+    expect(d.quietActions).toEqual([])
+    expect(d.editorEscape).toBe(true)
+    expect(removalPutsBack(copy, d)).toBe(true)
+  })
+
+  it('outranks a bank row that looks like its payment: that is the registered invoice\'s payment', () => {
+    const match = { transaction_id: 'tx-1', date: '2026-10-20', amount: -5000, currency: 'SEK', counterparty: 'Musiker', basis: 'rule_amount_date' as const, evidence_level: 'trolig' as const }
+    expect(focusDecision(copy, { bankMatch: match, today: '2026-12-20' }).question).toBe('same_invoice_handled')
+  })
+
+  it('asks as before when the other copy is still open too', () => {
+    const open = makeItem({ ...copy, same_invoice: { item_ids: ['other'], handled_item_id: null } })
+    expect(focusDecision(open, { today: '2026-12-20' }).question).toBe('invoice_paid')
+  })
+})
+
+describe('focusDecision: paid and booked already, without underlag', () => {
+  const booked_payment = { transaction_id: 'tx-9', journal_entry_id: 'je-9', voucher: 'A88', date: '2026-11-12', amount: -459, currency: 'SEK' }
+  const receipt = makeItem({ extracted_data: reading({ documentKind: 'receipt', totals: { total: 459 } }), booked_payment })
+  const invoice = makeItem({ extracted_data: reading({ documentKind: 'supplier_invoice', totals: { total: 459 }, invoice: { dueDate: '2026-11-30' } }), booked_payment })
+
+  it('asks to put it on that verifikat, never to pay, register or book it again', () => {
+    for (const item of [receipt, invoice]) {
+      const d = focusDecision(item, { today: '2026-12-20', startable: ALL_STARTABLE })
+      expect(d.question).toBe('payment_booked')
+      expect(d.evidence).toEqual({ kind: 'payment_booked', transactionId: 'tx-9', journalEntryId: 'je-9', voucher: 'A88', date: '2026-11-12', amount: -459, currency: 'SEK' })
+      expect(d.actions).toEqual(['attach_to_payment', 'match_purchase'])
+      expect(d.quietActions).toEqual(['not_underlag'])
+      expect(d.actions).not.toContain('register_and_settle')
+      expect(d.actions).not.toContain('register_invoice')
+    }
+  })
+
+  it('gives way to an open bank row the check proposes, and to a copy of a registered invoice', () => {
+    const match = { transaction_id: 'tx-1', date: '2026-11-26', amount: -459, currency: 'SEK', counterparty: 'ACME', basis: 'rule_amount_date' as const, evidence_level: 'trolig' as const }
+    expect(focusDecision(receipt, { bankMatch: match }).question).toBe('already_paid')
+    const copy = makeItem({ ...invoice, same_invoice: { item_ids: ['reg'], handled_item_id: 'reg' } })
+    expect(focusDecision(copy, {}).question).toBe('same_invoice_handled')
+  })
+
+  it('has no Ångra: underlag on a booked verifikat stays', () => {
+    expect(canUndo('attach_to_payment')).toBe(false)
+  })
+})
+
+describe('focusDecision: paid with one of the company\'s own cards', () => {
+  // Invented: a card and amounts no real company has.
+  const candidate = (id: string, extra: Partial<CardPaymentCandidate> = {}): CardPaymentCandidate => ({
+    transaction_id: id,
+    date: '2026-11-12',
+    amount: -459,
+    currency: 'SEK',
+    counterparty: 'LINDBLOM VERKTYG',
+    journal_entry_id: null,
+    voucher: null,
+    agrees: true,
+    seller_agrees: true,
+    card_agrees: false,
+    ...extra,
+  })
+  const paidByCard = (card_payment: CardPayment, extra: Partial<InkorgItem> = {}) =>
+    makeItem({
+      extracted_data: reading({ documentKind: 'receipt', payment: { method: 'card', cardLast4: '4821' }, totals: { total: 459 } }),
+      payment_card_known: true,
+      card_payment,
+      ...extra,
+    })
+
+  it('proposes the one open row as a bank match from the company card, linked through match-transaction', () => {
+    const d = focusDecision(paidByCard({ kind: 'one', card: '4821', row: candidate('tx-1') }), { today: '2026-12-20' })
+    expect(d.question).toBe('already_paid')
+    expect(d.evidence).toEqual({
+      kind: 'bank_match',
+      transactionId: 'tx-1',
+      date: '2026-11-12',
+      amount: -459,
+      currency: 'SEK',
+      counterparty: 'LINDBLOM VERKTYG',
+      basis: 'rule_amount_date',
+      level: 'trolig',
+      cardAgrees: false,
+      companyCard: '4821',
+    })
+    expect(d.actions).toEqual(['accept_bank_match', 'match_purchase', 'expense'])
+    expect(d.actions).not.toContain('register_and_settle')
+  })
+
+  it('says möjlig for a row that agrees on the amount alone', () => {
+    const d = focusDecision(paidByCard({ kind: 'one', card: '4821', row: candidate('tx-1', { seller_agrees: false }) }))
+    expect(d.evidence).toMatchObject({ kind: 'bank_match', level: 'mojlig' })
+  })
+
+  it('puts it on the verifikat of the one booked row, as for any booked payment', () => {
+    const row = candidate('tx-b', { journal_entry_id: 'je-7', voucher: 'A7' })
+    const d = focusDecision(paidByCard({ kind: 'one', card: '4821', row }))
+    expect(d.question).toBe('payment_booked')
+    expect(d.evidence).toEqual({ kind: 'payment_booked', transactionId: 'tx-b', journalEntryId: 'je-7', voucher: 'A7', date: '2026-11-12', amount: -459, currency: 'SEK' })
+    expect(d.actions).toEqual(['attach_to_payment', 'match_purchase'])
+  })
+
+  it('asks "Någon av dessa?" when several rows could be it: each row one press, the picker as none of them', () => {
+    const rows = [candidate('a'), candidate('b', { journal_entry_id: 'je-2', voucher: 'A2' })]
+    const d = focusDecision(paidByCard({ kind: 'several', card: '4821', rows }))
+    expect(d.question).toBe('which_payment')
+    expect(d.evidence).toEqual({ kind: 'payment_candidates', cardLast4: '4821', rows })
+    expect(d.actions).toEqual(['pick_payment', 'match_purchase', 'expense'])
+    expect(d.quietActions).toEqual(['not_underlag'])
+    expect(d.actions.length).toBeLessThanOrEqual(MAX_DECISION_ACTIONS)
+  })
+
+  it('never asks who paid when no row is found: the company card paid it, and the row picker leads', () => {
+    const d = focusDecision(paidByCard({ kind: 'none', card: '4821' }))
+    expect(d.question).toBe('company_card')
+    expect(d.evidence).toEqual({ kind: 'company_card', cardLast4: '4821', account: false })
+    expect(d.actions).toEqual(['match_purchase', 'expense', 'not_underlag'])
+  })
+
+  it('leads with the card\'s own account when it is one no bank row comes in for', () => {
+    const card = { id: 'acc-1', name: 'Företagskort', ledger_account: '1940', kind: 'card' as const, card_last4: ['4821'] }
+    const d = focusDecision(paidByCard({ kind: 'none', card: '4821' }), { paymentAccounts: [card] })
+    expect(d.question).toBe('company_card')
+    expect(d.evidence).toEqual({ kind: 'company_card', cardLast4: '4821', account: true })
+    expect(d.actions).toEqual(['paid_from_account', 'match_purchase', 'expense'])
+    expect(d.paymentAccount).toEqual(card)
+  })
+
+  it('asks for an invoice paid by the receipt it came with as for the receipt', () => {
+    const invoice = makeItem({
+      extracted_data: reading({ documentKind: 'supplier_invoice', totals: { total: 459 } }),
+      pairing: { role: 'invoice', receipt_item_id: 'receipt', basis: 'invoice_number' },
+      card_payment: { kind: 'several', card: '4821', rows: [candidate('a'), candidate('b')] },
+    })
+    const d = focusDecision(invoice)
+    expect(d.question).toBe('which_payment')
+    expect(d.actions).not.toContain('register_invoice')
+  })
+
+  it('keeps "Vem betalade?" for a purchase with no company card', () => {
+    const d = focusDecision(makeItem({ extracted_data: reading({ documentKind: 'receipt', payment: { method: 'card', cardLast4: '7302' }, totals: { total: 459 } }) }))
+    expect(d.question).toBe('who_paid')
+  })
+
+  it('gives way to a bank row the check proposes and to a booked payment', () => {
+    const match = { transaction_id: 'tx-p', date: '2026-11-12', amount: -459, currency: 'SEK', counterparty: 'X', basis: 'rule_amount_date' as const, evidence_level: 'stark' as const }
+    const item = paidByCard({ kind: 'several', card: '4821', rows: [candidate('a'), candidate('b')] })
+    expect(focusDecision(item, { bankMatch: match }).evidence).toMatchObject({ kind: 'bank_match', transactionId: 'tx-p' })
+    const booked_payment = { transaction_id: 'tx-9', journal_entry_id: 'je-9', voucher: 'A88', date: '2026-11-12', amount: -459, currency: 'SEK' }
+    expect(focusDecision({ ...item, booked_payment }).question).toBe('payment_booked')
+  })
+
+  it('can always be taken out of the Inkorg', () => {
+    expect(offersRemoval(paidByCard({ kind: 'several', card: '4821', rows: [candidate('a'), candidate('b')] }))).toBe(true)
+    expect(offersRemoval(paidByCard({ kind: 'none', card: '4821' }))).toBe(true)
+    expect(offersRemoval(paidByCard({ kind: 'one', card: '4821', row: candidate('a') }))).toBe(true)
+  })
+})
+
 // PH 101: a receipt dropped in Dokument was filed in the Inkorg before its reading, and only a failed reading
 // offered "Läs igen", so a company that can read documents had no way to read it short of uploading it again.
 describe('focusDecision: a document nobody read', () => {
@@ -676,16 +845,20 @@ describe('focusDecision: who paid a document not read as an invoice', () => {
 })
 
 describe("the company's own invoice (crm#1830)", () => {
-  const own = () => ({ ...reading({ documentKind: 'other', invoice: { invoiceDate: '2026-10-01', dueDate: '2026-10-30' }, totals: { total: 1250 } }), sellerIsOwnCompany: true })
+  const own = () => ({
+    ...reading({ documentKind: 'other', invoice: { invoiceDate: '2026-10-01', dueDate: '2026-10-30' }, totals: { total: 1250 } }),
+    sellerIsOwnCompany: true,
+    ownCreditNote: false,
+  })
   const bankMatch = { transaction_id: 'tx-1', date: '2026-10-02', amount: -1250, currency: 'SEK', counterparty: 'X', basis: 'rule_amount_date', evidence_level: 'trolig' } as never
 
-  it('is never asked about as a purchase: it is linked to its payment, registered as a självfaktura or dropped, also when mailed to the supplier address', () => {
+  it('is never asked about as a purchase: it is linked to its payment, booked against kundfordringar, registered as a självfaktura or dropped, also when mailed to the supplier address', () => {
     for (const kind_hint of [null, 'supplier_invoice', 'receipt']) {
       const d = focusDecision(makeItem({ kind_hint, extracted_data: own() }), { today: '2026-11-20' })
       expect(d.question, String(kind_hint)).toBe('own_invoice')
-      expect(d.evidence, String(kind_hint)).toEqual({ kind: 'own_invoice' })
-      expect(d.actions, String(kind_hint)).toEqual(['match_purchase', 'register_self_billed', 'not_underlag'])
-      expect(d.quietActions, String(kind_hint)).toEqual([])
+      expect(d.evidence, String(kind_hint)).toEqual({ kind: 'own_invoice', bookSale: true })
+      expect(d.actions, String(kind_hint)).toEqual(['match_purchase', 'book_sale', 'register_self_billed'])
+      expect(d.quietActions, String(kind_hint)).toEqual(['not_underlag'])
       expect(d.editorEscape, String(kind_hint)).toBe(true)
     }
   })
@@ -695,9 +868,64 @@ describe("the company's own invoice (crm#1830)", () => {
     // Kontantmetoden: the sale is booked with its payment, and the document goes with the payment.
     expect(focusDecision(item, { startable: { ...ALL_STARTABLE, cashMethod: true } }).actions).toEqual(['match_purchase', 'not_underlag'])
     // Kundfakturor switched off: the server would refuse the registration.
-    expect(focusDecision(item, { startable: { ...ALL_STARTABLE, customerInvoices: false } }).actions).toEqual(['match_purchase', 'not_underlag'])
+    expect(focusDecision(item, { startable: { ...ALL_STARTABLE, customerInvoices: false } }).actions).not.toContain('register_self_billed')
     // An enskild firma on faktureringsmetoden registers it like anyone.
     expect(focusDecision(item, { startable: { ...ALL_STARTABLE, soleTrader: true } }).actions).toContain('register_self_billed')
+  })
+
+  it('is booked against kundfordringar under faktureringsmetoden, Kundfakturor or not, never under kontantmetoden (BFL 5 kap. 2 §)', () => {
+    const item = makeItem({ extracted_data: own() })
+    const without = focusDecision(item, { startable: { ...ALL_STARTABLE, customerInvoices: false } })
+    expect(without.actions).toEqual(['match_purchase', 'book_sale', 'not_underlag'])
+    expect(without.quietActions).toEqual([])
+    expect(without.evidence).toEqual({ kind: 'own_invoice', bookSale: true })
+    const cash = focusDecision(item, { startable: { ...ALL_STARTABLE, cashMethod: true } })
+    expect([...cash.actions, ...cash.quietActions]).not.toContain('book_sale')
+    expect(cash.evidence).toEqual({ kind: 'own_invoice', bookSale: false })
+    for (const startable of [ALL_STARTABLE, { ...ALL_STARTABLE, customerInvoices: false }, { ...ALL_STARTABLE, cashMethod: true }]) {
+      expect(focusDecision(item, { startable }).actions.length).toBeLessThanOrEqual(MAX_DECISION_ACTIONS)
+    }
+  })
+
+  it('never books a credit note of its own as a sale, also one printed with positive amounts', () => {
+    const named = own()
+    const credits = [
+      { ...named, invoice: { ...named.invoice, creditedInvoiceNumber: '550' } },
+      { ...named, totals: { ...named.totals, total: -1250 } },
+    ]
+    for (const extracted_data of credits) {
+      const d = focusDecision(makeItem({ extracted_data }), { today: '2026-11-20' })
+      expect(d.question).toBe('own_invoice')
+      expect(d.evidence).toEqual({ kind: 'own_invoice', bookSale: false })
+      expect(d.actions).toEqual(['match_purchase', 'register_self_billed', 'not_underlag'])
+      expect(d.quietActions).toEqual([])
+    }
+  })
+
+  it('never books a credit note of its own as a sale when the reader took it for a credit note and the amounts are positive', () => {
+    // The reader found the company as the seller of a credit note: documentKind becomes 'other', the credit is kept.
+    const read = { ...reading({ documentKind: 'credit_note', invoice: { invoiceDate: '2026-10-01' }, totals: { subtotal: 1000, vatAmount: 250, total: 1250 } }) }
+    const d = focusDecision(makeItem({ extracted_data: ownSalesReading(read) }), { today: '2026-11-20' })
+    expect(d.question).toBe('own_invoice')
+    expect(d.evidence).toEqual({ kind: 'own_invoice', bookSale: false })
+    expect([...d.actions, ...d.quietActions]).not.toContain('book_sale')
+  })
+
+  it('never books one made the company\'s own before it was written down whether it is a credit note', () => {
+    const { ownCreditNote: _unknown, ...before } = own()
+    const d = focusDecision(makeItem({ extracted_data: before }), { today: '2026-11-20' })
+    expect(d.question).toBe('own_invoice')
+    expect(d.evidence).toEqual({ kind: 'own_invoice', bookSale: false })
+    expect(d.actions).toEqual(['match_purchase', 'register_self_billed', 'not_underlag'])
+  })
+
+  it('books the sale only with an invoice date read: never on today in its place', () => {
+    const data = own()
+    for (const invoiceDate of [null, 'okänt']) {
+      const d = focusDecision(makeItem({ extracted_data: { ...data, invoice: { ...data.invoice, invoiceDate } } }), { today: '2026-11-20' })
+      expect(d.evidence).toEqual({ kind: 'own_invoice', bookSale: false })
+      expect([...d.actions, ...d.quietActions]).not.toContain('book_sale')
+    }
   })
 
   it('is not settled against a bank row that looks like a purchase, and its row says neither paid nor overdue', () => {
@@ -713,7 +941,7 @@ describe("the company's own invoice (crm#1830)", () => {
   })
 })
 
-describe('a självfaktura read with its customer as the seller (crm#2594)', () => {
+describe('the company\'s own invoice read with its customer or a payee as the seller (crm#2594)', () => {
   const asSupplierInvoice = () =>
     reading({
       documentKind: 'supplier_invoice',
@@ -727,31 +955,32 @@ describe('a självfaktura read with its customer as the seller (crm#2594)', () =
     const item = makeItem({ extracted_data: asSupplierInvoice() })
     for (const context of [{}, { bankMatch }]) {
       const d = focusDecision(item, { ...context, today: '2026-12-07' })
-      expect(d.actions).not.toContain('mark_self_billed')
-      expect(d.quietActions).toContain('mark_self_billed')
+      expect(d.actions).not.toContain('mark_own_invoice')
+      expect(d.quietActions).toContain('mark_own_invoice')
     }
   })
 
-  it('is offered only where the sale can be registered (Kundfakturor) or matched to its inbetalning (kontantmetoden)', () => {
+  it('is offered whatever the company has switched on: the sale is booked against kundfordringar, or matched to its inbetalning under kontantmetoden', () => {
     const item = makeItem({ extracted_data: asSupplierInvoice() })
     const quiet = (startable: InkorgStartable) => focusDecision(item, { startable, today: '2026-12-07' }).quietActions
-    expect(quiet({ ...ALL_STARTABLE, customerInvoices: false })).not.toContain('mark_self_billed')
-    expect(quiet({ ...ALL_STARTABLE, customerInvoices: false, cashMethod: true })).toContain('mark_self_billed')
-    expect(quiet({ ...ALL_STARTABLE, supplierInvoices: false, cashMethod: true })).toContain('mark_self_billed')
+    expect(quiet({ ...ALL_STARTABLE, customerInvoices: false })).toContain('mark_own_invoice')
+    expect(quiet({ ...ALL_STARTABLE, customerInvoices: false, supplierInvoices: false })).toContain('mark_own_invoice')
+    expect(quiet({ ...ALL_STARTABLE, customerInvoices: false, cashMethod: true })).toContain('mark_own_invoice')
+    expect(quiet({ ...ALL_STARTABLE, supplierInvoices: false, cashMethod: true })).toContain('mark_own_invoice')
   })
 
   it('is never offered for a receipt, a credit note, or an invoice its receipt says is paid', () => {
-    expect(focusDecision(makeItem({ extracted_data: reading({ documentKind: 'receipt', totals: { total: 120 } }) })).quietActions).not.toContain('mark_self_billed')
-    expect(focusDecision(makeItem({ extracted_data: reading({ documentKind: 'credit_note' }) })).quietActions).not.toContain('mark_self_billed')
+    expect(focusDecision(makeItem({ extracted_data: reading({ documentKind: 'receipt', totals: { total: 120 } }) })).quietActions).not.toContain('mark_own_invoice')
+    expect(focusDecision(makeItem({ extracted_data: reading({ documentKind: 'credit_note' }) })).quietActions).not.toContain('mark_own_invoice')
     const paid = makeItem({ extracted_data: asSupplierInvoice(), pairing: { role: 'invoice', receipt_item_id: 'rcpt-1', basis: 'invoice_number' } })
-    expect(focusDecision(paid).quietActions).not.toContain('mark_self_billed')
+    expect(focusDecision(paid).quietActions).not.toContain('mark_own_invoice')
   })
 
-  it('once marked is the company\'s own invoice: registered as the självfaktura, or linked to its inbetalning under kontantmetoden', () => {
+  it('once marked is the company\'s own invoice: booked against kundfordringar or registered as the självfaktura, or linked to its inbetalning under kontantmetoden', () => {
     const marked = makeItem({ kind_hint: 'supplier_invoice', extracted_data: ownSalesReading(asSupplierInvoice()) })
     const accrual = focusDecision(marked, { bankMatch, today: '2026-12-07' })
     expect(accrual.question).toBe('own_invoice')
-    expect(accrual.actions).toEqual(['match_purchase', 'register_self_billed', 'not_underlag'])
+    expect(accrual.actions).toEqual(['match_purchase', 'book_sale', 'register_self_billed'])
     const cash = focusDecision(marked, { startable: { ...ALL_STARTABLE, cashMethod: true }, today: '2026-12-07' })
     expect(cash.actions).toEqual(['match_purchase', 'not_underlag'])
     // Nothing offers the förmedlare as a supplier or a payee any more.

@@ -18,6 +18,7 @@ import { Input } from '@/components/ui/input'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import { AttnLine } from '@/components/ui/attn-line'
 import { EmptyState } from '@/components/ui/empty-state'
+import { HEM_HREF } from '@/lib/navigation/hem-address'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { PAGE_BOTTOM_BAR_PROPS } from '@/components/ui/fab-clearance'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
@@ -28,6 +29,8 @@ import { foldReason } from '@/lib/pending-operations/reason-fold'
 import { resolveWalkKey, walkKeyLegend, type WalkLegendAction } from '@/lib/pending-operations/review-walk-keys'
 import { SECOND_PRESS_IDLE, SECOND_PRESS_WINDOW_MS, pressSecond, type SecondPressState } from '@/lib/pending-operations/second-press'
 import { approvalLine } from '@/lib/pending-operations/approver'
+import { HANDLED_ELSEWHERE_TEXT } from '@/lib/pending-operations/handled-elsewhere'
+import { cannotBeUndone } from '@/lib/pending-operations/risk-tiers'
 import { useAttribution } from '@/lib/attribution/use-attribution'
 import type { PendingOperation, PendingOperationRejectionCategory } from '@/types'
 import { OperationPreview, useComplianceWarningText } from './OperationPreview'
@@ -71,16 +74,17 @@ export function ReviewAmount({ op, className }: { op: PendingOperation; classNam
   )
 }
 
-/** The risk chip, an exception only: low risk is the normal case and says nothing. */
-export function ReviewRisk({ op, quiet = false }: { op: PendingOperation; quiet?: boolean }) {
+/**
+ * The one chip of what approving does, an exception only: "Kan inte ångras"
+ * on a proposal that cannot be taken back (cannotBeUndone). Every other
+ * proposal says what it does in its sentence, never in a risk word (convention 5).
+ */
+export function ReviewFinalChip({ op }: { op: PendingOperation }) {
   const t = useTranslations('pending')
-  if (op.risk_level === 'low') return null
-  // In a list only high risk is marked: medium is the common case there, and
-  // a word on most rows says nothing (convention 5).
-  if (quiet && op.risk_level !== 'high') return null
+  if (!cannotBeUndone(op.operation_type, op.risk_level)) return null
   return (
-    <Badge variant={op.risk_level === 'high' ? 'destructive' : 'outline'} className="shrink-0 font-normal">
-      {op.risk_level === 'high' ? t('badge_high_risk') : t('badge_medium_risk')}
+    <Badge variant="warning" className="shrink-0 font-normal">
+      {t('badge_cannot_be_undone')}
     </Badge>
   )
 }
@@ -460,7 +464,10 @@ export function ReviewHistory({
       case 'expired':
         return { text: t('badge_auto_expired'), sub: when(event.at) }
       case 'handled_elsewhere':
-        return { text: t('badge_handled_elsewhere'), sub: when(event.at) }
+        return {
+          text: t(HANDLED_ELSEWHERE_TEXT[event.reason].badge),
+          sub: when(event.at),
+        }
       case 'closed_by_refusal':
         return { text: t('closed_by_refusal_detail', { reason: event.reason }), sub: when(event.at) }
       case 'failed_partial':
@@ -566,14 +573,15 @@ export function useSecondPress(resetKey: string | null) {
 }
 
 /**
- * The primary of a proposal that cannot be undone, behind the second press:
- * the first press arms it and it names what it cannot undo; the second press
- * approves. Any other proposal's primary is returned as it is.
+ * The primary of a proposal that cannot be taken back (cannotBeUndone), behind
+ * the second press: the first press arms it and it names what it cannot undo;
+ * the second press approves. Any other proposal's primary, a booking included,
+ * is returned as it is: one press.
  */
 export function useIrreversiblePrimary(op: PendingOperation | null, primary: ReviewPrimary | null) {
   const t = useTranslations('pending')
   const { armed, press } = useSecondPress(op?.id ?? null)
-  if (!op || !primary || op.risk_level !== 'high') return { primary, armed: false }
+  if (!op || !primary || !cannotBeUndone(op.operation_type, op.risk_level)) return { primary, armed: false }
   return {
     armed,
     primary: {
@@ -798,10 +806,10 @@ export function ProposalReviewDrawerBody({
   return (
     <div className="@container space-y-5">
       {banner}
-      {(amount || op.risk_level !== 'low') && (
+      {(amount || cannotBeUndone(op.operation_type, op.risk_level)) && (
         <div className="flex items-center gap-3">
           <ReviewAmount op={op} className="min-w-0 flex-1" />
-          <ReviewRisk op={op} />
+          <ReviewFinalChip op={op} />
         </div>
       )}
       <ReviewAttention op={op} />
@@ -888,7 +896,7 @@ const WALK_GRID_CLASS = 'grid grid-cols-[minmax(0,1fr)] gap-x-8 lg:grid-cols-[20
 // underlag on the left, what is proposed on the right, once the step is wide
 // enough for both (its own width, not the window's). Narrower, the proposal
 // comes first and the file after it.
-const WALK_COLUMNS_CLASS =
+export const WALK_COLUMNS_CLASS =
   'grid grid-cols-[minmax(0,1fr)] items-start gap-6 @[700px]:grid-cols-[minmax(280px,5fr)_minmax(400px,6fr)] @[700px]:gap-x-8'
 
 /** The words of the key legend, by what the keys do. */
@@ -1068,8 +1076,9 @@ export function ReviewWalk({
         icon={CheckIcon}
         title={remaining === 0 ? t('empty_pending_title') : t('review_done_title')}
         description={remaining === 0 ? undefined : t('review_done_body', { count: remaining })}
-        actionLabel={t('review_back')}
-        actionHref="/pending"
+        // Through the last one: on to Hem, which says what is next, not to the empty queue.
+        actionLabel={remaining === 0 ? tHem('back_home') : t('review_back')}
+        actionHref={remaining === 0 ? HEM_HREF : '/pending'}
       />
     )
   }
@@ -1162,7 +1171,7 @@ export function ReviewWalk({
             </div>
             <div className="flex shrink-0 flex-col items-end gap-1 max-sm:flex-row max-sm:items-center max-sm:gap-3">
               <ReviewAmount op={op} />
-              <ReviewRisk op={op} />
+              <ReviewFinalChip op={op} />
             </div>
           </div>
           {/* One muted line, its place kept from md up: the run of approvals

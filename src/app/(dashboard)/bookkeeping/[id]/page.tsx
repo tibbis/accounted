@@ -79,7 +79,7 @@ import type { UnderlagReference } from '@/lib/core/bookkeeping/journal-entry-ref
 import type { VoucherOwner } from '@/lib/core/bookkeeping/voucher-owner'
 import { OwnedVoucherActionDialog } from '@/components/bookkeeping/OwnedVoucherActionDialog'
 import { useReverseJournalEntry } from '@/components/bookkeeping/use-reverse-journal-entry'
-import type { SieDeleteBlock } from '@/lib/core/bookkeeping/voucher-delete-guard'
+import type { SieDeleteBlock, SpendItemDeleteBlock } from '@/lib/core/bookkeeping/voucher-delete-guard'
 import { correctionPaths } from '@/lib/core/bookkeeping/correction-paths'
 import { draftVoucherPreviewer } from '@/lib/bookkeeping/draft-voucher-preview'
 import { DetailPageSkeleton } from '@/components/common/DetailPageSkeleton'
@@ -126,7 +126,9 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   const { id } = use(params)
   const router = useRouter()
   const { canWrite } = useCanWrite()
-  const company = useCompanyOptional()?.company ?? null
+  const companyContext = useCompanyOptional()
+  const company = companyContext?.company ?? null
+  const isOwnerOrAdmin = companyContext?.role === 'owner' || companyContext?.role === 'admin'
   // Back to the verifikat list as it was when this verifikat was opened from
   // it: its filters, search and page (crm#1998).
   const listHref = useListReturnHref(listContextKey('bookkeeping', company?.id), '/bookkeeping', id)
@@ -148,6 +150,10 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   const [showCorrection, setShowCorrection] = useState(false)
   const [showCorrectIB, setShowCorrectIB] = useState(false)
   const [showSplitIB, setShowSplitIB] = useState(false)
+  // The accounts the year opens on that this IB verifikat does not name, when
+  // its mark as the IB can be taken away (the chain route reads it).
+  const [ibLeavesOut, setIbLeavesOut] = useState<string[]>([])
+  const [showUnmarkIB, setShowUnmarkIB] = useState(false)
   const [showStrikeLines, setShowStrikeLines] = useState(false)
   const [showCorrectMetadata, setShowCorrectMetadata] = useState(false)
   const [rattelseLog, setRattelseLog] = useState<RattelseLogRow[]>([])
@@ -159,8 +165,8 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   const [periodStatus, setPeriodStatus] = useState<PeriodStatus | null>(null)
   // The entry's own fiscal period closed or locked: the period lock trigger
   // refuses every write to the row, the note included (crm#1234). Not the
-  // company lock date: its trigger fires on entry_date only, so a note
-  // behind it is still saved.
+  // company lock date: it holds a date and a posting, so a note behind it
+  // is still saved.
   const [noteLock, setNoteLock] = useState<'closed' | 'locked' | null>(null)
   // The filed momsperiod the verifikat is dated in, from the same answer: a
   // rättelse, a struck line, a new date or a storno there changes a
@@ -194,13 +200,30 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   // does (an SIE-imported verifikat, or the storno of an undone SIE import):
   // no "Radera verifikat" then, only where to go instead (PH 212).
   const [deleteBlock, setDeleteBlock] = useState<SieDeleteBlock | null>(null)
-  const [attachmentCount, setAttachmentCount] = useState(0)
+  // The verifikat a booked transition to K3 was posted with (the chain
+  // route reads k3TransitionRecordsVoucher): the database keeps its lines and
+  // its date and never deletes it, so neither is offered, only its text and
+  // the storno that opens the transition again.
+  const [k3TransitionVoucher, setK3TransitionVoucher] = useState(false)
+  // A card expense's verifikat the database refuses to delete (the chain
+  // route reads spend_item_entry_delete_refusal): the one a card expense is
+  // linked to, corrected by storno, or a storno that released one, which
+  // stays. No "Radera verifikat" then, only what to do instead.
+  const [spendItemDeleteBlock, setSpendItemDeleteBlock] = useState<SpendItemDeleteBlock | null>(null)
+  // null until the list is read whole: a failed read is not "none".
+  const [attachmentCount, setAttachmentCount] = useState<number | null>(null)
+  const [attachmentsComplete, setAttachmentsComplete] = useState(false)
+  const onAttachmentCount = useCallback((count: number | null, complete: boolean) => {
+    setAttachmentCount(count)
+    setAttachmentsComplete(complete)
+  }, [])
   const [attachmentsRead, setAttachmentsRead] = useState(false)
   const onAttachmentsRead = useCallback(() => setAttachmentsRead(true), [])
   // The width the underlag panel takes beside the verifikat: the person's, as
   // on the booking screen (DocumentSplit).
   const documentSplit = useDocumentSplit()
   const [references, setReferences] = useState<UnderlagReference[]>([])
+  const [referencesFailed, setReferencesFailed] = useState(false)
   // The object the verifikat books (an invoice, a periodisering, ...), from
   // the references GET: Vänd and Rätta lead with its own action first.
   const [owner, setOwner] = useState<VoucherOwner | null>(null)
@@ -261,6 +284,9 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
       setChain(data.chain)
       setIsLastInSeries(data.is_last_in_series ?? false)
       setDeleteBlock(data.delete_block ?? null)
+      setK3TransitionVoucher(data.k3_transition_voucher === true)
+      setSpendItemDeleteBlock(data.spend_item_delete_block ?? null)
+      setIbLeavesOut(data.opening_balance_leaves_out ?? [])
       // Period lock state for the entry's date, best-effort and not awaited
       // (the page paints without it): the endpoint fails closed (a lookup
       // failure reads as 'locked'), and a missing answer offers only the
@@ -302,6 +328,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
         })
       // Underlag references (linked invoices), best-effort; the verifikat still
       // renders if this fails, it just falls back to documents-only.
+      setReferencesFailed(!refsRes.ok)
       if (refsRes.ok) {
         const { data: refData } = await refsRes.json()
         setReferences(refData?.references ?? [])
@@ -460,6 +487,21 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
     [reverse, id],
   )
 
+  const handleUnmarkIB = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/bookkeeping/journal-entries/${id}/opening-balance-mark`, { method: 'DELETE' })
+      if (!res.ok) {
+        const failure = await res.json().catch(() => null)
+        toast({ title: t('unmark_opening_balance_failed'), description: getErrorMessage(failure, { statusCode: res.status }), variant: 'destructive' })
+        return
+      }
+      toast({ title: t('unmark_opening_balance_done') })
+      void fetchData()
+    } catch {
+      toast({ title: t('unmark_opening_balance_failed'), variant: 'destructive' })
+    }
+  }, [id, toast, t, fetchData])
+
   useEffect(() => {
     fetchData()
   }, [fetchData])
@@ -529,6 +571,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
     source_type: entry.source_type,
     stornoed: stornoedInLaterPeriod,
     periodStatus,
+    k3TransitionVoucher,
   })
 
   // Struck lines (from the immutable rättelse log) render inline in the
@@ -667,7 +710,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   const showActions = entry.status === 'posted' || entry.status === 'draft'
   const pdfOffered = entry.status !== 'draft' && !!entry.voucher_number
   const deleteOffered = showActions && (entry.status === 'draft' || isLastInSeries)
-  const showDelete = deleteOffered && !deleteBlock
+  const showDelete = deleteOffered && !deleteBlock && !k3TransitionVoucher && !spendItemDeleteBlock
   // A year closed with a year-end closing takes no write (crm#1290): the
   // group says so and how to reopen it, beside the one path that still books.
   const yearClosed = periodStatus === 'closed'
@@ -680,14 +723,20 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   const showStrikeButton = showRattelseGroup && paths.inline.includes('strike_lines')
 
   const underlagAside = (() => {
-    if (attachmentCount === 0 && references.length === 0) {
-      return <AttnLine>{t('no_attachments')}</AttnLine>
-    }
     const parts = [
-      attachmentCount > 0 ? t('attachments_count', { count: attachmentCount }) : null,
+      attachmentCount ? t('attachments_count', { count: attachmentCount }) : null,
       references.length > 0 ? t('references_count', { count: references.length }) : null,
     ].filter(Boolean)
-    return <span className="text-xs tabular-nums text-muted-foreground">{parts.join(' · ')}</span>
+    const held = parts.length > 0 ? <span className="text-xs tabular-nums text-muted-foreground">{parts.join(' · ')}</span> : undefined
+    // "None" only when both were read. The list says itself that its own read failed.
+    if (!attachmentsComplete) return held
+    if (!referencesFailed) return held ?? <AttnLine>{t('no_attachments')}</AttnLine>
+    return (
+      <div className="flex flex-wrap items-baseline justify-end gap-x-4 gap-y-1">
+        {held}
+        <AttnLine action={{ label: tCommon('retry'), onClick: () => void fetchData() }}>{t('references_load_failed')}</AttnLine>
+      </div>
+    )
   })()
 
   const statusChips = (
@@ -816,6 +865,12 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                         <ScissorsIcon className="h-4 w-4" />
                         {t('split_opening_balance_per_project')}
                       </DropdownMenuItem>
+                      {isOwnerOrAdmin && periodStatus === 'open' && ibLeavesOut.length > 0 && (
+                        <DropdownMenuItem onSelect={() => setShowUnmarkIB(true)} disabled={!canWrite}>
+                          <ArrowUturnLeftIcon className="h-4 w-4" />
+                          {t('unmark_opening_balance')}
+                        </DropdownMenuItem>
+                      )}
                     </>
                   )}
                   {showRattelseGroup && (
@@ -830,6 +885,14 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                       {filedVat && periodStatus === 'open' && (
                         <p className="max-w-64 px-2 pb-1.5 text-xs text-muted-foreground">
                           {t('correct_menu_period_filed', { period: filedVat.tax_period, date: formatDate(filedVat.filed_on) })}
+                        </p>
+                      )}
+                      {/* The K3 transition's verifikat: why Stryk rader,
+                          Rätta rader and Rätta datum are not here and the
+                          date stays, beside the Återför it points to. */}
+                      {k3TransitionVoucher && paths.storno.includes('reverse') && (
+                        <p className="max-w-64 px-2 pb-1.5 text-xs text-muted-foreground">
+                          {t('correct_menu_k3_transition')}
                         </p>
                       )}
                       {/* Inside the same verifikat first; the storno paths
@@ -874,6 +937,24 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                         {deleteBlock === 'sie_batch_entry'
                           ? t('delete_blocked_sie_batch')
                           : t('delete_blocked_sie_undo_storno')}
+                      </p>
+                    </>
+                  )}
+                  {deleteOffered && k3TransitionVoucher && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <p className="max-w-64 px-2 py-1.5 text-xs text-muted-foreground">
+                        {t('delete_blocked_k3_transition')}
+                      </p>
+                    </>
+                  )}
+                  {deleteOffered && spendItemDeleteBlock && (
+                    <>
+                      <DropdownMenuSeparator />
+                      <p className="max-w-64 px-2 py-1.5 text-xs text-muted-foreground">
+                        {spendItemDeleteBlock === 'spend_item_link'
+                          ? t('delete_blocked_spend_item_link')
+                          : t('delete_blocked_spend_item_storno')}
                       </p>
                     </>
                   )}
@@ -1135,7 +1216,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
               )}
               <JournalEntryAttachments
                 journalEntryId={entry.id}
-                onCountChange={setAttachmentCount}
+                onCountChange={onAttachmentCount}
                 onRead={onAttachmentsRead}
                 variant="panel"
               />
@@ -1312,6 +1393,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
           open={showCorrectMetadata}
           onOpenChange={setShowCorrectMetadata}
           filedVat={periodStatus === 'open' ? filedVat : null}
+          k3TransitionVoucher={k3TransitionVoucher}
           onCorrected={() => {
             setShowCorrectMetadata(false)
             fetchData()
@@ -1402,6 +1484,21 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
         }
         confirmLabel={t('post')}
         onConfirm={handleCommit}
+      />
+
+      {/* Take the opening balance mark off a verifikat that is an ordinary
+          event on the year's first day (#5524). */}
+      <ConfirmDialog
+        open={showUnmarkIB}
+        onOpenChange={setShowUnmarkIB}
+        title={t('unmark_opening_balance_title')}
+        description={t('unmark_opening_balance_body', {
+          voucher: formatVoucher(entry),
+          accounts: ibLeavesOut.slice(0, 5).join(', '),
+          more: Math.max(0, ibLeavesOut.length - 5),
+        })}
+        confirmLabel={t('unmark_opening_balance_confirm')}
+        onConfirm={handleUnmarkIB}
       />
 
       {/* Delete confirmation dialog */}

@@ -2,19 +2,22 @@
 
 import { useMemo, useRef, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
-import { PaperAirplaneIcon, SpinnerIcon } from '@/components/icons'
+import { ClientLinkDialog } from '@/components/client-link/ClientLinkDialog'
+import { Cog6ToothIcon, PaperAirplaneIcon, SpinnerIcon } from '@/components/icons'
+import { useEnterClient } from '@/components/byra/use-enter-client'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
 import { cn, formatDate } from '@/lib/utils'
+import { AttnLine } from '@/components/ui/attn-line'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { TOOLBAR_FIELD_CLASS } from '@/components/ui/field-classes'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { EmptyState } from '@/components/ui/empty-state'
-import { TH_CLASS, TD_CLASS, QUIET_LINK_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
+import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
+import { OpenOnParam } from '@/components/ui/open-on-param'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
-import { companySwitchErrorKey, performCompanySwitch } from '@/lib/company/switch-client'
 import {
   DEFAULT_CLIENT_SORT,
   filterClientRows,
@@ -29,9 +32,11 @@ import { saveUiState } from '@/lib/ui-state/client'
 import type { AttestQueue } from '@/lib/supplier-invoices/attest-queues'
 import { CLIENT_NUMBER_MAX_LENGTH } from '@/lib/clients/client-number'
 import type { ClientsAccessView } from '@/lib/byra-billing/view'
-import type { KycSummary } from '@/lib/clients/kyc-fields'
+import { awaitsAssessment, CLIENTS_KYC_PARAM, type KycSummary } from '@/lib/clients/kyc-fields'
 import { AccessCell, AccessDialog } from './ClientAccess'
 import { ClientKycDrawer, KycCell } from './ClientKyc'
+import { ConnectCell } from './ClientConnect'
+import type { ClientConnectCell } from '@/lib/clients/connect-link/overview'
 
 /** The bank connection switch campaign as the page passes it: on with its deadline, or null. */
 export interface BankSwitchCampaignView {
@@ -60,9 +65,27 @@ interface ClientsTableProps {
    * not be read: the column stays away.
    */
   kyc?: Record<string, KycSummary> | null
+  /** When each client last answered the byrå's question on its connect link: newer than its record, the assessment waits. */
+  kycAnswered?: Record<string, string>
+  /** The client /clients?kyc=<id> opens the kundkännedom of, when it is one of the list. */
+  kycOpen?: string | null
+  /** The page already has its one attention line: the list adds none. */
+  attentionTaken?: boolean
+  /**
+   * Per client, whether the bank, Skatteverket and Kivra are connected and
+   * how far the latest client connect link got (lib/clients/connect-link/
+   * overview.ts). Null when it could not be read: the Kopplat column stays
+   * away.
+   */
+  connect?: Record<string, ClientConnectCell> | null
   /** The person's stored order for the list (ui_state.client_sort); urgency when none. */
   initialSort?: ClientSort
 }
+
+const NO_ANSWERS: Record<string, string> = {}
+
+/** Senast bokfört gives way on a narrow window, so Kopplat and Kundkännedom stay in view. */
+const LAST_BOOKED_CLASS = 'hidden min-[1440px]:table-cell'
 
 type NudgeTarget = { kind: 'one'; row: ClientOverviewRow } | { kind: 'all'; count: number }
 
@@ -106,26 +129,30 @@ type NudgeTarget = { kind: 'one'; row: ClientOverviewRow } | { kind: 'all'; coun
  * open the choice from it (ClientAccess.tsx).
  *
  * A Kundkännedom column says when the byrå last assessed each client under
- * the anti-money-laundering act, with a chip where none is made or the risk is
- * high; it opens the client's records and a new assessment in a drawer
- * (ClientKyc.tsx), without entering the client.
+ * the anti-money-laundering act, with a chip where the client has answered on
+ * its link and the byrå's assessment is left, or the risk is high; it opens
+ * the client's records and a new assessment in a drawer (ClientKyc.tsx),
+ * without entering the client. The line above the list counts the ones that
+ * wait and opens the first; saving one offers the next.
  *
  * The toolbar's Sortering puts the list in another order than urgency: by the
  * byrå's customer number (a byrå that numbers its clients in groups sees the
  * groups together) or by name. The choice is the person's, kept in
  * ui_state.client_sort for every byrå and device.
  */
-export default function ClientsTable({ clients, bankSwitchCampaign = null, canEditClientNumber = false, canCreate = false, access = null, kyc = null, initialSort = DEFAULT_CLIENT_SORT }: ClientsTableProps) {
+export default function ClientsTable({ clients, bankSwitchCampaign = null, canEditClientNumber = false, canCreate = false, access = null, kyc = null, kycAnswered = NO_ANSWERS, kycOpen = null, attentionTaken = false, connect = null, initialSort = DEFAULT_CLIENT_SORT }: ClientsTableProps) {
   const t = useTranslations('clients')
   const tCommon = useTranslations('common')
-  const tSwitcher = useTranslations('company_switcher')
   const locale = useLocale() as ErrorLocale
   const { toast } = useToast()
   const [query, setQuery] = useState('')
-  const [pendingId, setPendingId] = useState<string | null>(null)
+  const { pendingId, enter } = useEnterClient()
   const [nudge, setNudge] = useState<NudgeTarget | null>(null)
   const [accessTarget, setAccessTarget] = useState<ClientOverviewRow | null>(null)
   const [kycTarget, setKycTarget] = useState<ClientOverviewRow | null>(null)
+  const [connectTarget, setConnectTarget] = useState<ClientOverviewRow | null>(null)
+  // A link sent on this page reads as sent at once, over the server-rendered cell.
+  const [sentLinks, setSentLinks] = useState<Record<string, { at: string; asksKyc: boolean }>>({})
   // Records saved on this page, over the server-rendered ones.
   const [savedKyc, setSavedKyc] = useState<Record<string, KycSummary>>({})
   // Numbers saved on this page, over the server-rendered rows.
@@ -145,11 +172,27 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
   const showAttest = withNumbers.some((c) => c.attest)
   const showAccess = access !== null && access.licence.kind !== 'agreement'
   const showKyc = kyc !== null
-  const columnCount = 6 + (showClientNumber ? 1 : 0) + (showBankSwitch ? 1 : 0) + (showAttest ? 2 : 0) + (showAccess ? 1 : 0) + (showKyc ? 1 : 0)
+  const showConnect = connect !== null
+  const columnCount = 6 + (showClientNumber ? 1 : 0) + (showBankSwitch ? 1 : 0) + (showAttest ? 2 : 0) + (showAccess ? 1 : 0) + (showKyc ? 1 : 0) + (showConnect ? 1 : 0)
   const notSwitched = useMemo(
     () => clients.filter((c) => c.bankSwitch?.state === 'pending' || c.bankSwitch?.state === 'stopped'),
     [clients],
   )
+
+  const connectCell = (companyId: string) => {
+    const cell = connect?.[companyId]
+    return cell ? withSentLink(cell, sentLinks[companyId]) : null
+  }
+  const kycOf = (companyId: string) => savedKyc[companyId] ?? kyc?.[companyId] ?? null
+  const kycReady = (companyId: string) => awaitsAssessment(kycAnswered[companyId], kycOf(companyId))
+  /** The day a link that asks the client was sent, while it waits for the client. */
+  const kycLinkOut = (companyId: string) => {
+    const link = connectCell(companyId)?.link
+    return link && link.asksKyc && !link.finishedAt && !link.expired ? link.sentAt : null
+  }
+  // In the list's own order, whatever it is filtered to: the line counts them all.
+  const readyClients = showKyc ? sortClientRowsBy(withNumbers, sort).filter((c) => kycReady(c.companyId)) : []
+  const nextReady = readyClients.find((c) => c.companyId !== kycTarget?.companyId)
 
   const chooseSort = (value: string) => {
     const next = readClientSort(value)
@@ -157,19 +200,6 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
     // A refused save is not put back: the order is cosmetic, and the next
     // choice stores it again.
     void saveSort(next, () => {})
-  }
-
-  // Without a destination the client opens on the byrå person's start page there (lib/company/start-page.ts).
-  const handleEnter = async (companyId: string, destination?: string) => {
-    if (pendingId) return
-    setPendingId(companyId)
-    const result = await performCompanySwitch(companyId, { destination })
-    if (result?.error) {
-      setPendingId(null)
-      // The same sentences as the company switcher: a paused company or a
-      // lost membership says so, not only that the client did not open.
-      toast({ title: tSwitcher(companySwitchErrorKey(result.error)), variant: 'destructive' })
-    }
   }
 
   async function sendNudge(target: NudgeTarget) {
@@ -216,6 +246,14 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
 
   return (
     <div className="space-y-4">
+      {!attentionTaken && readyClients[0] && (
+        <AttnLine tone="info" action={{ label: t('kyc_ready_action'), onClick: () => setKycTarget(readyClients[0]!) }}>
+          {t('kyc_ready_line', { count: readyClients.length })}
+        </AttnLine>
+      )}
+      {showKyc && kycOpen && (
+        <OpenOnParam param={CLIENTS_KYC_PARAM} onOpen={() => setKycTarget(clients.find((c) => c.companyId === kycOpen) ?? null)} />
+      )}
       {/* Toolbar: the bulk action first, search at the right end (V7 list toolbars). */}
       <div className="flex flex-wrap items-center gap-2">
         {showBankSwitch && notSwitched.length > 0 && (
@@ -250,14 +288,15 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
         <table className="w-full border-collapse text-[13px]">
           <thead>
             <tr>
-              {showClientNumber && <th className={TH_CLASS}>{t('col_client_number')}</th>}
+              {showClientNumber && <th className={cn(TH_CLASS, 'hidden md:table-cell')}>{t('col_client_number')}</th>}
               <th className={TH_CLASS}>{t('col_company')}</th>
               <th className={cn(TH_CLASS, 'text-right')}>{t('col_unbooked')}</th>
               <th className={cn(TH_CLASS, 'text-right')}>{t('col_inbox')}</th>
               {showAttest && <th className={TH_CLASS}>{t('col_attest_waiting')}</th>}
               {showAttest && <th className={TH_CLASS}>{t('col_attest_ready')}</th>}
               <th className={TH_CLASS}>{t('col_next_deadline')}</th>
-              <th className={TH_CLASS}>{t('col_last_booked')}</th>
+              <th className={cn(TH_CLASS, LAST_BOOKED_CLASS)}>{t('col_last_booked')}</th>
+              {showConnect && <th className={TH_CLASS}>{t('col_connect')}</th>}
               {showKyc && <th className={TH_CLASS}>{t('col_kyc')}</th>}
               {showAccess && <th className={TH_CLASS}>{t('col_access')}</th>}
               {showBankSwitch && <th className={TH_CLASS}>{t('col_bank_switch')}</th>}
@@ -282,7 +321,7 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
             {rows.map((row) => (
               <tr
                 key={row.companyId}
-                onClick={() => void handleEnter(row.companyId)}
+                onClick={() => void enter(row.companyId)}
                 className={cn(
                   'group cursor-pointer transition-colors duration-150 hover:bg-secondary/35',
                   pendingId && pendingId !== row.companyId && 'opacity-50',
@@ -290,7 +329,7 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
               >
                 {showClientNumber && (
                   <td
-                    className={cn(TD_CLASS, 'whitespace-nowrap')}
+                    className={cn(TD_CLASS, 'hidden whitespace-nowrap md:table-cell')}
                     // The cell edits the number; a near miss must not enter the client.
                     onClick={canEditClientNumber ? (e) => e.stopPropagation() : undefined}
                   >
@@ -307,14 +346,17 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation()
-                      void handleEnter(row.companyId)
+                      void enter(row.companyId)
                     }}
                     disabled={pendingId !== null}
+                    title={row.orgNumber ? `${row.name}, ${row.orgNumber}` : row.name}
                     className="flex items-center gap-2 whitespace-nowrap text-left"
                   >
-                    <span className="font-medium text-foreground">{row.name}</span>
+                    {/* A long name gives way on a narrow window, so what waits at the client stays in view beside it. */}
+                    <span className="max-w-36 truncate font-medium text-foreground md:max-w-44 min-[1440px]:max-w-52 2xl:max-w-none">{row.name}</span>
+                    {/* Only where every column has room; the filter matches it at any width. */}
                     {row.orgNumber && (
-                      <span className="text-xs text-muted-foreground tabular-nums">
+                      <span className="hidden text-xs text-muted-foreground tabular-nums 2xl:inline">
                         {row.orgNumber}
                       </span>
                     )}
@@ -344,7 +386,7 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                       disabled={pendingId !== null}
                       ariaLabel={t('attest_waiting_aria', { client: row.name })}
                       overdueLabel={(count: number) => t('attest_overdue', { count })}
-                      onOpen={() => void handleEnter(row.companyId, '/supplier-invoices?tab=registered')}
+                      onOpen={() => void enter(row.companyId, '/supplier-invoices?tab=registered')}
                     />
                   </td>
                 )}
@@ -355,13 +397,13 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                       disabled={pendingId !== null}
                       ariaLabel={t('attest_ready_aria', { client: row.name })}
                       overdueLabel={(count: number) => t('attest_overdue', { count })}
-                      onOpen={() => void handleEnter(row.companyId, '/supplier-invoices?tab=to_pay')}
+                      onOpen={() => void enter(row.companyId, '/supplier-invoices?tab=to_pay')}
                     />
                   </td>
                 )}
                 <td className={TD_CLASS}>
                   {row.nextDeadline ? (
-                    <span className="flex items-center gap-2">
+                    <span className="flex items-center gap-2" title={formatDate(row.nextDeadline.dueDate)}>
                       {/* Chips mark exceptions: only overdue/action_needed
                           deviate; an ordinary upcoming deadline is muted text. */}
                       {row.nextDeadline.urgency === 'overdue' && (
@@ -378,7 +420,8 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                       >
                         {row.nextDeadline.title}
                       </span>
-                      <span className="whitespace-nowrap text-muted-foreground tabular-nums">
+                      {/* The chip says how it stands; the day itself where there is room. */}
+                      <span className="hidden whitespace-nowrap text-muted-foreground tabular-nums min-[1440px]:inline">
                         {formatDate(row.nextDeadline.dueDate)}
                       </span>
                     </span>
@@ -386,7 +429,7 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                     <span className="text-muted-foreground">-</span>
                   )}
                 </td>
-                <td className={cn(TD_CLASS, 'date-figures')}>
+                <td className={cn(TD_CLASS, 'date-figures', LAST_BOOKED_CLASS)}>
                   {row.lastBookedDate ? (
                     <span className="text-muted-foreground">
                       {formatDate(row.lastBookedDate)}
@@ -395,10 +438,25 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                     <span className="text-muted-foreground">{t('never_booked')}</span>
                   )}
                 </td>
-                {showKyc && kyc && (
+                {showConnect && (
+                  <td className={TD_CLASS}>
+                    {connectCell(row.companyId) ? (
+                      <ConnectCell
+                        cell={connectCell(row.companyId)!}
+                        disabled={pendingId !== null}
+                        clientName={row.name}
+                        onOpen={() => setConnectTarget(row)}
+                      />
+                    ) : (
+                      <span className="text-muted-foreground">-</span>
+                    )}
+                  </td>
+                )}
+                {showKyc && (
                   <td className={TD_CLASS}>
                     <KycCell
-                      summary={savedKyc[row.companyId] ?? kyc[row.companyId] ?? null}
+                      summary={kycOf(row.companyId)}
+                      progress={kycReady(row.companyId) ? 'ready' : kycLinkOut(row.companyId) ? 'waiting' : null}
                       disabled={pendingId !== null}
                       clientName={row.name}
                       onOpen={() => setKycTarget(row)}
@@ -436,18 +494,21 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
                   </td>
                 )}
                 <td className={cn(TD_CLASS, 'text-right')}>
-                  <button
+                  <Button
                     type="button"
+                    size="icon"
+                    variant="ghost"
                     onClick={(e) => {
                       e.stopPropagation()
-                      void handleEnter(row.companyId, '/settings/company')
+                      void enter(row.companyId, '/settings/company')
                     }}
                     disabled={pendingId !== null}
+                    title={t('company_settings')}
                     aria-label={t('company_settings_aria', { client: row.name })}
-                    className={cn(QUIET_LINK_CLASS, HOVER_REVEAL_CLASS, 'whitespace-nowrap')}
+                    className={cn(HOVER_REVEAL_CLASS, '-my-1')}
                   >
-                    {t('company_settings')}
-                  </button>
+                    <Cog6ToothIcon className="h-4 w-4" aria-hidden="true" />
+                  </Button>
                 </td>
               </tr>
             ))}
@@ -455,6 +516,13 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
         </table>
       </div>
 
+      {showConnect && (
+        <ClientLinkDialog
+          target={connectTarget ? { companyId: connectTarget.companyId, name: connectTarget.name } : null}
+          onClose={() => setConnectTarget(null)}
+          onSent={(companyId, asksKyc) => setSentLinks((prev) => ({ ...prev, [companyId]: { at: new Date().toISOString(), asksKyc } }))}
+        />
+      )}
       {showAccess && access && (
         <AccessDialog
           access={access}
@@ -481,6 +549,19 @@ export default function ClientsTable({ clients, bankSwitchCampaign = null, canEd
             if (!open) setKycTarget(null)
           }}
           onSaved={(companyId, summary) => setSavedKyc((prev) => ({ ...prev, [companyId]: summary }))}
+          awaiting={kycTarget !== null && kycReady(kycTarget.companyId)}
+          linkSentAt={kycTarget ? kycLinkOut(kycTarget.companyId) : null}
+          // One overlay at a time: the dialog takes the drawer's place.
+          onSendLink={
+            showConnect
+              ? (companyId) => {
+                  setKycTarget(null)
+                  setConnectTarget(clients.find((c) => c.companyId === companyId) ?? null)
+                }
+              : undefined
+          }
+          next={nextReady ? { companyId: nextReady.companyId, name: nextReady.name } : null}
+          onNext={(companyId) => setKycTarget(clients.find((c) => c.companyId === companyId) ?? null)}
         />
       )}
 
@@ -666,4 +747,10 @@ function BankSwitchCell({ value, onNudge, nudgeLabel, labels }: BankSwitchCellPr
       </Button>
     </span>
   )
+}
+
+/** A cell with a link sent on this page: it reads as sent now, not opened, not finished. */
+function withSentLink(cell: ClientConnectCell, sent: { at: string; asksKyc: boolean } | undefined): ClientConnectCell {
+  if (!sent) return cell
+  return { ...cell, link: { sentAt: sent.at, openedAt: null, finishedAt: null, expired: false, asksKyc: sent.asksKyc } }
 }

@@ -34,6 +34,8 @@ import {
   type FixedAssetStatedRow,
 } from './k2-fixed-asset-note'
 import { STATED_EQUITY_KINDS, STATED_EQUITY_POSTS, statedEquityAmountIssue } from './balance-file-equity'
+import { COMPARISON_FIGURE_LIMIT, comparisonFigureAmountIssue } from './comparison-figure-amount'
+import { ISO_DATE_MESSAGE, ISO_DATE_RE } from '@/lib/invariants/iso-date'
 
 /** Every requirement id of the disclosure matrix (disclosures/index.ts). */
 const DISCLOSURE_IDS = DISCLOSURE_REQUIREMENTS.map((requirement) => requirement.id) as [string, ...string[]]
@@ -77,7 +79,7 @@ export const narrativeShape = {
   // calendar date (not just regex) so '2024-13-99' is a 400, not a 500.
   agm_date: z
     .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/)
+    .regex(ISO_DATE_RE, ISO_DATE_MESSAGE)
     .refine(
       (s) => {
         const d = new Date(`${s}T00:00:00Z`)
@@ -173,7 +175,7 @@ export const narrativeShape = {
     .partialRecord(z.enum(EDITABLE_NOTE_KEYS), sanitizedText(NOTE_OVERRIDE_MAX_LENGTH).nullable())
     .optional()
     .transform((value) => (value === undefined ? undefined : normalizeNoteOverrides(value)))
-    .describe('K3 note texts by note key; the whole object is replaced, blank or null resets a note.'),
+    .describe('K3 note texts by note key; the whole object is replaced, blank or null resets a note. Read only for a K3 year: a K2 year takes no note of its own and no rewritten note text.'),
   // K3: leave the kassaflödesanalys out. Honoured only when the company is
   // not a större företag (ÅRL 2 kap. 1 §, 1 kap. 3 §), see cash-flow-omission.ts.
   omit_kassaflodesanalys: z.boolean().optional(),
@@ -189,12 +191,17 @@ export const narrativeShape = {
           text: sanitizedText(8000).nullable().optional(),
           choice: z.string().max(64).nullable().optional(),
           confirmed: z.boolean().optional(),
+          // Kronor by the key of the requirement's amount field (disclosures/k3-leasing.ts).
+          amounts: z
+            .record(z.string().regex(/^[a-z_]{1,64}$/), z.number().finite().min(0).max(1e12))
+            .nullable()
+            .optional(),
         })
         .strict()
         .nullable(),
     )
     .optional()
-    .describe('K3 disclosure answers by requirement id ({applies, text, choice, confirmed}); merged, null removes one.'),
+    .describe('K3 disclosure answers by requirement id ({applies, text, choice, confirmed, amounts}); merged, null removes one.'),
   // The kind of an equity verifikat the ledger cannot classify, or on a K3
   // year täckning av förlust for a loss-cover transfer, keyed by journal
   // entry id. Merged like the answers; null removes one.
@@ -243,6 +250,20 @@ export const narrativeShape = {
     .describe(
       'K3, a comparison year read from an SIE balance file: the movements in equity the file cannot show, per equity post (for example BalanseratResultat) and kind (utdelning, aktieagartillskott, nyemission, ...), whole SEK, an increase of the post positive (a dividend negative). Each post\'s rows must sum to within less than 1 SEK of what the file does not show of its change, to the öre (equity_specification.previous.balance_file.posts[].unexplained_exact). Merged per row: a row sent replaces that row, null removes a row, a post or everything.',
     ),
+  // K2: the comparison figures stated in place of the books'
+  // (comparison-figures.ts), by K2 concept. Merged per post; the save refuses
+  // a K3 year, a report without a comparison year, a comparison year still
+  // open and a concept that is no post (workflow-service.ts).
+  comparison_figures: z
+    .record(
+      z.string().max(120),
+      z.number().min(-COMPARISON_FIGURE_LIMIT).max(COMPARISON_FIGURE_LIMIT).nullable(),
+    )
+    .nullable()
+    .optional()
+    .describe(
+      "K2: the comparison year's figures (jämförelsetal) stated in place of the books', for a comparison year whose books are not what its adopted årsredovisning printed (for example a ledger changed after that report was adopted). Keys are the K2 concepts of the posts, as comparison_figures.posts of the report preview lists them with the books' figure beside each (for example Nettoomsattning, OvrigaExternaKostnader, KassaBankExklRedovisningsmedel, BalanseratResultat); values are whole SEK as the årsredovisning prints them, a cost negative. Every sum is computed from the posts. State them as last year's adopted årsredovisning shows them; the comparison year must be closed. Merged per post: a post sent replaces that post, null removes a post, and null for the whole field removes them all so the books' figures print again.",
+    ),
   // The flerårsöversikt in thousands of kronor, K2 and K3 alike: the PDF
   // prints and the iXBRL document tags (scale 3) nettoomsättning and resultat
   // efter finansiella poster in tkr. Everything else stays in whole kronor.
@@ -257,6 +278,7 @@ type NarrativeRuleInput = {
   agm_disposition_decision?: string | null
   fixed_asset_note_rows?: Partial<Record<string, Partial<Record<string, number | null>> | null>> | null
   previous_year_equity_movements?: Partial<Record<string, Partial<Record<string, number | null>> | null>> | null
+  comparison_figures?: Partial<Record<string, number | null>> | null
 }
 
 export function narrativeRule(value: NarrativeRuleInput, ctx: z.RefinementCtx): void {
@@ -292,9 +314,39 @@ export function narrativeRule(value: NarrativeRuleInput, ctx: z.RefinementCtx): 
       if (issue) ctx.addIssue({ code: 'custom', path: ['previous_year_equity_movements', post, kind], message: issue })
     }
   }
+  // The column prints whole kronor: an amount with öre is refused, never rounded.
+  for (const [concept, amount] of Object.entries(value.comparison_figures ?? {})) {
+    const issue = typeof amount === 'number' ? comparisonFigureAmountIssue(amount) : null
+    if (issue) ctx.addIssue({ code: 'custom', path: ['comparison_figures', concept], message: issue })
+  }
 }
 
-export const NarrativeUpdateSchema = z.object(narrativeShape).strict().superRefine(narrativeRule)
+/**
+ * K3 answers changed field by field, by requirement id: a field sent
+ * replaces that field of the stored answer, null clears it, a field not sent
+ * stays as stored (workflow-service.ts). The nine steps save a Ja, a choice
+ * or a text this way, so a save never sends back a field another view or an
+ * agent changed after the step read it. The dashboard's door only: the
+ * one-page view, the v1 API and MCP send whole answers (disclosure_answers).
+ */
+const disclosureAnswerFields = z
+  .partialRecord(
+    z.enum(DISCLOSURE_IDS),
+    z
+      .object({
+        applies: z.boolean().nullable().optional(),
+        text: sanitizedText(8000).nullable().optional(),
+        choice: z.string().max(64).nullable().optional(),
+        confirmed: z.boolean().nullable().optional(),
+      })
+      .strict(),
+  )
+  .optional()
+
+export const NarrativeUpdateSchema = z
+  .object({ ...narrativeShape, disclosure_answer_fields: disclosureAnswerFields })
+  .strict()
+  .superRefine(narrativeRule)
 export type NarrativeUpdateInput = z.infer<typeof NarrativeUpdateSchema>
 
 /**

@@ -1,5 +1,12 @@
 import { describe, it, expect } from 'vitest'
-import { addableEngagements, isCeasedCompanyStatus, mayHaveBankIdEngagements } from '../engagements'
+import {
+  addableEngagements,
+  engagementPositionLabel,
+  isCeasedCompanyStatus,
+  mayHaveBankIdEngagements,
+  pickEngagementHref,
+  toOfferedCompanies,
+} from '../engagements'
 import type { EnrichmentCompanyRole } from '../types'
 
 // Synthetic identifiers only: the Volvo org number used across the test
@@ -21,6 +28,9 @@ function role(overrides: Partial<EnrichmentCompanyRole> = {}): EnrichmentCompany
     ...overrides,
   }
 }
+
+/** The companies of a list of engagements, in order. */
+const numbers = (list: ReadonlyArray<{ companyRegistrationNumber: string }>) => list.map((r) => r.companyRegistrationNumber)
 
 describe('isCeasedCompanyStatus', () => {
   it('treats a missing status as an active company', () => {
@@ -70,7 +80,21 @@ describe('isCeasedCompanyStatus', () => {
 describe('addableEngagements', () => {
   it('offers an active company the user does not have yet', () => {
     const active = role()
-    expect(addableEngagements([active], [OWN_AB])).toEqual([active])
+    expect(numbers(addableEngagements([active], [OWN_AB]))).toEqual(numbers([active]))
+  })
+
+  it('gives an engagement only the fields the picker shows', () => {
+    const more = { ...role({ companyStatus: 'LiquidationDecided', signatureDescription: 'Firman tecknas av styrelsen.' }), notShown: { deeper: ['x'] } }
+    expect(addableEngagements([more], [])).toStrictEqual([
+      {
+        companyId: 1,
+        companyRegistrationNumber: '5569999990',
+        legalName: 'Exempel AB',
+        legalEntityType: 'Aktiebolag',
+        positionTypes: ['boardMember'],
+        positionDescriptions: ['Styrelseledamot'],
+      },
+    ])
   })
 
   it('drops companies that no longer exist (crm#1034)', () => {
@@ -84,7 +108,7 @@ describe('addableEngagements', () => {
 
   it('keeps a company in an ongoing proceeding', () => {
     const inLiquidation = role({ companyStatus: 'LiquidationDecided' })
-    expect(addableEngagements([inLiquidation], [])).toEqual([inLiquidation])
+    expect(numbers(addableEngagements([inLiquidation], []))).toEqual(numbers([inLiquidation]))
   })
 
   it('leaves out the companies the user already has, whatever the formatting', () => {
@@ -107,12 +131,12 @@ describe('addableEngagements', () => {
     const open = role({ companyRegistrationNumber: '5569999995' })
     // TIC omits positionEnd altogether, which reads as undefined, not null.
     delete (open as Partial<EnrichmentCompanyRole>).positionEnd
-    expect(addableEngagements([ended, open], [])).toEqual([open])
+    expect(numbers(addableEngagements([ended, open], []))).toEqual(numbers([open]))
   })
 
   it('keeps an engagement whose registration number cannot be keyed', () => {
     const unkeyed = role({ companyRegistrationNumber: '80200000000001' })
-    expect(addableEngagements([unkeyed], [OWN_AB])).toEqual([unkeyed])
+    expect(numbers(addableEngagements([unkeyed], [OWN_AB]))).toEqual(numbers([unkeyed]))
   })
 
   it('reads anything but an array as no engagements', () => {
@@ -126,7 +150,7 @@ describe('addableEngagements', () => {
     const struckOff = role({ companyRegistrationNumber: '5569999996', companyStatus: 'CompanyStruckOff' })
     const bankrupt = role({ companyRegistrationNumber: '5569999997', companyStatus: 'BankruptcyProceedingsTerminated' })
     const board = role({ companyRegistrationNumber: '5569999998', legalEntityType: 'Bostadsrättsförening' })
-    expect(addableEngagements([own, struckOff, bankrupt, board], [OWN_AB, null])).toEqual([board])
+    expect(numbers(addableEngagements([own, struckOff, bankrupt, board], [OWN_AB, null]))).toEqual(numbers([board]))
   })
 })
 
@@ -143,5 +167,37 @@ describe('mayHaveBankIdEngagements', () => {
     expect(mayHaveBankIdEngagements({})).toBe(false)
     expect(mayHaveBankIdEngagements(null)).toBe(false)
     expect(mayHaveBankIdEngagements(undefined)).toBe(false)
+  })
+})
+
+describe('engagementPositionLabel', () => {
+  it("reads the register's descriptions as one line", () => {
+    expect(engagementPositionLabel(role({ positionDescriptions: ['Styrelseledamot', 'Verkställande direktör'] }))).toBe(
+      'Styrelseledamot · Verkställande direktör',
+    )
+  })
+
+  it('falls back to the position codes, then to nothing', () => {
+    expect(engagementPositionLabel(role({ positionDescriptions: [] }))).toBe('boardMember')
+    expect(engagementPositionLabel(role({ positionDescriptions: ['', ''], positionTypes: [] }))).toBe('')
+  })
+})
+
+describe('pickEngagementHref', () => {
+  it("opens the journey prefilled for the engagement's company", () => {
+    expect(pickEngagementHref(7243280)).toBe('/onboarding?pick=7243280')
+  })
+})
+
+describe('toOfferedCompanies', () => {
+  it('keeps what a row shows and picks by, never the registration number', () => {
+    const [offered] = toOfferedCompanies(addableEngagements([role({ companyRegistrationNumber: `19${OWN_PNR}0001` })], []))
+    expect(offered).toEqual({
+      companyId: 1,
+      legalName: 'Exempel AB',
+      positionTypes: ['boardMember'],
+      positionDescriptions: ['Styrelseledamot'],
+    })
+    expect(JSON.stringify(offered)).not.toContain(OWN_PNR)
   })
 })

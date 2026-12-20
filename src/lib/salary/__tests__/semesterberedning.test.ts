@@ -95,7 +95,8 @@ beforeEach(() => {
 /** Queue the preview's supabase calls: closure check, roster, ledger rows,
  * cutover opening rows (förskott pool), the sammalöneregeln payslips of the
  * closing year and the year before (rörliga lönedelar), fiscal period (for
- * the booked-balance read), the day-value policy. */
+ * the booked-balance read), the day-value policy, who is paid
+ * idrottsersättning. */
 function queuePreview(over: {
   ledger?: Array<Record<string, unknown>>
   opening?: Array<Record<string, unknown>>
@@ -103,6 +104,7 @@ function queuePreview(over: {
   roster?: Array<Record<string, unknown>>
   payslips?: Array<Record<string, unknown>>
   policy?: { salary_calculation_policy: Record<string, unknown> } | null
+  policyError?: { code: string; message: string }
 } = {}) {
   mock.enqueue({ data: over.closure ?? null }) // vacation_year_closures check
   mock.enqueue({ data: over.roster ?? [ROSTER_ROW] }) // roster
@@ -110,7 +112,8 @@ function queuePreview(over: {
   mock.enqueue({ data: over.opening ?? [] }) // employee_opening_balances (advance pool)
   mock.enqueue({ data: over.payslips ?? [] }) // salary_run_employees (rörliga lönedelar)
   mock.enqueue({ data: { id: 'fp-2025', period_start: '2025-01-01', period_end: '2025-12-31' } }) // fiscal period
-  mock.enqueue({ data: over.policy ?? null }) // company_settings.salary_calculation_policy (day value)
+  mock.enqueue({ data: over.policy ?? null, error: over.policyError ?? null }) // company_settings.salary_calculation_policy (day value)
+  if (!over.policyError) mock.enqueue({ data: [] }) // employees paid idrottsersättning
 }
 
 describe('previewVacationYearClose: beredning math', () => {
@@ -167,6 +170,14 @@ describe('previewVacationYearClose: beredning math', () => {
     const row = result.data.rows[0]
     expect(row.expiring_days).toBe(3)
     expect(row.saved_days_after).toEqual({ '2022': 2 })
+  })
+
+  // Priced by the default convention, the report showed, and the close booked,
+  // the difference as drift.
+  it('reports no drift when the day-value convention could not be read', async () => {
+    queuePreview({ policyError: { code: '57014', message: 'canceling statement due to statement timeout' } })
+
+    expect(await previewVacationYearClose(supabase, COMPANY_ID, '2025-01-01')).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' })
   })
 
   it('computes the SEK drift against the booked 2920/2940', async () => {
@@ -256,16 +267,37 @@ describe('previewVacationYearClose: beredning math', () => {
     expect(result.ok).toBe(false)
     if (!result.ok) expect(result.code).toBe('VACATION_YEAR_ALREADY_CLOSED')
   })
+
+  it('stops on a failed closure read instead of resyncing the ledger of a year that may be closed', async () => {
+    mock.enqueue({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+    queuePreview()
+    const result = await previewVacationYearClose(supabase, COMPANY_ID, '2025-01-01')
+    expect(result).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' })
+    expect(mockSync).not.toHaveBeenCalled()
+  })
 })
 
 describe('commitVacationYearClose', () => {
   function queueCommitAfterPreview() {
+    mock.enqueue({ data: { id: 'fp-2025' } }) // fiscal period for adjustment
     mock.enqueue({ data: { id: 'closure-1' } }) // closure insert
     mock.enqueue({ data: null }) // ledger close update
     mock.enqueue({ data: null }) // next-year upsert
-    mock.enqueue({ data: { id: 'fp-2025' } }) // fiscal period for adjustment
     mock.enqueue({ data: null }) // closure update with entry id
   }
+
+  // Asked after the close, a failed read left the year closed without its
+  // adjustment, and a second close answers "already closed".
+  it('leaves the year open when the fiscal period of the adjustment could not be read', async () => {
+    queuePreview()
+    mock.enqueue({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+
+    const result = await commitVacationYearClose(supabase, COMPANY_ID, 'user-1', '2025-01-01', { bookAdjustment: true })
+
+    expect(result).toMatchObject({ ok: false, code: 'INTERNAL_ERROR' })
+    expect(mock.findCall('vacation_year_closures', 'insert')).toBeUndefined()
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
 
   it('closes the year, rolls balances, and books the drift adjustment', async () => {
     queuePreview({
@@ -425,7 +457,7 @@ describe('previewVacationYearClose: categorized cutover pools', () => {
     ...over,
   })
 
-  it('lapses unpaid days and lets förskott days taken reduce next year\'s entitlement', async () => {
+  it('lapses unpaid days and counts förskott days taken without cutting next year\'s paid days', async () => {
     queuePreview({
       // Cutover pool granted 3 förskott days; the ledger still holds 1, so 2 were taken.
       ledger: [ledgerRow({ unpaid_days: 4, advance_days: 1 })],
@@ -444,7 +476,9 @@ describe('previewVacationYearClose: categorized cutover pools', () => {
     for (const column of ['unpaid_days', 'advance_days', 'saved_days_taken']) {
       expect(ledgerSelect).toContain(column)
     }
-    expect(row.next_year_entitled).toBe(23)
+    // Semesterlagen 7 §: next year's paid days follow the employment time
+    // alone; förskott is settled only at termination (29 a §).
+    expect(row.next_year_entitled).toBe(25)
   })
 
   it('ignores the förskott pool of a cutover outside the closing year', async () => {

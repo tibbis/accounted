@@ -1,14 +1,16 @@
 /**
  * Act two of the onboarding journey (issue #2438): the step machine for
- * Böckerna, Banken, Skatteverket, Klart (with `sourcesFlow`, the AI and the
- * receipts get a station each between the bank and Skatteverket). Pure and tested; the component
+ * Böckerna, Banken, Skatteverket, Ditt utseende, Klart (with `sourcesFlow`,
+ * the AI and the receipts get a station each between the bank and
+ * Skatteverket). Ditt utseende is the app's colours and light or dark, on
+ * every deployment and in both arrangements. Pure and tested; the component
  * only dispatches. Sub-phases inside a step (the bank round trip, the
  * Skatteverket handshake) live here too so a redirect return can mount
  * straight into the right phase from the URL.
  */
 
-export type BooksStep = 'source' | 'sie' | 'provider' | 'resume' | 'insight' | 'bank' | 'ai' | 'docs' | 'skv' | 'done'
-export type BooksStation = 0 | 1 | 2 | 3 | 4 | 5
+export type BooksStep = 'source' | 'sie' | 'provider' | 'resume' | 'insight' | 'bank' | 'ai' | 'docs' | 'skv' | 'look' | 'done'
+export type BooksStation = 0 | 1 | 2 | 3 | 4 | 5 | 6
 export type SourcePath = 'migration' | 'fresh' | null
 export type BankPhase = 'pick' | 'connecting' | 'authed' | 'fetching' | 'connected'
 export type SkvPhase = 'open' | 'leaving' | 'away' | 'back' | 'done'
@@ -85,6 +87,8 @@ export type BooksAction =
   | { type: 'AFTER_DOCS'; flags: BooksFlags }
   | { type: 'SKV_PHASE'; phase: SkvPhase }
   | { type: 'SKV_SKIP' }
+  /** Skatteverket is connected: on to the look. */
+  | { type: 'AFTER_SKV' }
   | { type: 'TO_DONE' }
   | { type: 'GO_BACK'; flags: BooksFlags }
 
@@ -98,7 +102,8 @@ const STATION_OF: Record<BooksStep, BooksStation> = {
   ai: 1,
   docs: 1,
   skv: 2,
-  done: 3,
+  look: 3,
+  done: 4,
 }
 
 const SOURCES_STATION_OF: Record<BooksStep, BooksStation> = {
@@ -111,12 +116,13 @@ const SOURCES_STATION_OF: Record<BooksStep, BooksStation> = {
   ai: 2,
   docs: 3,
   skv: 4,
-  done: 5,
+  look: 5,
+  done: 6,
 }
 
 /** How many stations the rail lists: always all of them, whether or not the deployment has the step. */
 export function stationCount(flags?: BooksFlags): number {
-  return flags?.sourcesFlow ? 6 : 4
+  return flags?.sourcesFlow ? 7 : 5
 }
 
 export function stationOf(step: BooksStep, flags?: BooksFlags): BooksStation {
@@ -130,6 +136,7 @@ export function stepsAfterBooks(flags: BooksFlags): BooksStep[] {
   if (flags.sourcesFlow) steps.push('ai')
   if (flags.sourcesFlow && flags.hasDocs) steps.push('docs')
   if (flags.hasSkatteverket) steps.push('skv')
+  steps.push('look')
   steps.push('done')
   return steps
 }
@@ -139,7 +146,7 @@ function stepAfter(step: BooksStep, flags: BooksFlags): BooksStep {
   const at = steps.indexOf(step)
   if (at >= 0) return steps[Math.min(at + 1, steps.length - 1)]
   // The receipts step a company is not offered (a restored draft): onward to what follows it, never back to the bank.
-  if (step === 'docs') return flags.hasSkatteverket ? 'skv' : 'done'
+  if (step === 'docs') return flags.hasSkatteverket ? 'skv' : 'look'
   // Any other step this deployment does not list (a restored draft): the first step after the books.
   return steps[0]
 }
@@ -194,12 +201,18 @@ export interface BooksEntry {
    * (bank_first), the bank step returns to it after a round trip.
    */
   pendingMove?: { step: 'provider' | 'sie'; provider: string | null; bank_first?: true } | null
+  /**
+   * The company is stored as a new business (initial_setup_path 'fresh'): the
+   * step after the books. The act opened with nothing else to go on starts
+   * there, and a landing mid-act keeps the answer. Null or absent: not said.
+   */
+  freshStart?: BooksStep | null
 }
 
 export function initialState(entry: BooksEntry): BooksState {
   const base: BooksState = {
     step: 'source',
-    path: null,
+    path: entry.freshStart ? 'fresh' : null,
     provider: entry.provider,
     imported: false,
     importedAccounts: [],
@@ -233,11 +246,13 @@ export function initialState(entry: BooksEntry): BooksState {
   }
   if (entry.provider) return { ...base, step: 'sie', path: 'migration' }
   // Books in win over Kom igång's link and over a stored stop: no second import is invited.
-  if (entry.hasBooks) return { ...base, step: 'insight', path: 'migration', imported: true }
+  if (entry.hasBooks) return { ...base, step: 'insight', path: base.path ?? 'migration', imported: true }
   // Kom igång's Fortsätt for a move that waits on a SIE file from any program.
   if (entry.station === 'sie') return { ...base, step: 'sie', path: 'migration' }
   // A move that waits on its login or its file reopens there, as a reload does.
   if (entry.pendingMove) return { ...base, step: entry.pendingMove.step, path: 'migration', provider: entry.pendingMove.provider }
+  // "Det här är ny verksamhet" is answered once; Tillbaka still reaches the question.
+  if (entry.freshStart) return { ...base, step: entry.freshStart }
   return base
 }
 
@@ -328,7 +343,9 @@ export function booksReducer(state: BooksState, action: BooksAction): BooksState
         working: action.phase === 'leaving' || action.phase === 'away',
       }
     case 'SKV_SKIP':
-      return { ...state, skvSkipped: true, step: 'done', working: false }
+      return { ...state, skvSkipped: true, step: 'look', working: false }
+    case 'AFTER_SKV':
+      return { ...state, step: 'look', working: false }
     case 'TO_DONE':
       return { ...state, step: 'done', working: false }
     case 'GO_BACK': {
@@ -349,8 +366,9 @@ export function booksReducer(state: BooksState, action: BooksAction): BooksState
         case 'docs':
         case 'skv':
           return { ...state, step: stepBefore(state.step, action.flags, state.imported), bankPhase: 'pick', skvSkipped: false, skvPhase: 'open', working: false }
+        case 'look':
         case 'done':
-          return { ...state, step: stepBefore('done', action.flags, state.imported), working: false }
+          return { ...state, step: stepBefore(state.step, action.flags, state.imported), working: false }
         default:
           return state
       }

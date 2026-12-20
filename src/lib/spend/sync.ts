@@ -2,7 +2,8 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import type { SpendAckResult, SpendExpense } from '@accounted/connect-contract'
 import { SPEND_ACK_MAX, SPEND_EXPENSES_PAGE_MAX } from '@accounted/connect-contract'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
-import { isStandardBASAccount } from '@/lib/bookkeeping/bas-reference'
+import { loadBookableAccounts } from '@/lib/bookkeeping/bookable-accounts'
+import { liveEntryOf } from '@/lib/core/bookkeeping/correction-chain'
 import { DimensionValidationError } from '@/lib/bookkeeping/dimension-errors'
 import { validateEntryDimensions } from '@/lib/bookkeeping/dimension-resolver'
 import { connectionFailureHealth, type ConnectionFailurePolicy } from '@/lib/connect/instance/failure-health'
@@ -10,6 +11,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import { getCanonicalAppOrigin } from '@/lib/domains/trusted-app-origin'
 import type { SafeFetchDeps } from '@/lib/http/safe-fetch'
 import type { Logger } from '@/lib/logger'
+import { canonicalJson } from '@/lib/operations/preview-token'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import {
   SPEND_ACTION_REQUIRED_CODES,
@@ -20,6 +22,7 @@ import {
   type SpendConnectDeps,
 } from './connect-client'
 import { evaluateSpendExpense, type SpendEvaluation, type SpendEvaluationContext } from './evaluate'
+import { linkLateSpendReceipts, spendItemTakesLink } from './link-entry'
 import { buildSpendMasterData, loadSpendCompanyContext, type SpendCompanyContext } from './master-data'
 import { receiptRejectionSv, storeSpendReceipts } from './receipts'
 import { resolveSpendSettings, type SpendSettings } from './settings'
@@ -39,7 +42,9 @@ import { SPEND_CONNECTION_SERVER_COLUMNS, type SpendConnectionServerRow, type Sp
  *      (lib/spend/evaluate.ts), its receipts archived, and answered:
  *      received, or rejected with the Swedish reason the provider shows.
  *      An expense whose receipt could not be downloaded right now is left
- *      unanswered and comes back on the next run with a fresh link.
+ *      unanswered and comes back on the next run with a fresh link; the
+ *      run reads past it with Connect's cursor, so a page of such expenses
+ *      never holds back the ones behind it.
  *
  * A booked expense is never rewritten: a different answer for it only marks
  * it changed_after_booking for a person to look at. Nothing is booked here.
@@ -161,25 +166,6 @@ class SpendLeaseLost extends Error {
   readonly name = 'SpendLeaseLost'
 }
 
-/**
- * Which accounts the engine can book on: an active chart account, or a
- * standard BAS account the chart does not hold yet (the engine seeds it on
- * first use). A deactivated account never is: the engine never reactivates.
- */
-export async function loadBookableAccounts(admin: SupabaseClient, companyId: string): Promise<(account: string) => boolean> {
-  const rows = await fetchAllRows<{ account_number: string; is_active: boolean }>(({ from, to }) =>
-    admin
-      .from('chart_of_accounts')
-      .select('account_number, is_active')
-      .eq('company_id', companyId)
-      .order('account_number', { ascending: true })
-      .range(from, to),
-  )
-  const active = new Set(rows.filter((r) => r.is_active).map((r) => r.account_number))
-  const inactive = new Set(rows.filter((r) => !r.is_active).map((r) => r.account_number))
-  return (account: string) => active.has(account) || (!inactive.has(account) && isStandardBASAccount(account))
-}
-
 /** The context evaluateSpendExpense needs for one expense: the period of its date and its dimension codes. */
 export async function evaluationContextFor(
   admin: SupabaseClient,
@@ -220,8 +206,16 @@ export async function evaluationContextFor(
 }
 
 function modelOf(expense: SpendExpense): SpendExpenseModel {
-  const { raw: _raw, ...model } = expense
+  const { raw: _raw, exportRef: _exportRef, ...model } = expense
   return model
+}
+
+/**
+ * Who an answer is for: the expense, and the export of it this run read when
+ * Connect named one, so a late answer never stands for a re-export.
+ */
+function answerTo(expense: SpendExpense): Pick<SpendAckResult, 'externalId' | 'exportRef'> {
+  return expense.exportRef ? { externalId: expense.externalId, exportRef: expense.exportRef } : { externalId: expense.externalId }
 }
 
 /** Where a person finds an expense in this installation, for the provider's link back. */
@@ -241,11 +235,147 @@ interface StoreContext {
   periodCache: Map<string, { locked: boolean; hasFiscalPeriod: boolean }>
   now: Date
   receipts?: SafeFetchDeps
+  log?: Logger
+}
+
+/**
+ * What a later export's receipts did for an expense booked without one:
+ * taken (the underlag of the verifikat that books it, or kept for the one
+ * it is linked to next), flagged (kept on the expense, which a person looks
+ * at: no verifikat took them), none (nothing stored: the caller flags the
+ * export), deferred (a download, a read or a link write failed: the next
+ * delivery tries again), or
+ * moved (the link changed under the write: read the expense again).
+ */
+type LateReceipts = 'none' | 'taken' | 'flagged' | 'deferred' | 'moved'
+
+/**
+ * Receipts a later export brings to an expense booked without one, when
+ * nothing else in the export changed: reverse charge booked by hand before
+ * its receipt came, then linked in Kortköp. They are stored with the expense
+ * and made the underlag of the verifikat that books it now: the one its
+ * link names, or the rättelse that took that one's place (liveEntryOf),
+ * which adds underlag and changes nothing booked (spend_items_freeze_booked
+ * lets a booked expense without receipts take them). The system made that
+ * link, not a person: system_derived (linkLateSpendReceipts). An expense a
+ * plain storno released keeps them for the verifikat it is linked to next,
+ * which takes them (lib/spend/link-entry.ts). When no verifikat took them,
+ * because the verifikat cannot take underlag now (a locked period), a
+ * receipt is another verifikat's, or nothing stands that books the expense
+ * and it may take no link either, they stay on the expense and it is flagged
+ * changed_after_booking for a person.
+ *
+ * The receipts are linked first and the expense records them, with the
+ * answer it took and the flag, in one update after: a run that stops in
+ * between leaves the answer untaken, and the next delivery links them again
+ * (one the verifikat already holds is left as it is). Nothing is stored for
+ * a receipt that cannot be downloaded, and nothing is recorded when a read
+ * or a link write fails: the expense stays unanswered and the next delivery
+ * tries again. Only a rule flags it.
+ */
+async function addLateReceipts(
+  admin: SupabaseClient,
+  row: { id: string; journal_entry_id: string | null },
+  expense: SpendExpense,
+  ctx: StoreContext,
+): Promise<LateReceipts> {
+  const { connection } = ctx
+  if (!connection.created_by) return 'none'
+  let target: string | null = null
+  if (row.journal_entry_id) {
+    const { data: entry, error: entryError } = await admin
+      .from('journal_entries')
+      .select('status')
+      .eq('id', row.journal_entry_id)
+      .eq('company_id', connection.company_id)
+      .maybeSingle()
+    if (entryError) throw new Error(`spend item late receipts verifikat read failed: ${entryError.message}`)
+    const status = (entry as { status?: string } | null)?.status
+    // Only a committed booking: one in flight was made from what it read.
+    if (status !== 'posted' && status !== 'reversed') return 'none'
+    const live = await liveEntryOf(admin, connection.company_id, row.journal_entry_id)
+    target = 'id' in live ? live.id : null
+  }
+  const stored = await storeSpendReceipts(
+    admin,
+    { companyId: connection.company_id, userId: connection.created_by, itemId: row.id, files: expense.files },
+    ctx.receipts,
+  )
+  if (!stored.ok) return stored.permanent ? 'none' : 'deferred'
+  const outcome = target
+    ? await linkLateSpendReceipts(
+        admin,
+        connection.company_id,
+        { itemId: row.id, entryId: target, documentIds: stored.documentIds, userId: connection.created_by },
+        ctx.log,
+      )
+    : await spendItemTakesLink(admin, connection.company_id, row.id, ctx.log)
+  // A read or a write that failed decides nothing: the export stays
+  // unanswered and is taken again next run, its receipts found stored and
+  // the links made so far found in place. Only a rule flags the expense.
+  if (outcome === 'failed') return 'deferred'
+  const taken = outcome === 'taken'
+  const update = admin
+    .from('spend_items')
+    .update({
+      document_ids: stored.documentIds,
+      latest_raw_sha256: expense.raw.sha256,
+      latest_received_at: ctx.now.toISOString(),
+      ...(taken ? {} : { changed_after_booking: true }),
+    })
+    .eq('id', row.id)
+  const { data: updated, error } = await (row.journal_entry_id
+    ? update.eq('journal_entry_id', row.journal_entry_id)
+    : update.is('journal_entry_id', null)
+  ).select('id')
+  if (error) throw new Error(`spend item late receipts failed: ${error.message}`)
+  // The link moved since the read (a person linked the expense meanwhile):
+  // the caller reads the expense again and decides from the link it has now.
+  if (!updated || updated.length === 0) return 'moved'
+  return taken ? 'taken' : 'flagged'
+}
+
+/**
+ * Booked though no link names a verifikat, as spend_items_freeze_booked
+ * reads it: a verifikat its link was released from is recorded, or a
+ * Kortköp verifikat of its own stands or is being booked (any but a
+ * cancelled draft). Its answer is then the underlag of that verifikat.
+ */
+async function bookedWithoutLink(
+  admin: SupabaseClient,
+  companyId: string,
+  row: { id: string; released_entry_ids: string[] | null },
+): Promise<boolean> {
+  if ((row.released_entry_ids ?? []).length > 0) return true
+  const { data, error } = await admin
+    .from('journal_entries')
+    .select('id')
+    .eq('company_id', companyId)
+    .eq('source_type', 'spend_item')
+    .eq('source_id', row.id)
+    .neq('status', 'cancelled')
+    .limit(1)
+  if (error) throw new Error(`spend item booking read failed: ${error.message}`)
+  return (data ?? []).length > 0
+}
+
+/**
+ * Whether two exports of an expense differ in anything but their receipts:
+ * the files, the export's batch and the provider's open issues (a missing
+ * receipt is one) leave what was booked as it was.
+ */
+function differsApartFromReceipts(stored: unknown, model: SpendExpenseModel): boolean {
+  const strip = (value: unknown) => {
+    if (!value || typeof value !== 'object') return value
+    const { files: _files, batchRef: _batchRef, issues: _issues, ...rest } = value as Record<string, unknown>
+    return rest
+  }
+  return canonicalJson(strip(stored)) !== canonicalJson(strip(model))
 }
 
 function rejectionAnswer(expense: SpendExpense, evaluation: SpendEvaluation): SpendAckResult {
   return {
-    externalId: expense.externalId,
+    ...answerTo(expense),
     outcome: 'rejected',
     reasonCode: evaluation.rejection!.code,
     reasonSv: evaluation.rejection!.reasonSv,
@@ -257,7 +387,7 @@ export async function storeSpendExpense(admin: SupabaseClient, expense: SpendExp
   const { connection } = ctx
   const { data: existing, error: readError } = await admin
     .from('spend_items')
-    .select('id, journal_entry_id, raw_sha256, receive_count, changed_after_booking, latest_raw_sha256, document_ids, ack_outcome, status')
+    .select('id, journal_entry_id, released_entry_ids, raw_sha256, receive_count, changed_after_booking, latest_raw_sha256, document_ids, ack_outcome, status, expense')
     .eq('company_id', connection.company_id)
     .eq('provider', connection.provider)
     .eq('external_id', expense.externalId)
@@ -266,6 +396,7 @@ export async function storeSpendExpense(admin: SupabaseClient, expense: SpendExp
   const row = existing as {
     id: string
     journal_entry_id: string | null
+    released_entry_ids: string[] | null
     raw_sha256: string
     receive_count: number
     changed_after_booking: boolean
@@ -273,28 +404,40 @@ export async function storeSpendExpense(admin: SupabaseClient, expense: SpendExp
     document_ids: string[] | null
     ack_outcome: string | null
     status: string
+    expense: unknown
   } | null
 
   const received = (itemId: string, changedAfterBooking = false): StoredOutcome => ({
     kind: 'answer',
     itemId,
     changedAfterBooking,
-    result: { externalId: expense.externalId, outcome: 'received', ledgerRef: itemId, ledgerUrl: spendItemUrl(itemId) },
+    result: { ...answerTo(expense), outcome: 'received', ledgerRef: itemId, ledgerUrl: spendItemUrl(itemId) },
   })
 
-  // A booked expense keeps what it was booked from; a different answer is a flag.
-  if (row?.journal_entry_id) {
-    const differs = row.raw_sha256 !== expense.raw.sha256
+  // A booked expense keeps what it was booked from; a different answer is a
+  // flag. Receipts it was booked without are the one thing it takes, and
+  // only from an export that changed nothing else.
+  if (row && (row.journal_entry_id || (await bookedWithoutLink(admin, connection.company_id, row)))) {
+    // The answer it was booked from, or a later one already taken and sent
+    // again (a lost reply, a mark that failed): only when it came is new.
+    if (expense.raw.sha256 === row.raw_sha256 || expense.raw.sha256 === row.latest_raw_sha256) {
+      const { error } = await admin.from('spend_items').update({ latest_received_at: ctx.now.toISOString() }).eq('id', row.id)
+      if (error) throw new Error(`spend booked item flag failed: ${error.message}`)
+      return received(row.id)
+    }
+    if ((row.document_ids ?? []).length === 0 && expense.files.length > 0 && !differsApartFromReceipts(row.expense, modelOf(expense))) {
+      const late = await addLateReceipts(admin, row, expense, ctx)
+      if (late === 'deferred') return { kind: 'deferred', itemId: row.id }
+      if (late === 'moved') return storeSpendExpense(admin, expense, ctx)
+      if (late !== 'none') return received(row.id, late === 'flagged')
+    }
+    // Anything else changed: a person compares, and nothing of it is taken.
     const { error } = await admin
       .from('spend_items')
-      .update({
-        latest_received_at: ctx.now.toISOString(),
-        changed_after_booking: differs || row.changed_after_booking,
-        latest_raw_sha256: differs ? expense.raw.sha256 : row.latest_raw_sha256,
-      })
+      .update({ latest_received_at: ctx.now.toISOString(), changed_after_booking: true, latest_raw_sha256: expense.raw.sha256 })
       .eq('id', row.id)
     if (error) throw new Error(`spend booked item flag failed: ${error.message}`)
-    return received(row.id, differs)
+    return received(row.id, true)
   }
 
   const model = modelOf(expense)
@@ -398,7 +541,7 @@ export async function storeSpendExpense(admin: SupabaseClient, expense: SpendExp
       itemId,
       changedAfterBooking: false,
       result: {
-        externalId: expense.externalId,
+        ...answerTo(expense),
         outcome: 'rejected',
         reasonCode: 'internal_error',
         reasonSv: 'Accounted kan inte spara kvittot just nu. Koppla plattformen på nytt i Accounted och exportera igen.',
@@ -443,7 +586,7 @@ export async function storeSpendExpense(admin: SupabaseClient, expense: SpendExp
       kind: 'answer',
       itemId,
       changedAfterBooking: false,
-      result: { externalId: expense.externalId, outcome: 'rejected', reasonCode: 'receipt_unusable', reasonSv },
+      result: { ...answerTo(expense), outcome: 'rejected', reasonCode: 'receipt_unusable', reasonSv },
     }
   }
   const { error: docsError } = await admin
@@ -495,9 +638,12 @@ async function sendMasterDataIfDue(
  * answer whose reply is lost leaves them marked as what Connect was told.
  * Expenses Connect no longer held (it answered them itself at its deadline,
  * or never offered them) are unmarked again: they come back only when the
- * person exports them again. Answers the ids Connect did not hold, so the
- * run counts only what Connect took. Each chunk is answered only while the
- * run still holds the lease: another run may be answering the same expenses.
+ * person exports them again. So are expenses whose answer named an export
+ * that no longer waits (stale): the person exported them again since, and
+ * Connect offers that export on a later page or run. Answers the ids Connect
+ * did not take, so the run counts only what Connect took. Each chunk is
+ * answered only while the run still holds the lease: another run may be
+ * answering the same expenses.
  */
 async function acknowledge(
   admin: SupabaseClient,
@@ -526,13 +672,22 @@ async function acknowledge(
       chunk.map((answer) => answer.result),
       options.connect,
     )
+    const stale = response.stale ?? []
     if (response.unknown.length > 0) {
       options.log.warn('spend acknowledgement named expenses Connect no longer holds', {
         connectionId: connection.id,
         unknown: response.unknown.length,
       })
-      const unknown = new Set(response.unknown)
-      const ids = chunk.filter((answer) => unknown.has(answer.result.externalId)).map((answer) => answer.itemId)
+    }
+    if (stale.length > 0) {
+      options.log.info('spend acknowledgement named exports that were exported again since; the new export is answered when it comes', {
+        connectionId: connection.id,
+        stale: stale.length,
+      })
+    }
+    if (response.unknown.length > 0 || stale.length > 0) {
+      const notTaken = new Set([...response.unknown, ...stale])
+      const ids = chunk.filter((answer) => notTaken.has(answer.result.externalId)).map((answer) => answer.itemId)
       ids.forEach((id) => unknownItems.add(id))
       if (ids.length > 0) {
         const { error } = await admin
@@ -564,6 +719,7 @@ export async function syncSpendConnection(admin: SupabaseClient, connectionId: s
 
   const claimed = await claimLease(admin, connectionId, now)
   if (!claimed) {
+    // read-error-ignored: another run holds the lease or the connection is not active, so nothing runs either way; the status only names which
     const { data } = await admin.from('spend_connections').select('status').eq('id', connectionId).maybeSingle()
     return { ...result, status: (data as { status: string } | null)?.status === 'active' ? 'locked' : 'inactive' }
   }
@@ -593,9 +749,13 @@ export async function syncSpendConnection(admin: SupabaseClient, connectionId: s
     const settings = resolveSpendSettings(connection.settings)
     const isBookableAccount = await loadBookableAccounts(admin, connection.company_id)
     const periodCache = new Map<string, { locked: boolean; hasFiscalPeriod: boolean }>()
-    const storeContext: StoreContext = { connection, company, settings, isBookableAccount, periodCache, now, receipts: options.receipts }
+    const storeContext: StoreContext = { connection, company, settings, isBookableAccount, periodCache, now, receipts: options.receipts, log }
 
     const maxPages = options.maxPages ?? MAX_PAGES
+    // Where the next page starts, as Connect named it: past the expenses of
+    // the pages read, answered or left waiting for a receipt. Each run starts
+    // at the oldest waiting expense, so those come back with fresh links.
+    let cursor: string | null = null
     for (let page = 0; page < maxPages; page += 1) {
       if (options.deadlineMs !== undefined && Date.now() >= options.deadlineMs) {
         result.stoppedEarly = true
@@ -603,7 +763,12 @@ export async function syncSpendConnection(admin: SupabaseClient, connectionId: s
         break
       }
       await keepLease(false)
-      const answer = await fetchSpendExpenses(connection.company_id, connection.connection_handle, { limit: SPEND_EXPENSES_PAGE_MAX }, options.connect)
+      const answer = await fetchSpendExpenses(
+        connection.company_id,
+        connection.connection_handle,
+        cursor ? { limit: SPEND_EXPENSES_PAGE_MAX, cursor } : { limit: SPEND_EXPENSES_PAGE_MAX },
+        options.connect,
+      )
       pagesRead += 1
       const answers: Array<{ itemId: string; result: SpendAckResult; changedAfterBooking: boolean }> = []
       for (const expense of answer.expenses) {
@@ -631,8 +796,14 @@ export async function syncSpendConnection(admin: SupabaseClient, connectionId: s
         else result.rejected += 1
       }
       if (result.stoppedEarly) break
-      // A page of only deferred expenses would come back unchanged: wait for the next run.
-      if (!answer.more || answers.length === 0) break
+      if (!answer.more) break
+      // The next page starts where this answer says and nowhere else: an
+      // answer that names no cursor (an older service) is read on from the
+      // oldest waiting expense, never from an earlier page's cursor.
+      cursor = answer.nextCursor ?? null
+      if (cursor) continue
+      // Without a cursor a page of only deferred expenses would come back unchanged: wait for the next run.
+      if (answers.length === 0) break
     }
   } catch (err) {
     if (err instanceof SpendLeaseLost) {

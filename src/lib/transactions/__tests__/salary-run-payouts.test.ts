@@ -1,7 +1,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createQueuedMockSupabase, makeTransaction } from '@/tests/helpers'
-import { findSalaryRunPayouts, salaryPayoutLinkProposal, SALARY_RUN_MISSING_HINT } from '../salary-run-payouts'
+import {
+  findSalaryRunPayouts,
+  mergeSalaryRunPayouts,
+  salaryPayoutLinkProposal,
+  salaryRunHref,
+  SALARY_RUN_MISSING_HINT,
+  type SalaryRunPayout,
+} from '../salary-run-payouts'
 
 /**
  * A net-pay bank row a booked salary run already books is offered the link
@@ -125,6 +132,84 @@ describe('findSalaryRunPayouts', () => {
     expect(without_run.size).toBe(0)
   })
 
+  describe('a run the bank has paid and nobody has booked', () => {
+    const paidRun = { ...run, status: 'paid', salary_entry_id: null }
+    const payment = {
+      id: 'po-1',
+      amount: 59696,
+      cash_account_id: 'ca-1930',
+      requested_execution_date: '2026-10-23',
+      matched_transaction_id: null,
+      salary_run_id: 'run-10',
+    }
+    const reads = (payments: unknown[], runs: unknown[] = [paidRun]) =>
+      mock.enqueueMany([{ data: runs }, { data: payments }])
+
+    it('leads the row of its bank payment to the run, whatever the text says', async () => {
+      reads([payment])
+      const { links, to_book } = await findSalaryRunPayouts(supabase, COMPANY, [payout({ description: 'Okänd transaktion' })])
+      expect(links.size).toBe(0)
+      expect(Object.fromEntries(to_book)).toEqual({ 'tx-pay': { salary_run_id: 'run-10', period: '2026-10' } })
+      expect(mock.supabase.from).toHaveBeenCalledWith('payment_orders')
+      expect(salaryRunHref(to_book.get('tx-pay')!)).toBe('/salary/runs/run-10')
+    })
+
+    it('needs the same öre, from the account it was paid from, on a day its debit may land', async () => {
+      for (const other of [{ amount: -59695.99 }, { cash_account_id: 'ca-other' }, { cash_account_id: null }, { date: '2026-10-27' }, { date: '2026-10-21' }]) {
+        reads([payment])
+        expect((await findSalaryRunPayouts(supabase, COMPANY, [payout(other)])).to_book.size).toBe(0)
+      }
+    })
+
+    it('names the run on one row per payment, the closest day first', async () => {
+      reads([payment, { ...payment, id: 'po-2', amount: 20000 }])
+      const { to_book } = await findSalaryRunPayouts(supabase, COMPANY, [
+        payout({ id: 'late', date: '2026-10-26' }),
+        payout({ id: 'near', date: '2026-10-23' }),
+        payout({ id: 'colleague', date: '2026-10-23', amount: -20000 }),
+      ])
+      expect([...to_book.keys()].sort()).toEqual(['colleague', 'near'])
+    })
+
+    it('keeps a payment the bank feed already linked on its own row', async () => {
+      reads([{ ...payment, matched_transaction_id: 'linked' }])
+      const { to_book } = await findSalaryRunPayouts(supabase, COMPANY, [payout({ id: 'other' }), payout({ id: 'linked' })])
+      expect([...to_book.keys()]).toEqual(['linked'])
+    })
+
+    it('reads no payments when no run in the window is paid and unbooked', async () => {
+      for (const status of ['draft', 'review', 'approved']) {
+        mock.enqueueMany([{ data: [{ ...paidRun, status }] }])
+        expect((await findSalaryRunPayouts(supabase, COMPANY, [payout()])).to_book.size).toBe(0)
+      }
+      expect(mock.supabase.from).not.toHaveBeenCalledWith('payment_orders')
+    })
+
+    it("keeps a booked run's link when the payments cannot be read", async () => {
+      const september = { ...paidRun, id: 'run-09', period_month: 9 }
+      mock.enqueueMany([
+        { data: [run, september] },
+        { data: [entry] },
+        { data: [netLeg] },
+        { data: [] },
+        { data: [] },
+        { data: [{ id: 'ca-1930', ledger_account: '1930' }] },
+        { error: { message: 'boom' } }, // payment_orders
+      ])
+      const { links, to_book } = await findSalaryRunPayouts(supabase, COMPANY, [payout(), payout({ id: 'other', amount: -100 })])
+      expect(mock.supabase.from).toHaveBeenCalledWith('payment_orders')
+      expect([...links.keys()]).toEqual(['tx-pay'])
+      expect(to_book.size).toBe(0)
+    })
+
+    it('is offered the link instead once the run is booked', async () => {
+      bookedRunReads(mock)
+      const { links, to_book } = await findSalaryRunPayouts(supabase, COMPANY, [payout()])
+      expect(links.has('tx-pay')).toBe(true)
+      expect(to_book.size).toBe(0)
+    })
+  })
+
   it('throws on a read error (the caller treats it as no suggestion)', async () => {
     mock.enqueueMany([{ error: { message: 'boom' } }])
     await expect(findSalaryRunPayouts(supabase, COMPANY, [payout()])).rejects.toBeTruthy()
@@ -148,5 +233,45 @@ describe('salaryPayoutLinkProposal', () => {
 
   it('the missing-run hint names the tool that creates the run', () => {
     expect(SALARY_RUN_MISSING_HINT).toContain('gnubok_create_salary_run')
+  })
+})
+
+// Bankrader asks a batch of rows at a time: two rows with the same öre on the
+// same account in different batches were each given the run's verifikat.
+describe('mergeSalaryRunPayouts', () => {
+  const hint: SalaryRunPayout = {
+    journal_entry_id: 'je-run',
+    salary_run_id: 'run-10',
+    voucher: 'L12',
+    entry_date: '2026-10-25',
+    period: '2026-10',
+  }
+  const rows = new Map([
+    ['tx-near', payout({ id: 'tx-near', date: '2026-10-24' })],
+    ['tx-far', payout({ id: 'tx-far', date: '2026-10-30' })],
+    ['tx-other-account', payout({ id: 'tx-other-account', date: '2026-10-30', cash_account_id: 'ca-1940' })],
+    ['tx-tie-b', payout({ id: 'tx-tie-b', date: '2026-10-26' })],
+    ['tx-tie-a', payout({ id: 'tx-tie-a', date: '2026-10-24' })],
+  ])
+  const rowOf = (id: string) => rows.get(id)
+
+  it('keeps the hint on the row closest to the verifikat, whichever batch came first', () => {
+    expect(Object.keys(mergeSalaryRunPayouts({ 'tx-far': hint }, { 'tx-near': hint }, rowOf))).toEqual(['tx-near'])
+    expect(Object.keys(mergeSalaryRunPayouts({ 'tx-near': hint }, { 'tx-far': hint }, rowOf))).toEqual(['tx-near'])
+  })
+
+  it('breaks a tie by id, as one read does', () => {
+    expect(Object.keys(mergeSalaryRunPayouts({ 'tx-tie-b': hint }, { 'tx-tie-a': hint }, rowOf))).toEqual(['tx-tie-a'])
+  })
+
+  it('keeps a row on another bank account: another leg', () => {
+    const merged = mergeSalaryRunPayouts({ 'tx-near': hint }, { 'tx-other-account': hint }, rowOf)
+    expect(Object.keys(merged).sort()).toEqual(['tx-near', 'tx-other-account'])
+  })
+
+  it('keeps hints for other verifikat, and a row the list no longer holds', () => {
+    const other = { ...hint, journal_entry_id: 'je-other' }
+    const merged = mergeSalaryRunPayouts({ 'tx-gone': hint, 'tx-far': other }, { 'tx-near': hint }, rowOf)
+    expect(Object.keys(merged).sort()).toEqual(['tx-far', 'tx-gone', 'tx-near'])
   })
 })

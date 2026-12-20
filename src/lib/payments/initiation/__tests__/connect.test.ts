@@ -250,6 +250,16 @@ describe('the operations', () => {
     expect(accepted).not.toHaveProperty('refusalCode')
   })
 
+  // Nordea, 2026-12-18: a payment the bank refused reads CANC once its basket failed, its reason still with it.
+  it('names the reason of a payment the bank refused and then closed as cancelled', async () => {
+    const canc = { providerStatus: 'CANC', status: 'cancelled', messages: ['FORMAT_ERROR'] }
+    expect(await provider(fetchAnswering(200, canc)).getPaymentState(CTX, 'pay-1', 'domestic')).toEqual({ ...canc, refusalCode: 'FORMAT_ERROR' })
+    expect(await provider(fetchAnswering(200, { ...canc, messages: [] })).getPaymentState(CTX, 'pay-1', 'domestic')).not.toHaveProperty('refusalCode')
+    // A warning on a payment that was only cancelled is no refusal, and hides none.
+    expect(await provider(fetchAnswering(200, { ...canc, messages: ['CREDITOR_ACCOUNT_FLAGGED'] })).getPaymentState(CTX, 'pay-1', 'domestic')).not.toHaveProperty('refusalCode')
+    expect(await provider(fetchAnswering(200, { ...canc, messages: ['CREDITOR_ACCOUNT_FLAGGED', 'FORMAT_ERROR'] })).getPaymentState(CTX, 'pay-1', 'domestic')).toMatchObject({ refusalCode: 'FORMAT_ERROR' })
+  })
+
   it('createSigningBasket keys the basket by its sorted payment ids', async () => {
     const fetchMock = fetchAnswering(200, { providerBasketId: 'bask-1' })
     const basket = await provider(fetchMock).createSigningBasket(CTX, ['p-2', 'p-1'])
@@ -585,6 +595,38 @@ describe('toPaymentProviderError', () => {
     expect(toPaymentProviderError(refused, 'createPayment')).toMatchObject({ code: 'OCR_REF_INVALID', retryable: false, outcomeUnknown: false })
     // The signing restart reads FORMAT_ERROR on a refused start: other operations keep it.
     expect(toPaymentProviderError(refused, 'startSigning').code).toBe('FORMAT_ERROR')
+  })
+
+  it("names a refused create by the account Nordea demands, a reason that comes in words under a FORMAT_ERROR alone", () => {
+    const detail = 'FORMAT_ERROR: PlusGiro account must be specified for DebtorAccount.'
+    const refused = new ConnectorCallError('Connector: refused', { code: 'CONNECTOR_PAYMENTS_REFUSED', retryable: false, status: 422, providerCode: 'FORMAT_ERROR', detail })
+    expect(toPaymentProviderError(refused, 'createPayment')).toMatchObject({ code: 'NORDEA_PLUSGIRO_ACCOUNT_REQUIRED', retryable: false, outcomeUnknown: false })
+    expect(toPaymentProviderError(refused, 'startSigning').code).toBe('FORMAT_ERROR')
+  })
+
+  describe('a signing start refused because the payment already has one at the bank', () => {
+    const refused = (providerCode: string, detail: string | null) =>
+      new ConnectorCallError('Connector: refused', { code: 'CONNECTOR_PAYMENTS_REFUSED', retryable: false, status: 422, providerCode, detail })
+
+    // The details as Connect relayed them in 2026-12, the bank's ids replaced.
+    it.each([
+      ['FORMAT_ERROR', 'FORMAT_ERROR: A Payment Authorisation already exist for payment 0d1d0000-0000-4000-8000-000000000001.'],
+      ['FORMAT_ERROR', 'FORMAT_ERROR: Signing basket authorisation 0d1d0000-0000-4000-8000-000000000002 already exists.'],
+      ['RESOURCE_BLOCKED', 'RESOURCE_BLOCKED: A signing basket authorisation already exist for basket 0d1d0000-0000-4000-8000-000000000003'],
+    ])('says so beside the code, which other refusals carry too (%s: %s)', (providerCode, detail) => {
+      expect(toPaymentProviderError(refused(providerCode, detail), 'startSigning')).toMatchObject({ code: providerCode, authorisationExists: true, retryable: false, outcomeUnknown: false })
+    })
+
+    it('says nothing of it for any other refusal, or of any other call', () => {
+      const detail = 'FORMAT_ERROR: A Payment Authorisation already exist for payment 0d1d0000-0000-4000-8000-000000000001.'
+      expect(toPaymentProviderError(refused('FORMAT_ERROR', 'FORMAT_ERROR: Invalid PSU-ID'), 'startSigning').authorisationExists).toBe(false)
+      expect(toPaymentProviderError(refused('FORMAT_ERROR', null), 'startSigning').authorisationExists).toBe(false)
+      // Two messages, each about something else: nothing is read across them.
+      expect(toPaymentProviderError(refused('FORMAT_ERROR', 'FORMAT_ERROR: Invalid authorisation; FORMAT_ERROR: The basket already exists'), 'startSigning').authorisationExists).toBe(false)
+      for (const operation of ['createPayment', 'cancelPayment', 'pollSigning', 'paymentStatus'] as const) {
+        expect(toPaymentProviderError(refused('FORMAT_ERROR', detail), operation).authorisationExists, operation).toBe(false)
+      }
+    })
   })
 
   it('retries later after a provider failure, a rate limit or a bare 5xx', () => {

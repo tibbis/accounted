@@ -326,7 +326,7 @@ describe('gnubok_create_voucher: staging gates', () => {
         'user-1',
         supabase as never,
       ),
-    ).rejects.toThrow(/utanför/i)
+    ).rejects.toMatchObject({ code: 'ENTRY_DATE_OUTSIDE_FISCAL_PERIOD', message: expect.stringMatching(/outside/i) })
   })
 
   it('rejects an account that is neither in the chart nor in BAS 2026', async () => {
@@ -365,6 +365,34 @@ describe('gnubok_create_voucher: staging gates', () => {
         supabase as never,
       ),
     ).rejects.toThrow(/saknas i kontoplanen och finns inte i BAS 2026: 4020/i)
+  })
+
+  it('answers a failed chart read as the failure, never as a chart without the accounts', async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({
+      data: { id: 'fp-1', is_closed: false, period_start: '2026-01-01', period_end: '2026-12-31', name: '2026' },
+      error: null,
+    })
+    // Read as an empty chart, every BAS number passed as one the approval adds.
+    enqueue({ data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } })
+
+    await expect(
+      createVoucher.execute(
+        {
+          entry_date: '2026-05-12',
+          description: 'chart read fails',
+          fiscal_period_id: 'fp-1',
+          lines: [
+            { account_number: '6540', debit_amount: 250, credit_amount: 0 },
+            { account_number: '1930', debit_amount: 0, credit_amount: 250 },
+          ],
+        },
+        'company-1',
+        'user-1',
+        supabase as never,
+      ),
+    ).rejects.toMatchObject({ code: '57014' })
+    expect(findCalls('pending_operations', 'insert')).toHaveLength(0)
   })
 
   it('stages when a BAS 2026 account is merely absent from the chart (engine seeds it)', async () => {
@@ -941,6 +969,8 @@ describe('gnubok_create_voucher: staging gates', () => {
     // existing-IB check: no pointer on the year, no posted IB entry in it
     enqueue({ data: { opening_balances_set: false, opening_balance_entry_id: null, opening_balance_entry: null }, error: null })
     enqueue({ data: [], error: null })
+    enqueue({ data: { period_start: '2026-01-01' }, error: null })
+    enqueue({ data: [], error: null }) // no account the year opens on is left out
     enqueue({
       data: [
         { account_number: '1930', account_name: 'Företagskonto', is_active: true },
@@ -1012,6 +1042,37 @@ describe('gnubok_create_voucher: staging gates', () => {
       message: expect.stringMatching(/redan en ingående balans \(verifikation A-1\)/),
     })
     // Nothing staged.
+    expect(findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+
+  it('is_opening_balance: refuses to stage an event on the first day as the IB (#5524)', async () => {
+    const { supabase, enqueue, findCall } = createQueuedMockSupabase()
+    enqueue({
+      data: { id: 'fp-1', is_closed: false, period_start: '2026-01-01', period_end: '2026-12-31', name: '2026' },
+      error: null,
+    })
+    enqueue({ data: { opening_balances_set: false, opening_balance_entry_id: null, opening_balance_entry: null }, error: null })
+    enqueue({ data: [], error: null })
+    enqueue({ data: { period_start: '2026-01-01' }, error: null })
+    enqueue({ data: [{ account_number: '1510', balance: 250 }], error: null })
+
+    await expect(
+      createVoucher.execute(
+        {
+          entry_date: '2026-01-01',
+          description: 'Aktieägartillskott',
+          fiscal_period_id: 'fp-1',
+          is_opening_balance: true,
+          lines: [
+            { account_number: '1930', debit_amount: 40000, credit_amount: 0 },
+            { account_number: '2093', debit_amount: 0, credit_amount: 40000 },
+          ],
+        },
+        'company-1',
+        'user-1',
+        supabase as never,
+      ),
+    ).rejects.toMatchObject({ code: 'OB_LEAVES_ACCOUNTS_OUT', message: expect.stringMatching(/^The fiscal year opens on .* Accounts it leaves out: 1510\.$/) })
     expect(findCall('pending_operations', 'insert')).toBeUndefined()
   })
 
@@ -1465,6 +1526,53 @@ describe('gnubok_correct_entry: the year\'s opening balance in an open year', ()
     await expect(
       correctEntry.execute({ entry_id: original.id, lines }, 'company-1', 'user-1', supabase as never),
     ).rejects.toMatchObject({ code: 'OPENING_BALANCE_CORRECTION_OWN_FLOW', fiscalPeriodId: 'fp-1' })
+    expect(findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+})
+
+// The verifikat a booked K3 transition was posted with is changed by Återför
+// and booking the transition again under Bokslut while its year is open: a
+// storno and a corrected verifikat would open the transition and book its
+// adjustment beside it (lib/core/bookkeeping/own-correction-flow.ts).
+// Refused at staging, the rule correctEntry runs again at approval.
+describe("gnubok_correct_entry: the K3 transition's verifikat in its open year", () => {
+  const blank = { line_description: null, currency: null, amount_in_currency: null, exchange_rate: null, tax_code: null, dimensions: null, cost_center: null, project: null }
+  const original = {
+    id: '66666666-6666-4666-8666-666666666666',
+    status: 'posted',
+    entry_date: '2026-01-01',
+    description: 'Övergång till K3 (BFNAR 2012:1 kap. 35)',
+    voucher_number: 1,
+    voucher_series: 'A',
+    fiscal_period_id: 'fp-1',
+    correction_of_id: null,
+    reverses_id: null,
+    source_type: 'system',
+    source_id: null,
+    lines: [
+      { account_number: '2091', debit_amount: 20600, credit_amount: 0, ...blank },
+      { account_number: '2240', debit_amount: 0, credit_amount: 20600, ...blank },
+    ],
+  }
+  const lines = [
+    { account_number: '2091', debit_amount: 20000, credit_amount: 0 },
+    { account_number: '2240', debit_amount: 0, credit_amount: 20000 },
+  ]
+
+  it('refuses it with K3_TRANSITION_CORRECTION_OWN_FLOW, naming the verifikat, and stages nothing', async () => {
+    const { supabase, enqueue, enqueueMany, findCall, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: original, error: null })
+    enqueueMany(OPEN_STORNO_TARGET)
+    // The transition that names it.
+    enqueue({ data: { id: 'k3t-1' }, error: null })
+
+    await expect(
+      correctEntry.execute({ entry_id: original.id, lines }, 'company-1', 'user-1', supabase as never),
+    ).rejects.toMatchObject({ code: 'K3_TRANSITION_CORRECTION_OWN_FLOW', journalEntryId: original.id })
+    expect(findCalls('k3_transitions', 'eq')).toEqual([
+      ['company_id', 'company-1'],
+      ['journal_entry_id', original.id],
+    ])
     expect(findCall('pending_operations', 'insert')).toBeUndefined()
   })
 })

@@ -7,7 +7,9 @@ import { decodeBankFile } from '@/lib/import/bank-file/workbook'
 import { UnreadableWorkbookError } from '@/lib/import/shared/workbook-reader'
 import { unrecognizedColumnsMessages } from '@/lib/import/bank-file/columns'
 import { withRouteContext } from '@/lib/api/with-route-context'
-import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { readFormOr400 } from '@/lib/api/read-form'
+import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { dbError } from '@/lib/errors/db-error'
 import type { BankFileFormatId } from '@/lib/import/bank-file/types'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { loadFileAccountMatch, type FileAccountMatch } from '@/lib/cash-accounts/file-account'
@@ -38,7 +40,9 @@ export const POST = withRouteContext(
   async (request, ctx) => {
     const { supabase, companyId, log, requestId } = ctx
 
-    const formData = await request.formData()
+    const read = await readFormOr400(request, log, requestId)
+    if (!read.ok) return read.response
+    const formData = read.form
     const file = formData.get('file') as File | null
     const formatOverride = formData.get('format') as BankFileFormatId | null
 
@@ -74,12 +78,14 @@ export const POST = withRouteContext(
 
       const fileHash = generateFileHash(content)
 
-      const { data: existingImport } = await supabase
+      const { data: existingImport, error: existingError } = await supabase
         .from('bank_file_imports')
         .select('id, status, imported_count, created_at')
         .eq('company_id', companyId)
         .eq('file_hash', fileHash)
-        .single()
+        .maybeSingle()
+      // An unread earlier import is not "never imported": the duplicate refusal would not be given.
+      if (existingError) return errorResponse(dbError(existingError, 'bank_file_imports read failed'), opLog, { requestId })
 
       if (existingImport && existingImport.status === 'completed') {
         return errorResponseFromCode('BANK_FILE_DUPLICATE', opLog, {

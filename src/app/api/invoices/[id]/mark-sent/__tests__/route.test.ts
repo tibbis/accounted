@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
+  createRowsMockSupabase,
   createMockRequest,
   parseJsonResponse,
   createMockRouteParams,
@@ -11,7 +12,18 @@ import {
 
 const { supabase: mockSupabase, enqueue, reset } = createQueuedMockSupabase()
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({ unlinkedVerifikatRefusal: vi.fn(async () => null) }))
+
 const requireAuthMock = vi.fn()
+// The restore of an unbooked draft asks the books on the service role first:
+// here they hold no verifikat for the invoice.
+vi.mock('@/lib/supabase/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/supabase/server')>()),
+  createServiceClient: () => noBooks.supabase,
+}))
+const noBooks = createRowsMockSupabase({ journal_entries: [] })
+
 vi.mock('@/lib/auth/require-auth', () => ({
   requireAuth: (...args: unknown[]) => requireAuthMock(...args),
 }))
@@ -261,6 +273,8 @@ describe('POST /api/invoices/[id]/mark-sent: PDF archival', () => {
     enqueue({ data: company, error: null })
     enqueue({ data: [{ id: 'inv-1' }], error: null })
     mockCreateInvoiceJournalEntry.mockRejectedValue(new Error('Period locked'))
+    enqueue({ data: null, error: null }) // no verifikat was posted
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // restore to draft
 
     const request = createMockRequest('/api/invoices/inv-1/mark-sent', { method: 'POST' })
     const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
@@ -294,10 +308,10 @@ describe('POST /api/invoices/[id]/mark-sent: PDF archival', () => {
     expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
     expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
     expect(body.error.message).toBe(
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet.',
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
     )
     expect(body.error.message_en).toBe(
-      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years, or change the invoice date.',
+      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years, or change the invoice date. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
     )
     // What the send dialog shows, in either language.
     expect(getErrorMessage(body, { locale: 'sv' })).toBe(body.error.message)
@@ -480,9 +494,9 @@ describe('POST /api/invoices/[id]/mark-sent: PDF archival', () => {
   // what is missing, for which date, and the door answers it in both languages.
   it('answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, for a credit note dated where no fiscal year exists', async () => {
     const noYearSv =
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.'
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
     const noYearEn =
-      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again.'
+      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.'
     const creditNote = makeInvoice({
       id: 'credit-1',
       invoice_number: 'KR-F-2026010',
@@ -1016,6 +1030,7 @@ describe('POST /api/invoices/[id]/mark-sent: kontantfaktura, paid at issue (crm#
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip to sent
     const refusal = new AccountsNotInChartError(['1930'])
     mockSettleInvoicePayment.mockResolvedValue({ ok: false, code: 'BOOKKEEPING_ERROR', error: refusal })
+    enqueue({ data: null, error: null }) // made from no webshop order
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // restore to draft
 
     const response = await post(paidBody)

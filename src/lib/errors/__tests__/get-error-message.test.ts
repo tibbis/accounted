@@ -226,6 +226,24 @@ describe('getErrorMessage: unknown-code Error instances never leak raw text (#33
   })
 })
 
+describe('getErrorMessage: a verifikat that is posted and not linked', () => {
+  const entry = getErrorEntry('VOUCHER_POSTED_NOT_LINKED')!
+  const body = (message: string, details: unknown) => ({
+    error: { code: 'VOUCHER_POSTED_NOT_LINKED', message, message_en: entry.message_en, details },
+  })
+
+  it('names the verifikat to open, in both languages', () => {
+    const refusal = body(entry.message_sv, { voucher: 'A7' })
+    expect(getErrorMessage(refusal, { locale: 'sv' })).toBe(`${entry.message_sv} Verifikationen är A7.`)
+    expect(getErrorMessage(refusal, { locale: 'en' })).toBe(`${entry.message_en} The voucher is A7.`)
+  })
+
+  it('leaves a sentence that names it already, and one without a number, as they are', () => {
+    expect(getErrorMessage(body('Verifikation A7 är bokförd.', { voucher: 'A7' }), { locale: 'sv' })).toBe('Verifikation A7 är bokförd.')
+    expect(getErrorMessage(body(entry.message_sv, {}), { locale: 'sv' })).toBe(entry.message_sv)
+  })
+})
+
 describe('getErrorMessage: English locale uses registry English (C9)', () => {
   it('returns the registry English message for a known structured code instead of Swedish', () => {
     const code = 'FISCAL_PERIOD_NOT_FOUND'
@@ -245,22 +263,19 @@ describe('getErrorMessage: English locale uses registry English (C9)', () => {
   })
 })
 
-describe('getErrorMessage: a supplier change left half done', () => {
-  it('says in each language that the invoice moved while its verifikat text did not, never the refusal', async () => {
-    // The envelope the change-supplier route answers, as its dialog hands it over.
+describe('getErrorMessage: a payment for the supplier an invoice no longer has', () => {
+  it('says in each language that the invoice moved and the payment is not recorded', async () => {
+    // The envelope mark-paid and the bank match answer, as their dialogs hand it over.
     const quiet = { error: () => {}, warn: () => {} }
-    const body = (await errorResponseFromCode('SI_CHANGE_SUPPLIER_PARTIAL', quiet, {
-      details: { supplier_id: 's-new', previous_supplier_id: 's-old', journal_entry_id: 'je-1', refused: 'SI_CHANGE_SUPPLIER_PERIOD_LOCKED' },
+    const body = (await errorResponseFromCode('SI_SUPPLIER_CHANGED', quiet, {
+      details: { supplier_id: 's-new', planned_supplier_id: 's-old' },
     }).json()) as unknown
-    const sv = getErrorMessage(body, { statusCode: 500, context: 'supplier_invoice' })
-    const en = getErrorMessage(body, { statusCode: 500, context: 'supplier_invoice', locale: 'en' })
-    expect(sv).toBe(getErrorEntry('SI_CHANGE_SUPPLIER_PARTIAL')!.message_sv)
-    expect(sv).toContain('flyttades till en annan leverantör')
-    expect(en).toBe(getErrorEntry('SI_CHANGE_SUPPLIER_PARTIAL')!.message_en)
+    const sv = getErrorMessage(body, { statusCode: 409, context: 'supplier_invoice' })
+    const en = getErrorMessage(body, { statusCode: 409, context: 'supplier_invoice', locale: 'en' })
+    expect(sv).toBe(getErrorEntry('SI_SUPPLIER_CHANGED')!.message_sv)
+    expect(sv).toContain('bytte leverantör')
+    expect(en).toBe(getErrorEntry('SI_SUPPLIER_CHANGED')!.message_en)
     expect(en).toContain('moved to another supplier')
-    // Neutral on the verifikat: an unbooked invoice has none to name.
-    expect(sv).not.toMatch(/verifikation/i)
-    expect(en).not.toMatch(/verifikat text/i)
   })
 })
 
@@ -955,6 +970,22 @@ describe('getErrorMessage: PT409 database refusals', () => {
     expect(getErrorMessage(err, { locale: 'en' })).toContain('Reverse it (storno)')
   })
 
+  // correct_entry_metadata and correct_entry_lines_inline (20261210142317):
+  // the same verifikat keeps its date and its lines; a storno opens the
+  // transition again, and its text alone is corrected.
+  it.each([
+    ['JOURNAL_RATTELSE_K3_TRANSITION_DATE', 'Texten kan rättas', 'Its text can be corrected'],
+    ['JOURNAL_RATTELSE_K3_TRANSITION_LINES', 'Återför det med storno', 'Reverse it (storno)'],
+  ])("names the way back, a storno, when inline rättelse meets the K3 transition's verifikat (%s)", (name, sv, en) => {
+    const err = { code: 'PT409', message: name }
+    expect(getErrorMessage(err)).toBe(getErrorEntry(name)!.message_sv)
+    expect(getErrorMessage(err)).toContain(sv)
+    expect(getErrorMessage(err)).toContain('storno')
+    expect(getErrorMessage(err, { locale: 'en' })).toBe(getErrorEntry(name)!.message_en)
+    expect(getErrorMessage(err, { locale: 'en' })).toContain(en)
+    expect(getErrorMessage(err, { locale: 'en' })).toContain('storno')
+  })
+
   it('keeps the generic conflict for an unregistered name, never echoing it', () => {
     const message = getErrorMessage({ code: 'PT409', message: 'SOME_UNREGISTERED_REFUSAL' })
     expect(message).toBe('En konflikt uppstod. Ladda om sidan och försök igen.')
@@ -1254,5 +1285,20 @@ describe('AGI_INCOMPLETE_DATA names only what is missing (details.missing_fields
     expect(structured.code).toBe('AGI_INCOMPLETE_DATA')
     expect(structured.message_sv).toBe(PHONE_SV)
     expect(structured.message_en).toBe(PHONE_EN)
+  })
+})
+
+describe('a refusal the browser found itself: a code with no sentence', () => {
+  it('answers with the registry sentence in both languages', () => {
+    const entry = getErrorEntry('INVOICE_VAT_TREATMENT_BUYER_VAT_NUMBER_REQUIRED')!
+    const refusal = { error: { code: 'INVOICE_VAT_TREATMENT_BUYER_VAT_NUMBER_REQUIRED' } }
+    expect(getErrorMessage(refusal, { context: 'invoice' })).toBe(entry.message_sv)
+    expect(getErrorMessage(refusal, { context: 'invoice', locale: 'en' })).toBe(entry.message_en)
+  })
+
+  it('a code nobody registered keeps the context fallback', () => {
+    expect(getErrorMessage({ error: { code: 'NOT_A_CODE' } }, { context: 'invoice' })).toBe(
+      'Kunde inte hantera fakturan. Försök igen.',
+    )
   })
 })

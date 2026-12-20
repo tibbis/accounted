@@ -50,6 +50,62 @@ export const RAML_INLAMNAT_GET = [
   },
 ]
 
+/**
+ * examples/responses/200_kontrollresultat.raml: POST /kontrollera answers the
+ * kontrollresultat itself, its status and resultat at the top level.
+ */
+export const RAML_KONTROLLERA_POST = {
+  status: 'ERROR',
+  resultat: [
+    {
+      status: 'ERROR',
+      kod: '49',
+      beskrivning: 'Det måste finnas ett belopp i fält 49.',
+    },
+  ],
+}
+
+/** examples/responses/200_utkastPOST.raml: POST /utkast nests the kontrollresultat. */
+export const RAML_UTKAST_POST = {
+  sparad: true,
+  last: true,
+  kontrollResultat: { status: 'OK', resultat: [] },
+  signeringsLank: 'signingBaseURL',
+}
+
+/**
+ * A Kontrollera answer with a rimlighetskontroll only, in the RAML shape (the
+ * RAML has no WARNING example): "WARNING: det finns minst ett kontrollfel med
+ * status WARNING. Inga fel med status ERROR förekommer. Deklarationsutkastet
+ * kan ändå skrivas under." (Tjänstebeskrivning 1.6, 4.1.1.2). The text is
+ * RK009's "Text som visas" (4.1.1.6).
+ */
+export const KONTROLLERA_WARNING_ONLY = {
+  status: 'WARNING',
+  resultat: [
+    {
+      status: 'WARNING',
+      kod: '10',
+      beskrivning:
+        'Momsuppgifter avseende utgående moms stämmer inte med momsuppgifter som avser momspliktig försäljning eller uttag, momspliktiga inköp vid omvänd betalningsskyldighet eller import.',
+    },
+  ],
+}
+
+/**
+ * examples/responses/200_utkastGET.raml: GET /utkast/{redovisare}/{redovisningsperiod}.
+ * `last` says whether the draft is locked (Tjänstebeskrivning 1.6, 4.1.1:
+ * "uppgift om deklarationsutkastet är låst eller inte").
+ */
+export const RAML_UTKAST_GET = {
+  redovisningsperiod: '202109',
+  redovisare: '5020000013',
+  sparadTidpunkt: '2019-02-12T08:00:10Z',
+  last: false,
+  kontrollResultat: { status: 'OK', resultat: [] },
+  momsuppgift: { ...ZERO_MOMSUPPGIFT, momspliktigForsaljning: 1000, momspliktigaUttag: 10, momsForsaljningUtgaendeHog: 250 },
+}
+
 /** examples/responses/200_lasPUT.raml: PUT /las/{redovisare}/{redovisningsperiod}. */
 export const RAML_LAS_PUT = {
   locked: true,

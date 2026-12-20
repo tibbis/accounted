@@ -66,7 +66,7 @@ import {
 import { fetchFortnoxAssetPreview } from './lib/import-assets'
 import { countUnderlagOnReplacedCopies } from './lib/replaced-copy-underlag'
 import { countImportedVouchersWithoutUnderlag } from './lib/underlag-not-fetched'
-import { supportsUnderlagImport } from '@/lib/providers/underlag-import'
+import { supportsUnderlagImport, underlagRunLacksVoucherFiles } from '@/lib/providers/underlag-import'
 import { reconcileSupplierInvoiceVouchers } from '@/lib/invoices/bulk-reconcile-supplier-vouchers'
 import { relinkRegistrationVouchers } from './lib/relink-registration-vouchers'
 import { refreshMigratedSupplierPaymentState } from './lib/refresh-migrated-payment-state'
@@ -116,7 +116,7 @@ import { requestCspNonce } from '@/lib/security/csp'
 import { resolveBrandByHost } from '@/lib/branding/resolve'
 import { findUnfinishedConnect } from '@/lib/providers/unfinished-connect'
 import { providerKeyUse, readProviderKeyUseFacts } from './lib/key-use'
-import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { whereMigrationImportInPlace, whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
 
 const moduleLog = createLogger('extensions/arcim-migration')
 
@@ -251,6 +251,7 @@ function requestOrigin(request: Request): string {
     }
     return candidate.origin
   } catch {
+    // A Host header that is not a host: the URL's own origin, as just above.
     return url.origin
   }
 }
@@ -279,7 +280,6 @@ async function buildArcimOAuthUrl(
   provider: ArcimProvider,
   initiatedByUserId: string,
   origin: string,
-  options?: { documentScopes?: boolean },
 ): Promise<string> {
   // Server-side state row: consent id, provider (via the consent), the user who
   // started the flow, expiry and a consumed marker all live in provider_otc.
@@ -293,9 +293,7 @@ async function buildArcimOAuthUrl(
   // above. It deliberately encodes NOTHING. The previous base64url JSON payload
   // was attacker-authored input the callback trusted, so anyone who learned a
   // consent id could redirect their own provider tokens onto that consent.
-  const { url } = await getAuthUrl(provider, otc.code, callbackUrl, {
-    documentScopes: options?.documentScopes,
-  })
+  const { url } = await getAuthUrl(provider, otc.code, callbackUrl)
   return url
 }
 
@@ -442,7 +440,7 @@ export const arcimMigrationExtension: Extension = {
           // completed one out of the newest-10 window, and the wizard then
           // gated Visma/Bokio behind "SIE krävs först" for a company that had
           // imported. Same predicate as the /migrate guard.
-          const { data: latestCompletedSieImport } = await whereSieImportInPlace(
+          const { data: latestCompletedSieImport } = await whereMigrationImportInPlace(
             supabase
               .from('sie_imports')
               .select(SIE_IMPORT_COLUMNS)
@@ -489,21 +487,32 @@ export const arcimMigrationExtension: Extension = {
           // connections list can answer "did everything come in?" after a
           // reload (crm#1410). Display only: a failed read shows nothing.
           const latestDocumentRun = ctx.settings
-            ? await readDocumentImportRun(ctx.settings).catch(() => null)
+            ? await readDocumentImportRun(ctx.settings).catch((error: unknown) => {
+              moduleLog.warn('document import run unavailable', {
+                companyId,
+                error: error instanceof Error ? error.message : String(error),
+              })
+              return null
+            })
             : null
           // Whether the server picks a silent run up again reads the same
           // facts its worker does: the run's connection and the latest ledger
           // import (document-import-continuation.ts).
           const latestDocumentImport = latestDocumentRun
-            ? documentImportRunStatus(
-              latestDocumentRun,
-              Date.now(),
-              documentImportRunFacts(
+            ? {
+              ...documentImportRunStatus(
                 latestDocumentRun,
-                consents.map(c => ({ id: c.id, provider: c.provider as string, createdAt: c.createdAt ?? null })),
-                latestCompletedSieImport ?? null,
+                Date.now(),
+                documentImportRunFacts(
+                  latestDocumentRun,
+                  consents.map(c => ({ id: c.id, provider: c.provider as string, createdAt: c.createdAt ?? null })),
+                  latestCompletedSieImport ?? null,
+                ),
               ),
-            )
+              ...(FORTNOX_DOCUMENT_SCOPES_APPROVED && underlagRunLacksVoucherFiles(latestDocumentRun)
+                ? { voucherFilesNeedReconnect: true as const }
+                : {}),
+            }
             : null
           // Verifikat whose underlag an earlier run left on the copy a re-run
           // migration then reversed (#51): the page offers "Hämta underlag"
@@ -590,18 +599,11 @@ export const arcimMigrationExtension: Extension = {
           companyName,
           orgNumber,
           reconnect,
-          documentScopes,
         } = await request.json() as {
           provider: ArcimProvider
           companyName?: string
           orgNumber?: string
           reconnect?: boolean
-          /**
-           * Reconnect specifically to grant the voucher-attachment scopes.
-           * Only the underlag follow-up sets it, so an ordinary connect never
-           * asks the customer for Arkivplats and Koppla filer.
-           */
-          documentScopes?: boolean
         }
 
         if (!provider) {
@@ -638,9 +640,7 @@ export const arcimMigrationExtension: Extension = {
                 await ctx.settings.set('provider', provider)
               }
               if (providerInfo.authType === 'oauth') {
-                const authUrl = await buildArcimOAuthUrl(stale.id, provider, ctx.userId, await resolveOAuthOrigin(request), {
-                  documentScopes: documentScopes === true,
-                })
+                const authUrl = await buildArcimOAuthUrl(stale.id, provider, ctx.userId, await resolveOAuthOrigin(request))
                 return NextResponse.json({
                   consentId: stale.id,
                   authType: 'oauth',
@@ -842,10 +842,10 @@ export const arcimMigrationExtension: Extension = {
                 details: { provider, reason: error.message },
               })
             }
-            // BL: a valid key whose company never activated the integration
-            // is not a credentials problem; say what actually unblocks it.
-            if (error.kind === 'integration-not-activated') {
-              return errorResponseFromCode('BL_INTEGRATION_NOT_ACTIVATED', moduleLog, {
+            // BL stopped it on its own side: no key typed again can help, so
+            // the answer is the way that works (a SIE file).
+            if (error.kind === 'connection-refused') {
+              return errorResponseFromCode('BL_CONNECTION_REFUSED', moduleLog, {
                 details: { provider, reason: error.message },
               })
             }
@@ -1182,16 +1182,14 @@ export const arcimMigrationExtension: Extension = {
               getErrorEntry('PROVIDER_COMPANY_MISMATCH')?.message_sv,
             )
           }
-          // Björn Lundén via Lundify: the User-Key probe has the same three
-          // verdicts as /submit-token, so show the same registry sentences.
+          // Björn Lundén via Lundify, the only provider whose key is probed
+          // on this door. Lundify handed the key over and the person typed
+          // nothing, so whatever BL answered, "check the key" (what
+          // /submit-token says about a pasted key BL does not know) has no one
+          // to say it to.
           if (error instanceof ProviderTokenInvalidError) {
-            const registryCode = error.kind === 'integration-not-activated'
-              ? 'BL_INTEGRATION_NOT_ACTIVATED'
-              : error.kind === 'company-key-not-found'
-                ? 'BL_COMPANY_KEY_NOT_FOUND'
-                : 'PROVIDER_TOKEN_INVALID'
             return respondWithError(
-              getErrorEntry(registryCode)?.message_sv ?? error.message,
+              getErrorEntry('BL_CONNECTION_REFUSED')?.message_sv ?? error.message,
               callbackConsentId,
             )
           }
@@ -1333,13 +1331,25 @@ export const arcimMigrationExtension: Extension = {
 
           // Check if the company already has completed SIE imports (from manual upload)
           // and which fiscal years they hold: a history longer than one run
-          // continues from the oldest year not imported yet (crm#1686).
-          const { data: completedImports, count: sieImportCount } = await whereSieImportInPlace(
-            supabase
-              .from('sie_imports')
-              .select('fiscal_year_start', { count: 'exact' })
-              .eq('company_id', companyId),
-          )
+          // continues from the oldest year not imported yet (crm#1686). A year
+          // a mailed SIE file's import holds is one of them: /sie-data reads
+          // it as imported (findOverlappingPeriodImports), one base a year.
+          // The SIE data the entities need is the previous system's books,
+          // which a mailed register file is not.
+          const [{ data: completedImports }, { count: sieImportCount }] = await Promise.all([
+            whereSieImportInPlace(
+              supabase
+                .from('sie_imports')
+                .select('fiscal_year_start')
+                .eq('company_id', companyId),
+            ).is('base_import_id', null),
+            whereMigrationImportInPlace(
+              supabase
+                .from('sie_imports')
+                .select('id', { count: 'exact', head: true })
+                .eq('company_id', companyId),
+            ),
+          ])
           const importedFiscalYears = [...new Set(
             ((completedImports ?? []) as { fiscal_year_start: string | null }[])
               .map((row) => (row.fiscal_year_start ? Number(row.fiscal_year_start.slice(0, 4)) : NaN))
@@ -1466,6 +1476,12 @@ export const arcimMigrationExtension: Extension = {
           }
           const { files: sieFiles, failedYears, omittedYears } = fetched
 
+          if (sieFiles.length === 0 && failedYears.length > 0) {
+            // The years exist and no export came back: the first failed year
+            // says why, as in /preview. "No years" is for a source without them.
+            return errorResponseFromCode(failedYears[0].code, moduleLog, { details: { failedYears } })
+          }
+
           if (sieFiles.length === 0) {
             // Name the selection: the explicit years when the picker sent
             // them, else the rolling default window (interpolated so the
@@ -1477,7 +1493,6 @@ export const arcimMigrationExtension: Extension = {
             return errorResponseFromCode('PROVIDER_SIE_NO_YEARS', moduleLog, {
               messageSv: `Inga räkenskapsår ${range} hittades hos leverantören.`,
               messageEn: `No fiscal years available for ${range}.`,
-              ...(failedYears.length > 0 ? { details: { failedYears } } : {}),
             })
           }
 
@@ -1944,7 +1959,7 @@ export const arcimMigrationExtension: Extension = {
           // something against an imported chart of accounts.
           const importsEntities = importAssets
           const { count: completedSieImports } = importsEntities
-            ? await whereSieImportInPlace(
+            ? await whereMigrationImportInPlace(
                 supabase
                   .from('sie_imports')
                   .select('id', { count: 'exact', head: true })
@@ -2313,7 +2328,7 @@ export const arcimMigrationExtension: Extension = {
           try {
             const [allConsents, ledger] = await Promise.all([
               listConsents(companyId),
-              whereSieImportInPlace(
+              whereMigrationImportInPlace(
                 supabase
                   .from('sie_imports')
                   .select('imported_at, created_at')

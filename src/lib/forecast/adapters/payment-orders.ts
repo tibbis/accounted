@@ -25,6 +25,7 @@ import { roundOre } from '@/lib/money'
 import {
   isSkattekontoPaymentUnderway,
   skattekontoPaymentsCovering,
+  type SkattekontoCredit,
   type SkattekontoPaymentSigning,
 } from '@/lib/payments/orders/skattekonto-underway'
 import type { CashFlow, ForecastCaveat, ForecastWindow } from '../types'
@@ -91,8 +92,9 @@ export function paymentOrderFlows(
     if (!executed && !live.has(order.status)) continue
     // A settled supplier payment is recorded on the invoice: nothing left to
     // cover. A manual payment is booked when its debit is linked
-    // (lib/payments/orders/manual-booking.ts), so its debit is in the books too.
-    if (executed && (order.purpose === 'supplier_invoice' || order.purpose === 'manual') && order.matched_at) continue
+    // (lib/payments/orders/manual-booking.ts), and an utlägg payment's claims
+    // with it (lib/expenses/bank-payment-debit.ts), so the debit is in the books too.
+    if (executed && (order.purpose === 'supplier_invoice' || order.purpose === 'manual' || order.purpose === 'expense_payout') && order.matched_at) continue
     if (!isLedgerCurrency(order.currency)) {
       foreign += 1
       continue
@@ -147,16 +149,24 @@ export function paymentOrderFlows(
   return { flows, coverage, skattekontoOrders: orders.filter((o) => o.purpose === 'skattekonto'), caveats }
 }
 
-/** What the skattekonto payments add to the saldo the charges are drawn from (see skattekontoPaymentsCovering). */
+/**
+ * What the skattekonto payments add to the saldo the charges are drawn from
+ * (see skattekontoPaymentsCovering). Every payment on its way, whatever its
+ * day: each is an outflow of its own here, so one that goes out after the
+ * charge it pays late must still meet it, or the forecast counts it twice.
+ */
 export function skattekontoPaymentsInFlight(
   orders: readonly PaymentOrderRow[],
   snapshotFetchedAtMs: number | null,
   nowMs: number = Date.now(),
+  credits: readonly SkattekontoCredit[] | null = null,
 ): number {
   return skattekontoPaymentsCovering(
     orders.filter((o) => isLedgerCurrency(o.currency)),
+    null,
     snapshotFetchedAtMs,
     nowMs,
+    credits,
   )
 }
 
@@ -169,7 +179,7 @@ export async function loadPaymentOrders(supabase: SupabaseClient, companyId: str
     supabase
       .from('payment_orders')
       .select(
-        'id, purpose, status, amount, currency, requested_execution_date, supplier_invoice_id, salary_run_id, cash_account_id, payee_name, reference, executed_at, matched_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at)',
+        'id, purpose, status, amount, currency, requested_execution_date, supplier_invoice_id, salary_run_id, cash_account_id, payee_name, reference, executed_at, matched_at, provider_payment_id, outcome_unknown_at, batch_id, signing:payment_order_batches!fk_payment_orders_batch(status, signing_started_at, created_at)',
       )
       .eq('company_id', companyId)
       .in('status', [...LIVE_STATUSES])

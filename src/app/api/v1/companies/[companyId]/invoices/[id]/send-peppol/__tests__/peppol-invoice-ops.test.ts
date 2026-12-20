@@ -296,7 +296,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send-peppol', () => {
   })
 
   it('404 INVOICE_NOT_FOUND for an invoice outside the company, scoped by company_id', async () => {
-    const client = sendClient({ invoices: { data: null, error: { message: 'no rows' } } })
+    const client = sendClient({ invoices: { data: null, error: null } })
     mockServiceClient.mockReturnValue(client)
     const res = await send()
     expect(res.status).toBe(404)
@@ -372,6 +372,21 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send-peppol', () => {
       vi.stubEnv('USAGE_BILLING_KINDS', 'peppol_send')
       mockServiceClient.mockReturnValue(
         sendClient({ peppol_deliveries: [SENT_COUNT, UNSTAMPED_COUNT, { data: null, error: null, count: 10 }], usage_consents: accepted, company_subscriptions: paying }),
+      )
+      const res = await send()
+      expect(res.status).toBe(201)
+      expect(transport.submit).toHaveBeenCalled()
+    })
+
+    it('sends past the standard cap of 10 a month once the charge is open', async () => {
+      vi.stubEnv('USAGE_BILLING_KINDS', 'peppol_send')
+      mockServiceClient.mockReturnValue(
+        sendClient({
+          peppol_access: { data: { ...ACCESS.data, max_sends: 10 }, error: null },
+          peppol_deliveries: [{ data: null, error: null, count: 10 }, UNSTAMPED_COUNT, { data: null, error: null, count: 10 }],
+          usage_consents: accepted,
+          company_subscriptions: paying,
+        }),
       )
       const res = await send()
       expect(res.status).toBe(201)
@@ -811,7 +826,7 @@ describe('GET /api/v1/companies/:companyId/invoices/:id/peppol', () => {
   })
 
   it('404 INVOICE_NOT_FOUND for an invoice outside the company', async () => {
-    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: { message: 'no rows' } } }))
+    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: null } }))
     const res = await readiness()
     expect(res.status).toBe(404)
     expect((await res.json()).error.code).toBe('INVOICE_NOT_FOUND')
@@ -921,7 +936,7 @@ describe('GET /api/v1/companies/:companyId/invoices/:id/peppol/deliveries', () =
   })
 
   it('404 INVOICE_NOT_FOUND for an invoice outside the company', async () => {
-    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: { message: 'no rows' } } }))
+    mockServiceClient.mockReturnValue(makeClient({ company_members: MEMBER, invoices: { data: null, error: null } }))
     expect((await deliveries()).status).toBe(404)
   })
 

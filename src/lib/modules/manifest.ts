@@ -395,7 +395,8 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     // expense_claims.employee_id references employees: a claim belongs to an employee.
     dependsOn: ['payroll'],
     layer: 'process',
-    uses: ['transactions', 'vat'],
+    // An employee's utlägg is paid through the bank like a salary (lib/expenses/bank-payment.ts).
+    uses: ['payments', 'transactions', 'vat'],
     libFolders: ['expenses', 'mileage'],
     operationPrefixes: ['expense-claims', 'mileage-trips'],
     v1Segments: ['expense-claims', 'mileage-trips'],
@@ -559,7 +560,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     layer: 'process',
     // An utlägg is owed on the liability an employee's expense claim books
     // to (resolveExpenseLiabilityAccount, lib/expenses/payer.ts).
-    uses: ['expenses'],
+    // vat: representation deducts only the VAT the cap allows
+    // (representationVatDeduction, lib/vat/representation-cap.ts).
+    uses: ['expenses', 'vat'],
     libFolders: ['spend'],
     operationPrefixes: ['spend'],
     v1Segments: ['spend'],
@@ -577,7 +580,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     // momsdeklaration boxes (lib/webshop-orders/country-routing.ts).
     // transactions: a booking that names its bank row links it to the
     // verifikat through the link door (lib/webshop-orders/order-bank-row.ts).
-    uses: ['transactions', 'vat'],
+    // payments: a supplier invoice handed over to a connected payment provider
+    // is held to the payment file's own rules (payment-feeds/handoffs.ts).
+    uses: ['payments', 'transactions', 'vat'],
     libFolders: ['webshop-orders'],
     operationPrefixes: ['webshop-orders'],
     v1Segments: ['webshop-orders'],
@@ -624,7 +629,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
       'Bringing books in: SIE and bank file import, migration from other accounting systems, and onboarding of existing books.',
     dependsOn: [],
     layer: 'composite',
-    uses: ['bank-feed', 'invoicing', 'parties', 'skatteverket', 'transactions', 'vat'],
+    // payroll: the employee register import (lib/import/employees) checks and
+    // seals personnummer and reads tax columns the way the employee commands do.
+    uses: ['bank-feed', 'invoicing', 'parties', 'payroll', 'skatteverket', 'transactions', 'vat'],
     libFolders: ['import', 'providers', 'onboarding-books'],
     operationPrefixes: ['imports'],
     v1Segments: ['imports'],
@@ -670,7 +677,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
       'The company\'s capital events wired to the books: dividends from the stämma decision to the payout with the split per holder and KU31, shareholder contributions, and issues and reductions of share capital.',
     dependsOn: ['corporate', 'year-end'],
     layer: 'composite',
-    uses: ['parties'],
+    // deadlines: the KU31 and KU20 last day is the deadline calendar's
+    // kontrolluppgifter date (tax/deadline-config.ts).
+    uses: ['deadlines', 'parties'],
     // bolaget/owner-tax: what the owners need from the company (the K10
     // underlag, loans with owners, board and VD under ABL 21 kap., KU20).
     libFolders: ['bolaget/capital', 'bolaget/owner-tax'],
@@ -702,7 +711,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     dependsOn: [],
     layer: 'surface',
     // capital: the aktiebok's fåmansföretag reading turns the Fåmansbolag knowledge on (agent-skills/profile-knowledge).
-    uses: ['bank-feed', 'capital', 'deadlines', 'inbox', 'transactions'],
+    // spend: the support assistant reads whether the company can connect a card or spend platform (agent/support/spend-offer).
+    // vat: the account proposal is told which country the seller is in (vat/seller-country). Code only: a pure read of the document.
+    uses: ['bank-feed', 'capital', 'deadlines', 'inbox', 'spend', 'transactions', 'vat'],
     libFolders: ['agent', 'agent-context', 'agent-panel', 'agent-skills', 'ai-handoff', 'context-graph'],
     operationPrefixes: [],
     v1Segments: [],
@@ -720,12 +731,18 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     // supplier-invoices: the client list's Väntar på kund and Redo att betala read its attest queues (crm#1569).
     // invoicing: the client list sorts by the byrå's customer number with the customer register's
     // Kundnr collation (lib/customers/sort.ts). Code only: a pure compare, no invoicing data.
-    uses: ['bank-feed', 'deadlines', 'invoicing', 'supplier-invoices'],
+    // parties, skatteverket: the client connect link (lib/clients/connect-link) proves who signs for
+    // the client from the register roles (company-lookup/signatory.ts) and reads and mints the ombud
+    // appointment through the Skatteverket extension's seam. Code only.
+    // transactions: Aktivitet shows a client's waiting proposal with the underlag of the bank row it
+    // books, read as the booking review reads it (lib/transactions/transaction-underlag.ts).
+    uses: ['bank-feed', 'deadlines', 'invoicing', 'parties', 'skatteverket', 'supplier-invoices', 'transactions'],
     // byra-billing: the firm chooses which clients keep full access and who pays.
     libFolders: ['byra', 'byra-billing', 'clients', 'portfolio'],
     // The firm's recurring tasks for agents (#4166): the writes per client, the week across them.
-    operationPrefixes: ['byra-tasks'],
-    v1Segments: ['portfolio', 'byra', 'byra-tasks'],
+    // The client connect link for a firm's own portal (lib/clients/connect-link).
+    operationPrefixes: ['byra-tasks', 'client-links'],
+    v1Segments: ['portfolio', 'byra', 'byra-tasks', 'client-links'],
     jurisdictions: [],
   },
 ]
@@ -784,6 +801,9 @@ export const INFRA_LIB_FOLDERS: readonly string[] = Object.freeze([
   'handles',
   'hooks',
   'http',
+  // Källor: which ways in the gallery shows (bank, mail, Kivra, shops,
+  // Skatteverket, the AI), read across the blocks like the onboarding.
+  'kallor',
   // The published legal documents: versions, provider identity and the
   // recipient list, read by the public pages, the middleware and the
   // acceptance flow.

@@ -305,6 +305,69 @@ describe('bookWebshopDay', () => {
     expect(row(noSplit.id).journal_entry_id).toBeNull()
   })
 
+  it("leaves out an order the Kustom report already booked (#3810), books the rest, and the Kustom day leaves out its open copy", async () => {
+    const a = order()
+    const twin = order()
+    const kustomBooked = order({
+      platform: 'kustom',
+      store_scope: 'M100',
+      order_number: twin.order_number,
+      payment_method: 'kustom',
+      journal_entry_id: 'je-k',
+      manually_voided: false,
+      hidden_at: null,
+    })
+    const kustomOpen = order({
+      platform: 'kustom',
+      store_scope: 'M100',
+      order_number: a.order_number,
+      payment_method: 'kustom',
+      manually_voided: false,
+      hidden_at: null,
+    })
+    seed([a, twin, kustomBooked, kustomOpen])
+    h.db.tables.journal_entries.push({ id: 'je-k', company_id: COMPANY, status: 'posted', voucher_series: 'L', fiscal_period_id: 'fp-2026' })
+
+    const outcome = await bookWebshopDay(ctx(), INPUT)
+    expect(outcome).toMatchObject({
+      ok: true,
+      data: { skipped: [{ webshop_order_id: twin.id, order_number: twin.order_number, code: 'WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE' }] },
+    })
+    expect(row(a.id).journal_entry_id).toBe('je-1')
+    expect(row(twin.id).journal_entry_id).toBeNull()
+
+    // The Kustom day: its row of the order the shop just booked is left out.
+    const kustomDay = await bookWebshopDay(ctx(), { platform: 'kustom', store_scope: 'M100', date: DAY, payment_method: 'kustom' })
+    expect(kustomDay).toMatchObject({ ok: false, code: 'WEBSHOP_DAY_NOTHING_BOOKABLE' })
+    expect(row(kustomOpen.id).journal_entry_id).toBeNull()
+  })
+
+  it('loses the whole day when the Kustom row of one of its orders is posted while the day is booked, and posts nothing', async () => {
+    const a = order()
+    const twin = order()
+    const kustomOpen = order({
+      platform: 'kustom',
+      store_scope: 'M100',
+      order_number: twin.order_number,
+      payment_method: 'kustom',
+      manually_voided: false,
+      hidden_at: null,
+    })
+    seed([a, twin, kustomOpen])
+    // Between the guard and the claim, another request posts the Kustom row.
+    h.createDraftEntry.mockImplementationOnce(async () => {
+      h.db.tables.journal_entries.push({ id: 'je-1', status: 'draft' })
+      h.db.tables.journal_entries.push({ id: 'je-k', company_id: COMPANY, status: 'posted', voucher_series: 'L', fiscal_period_id: 'fp-2026' })
+      row(kustomOpen.id).journal_entry_id = 'je-k'
+      return { id: 'je-1' }
+    })
+    const outcome = await bookWebshopDay(ctx(), INPUT)
+    expect(outcome).toMatchObject({ ok: false, code: 'WEBSHOP_DAY_CHANGED', details: { webshop_order_ids: [twin.id] } })
+    expect(h.commitEntry).not.toHaveBeenCalled()
+    expect(row(a.id).journal_entry_id).toBeNull()
+    expect(row(twin.id).journal_entry_id).toBeNull()
+  })
+
   it('refuses when no order of the day can be booked unattended', async () => {
     seed([order({ vat_breakdown: [] })])
     const outcome = await bookWebshopDay(ctx(), INPUT)
@@ -497,6 +560,41 @@ describe('bookWebshopDay', () => {
       await bookWebshopDay(ctx(), INPUT)
 
       expect(h.createDraftEntry.mock.calls[0][3]).toMatchObject({ voucher_series: 'L' })
+    })
+
+    // The approver reads the series off the dry run, before the verifikat is
+    // numbered in it.
+    describe('stated by the dry run', () => {
+      async function previewedSeries(): Promise<unknown> {
+        h.db.tables.company_settings[0].default_voucher_series_per_source_type = { webshop_order: 'W' }
+        const outcome = await bookWebshopDay(ctx(), INPUT, { dryRun: true })
+        if (!outcome.ok || !outcome.dryRun) throw new Error('expected a preview')
+        return (outcome.preview.journal_entry as { voucher_series?: string }).voucher_series
+      }
+
+      it('is the store\'s for the payment method, over the company\'s', async () => {
+        seedStoreSeries([order()], 'T')
+        expect(await previewedSeries()).toBe('T')
+      })
+
+      it('is the company\'s for webshop orders when the store names none', async () => {
+        seedStoreSeries([order()], null)
+        expect(await previewedSeries()).toBe('W')
+      })
+
+      it('is the reversed verifikat\'s for a released row, over the store\'s', async () => {
+        seedStoreSeries([order({ journal_entry_id: 'je-rev' })], 'T')
+        h.db.tables.journal_entries.push({
+          id: 'je-rev',
+          company_id: COMPANY,
+          source_type: 'webshop_order',
+          status: 'reversed',
+          voucher_series: 'L',
+          fiscal_period_id: 'fp-2026',
+          correction_of_id: null,
+        })
+        expect(await previewedSeries()).toBe('L')
+      })
     })
   })
 

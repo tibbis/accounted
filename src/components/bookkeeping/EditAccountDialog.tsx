@@ -22,6 +22,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
 import { Switch } from '@/components/ui/switch'
 import { useToast } from '@/components/ui/use-toast'
+import { TOAST_MAX_MS } from '@/components/ui/toast-duration'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { PlusIcon, XMarkIcon } from '@/components/icons'
 import DimensionCombobox from '@/components/dimensions/DimensionCombobox'
@@ -147,7 +148,7 @@ export function EditAccountDialog({ open, onOpenChange, account, onSaved }: Edit
             ?.values.find((v) => v.code === code)?.id ?? null
         valueId = findValueId(dims)
         if (!valueId) {
-          const refreshed = await fetchDimensions().catch(() => null)
+          const refreshed = await fetchDimensions().catch(() => null) // null: the value is not found, and the toast below says so
           if (refreshed) {
             // Hand the fresh registry to the shared cache as well.
             void invalidateReferenceData('ref:dimensions')
@@ -205,7 +206,7 @@ export function EditAccountDialog({ open, onOpenChange, account, onSaved }: Edit
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ is_active: checked }),
-    }).catch(() => null)
+    }).catch(() => null) // null: the switch reverts and the toast below says so
     const json = await res?.json().catch(() => null)
     if (!res?.ok) {
       setRules((prev) =>
@@ -232,7 +233,7 @@ export function EditAccountDialog({ open, onOpenChange, account, onSaved }: Edit
     const ruleId = rule.account_dimension_rule_id
     const res = await fetch(`/api/dimensions/rules/${ruleId}`, {
       method: 'DELETE',
-    }).catch(() => null)
+    }).catch(() => null) // null: the toast below says the delete failed
     if (!res?.ok) {
       const json = await res?.json().catch(() => null)
       toast({
@@ -276,6 +277,13 @@ export function EditAccountDialog({ open, onOpenChange, account, onSaved }: Edit
         })
         return
       }
+
+      // Saved, but a momsperiod already filed reads the account differently
+      // now: the server names the periods (Swedish, like the dialog).
+      const saved = (await response.json().catch(() => null)) as { warnings?: Array<{ message?: unknown }> } | null
+      const notice = saved?.warnings?.map((w) => w.message).find((m): m is string => typeof m === 'string' && m !== '')
+      // A warning to read, not a confirmation: the full time a toast gets.
+      if (notice) toast({ title: notice, duration: TOAST_MAX_MS })
 
       onSaved()
       onOpenChange(false)

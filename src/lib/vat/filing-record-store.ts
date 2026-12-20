@@ -26,6 +26,8 @@ import {
 } from '@/lib/tax/deadline-config'
 import { createLinkedReportPeriod } from '@/lib/tax/deadline-generator'
 import { readRecordedEuTradeYears } from '@/lib/tax/fiscal-year-eu-trade'
+import { readIncomeReturnAnswer } from '@/lib/company/income-return-answer'
+import { readVatByraanstand } from '@/lib/company/vat-byraanstand'
 import { helarsmomsHasEuTrade } from '@/lib/reports/eu-trade'
 import { createLogger } from '@/lib/logger'
 import { adjustDeadlineToNextBankingDay } from '@/lib/tax/swedish-holidays'
@@ -321,10 +323,11 @@ export async function listVatFilings(
 }
 
 /**
- * Why ticking a deadline off today cannot stand, or null when it can. A
- * ticked moms deadline is the period's filing record, filed the day of the
- * tick (toRecord), so the tick holds the date rule every other way of
- * recording a filing holds: a declaration is filed after its period ends.
+ * Why ticking a deadline off cannot stand, or null when it can. A ticked
+ * moms deadline is the period's filing record, filed the day of the tick
+ * (toRecord) or the day the tick names (`filedOn`), so the tick holds the
+ * date rule every other way of recording a filing holds: a declaration is
+ * filed after its period ends.
  * Any other deadline, and a moms deadline whose label names no period (it
  * never reads as a filing), is never refused here.
  */
@@ -332,14 +335,14 @@ export async function vatDeadlineTickProblem(
   supabase: SupabaseClient,
   companyId: string,
   deadline: { tax_deadline_type: string | null | undefined; tax_period: string | null | undefined },
-  today: string = todayIsoStockholm(),
+  { today = todayIsoStockholm(), filedOn = today }: { today?: string; filedOn?: string } = {},
 ): Promise<VatFilingDateProblem | null> {
   if (!(VAT_FILING_DEADLINE_TYPES as readonly string[]).includes(deadline.tax_deadline_type ?? '')) return null
   const parsed = vatFilingPeriodFromTaxPeriod(deadline.tax_period)
   if (!parsed || !deadline.tax_period) return null
   const settings = await loadFilingSettings(supabase, companyId)
   return vatFilingDateProblem(
-    { periodType: parsed.period_type, year: parsed.year, period: parsed.period, filedOn: today },
+    { periodType: parsed.period_type, year: parsed.year, period: parsed.period, filedOn },
     today,
     settings.labelFiscalYearEndMonth(deadline.tax_period, parsed.year),
   )
@@ -536,6 +539,8 @@ export interface VatPeriodDeadline extends VatFilingPeriodPlacement {
   due_date: string | null
   /** The period's moms deadline is completed: filed through the connection or marked by hand. */
   filed: boolean
+  /** The deadline list shows the period: it has a row, and nobody dismissed it. */
+  listed: boolean
 }
 
 /** The period's due date and filing state, read the way the filing record reads them. */
@@ -550,6 +555,7 @@ export async function vatPeriodDeadline(
     ...placement(input, settings),
     due_date: row?.due_date ?? (await generatedDueDate(supabase, companyId, input, settings))?.dueDate ?? null,
     filed: row?.is_completed === true,
+    listed: row !== null,
   }
 }
 
@@ -568,7 +574,10 @@ export async function vatPeriodTaxLabel(
  * moved to the next banking day; null when it cannot be placed. A helårsmoms
  * period the nightly job saw EU trade in takes the earlier date, as on the
  * generator's row (vat_eu_trade_fiscal_years); read only for a yearly period
- * whose setting is not on, the one case it changes.
+ * whose setting is not on, the one case it changes. So does the helårsmoms of
+ * a förening that has answered that it files no inkomstdeklaration (SFL 26
+ * kap. 33 b §), read only for a yearly period of a form that answers, and an
+ * enskild firma's byråanstånd moves it to 26 June (36 kap. 6 §).
  */
 async function generatedDueDate(
   supabase: SupabaseClient,
@@ -582,12 +591,17 @@ async function generatedDueDate(
     input.periodType === 'yearly' && row !== null && row.vat_has_eu_trade !== true
       ? await recordedEuTrade(supabase, companyId, fiscalYearEndKey({ endYear: input.year, endMonth }))
       : false
+  const yearly = input.periodType === 'yearly' && row !== null
+  const incomeReturn = yearly ? await readIncomeReturnAnswer(supabase, companyId, row.entity_type) : null
+  const byraanstand = yearly ? await readVatByraanstand(supabase, companyId, row.entity_type) : false
   const instance = getVatDeadlineForPeriod(input.periodType, input.year, input.period, {
     vat_taxable_base_over_40m: row?.vat_taxable_base_over_40m === true,
     entity_type: (row?.entity_type ?? null) as VatDeadlineCalculationSettings['entity_type'],
     fiscal_year_start_month: endMonth % 12 + 1,
     vat_has_eu_trade: row ? helarsmomsHasEuTrade(row.vat_has_eu_trade, booksShowEuTrade) : null,
     vat_filing_method: (row?.vat_filing_method ?? null) as VatDeadlineCalculationSettings['vat_filing_method'],
+    income_return_required: incomeReturn,
+    vat_byraanstand: byraanstand,
   })
   if (!instance) return null
   const dueDate = formatDateISO(adjustDeadlineToNextBankingDay(new Date(instance.year, instance.month, instance.day)))

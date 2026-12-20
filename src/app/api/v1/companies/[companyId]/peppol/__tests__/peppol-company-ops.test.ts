@@ -331,6 +331,17 @@ describe('POST /api/v1/companies/:companyId/peppol/registration', () => {
     expect(transport.registerRecipient).not.toHaveBeenCalled()
   })
 
+  it('answers a failed company settings read as a failure, not as settings missing, and publishes nothing', async () => {
+    const client = ownerClient({ company_settings: { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } } })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post()
+    const body = await res.json()
+    expect(body.error.code).not.toBe('INVOICE_SEND_COMPANY_SETTINGS_MISSING')
+    expect(res.status).toBeGreaterThanOrEqual(500)
+    expect(transport.registerRecipient).not.toHaveBeenCalled()
+    expect(wrote(client)).toBe(false)
+  })
+
   it('422 PEPPOL_REGISTRATION_PERSONAL_NUMBER for a personnummer, on the dry run already', async () => {
     const client = ownerClient({ company_settings: { data: { org_number: '800101-1234', company_name: 'Firma', country: 'SE' }, error: null } })
     mockServiceClient.mockReturnValue(client)
@@ -615,6 +626,40 @@ describe('POST /api/v1/companies/:companyId/peppol/access-request', () => {
     expect(sendEmailMock).toHaveBeenCalledTimes(1)
     const mail = sendEmailMock.mock.calls[0][0] as { subject: string; text: string }
     expect(mail.subject).toContain('E-faktura via Peppol, tillägg')
+    expect(mail.text).toContain("'peppol_addon', 4900, 0")
+  })
+
+  // The API door opens no charge: an order through it asks, whoever pays for the company.
+  it('never opens the add-on itself, even for a company with a payer: the order is mailed to support', async () => {
+    const newRow = { ...requestedRow, included_in_plan: false }
+    const client = makeClient({
+      company_members: role('owner'),
+      company_settings: [SETTINGS, SETTINGS, { data: [PARTICIPANT], error: null }],
+      peppol_access: [
+        { data: null, error: null },                  // no row yet
+        { data: newRow, error: null },                // upsert
+        { data: [ADDON_RULE_ROW], error: null },      // the plan rule reads the open row
+        { data: newRow, error: null },                // summary
+      ],
+      companies: { data: [{ id: COMPANY_ID, team_id: null }], error: null },
+      capability_grants: { data: [STRIPE_GRANT], error: null },
+      // Its own active subscription: the payer a press in the app would open the add-on for.
+      company_subscriptions: { data: { status: 'active', stripe_customer_id: 'cus_1', stripe_subscription_id: 'sub_1' }, error: null },
+      usage_consents: { data: [], error: null },
+      usage_requests: [
+        { data: [], error: null },                    // no open request today
+        { data: { id: 'request-2', created_at: '2026-12-07T10:00:00.000Z' }, error: null },
+      ],
+      profiles: { data: { email: 'owner@example.test' }, error: null },
+    })
+    mockServiceClient.mockReturnValue(client)
+    const res = await post()
+    expect(res.status).toBe(201)
+    expect((await res.json()).data).toMatchObject({ plan_required: false, addon_required: true, access: { status: 'requested', send_enabled: false } })
+    expect(client.calls.filter((c) => c.table === 'usage_consents' && WRITES.has(c.method))).toEqual([])
+    expect(client.calls).toContainEqual(expect.objectContaining({ table: 'usage_requests', method: 'insert', args: [expect.objectContaining({ kind: 'peppol_addon' })] }))
+    const mail = sendEmailMock.mock.calls[0][0] as { text: string }
+    expect(mail.text).toContain('Betalas av: eget abonnemang')
     expect(mail.text).toContain("'peppol_addon', 4900, 0")
   })
 

@@ -8,6 +8,7 @@
  */
 
 import type { BankPaymentsAllowanceDetails } from '@/lib/payments/allowance'
+import type { BankPaymentsTranslator } from '@/lib/payments/orders/failed-payment-reason'
 import type { PaymentOrderStatus } from '@/lib/payments/orders/status'
 import type { VerificationState } from '@/lib/payments/orders/verification-state'
 import { paymentsReadiness, type PaymentAccountContext, type PaymentsReadiness } from '@/lib/payments/orders/readiness'
@@ -15,6 +16,7 @@ import type { DocumentChecks, InvoiceDocumentFacts, InvoiceDocumentSource } from
 // A warning on a payment in to the skattekonto: the shape the route answers with, one definition.
 import type { SkattekontoPaymentWarning } from '@/lib/payments/orders/prepare-skattekonto'
 import type { PaymentPacksView, ScheduledPacks } from '@/lib/stripe/payment-packs'
+import type { OpenSupplierCredit } from '@/lib/supplier-invoices/open-credits'
 
 export type { PaymentOrderStatus, VerificationState, PaymentsReadiness, PaymentPacksView, ScheduledPacks, SkattekontoPaymentWarning }
 
@@ -31,6 +33,35 @@ export interface PayableAccount {
   account_context?: PaymentAccountContext
   /** The company's primary bank account, which a skattekonto inbetalning is booked against. Absent from servers before it. */
   is_primary?: boolean
+  /**
+   * Set only on an account the bank pays no bankgiro or plusgiro number from
+   * (a company's ordinary account at Nordea): the company's PlusGiro account,
+   * which pays them, or null when none is connected. Absent elsewhere.
+   */
+  giro_account_id?: string | null
+  /** A payment from the account is signed by the company's owner alone: the signing says whose BankID it takes (ownerMustSignFor). Absent elsewhere. */
+  owner_must_sign?: boolean
+  /** With owner_must_sign: the server is sure of the owner's number, so the signing asks for none (signerKnownFor). Absent elsewhere. */
+  owner_signs?: boolean
+}
+
+/**
+ * Whether a signing of payments from this account asks for no typed
+ * personnummer. For an account the owner alone signs (owner_must_sign, a sole
+ * trader's private agreement paid through a self-hosted installation's
+ * connector key) only when the server is sure of the owner's number
+ * (owner_signs): a number on file that is not the owner's is no use there.
+ * Elsewhere when the person has a number on file (signer_known). Never a number.
+ */
+export function signerKnownFor(availability: Pick<PaymentsAvailability, 'signer_known' | 'accounts'>, accountId: string | null | undefined): boolean {
+  const account = accountId ? availability.accounts.find((candidate) => candidate.id === accountId) : undefined
+  if (account?.owner_must_sign) return account.owner_signs === true
+  return availability.signer_known
+}
+
+/** Whether payments from this account are signed by the company's owner alone, so the signing says whose BankID it takes. */
+export function ownerMustSignFor(availability: Pick<PaymentsAvailability, 'accounts'>, accountId: string | null | undefined): boolean {
+  return Boolean(accountId) && availability.accounts.some((account) => account.id === accountId && account.owner_must_sign === true)
 }
 
 export interface PaymentsAvailability {
@@ -39,14 +70,18 @@ export interface PaymentsAvailability {
   reason: 'no_provider' | 'not_in_pilot' | 'subscription' | 'sandbox' | null
   provider: string | null
   accounts: PayableAccount[]
-  /** The person has a BankID login on file, so signing needs no typed personnummer. */
+  /** The person has a number on file, so signing needs no typed personnummer. */
   signer_known: boolean
+  /** That number was typed in this company before and may be somebody else's: the signing asks before it starts. Absent from servers before it. */
+  signer_remembered?: boolean
   /** Supplier invoices in another currency can be paid abroad from a SEK account. Absent from servers before it. */
   cross_border?: boolean
   /** Where the company's verification stands; null when payments are not open or it could not be read. Absent from servers before it. */
   verification?: CompanyVerification | null
   /** What stands between the company and a signed payment (lib/payments/orders/readiness). Absent from servers before it. */
   readiness?: PaymentsReadiness
+  /** Connected payment providers supplier invoices can be handed over to. Absent from servers before it. */
+  payment_providers?: Array<{ connection_id: string; name: string }>
 }
 
 /** GET /api/payments/verification: the provider's answer and where the verification stands (lib/payments/orders/verification-state). */
@@ -124,7 +159,7 @@ export interface PaymentOrder {
   bank_confirming?: boolean
   /** Unsigned at the bank in a signing nobody is in, its payments not cancelled: Signera igen restarts it (isSignableAgain). Absent from servers before it. */
   sign_again?: boolean
-  /** Unsigned at the bank in a signing that stopped, kept there because the bank did not confirm its cancel: not on its way, Avbryt lets it go (isKeptInStoppedSigning). Absent from servers before it. */
+  /** Unsigned at the bank in a signing that stopped (the bank did not confirm its cancel, or takes no more BankID on it): not on its way, Avbryt lets it go (isKeptInStoppedSigning). Absent from servers before it. */
   signing_stopped?: boolean
   /** The bank waits for another signatory and takes that signature through the API: Kontrasignera signs it here (lib/payments/orders/second-signature). Absent from servers before it. */
   sign_second?: boolean
@@ -188,6 +223,8 @@ export interface PreparedPreview {
   total_amount: number | null
   currency: string
   replaces_drafts: number
+  /** The paid suppliers' credits still open. Absent from servers before it. */
+  open_credits?: OpenSupplierCredit[]
 }
 
 export interface SigningChallenge {
@@ -225,6 +262,14 @@ export interface SigningView {
   second_signature_here?: boolean
   /** A BankID that ended unsigned: the orders whose payments the bank cancelled, approved again, to sign anew in a new signing (signsAnew). Absent from servers before it. */
   sign_anew?: string[]
+  /** The payments for which the bank refused the whole signing, each with its reason as a code (refusedPaymentTexts). Absent from servers before it. */
+  refused_payments?: Array<{ id: string; code: string }>
+  /**
+   * On a signing start's or restart's answer, and on the signing a refused start left: the bank waits for the BankID of the holder of a
+   * private account, and the person at the screen is not known to be the holder, so the flow says whose BankID it takes
+   * (saysAccountHolderSigns); a poll does not repeat it (keepsAccountHolderSigns). Absent everywhere else.
+   */
+  account_holder_signs?: boolean
   /** bank_confirming: signed, the bank has not confirmed it yet; nothing is left to sign. Absent from servers before it. */
   orders: Array<{ id: string; status: string; provider_status: string | null; outcome_unknown: boolean; bank_confirming?: boolean }>
 }
@@ -253,6 +298,24 @@ export function providerCodeText(t: { has: (key: string) => boolean; (key: strin
   const key = `provider_${code}`
   return t.has(key) ? t(key) : null
 }
+
+/**
+ * Why an invoice was left out of a bank payment, as a sentence; the reason
+ * itself when a newer server names one without a text here. plusgiroAccount is
+ * the company's PlusGiro account by name, null when none is connected: the one
+ * reason that names an account says to pay from it, or how to get one.
+ */
+export function skipReasonText(t: BankPaymentsTranslator, reason: string, plusgiroAccount: string | null): string {
+  const key = `skip_${reason}`
+  return t.has(key) ? t(key, { account: plusgiroAccount ?? 'none' }) : reason
+}
+
+/**
+ * The server's refusal of an account Nordea pays no bankgiro or plusgiro
+ * number from. Its own sentence names the account to pay from, so a dialog
+ * shows it where the account is picked.
+ */
+export const PLUSGIRO_ACCOUNT_REQUIRED = 'PAYMENT_ORDERS_PLUSGIRO_ACCOUNT_REQUIRED'
 
 export class PaymentsClientError extends Error {
   constructor(
@@ -294,18 +357,22 @@ export interface BankPaymentsUsage {
   included_accounts: number
   /** The hard stop. Absent from servers before usage billing (then included_payments). */
   cap_payments?: number
-  /** Whether payments above included_payments can be accepted at unit_price_ore. */
+  /** Whether payments above included_payments are offered at unit_price_ore: the company has a payer, so Fler betalningar opens them. */
   extra_offered?: boolean
-  /** Whether an admin accepted them: payments above included_payments are billed instead of refused. */
+  /** Whether the charge is open: payments above included_payments are billed instead of refused. */
   billed_above_included?: boolean
   /** Whether more would be offered with a subscription of its own: the company has none. */
   subscription_required?: boolean
   /** Whether more will be offered once the company's subscription, started during the trial, has its first charge. */
   subscription_starting?: boolean
+  /** The byrå that pays for the company, when one does: its people open the charge. */
+  byra_name?: string
   /** Öre exkl. moms per payment above included_payments. */
   unit_price_ore?: number
   /** Payments the month still takes. Absent from servers before the cap. */
   remaining_payments?: number
+  /** Approved and waiting for a signature (Att signera). Absent from servers before it was counted: read as 0. */
+  payments_waiting?: number
   extra_payments: number
   extra_accounts: number
 }
@@ -317,6 +384,15 @@ export function fetchBankPaymentsUsage(period?: string): Promise<BankPaymentsUsa
 /** What the month still takes, from a usage answer of any server version. */
 export function remainingBankPayments(usage: BankPaymentsUsage): number {
   return usage.remaining_payments ?? Math.max(0, usage.included_payments - usage.payments_sent)
+}
+
+/**
+ * Room for NEW payments this month: what remains, less the payments already
+ * approved and waiting for a signature, which take their room when they are
+ * signed. The signing of those very payments reads remainingBankPayments.
+ */
+export function roomForNewBankPayments(usage: BankPaymentsUsage): number {
+  return Math.max(0, remainingBankPayments(usage) - (usage.payments_waiting ?? 0))
 }
 
 /** A usage read before packs were bought, with the cap they raised it to (null stays null). */
@@ -353,6 +429,7 @@ export function allowanceRefusalOf(error: unknown): BankPaymentsAllowanceRefusal
     subscription_required: details.subscription_required === true,
     subscription_starting: details.subscription_starting === true,
     unit_price_ore: typeof details.unit_price_ore === 'number' ? details.unit_price_ore : 0,
+    ...(typeof details.byra_name === 'string' ? { byra_name: details.byra_name } : {}),
     remaining: typeof details.remaining === 'number' ? details.remaining : Math.max(0, details.included - details.used),
     requested: typeof details.requested === 'number' ? details.requested : 0,
   }
@@ -362,8 +439,10 @@ export function allowanceRefusalOf(error: unknown): BankPaymentsAllowanceRefusal
  * The signing a refused start left its payments in (details.signing), when
  * the start moved them and they did not go back to approved: held with an
  * unknown outcome, refused by the bank, or waiting unsigned at the bank. The
- * same start can then only be refused again (crm#1357). Null for any other
- * refusal, after which the same start may be tried again.
+ * same start can then only be refused again (crm#1357). So can a start again
+ * the bank refused for good (PAYMENT_SIGNING_NOT_REPEATABLE), whose signing
+ * is stopped. Null for any other refusal, after which the same start may be
+ * tried again.
  */
 export function signingOfRefusedStart(error: unknown): SigningView | null {
   if (!(error instanceof PaymentsClientError)) return null
@@ -388,9 +467,24 @@ export function setPaymentPacks(packs: number): Promise<PaymentPacksSet> {
   return send<PaymentPacksSet>('/api/billing/payment-packs', { method: 'POST', body: JSON.stringify({ packs }) })
 }
 
-/** Begär fler betalningar (POST /api/payments/allowance-requests): support is mailed, an operator answers. */
-export function requestMoreBankPayments(input: { monthlyPaymentsWanted: number; message: string | null }): Promise<{ request_id: string; created_at: string }> {
-  return send<{ request_id: string; created_at: string }>('/api/payments/allowance-requests', {
+/** What Fler betalningar did: opened the charge at once (with the month's usage after it), or sent a request an operator answers. */
+export interface BankPaymentsMoreResult {
+  request_id: string
+  created_at: string
+  /** Absent from servers before the charge could open itself: read as a request. */
+  opened?: boolean
+  /** Who was mailed the request when nothing opened: the byrå that pays, or support. */
+  asked?: 'deciders' | 'support'
+  usage?: BankPaymentsUsage
+}
+
+/**
+ * Fler betalningar (POST /api/payments/allowance-requests): a company with a
+ * payer opens the charge at the price the dialog stated; any other company's
+ * request is mailed to support and an operator answers.
+ */
+export function requestMoreBankPayments(input: { monthlyPaymentsWanted: number | null; message: string | null }): Promise<BankPaymentsMoreResult> {
+  return send<BankPaymentsMoreResult>('/api/payments/allowance-requests', {
     method: 'POST',
     body: JSON.stringify({ monthly_payments_wanted: input.monthlyPaymentsWanted, message: input.message }),
   })
@@ -509,8 +603,8 @@ export interface SkattekontoPaymentPreview {
   requested_execution_date: string
   /** The day asked for when it was no banking day the bank takes. */
   date_moved_from: string | null
-  /** The next charge Skatteverket draws and what the skattekonto lacks for it; null when nothing is due. */
-  due: { date: string; charge: number; balance: number | null; amount: number } | null
+  /** What the skattekonto lacks: for the next charge, or the debt of a saldo below zero; null when nothing is due. */
+  due: { kind: 'charge' | 'negative_balance'; date: string; charge: number; balance: number | null; amount: number } | null
   payee: { type: 'bankgiro'; label: string; name: string }
   reference: { type: 'ocr'; value: string }
   warnings: SkattekontoPaymentWarning[]
@@ -693,6 +787,30 @@ export function prepareManualPayment(input: ManualPaymentInput): Promise<Prepare
       payee: input.payee,
       message: input.message,
       counter_account: input.counterAccount,
+      idempotency_key: input.idempotencyKey,
+    }),
+  })
+}
+
+/** An employee's utlägg paid through the bank, from the Utlägg page (POST /api/payments/orders/expense-payout). */
+export interface ExpensePayoutPaymentInput {
+  claimIds: string[]
+  cashAccountId: string
+  executionDate: string | null
+  /** The message the employee sees; "Utlägg" when empty. */
+  message: string | null
+  /** One per opened form: a second send of the same form returns the same draft. */
+  idempotencyKey: string
+}
+
+export function prepareExpensePayoutPayment(input: ExpensePayoutPaymentInput): Promise<PreparedManualPayment> {
+  return send<PreparedManualPayment>('/api/payments/orders/expense-payout', {
+    method: 'POST',
+    body: JSON.stringify({
+      claim_ids: input.claimIds,
+      cash_account_id: input.cashAccountId,
+      execution_date: input.executionDate,
+      message: input.message,
       idempotency_key: input.idempotencyKey,
     }),
   })

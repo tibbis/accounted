@@ -5,11 +5,15 @@ import type { CompanySendingDomain } from '@/types'
 import { isReservedSenderDomain, isValidHostname } from '@/lib/email/domain-name'
 import { EMAIL_PATTERN } from '@/lib/invoices/email-recipients'
 import { checkSenderDomain } from '@/lib/email/sender-domain-check'
+import { createLogger } from '@/lib/logger'
+
+const log = createLogger('email.invoice-sender')
 
 /**
- * Sender identity for invoice email: the From header's display name and
- * address. Only used when a company has opted in to its own sending domain;
- * otherwise invoice mail keeps the platform sender.
+ * Sender identity for invoice email, and for the signing mails a signer gets
+ * (./signing-mail-sender.ts): the From header's display name and address.
+ * Only used when a company has opted in to its own sending domain; otherwise
+ * the mail keeps the platform sender.
  */
 export interface InvoiceSenderIdentity {
   name: string
@@ -185,6 +189,8 @@ export async function resolveInvoiceSender(
     return entitled ? sender : undefined
   } catch (err) {
     if (err instanceof InvoiceSenderDomainError) throw err
+    // The mail still goes, from the platform sender.
+    log.warn('own sender could not be resolved; using the platform sender', { companyId, error: err })
     return undefined
   }
 }

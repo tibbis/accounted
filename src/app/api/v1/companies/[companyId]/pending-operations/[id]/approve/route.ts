@@ -40,7 +40,7 @@ const ApproveBody = z
     confirmed: z
       .boolean()
       .optional()
-      .describe('Required true for risk_level high: the approver acknowledged that the posting cannot be undone (BFL 5 kap. 5 §).'),
+      .describe('Required true for risk_level high: the person approving has seen what it does.'),
   })
   .strict()
 
@@ -50,15 +50,17 @@ registerEndpoint({
   path: '/api/v1/companies/:companyId/pending-operations/:id/approve',
   summary: 'Approve a pending operation: commit it and answer the outcome.',
   description:
-    'Commits a pending operation now, through the same executor as Godkänn in the app and the MCP approve tool, and answers the operation as committed: `status` committed, `task_state` completed and `result` holding what was created or posted. A high-risk operation (vouchers, corrections, storno, period lock/close, year-end, sends) needs `{"confirmed": true}` once a person has acknowledged it. Approving twice never commits twice: a second approval answers 409 PENDING_OPERATION_NOT_PENDING with the operation as it stands. Approvals are recorded with commit method api_key and the key as actor, and the key\'s unattended commit limit applies.',
+    'Commits a pending operation now, through the same executor as Godkänn in the app and the MCP approve tool, and answers the operation as committed: `status` committed, `task_state` completed and `result` holding the ids of what was created or posted, which depend on `operation_type`. A high-risk operation (vouchers, corrections, storno, period lock/close, year-end, sends) needs `{"confirmed": true}` once a person has acknowledged it. Approving twice never commits twice: a second approval answers 409 PENDING_OPERATION_NOT_PENDING with the operation as it stands. Approvals are recorded with commit method api_key and the key as actor, and the key\'s unattended commit limit applies.',
   useWhen:
     'Your attest or approval flow (or the person it asked) has decided yes on an operation that was staged with `?stage=true` or by an agent.',
   doNotUseFor:
-    'Attesting a supplier invoice under the attest policy (POST /supplier-invoices/{id}/approve). Operations only a person may approve in the app (collections): those answer 403 COLLECTION_ATTESTATION_WEB_ONLY; a rule for automatic booking (create_grant) answers 403 GRANT_NEEDS_PERSON.',
+    'Attesting a supplier invoice under the attest policy (POST /supplier-invoices/{id}/approve). Operations only a person may approve in the app (collections, and an SIE file that came in a mail to the inbox): those answer 403 COLLECTION_ATTESTATION_WEB_ONLY; a rule for automatic booking (create_grant) answers 403 GRANT_NEEDS_PERSON.',
   pitfalls: [
     'Idempotency-Key is mandatory; a retry with the same key and body replays the first answer.',
     'risk_level high without confirmed=true answers 400 PENDING_OPERATION_CONFIRMATION_REQUIRED and commits nothing.',
     'A refused commit names where the operation landed in error.details.pending_operation: status pending means nothing was consumed and it can be approved again once the cause is fixed (e.g. ACCOUNTS_NOT_IN_CHART, UNATTENDED_COMMIT_LIMIT_EXCEEDED); rejected or failed_partial means it is resolved.',
+    '`result` of a `create_supplier_invoice_from_inbox`, a supplier invoice registered from an inbox item: `supplier_invoice_id`, `inbox_item_id`, `registration_journal_entry_id` (the verifikat, or null when registering books nothing yet: kontantmetoden, or a company that books its invoices in a later step), `arrival_number` (ankomstnummer) and, when something needs a person, `warnings` (each a `code`, `message_sv` and `message_en`). An item that got its invoice some other way while the proposal waited answers that invoice: `supplier_invoice_id`, `inbox_item_id` and `idempotent: true`, and nothing is registered twice.',
+    'An invoice that was booked already (the MCP tool gnubok_register_booked_supplier_invoice) is staged as `create_supplier_invoice_from_inbox` too, and its `result` is `supplier_invoice_id`, `supplier_invoice_number`, `payment_reference`, `arrival_number`, `status`, `remaining_amount` and `journal_entry_id` (the verifikat it is booked on).',
     'Needs the pending_operations:approve scope; a key that also stages writes both proposes and decides, so give it only to flows that hold their own approval step.',
   ],
   example: {
@@ -66,9 +68,25 @@ registerEndpoint({
     response: {
       data: {
         ...PENDING_OPERATION_VIEW_EXAMPLE,
+        operation_type: 'create_supplier_invoice_from_inbox',
+        title: 'Leverantörsfaktura: F-2026-118 (Clas Ohlson AB)',
+        preview: {
+          supplier_name: 'Clas Ohlson AB',
+          supplier_invoice_number: 'F-2026-118',
+          invoice_date: '2026-10-14',
+          total: 499,
+          line_count: 1,
+          will_post_journal_entry: true,
+        },
+        agent_reason: null,
         status: 'committed',
         task_state: 'completed',
-        result: { supplier_id: '2c4e…' },
+        result: {
+          supplier_invoice_id: 'a9e0…',
+          inbox_item_id: '1b2c…',
+          registration_journal_entry_id: '9c1e…',
+          arrival_number: 118,
+        },
         resolved_at: '2026-10-15T09:14:03.000Z',
       },
       meta: { request_id: 'req_…', api_version: '2026-05-12' },
@@ -125,6 +143,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       try {
         raw = JSON.parse(text)
       } catch {
+        // A body that cannot be read as JSON is the caller's error: answered as a 400.
         return v1ErrorResponseFromCode('VALIDATION_ERROR', ctx.log, {
           requestId: ctx.requestId,
           details: { field: 'body', message: 'Body is not valid JSON.' },

@@ -34,6 +34,7 @@ import { encryptPersonnummer } from '@/lib/salary/personnummer'
 vi.mock('@/lib/salary/invalidate-calculation', async (original) => ({
   ...(await original<typeof import('@/lib/salary/invalidate-calculation')>()),
   invalidateRunCalculation: vi.fn(async () => null),
+  invalidateRunCalculationAgain: vi.fn(async () => undefined),
 }))
 
 const mockUser = { id: 'user-1', email: 'test@test.se' }
@@ -315,7 +316,11 @@ describe('PATCH /api/salary/runs/[id]/employees/[employeeId]: hourly total hours
 
     expect(status).toBe(200)
     expect(body.data).toMatchObject({ hours_worked: 26, salary_type: 'hourly' })
-    expect(findCalls('salary_run_employees', 'update')[0]![0]).toEqual({ hours_worked: 26 })
+    expect(findCalls('salary_run_employees', 'update')[0]![0]).toEqual({
+      hours_worked: 26,
+      hours_worked_from_calendar: false,
+      calculation_breakdown: null,
+    })
     expect(findCalls('salary_line_items', 'update')[0]![0]).toEqual({ amount: 4875, quantity: 26, unit_price: 187.5 })
   })
 
@@ -334,6 +339,20 @@ describe('PATCH /api/salary/runs/[id]/employees/[employeeId]: hourly total hours
     expect(body.code).toBe('SALARY_RUN_HOURS_FROM_CALENDAR')
     expect(body.error).toContain('kalendern')
     expect(findCalls('salary_run_employees', 'update')).toHaveLength(0)
+  })
+
+  it('refuses with 409 on a run whose pay lines are given, writing nothing', async () => {
+    const { enqueueMany, findCalls } = authed()
+    enqueueMany([{ data: { ...draftRun, external_pay_lines: true } }])
+
+    const response = await patch({ hours_worked: 30 })
+    const { status, body } = await parseJsonResponse<{ error: string; code: string }>(response)
+
+    expect(status).toBe(409)
+    expect(body.code).toBe('SALARY_RUN_PAY_LINES_GIVEN')
+    expect(body.error).toContain('annat system')
+    expect(findCalls('salary_run_employees', 'update')).toHaveLength(0)
+    expect(findCalls('salary_line_items', 'update')).toHaveLength(0)
   })
 
   it('refuses hours for a monthly-paid employee by its own reason', async () => {

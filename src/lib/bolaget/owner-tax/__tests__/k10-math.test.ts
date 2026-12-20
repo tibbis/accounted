@@ -3,13 +3,14 @@
  * after SFS 2025:1361), worked through with the figures of the
  * swedish-tax-planning skill: grundbelopp 4 x 80 600 = 322 400 kr, the
  * lönebaserat utrymme 50 % x (ägarandel x löneunderlag - 8 x 80 600),
- * capped at 50 x own cash pay, interest (omkostnadsbelopp - 100 000) x
+ * capped at 50 x the highest cash pay of the owner or a närstående,
+ * interest (omkostnadsbelopp - 100 000) x
  * (2.55 % + 9 pp) = 11.55 %, sparat utdelningsutrymme carried without
  * uplift, and the takbelopp 90 x 83 400 = 7 506 000 kr.
  */
 import { describe, expect, it } from 'vitest'
-import { computeK10, type K10Input } from '../k10-math'
-import { k10Parameters, supportedK10Years } from '../k10-parameters'
+import { computeK10, payrollShareOf, type K10Input } from '../k10-math'
+import { k10Parameters, serviceCeiling, supportedK10Years } from '../k10-parameters'
 
 const P2026 = k10Parameters(2026)!
 
@@ -102,6 +103,15 @@ describe('computeK10', () => {
     expect(r.dividend_above_ceiling).toBe(171_600)
   })
 
+  it('the takbelopp is 90 IBB of the inkomstår, for the owner and the närstående together per company (57:20 a)', () => {
+    // Skatteverket: "För inkomstår 2026, deklarationen som du lämnar 2027, är det 7 506 000 kronor."
+    expect(serviceCeiling(P2026)).toBe(7_506_000)
+    expect(serviceCeiling(k10Parameters(2027)!)).toBe(7_794_000)
+    const detail = computeK10(input({ div: 8_000_000 })).lines.find((l) => l.key === 'dividend_service')!.detail_sv
+    expect(detail).toContain('7 506 000 kr')
+    expect(detail).toContain('för dig och dina närstående tillsammans från bolaget (57 kap. 20 a § IL)')
+  })
+
   it('sparat utdelningsutrymme is carried forward without uplift', () => {
     const r = computeK10(input({ saved: 100_000, div: 50_000 }))
     expect(line(r, 'saved_space_brought_forward')).toBe(100_000)
@@ -125,13 +135,30 @@ describe('computeK10', () => {
     expect(alone.lines.some((l) => l.key === 'payroll_spouse_share')).toBe(false)
   })
 
-  it('makar with uneven holdings split the joint utrymme per share, each under their own 50 times cap', () => {
+  it('makar with uneven holdings split the joint utrymme per share, each under 50 times the highest pay', () => {
     // 50 % x (2 000 000 - 644 800) = 677 600: 600 shares 406 560, 400 shares 271 040.
-    const anna = computeK10(input({ shares_at_start: 600, payroll: 2_000_000, ownPay: 900_000, spouse: { name: 'Bo', shares_at_start: 400, payroll_share: 800_000 } }))
+    // The higher of the two pays, 5 000, caps both at 50 x 5 000 = 250 000.
+    const anna = computeK10(input({ shares_at_start: 600, payroll: 2_000_000, ownPay: 5_000, spouse: { name: 'Bo', shares_at_start: 400, payroll_share: 800_000 } }))
     const bo = computeK10(input({ shares_at_start: 400, payroll: 2_000_000, ownPay: 5_000, spouse: { name: 'Anna', shares_at_start: 600, payroll_share: 1_200_000 } }))
-    expect(anna.wage_space).toBe(406_560)
+    expect(line(anna, 'wage_space_before_cap')).toBe(406_560)
     expect(line(bo, 'wage_space_before_cap')).toBe(271_040)
+    expect(anna.wage_space).toBe(250_000)
     expect(bo.wage_space).toBe(250_000)
+  })
+
+  it("Skatteverket's makar example: Amy and Gedion, each capped at 50 x Amy's 500 000 (the highest), not 50 x the sum", () => {
+    // Beräkna ditt gränsbelopp, "Lönebaserat utrymme för makar": 4 000 000 kr paid in 2025,
+    // (4 000 000 - 644 800) x 0,5 = 1 677 600, Amy 60 % 1 006 560, Gedion 40 % 671 040,
+    // "högst vara 25 miljoner kronor (50 × 500 000) vardera för Amy och Gedion".
+    const amy = computeK10(input({ shares_at_start: 600, payroll: 4_000_000, ownPay: 500_000, spouse: { name: 'Gedion', shares_at_start: 400, payroll_share: 1_600_000 } }))
+    const gedion = computeK10(input({ shares_at_start: 400, payroll: 4_000_000, ownPay: 500_000, spouse: { name: 'Amy', shares_at_start: 600, payroll_share: 2_400_000 } }))
+    expect(amy.wage_space).toBe(1_006_560)
+    expect(gedion.wage_space).toBe(671_040)
+    expect(line(amy, 'own_pay_cap')).toBe(25_000_000)
+    expect(line(gedion, 'own_pay_cap')).toBe(25_000_000)
+    const own = amy.lines.find((l) => l.key === 'own_pay')!
+    expect(own.label_sv).toBe('Högsta kontanta lön 2025 hos dig eller en närstående')
+    expect(amy.lines.find((l) => l.key === 'own_pay_cap')!.detail_sv).toContain('inte summan')
   })
 
   it('a share held part of the year before counts only the pay paid while it was held (57:16 a)', () => {
@@ -241,5 +268,13 @@ describe('computeK10: inkomstår 2027', () => {
     // 10 000 000 - 761 880 = 9 238 120 above the gränsbelopp, at most 7 794 000 of it as tjänst.
     expect(r.dividend_service).toBe(7_794_000)
     expect(r.dividend_above_ceiling).toBe(1_444_120)
+  })
+})
+
+describe('the owner share of the löneunderlag', () => {
+  it('divides the pay over the shares exactly, not on the float quotient', () => {
+    // 600 000,60 × 3 ÷ 8 is exactly 225 000,225 kr: 225 000,23. The float
+    // computation gave 225 000,22499…, which rounded to 225 000,22.
+    expect(payrollShareOf({ shares: 3, total_shares: 8, payroll_base: 600_000.6 })).toBe(225_000.23)
   })
 })

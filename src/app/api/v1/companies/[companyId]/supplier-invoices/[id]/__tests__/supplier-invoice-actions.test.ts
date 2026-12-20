@@ -22,6 +22,16 @@ beforeAll(() => {
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||= 'test-anon-key'
 })
 
+// Read in lib/payments/provider-handoffs.ts; no invoice here is with a payment provider unless a test says so.
+const handoffs = vi.hoisted(() => ({
+  loadOpenProviderHandoffs: vi.fn(async () => new Map<string, unknown>()),
+  wasHandedToProvider: vi.fn(async () => false),
+}))
+vi.mock('@/lib/payments/provider-handoffs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/payments/provider-handoffs')>()),
+  ...handoffs,
+}))
+
 vi.mock('@/lib/auth/api-keys', async () => {
   const actual = await vi.importActual<typeof import('@/lib/auth/api-keys')>('@/lib/auth/api-keys')
   return { ...actual, validateApiKey: vi.fn(), createServiceClientNoCookies: vi.fn() }
@@ -646,15 +656,16 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/change-supplie
     expect((await res.json()).error.code).toBe('SI_NOT_FOUND')
   })
 
-  it('moves an unbooked invoice to the right supplier, guarded on what it read, and books nothing', async () => {
+  it('moves an unbooked invoice to the right supplier in one database call, holding what it read, and books nothing', async () => {
     const client = makeClient({
       company_members: OWNER,
-      supplier_invoices: [{ data: unpaid() }, { data: [] }, { data: [{ id: SI_ID }] }],
+      supplier_invoices: [{ data: unpaid() }, { data: [] }],
       suppliers: [supplier(WRONG, 'Fel AB'), supplier(RIGHT, 'Rätt AB')],
       supplier_invoice_payments: { data: [] },
       supplier_invoice_attestations: { data: [] },
       supplier_payment_batch_items: { data: [] },
       payment_orders: { data: [] },
+      rpc: { data: { ok: true, corrected_journal_entry_id: null }, error: null },
     })
     mockServiceClient.mockReturnValue(client)
     const res = await post({ supplier_id: RIGHT })
@@ -666,9 +677,19 @@ describe('POST /api/v1/companies/:companyId/supplier-invoices/:id/change-supplie
       changed: true,
       corrected_journal_entry_id: null,
     })
-    expect(client.calls).toContainEqual({ table: 'supplier_invoices', method: 'update', args: [{ supplier_id: RIGHT }] })
-    expect(client.calls).toContainEqual({ table: 'supplier_invoices', method: 'eq', args: ['supplier_id', WRONG] })
-    expect(client.calls.some((c) => c.method === 'rpc' && !isIdempotencyClaim(c))).toBe(false)
+    expect(client.rpc).toHaveBeenCalledWith(
+      'change_supplier_invoice_supplier',
+      expect.objectContaining({
+        p_company_id: COMPANY_ID,
+        p_supplier_invoice_id: SI_ID,
+        p_user_id: 'user-1',
+        p_from_supplier_id: WRONG,
+        p_to_supplier_id: RIGHT,
+        p_new_description: null,
+      }),
+    )
+    // The move is the function's: no write of the invoice from here.
+    expect(client.calls.some((c) => c.table === 'supplier_invoices' && WRITES.has(c.method))).toBe(false)
   })
 
   it('refuses an attested invoice (409 SI_CHANGE_SUPPLIER_ATTESTED) and writes nothing', async () => {

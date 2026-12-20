@@ -72,6 +72,16 @@ export function roundOre(n: number): number {
   return shiftDecimal(Math.round(shiftDecimal(n, 2)), -2)
 }
 
+/**
+ * Round to `places` decimals by roundOre's rule, for a figure that keeps more
+ * decimals than money does: a unit price (Peppol BT-146 is unbounded) or a
+ * discount percentage. roundOre is the case places = 2.
+ */
+export function roundDecimals(n: number, places: number): number {
+  if (n === 0 || !Number.isFinite(n)) return n
+  return shiftDecimal(Math.round(shiftDecimal(n, places)), -places) + 0
+}
+
 /** A finite number's shortest round-trip decimal as an integer and its count of decimals: 1.005 → [1005n, 3]. */
 function decimalDigits(n: number): [bigint, number] {
   const [mantissa, e] = String(Math.abs(n)).split('e')
@@ -94,24 +104,32 @@ function pow10(exponent: number): bigint {
  * (33.33 × 11.5 is 383.29499… as a double, 383.295 in decimals: 383.30).
  */
 export function multiplyOre(a: number, b: number): number {
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return Number.NaN
+  return multiplyDivideOre(a, b, 1)
+}
+
+/**
+ * `a × b ÷ c` rounded to the öre, half away from zero, computed exactly on the
+ * decimals the three numbers are written with (multiplyOre is the case c = 1,
+ * so the two share one rounding): a share of an
+ * amount (the VAT on the capped part of a receipt) whose float product and
+ * quotient can land on the wrong side of a half öre (37,62 × 300 ÷ 304 is
+ * exactly 37,125 kr: 37,13, where the floats give 37,12). NaN when c is 0.
+ */
+export function multiplyDivideOre(a: number, b: number, c: number): number {
+  if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c) || c === 0) return Number.NaN
   if (a === 0 || b === 0) return 0
   const [da, sa] = decimalDigits(a)
   const [db, sb] = decimalDigits(b)
-  const product = da * db
-  const scale = sa + sb
-  let ore: bigint
-  if (scale <= 2) {
-    ore = product * pow10(2 - scale)
-  } else {
-    const divisor = pow10(scale - 2)
-    ore = product / divisor
-    if ((product % divisor) * BigInt(2) >= divisor) ore += BigInt(1)
-  }
-  // Parsed from the decimal string: the nearest double to the exact öre amount.
+  const [dc, sc] = decimalDigits(c)
+  // a × b ÷ c in öre is (da × db ÷ dc) × 10^(sc - sa - sb + 2).
+  const exponent = sc - sa - sb + 2
+  const numerator = exponent >= 0 ? da * db * pow10(exponent) : da * db
+  const denominator = exponent >= 0 ? dc : dc * pow10(-exponent)
+  let ore = numerator / denominator
+  if ((numerator % denominator) * BigInt(2) >= denominator) ore += BigInt(1)
   const magnitude = Number(`${ore.toString()}e-2`)
-  // A plain 0 under half an öre, never -0, as roundOre.
-  return a < 0 !== b < 0 && magnitude !== 0 ? -magnitude : magnitude
+  const negative = (a < 0) !== (b < 0) !== (c < 0)
+  return negative && magnitude !== 0 ? -magnitude : magnitude
 }
 
 /**
@@ -230,6 +248,16 @@ export function isZeroOre(n: number): boolean {
  */
 export function sumOre(values: readonly number[]): number {
   return roundOre(values.reduce((acc, v) => acc + v, 0))
+}
+
+/**
+ * At most two decimals, as a numeric(_, 2) column keeps them: a value with
+ * more would be stored rounded, different from the one sent. Compares within
+ * a millionth of an öre, so binary representation (1.13 * 100 is
+ * 112.99999999999999) does not refuse a value typed with two decimals.
+ */
+export function atMostTwoDecimals(value: number): boolean {
+  return Math.abs(value * 100 - Math.round(value * 100)) < 1e-6
 }
 
 /**
@@ -393,6 +421,38 @@ export function parseAmountInput(input: string | null | undefined): number | nul
   if (n === null) return null
   const rounded = roundOre(n)
   return rounded === 0 ? 0 : rounded
+}
+
+/**
+ * Parse a decimal number typed into a text field, read by the app's language,
+ * `decimal` being its decimal mark. As written: no rounding (round with
+ * `roundOre` where the figure is money to the öre). Null when the text is not
+ * one number.
+ *
+ * A text field, not an <input type="number">: Chrome reads a number field by
+ * the browser's own language, not the page's, so in an English Chrome
+ * "100,50" became 10050.
+ * - Swedish (','): as parseDecimalInput reads it, a comma or a dot decimal and
+ *   space-grouped thousands, so "10,000" is ten.
+ * - English ('.'): a dot decimal and comma-grouped thousands, so "10,000" is
+ *   ten thousand, as an English Chrome's number field read it. A comma that
+ *   cannot group thousands ("100,50", "1.234,56") is a decimal comma, the
+ *   only decimal key a phone set to a Swedish region offers, and so is a
+ *   comma after a first group that starts with a zero ("0,500" is 0.5).
+ * The sign is read here: "-0,500" is the negation of "0,500" in both.
+ *
+ * The verifikat rows' amount fields read by the same rule
+ * (lib/bookkeeping/kontering-amount-entry.ts, readKonteringAmount), rounded
+ * to the öre, and that field takes one sign off before it reads, so its
+ * zero-group test never sees one. It keeps its own copy rather than calling
+ * this one: on text with two signs ("--0,005") the two give different
+ * answers, and the verifikat rows read every input as they did.
+ */
+export function parseDecimalInputByLanguage(input: string | null | undefined, decimal: DecimalMark): number | null {
+  if (input == null) return null
+  if (decimal === ',') return parseDecimalInput(input)
+  if (/^[-−]?0\d{0,2},/.test(input.replace(/\s/g, ''))) return parseDecimalInput(input)
+  return parseWithDecimalMark(compactAmountText(input), '.') ?? parseDecimalInput(input)
 }
 
 /**

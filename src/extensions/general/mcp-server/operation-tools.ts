@@ -231,7 +231,7 @@ export function createOperationTools(operations: readonly AnyOperation[], deps: 
 
     const stage = binding.stage
     if (!stage) {
-      throw new Error(`operation ${op.id} is a write without mcp.stage: MCP writes stage unless they are direct`)
+      throw codedRefusal('INTERNAL_ERROR', `operation ${op.id} is a write without mcp.stage: MCP writes stage unless they are direct`)
     }
     // Every operation input is listed, including one only a refusal asks for
     // (DOC_ROW_MISMATCH's mismatch_reason): a client that validates against
@@ -261,7 +261,7 @@ export function createOperationTools(operations: readonly AnyOperation[], deps: 
         // The preview runs every check the commit will run, so a staged
         // operation that could never commit is refused here, not at approval.
         const preview = await op.run(
-          { supabase, companyId, userId, log: log.child({ operation: op.id }) },
+          { supabase, companyId, userId, log: log.child({ operation: op.id }), forApproval: true },
           input,
           { dryRun: true },
         )

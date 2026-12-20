@@ -9,7 +9,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import { createLogger } from '@/lib/logger'
-import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersGet, webshopOrdersList } from '../webshop-orders'
+import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersCreateInvoice, webshopOrdersGet, webshopOrdersList } from '../webshop-orders'
 import { webshopOrderBookingStatus } from '@/lib/webshop-orders/booking-status'
 import { webshopOrderWarnings } from '@/lib/webshop-orders/service'
 import { resolveOrderFx } from '@/lib/webshop-orders/book-order'
@@ -58,6 +58,7 @@ function order(overrides: Partial<WebshopOrder> = {}): WebshopOrder {
     customer_city: null,
     customer_vat_number: null,
     ships_nothing: false,
+    ships_everything: false,
     payment_method: 'shopify_payments',
     payment_method_title: null,
     gateway_reference: null,
@@ -72,6 +73,7 @@ function order(overrides: Partial<WebshopOrder> = {}): WebshopOrder {
     manually_voided: false,
     hidden_at: null,
     hidden_by: null,
+    hidden_by_payment_method: false,
     created_at: '2026-10-14T10:00:00Z',
     updated_at: '2026-10-14T10:00:00Z',
     ...overrides,
@@ -108,6 +110,13 @@ describe('webshop-orders: contract', () => {
     })
     expect(webshopOrdersBook.mcp?.name).toBe('gnubok_book_webshop_order')
     expect(webshopOrdersBook.mcp?.stage?.pendingType).toBe('book_webshop_order')
+  })
+
+  it('names the refusals of the same order from Kustom and from the shop feed to an agent (#3810)', () => {
+    for (const code of ['WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE', 'WEBSHOP_ORDER_BOOKED_FROM_BOTH_SOURCES', 'WEBSHOP_ORDER_BOOKS_FROM_SHOP_FEED']) {
+      expect(webshopOrdersBook.errorCodes).toContain(code)
+      expect(webshopOrdersCreateInvoice.errorCodes).toContain(code)
+    }
   })
 
   it('books a day as a high-risk, irreversible bookkeeping:write staged as book_webshop_day, pinning the reviewed rows', () => {
@@ -211,6 +220,17 @@ describe('webshopOrderWarnings', () => {
       codes(order({ customer_country: 'US', vat_breakdown: [{ rate: 0, net: 125, tax: 0 }], total_tax: 0 })),
     ).toEqual(['country_outside_sweden', 'zero_rate_foreign'])
     expect(codes(order({ currency: 'EUR' }))).toEqual(['foreign_vat'])
+  })
+
+  it('flags a payment method the store does not book straight from the order', () => {
+    const withMode = (mode: string) =>
+      ({ payment_method_account_map: { shopify_payments: { mode } } }) as unknown as WebshopStoreSettings
+    expect(codes(order(), withMode('invoice'))).toEqual(['invoice_mode_method'])
+    expect(codes(order(), withMode('not_booked'))).toEqual(['not_booked_here_method'])
+    // A refund is shown when its order is booked here: it says which account.
+    const refund = order({ row_type: 'refund', total: -125, total_tax: -25, total_sek: -125, vat_breakdown: [{ rate: 25, net: -100, tax: -25 }] })
+    expect(codes(refund, withMode('invoice'))).toEqual([])
+    expect(codes(refund, withMode('not_booked'))).toEqual(['not_booked_here_refund'])
   })
 
   it('flags a non-Swedish VAT rate and a missing VAT split', () => {

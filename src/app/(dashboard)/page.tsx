@@ -5,16 +5,16 @@ import { cookies } from 'next/headers'
 import DashboardContent from '@/components/dashboard/DashboardContent'
 import { ChecklistSkeleton, PanesSkeleton } from '@/components/dashboard/HemSkeletons'
 import { HemDone } from '@/components/dashboard/HemDone'
-import { HemAgentQuestions } from '@/components/dashboard/HemAgentQuestions'
+import { HemGjortLazy } from '@/components/dashboard/HemGjortLazy'
+import { HemPhoneUpload } from '@/components/dashboard/HemPhoneUpload'
 import { HEM_ACTION_SLOT_ID } from '@/components/dashboard/hem-slot'
 import { parseHemView } from '@/components/dashboard/need-model'
 import { RefreshWhenRestored } from '@/components/system/RefreshWhenRestored'
 import { COMPANY_PICKED_COOKIE } from '@/lib/company/context'
-import { hasSkatteverketOmbudReadAccess } from '@/lib/skatteverket/ombud-access'
 import { isCockpitLandingRole } from '@/lib/company/home-domain'
+import { resolveStartPath } from '@/lib/company/start-page-server'
+import { HEM_HREF } from '@/lib/navigation/hem-address'
 import { decideHemGate } from '@/lib/onboarding/hem-gate'
-import { readAiConnection, readFirstTaskClient } from '@/lib/onboarding/ai-clients.server'
-import { createServiceClient } from '@/lib/supabase/server'
 import {
   getDashboardAuthContext,
   getDashboardCompanyId,
@@ -24,8 +24,8 @@ import {
 } from './request-context'
 import { HemChecklistSection, HemLeftAfterKnownSection, HemNoticesSection, HemPanesSection } from './hem-sections'
 import { HemFirstThingSection } from './hem-first-thing-section'
-import { asksAboutAgentQuestions } from './hem-reads'
 import { isHemFirstThingEnabled } from '@/lib/onboarding/first-thing-rollout'
+import { isAttGoraListEnabled } from '@/lib/env/att-gora-list-switch'
 import { PageHeader } from '@/components/ui/page-header'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { getTranslations } from 'next-intl/server'
@@ -38,13 +38,15 @@ export const dynamic = 'force-dynamic'
 // the journal-line YTD aggregation, unpaid-invoice totals and deadline
 // queries are gone and the page got faster.
 //
-// Streaming: the page itself awaits only what the greeting shell and the
-// redirects need (settings, profile, the Skatteverket flag).
+// Streaming: the page itself awaits only what the bar and the redirects need
+// (the memberships and the settings, which the layout reads too).
 // The notice line, the setup checklist and the Att göra + Fortsätt panes are
 // async server components behind their own <Suspense> (hem-sections.tsx),
 // so ~30 queries fill three blocks in as they land instead of holding the
-// whole page behind the slowest one. RSC streaming applies to client
-// navigations too, not only hard loads.
+// whole page behind the slowest one. What a block shows is read in that
+// block (hem-reads.ts shares the reads several need): a read the page waits
+// for starts every one of those queries that much later. RSC streaming
+// applies to client navigations too, not only hard loads.
 
 export default async function DashboardPage({
   searchParams,
@@ -54,6 +56,10 @@ export default async function DashboardPage({
   const query = (await searchParams) ?? {}
   const vy = parseHemView(query.vy)
   const initialStep = (Array.isArray(query.steg) ? query.steg[0] : query.steg) ?? null
+  // The bare address is the app's front door (a bookmark, a typed address, the
+  // installed app, the logo): it opens the person's start page. Any query
+  // names something on Hem, and Hem's own links carry one (HEM_HREF).
+  const frontDoor = Object.values(query).every((value) => value === undefined)
   const [{ supabase, user }, companyId] = await Promise.all([
     getDashboardAuthContext(),
     getDashboardCompanyId(),
@@ -99,47 +105,14 @@ export default async function DashboardPage({
 
   const now = new Date()
 
-  // Service role for the agent-connection read below: api_keys' SELECT
-  // policy is company_id IN user_company_ids() (20260330130000), so through
-  // the user client a key minted companyless (company_id NULL, the connect-
-  // before-signup flow) or bound to a company the user has since archived or
-  // left is invisible, and the agent would read as not connected for exactly
-  // the user who just connected. The query filters on user_id explicitly,
-  // so no other user's rows are reachable.
-  const serviceClient = await createServiceClient()
-
-  const [
-    settingsRes,
-    { count: skatteverketTokenCount },
-    aiConnection,
-    skvOmbudReadAccess,
-  ] =
-    await Promise.all([
-      getDashboardSettings(),
-      // The Skatteverket promo below the panes needs this flag in the shell;
-      // the checklist section reads it again for its own step (cheap head count).
-      // 'id', never '*': the token columns are withheld from end-user roles.
-      supabase.from('skatteverket_tokens').select('id', { count: 'exact', head: true }).eq('user_id', user.id).eq('company_id', companyId).eq('status', 'active'),
-      // Is an agent connected (the checklist's connect step and the
-      // kopplingar chip), and which of Claude / ChatGPT / Grok it is when
-      // known (the Att göra row's AI action): one read, one answer for every
-      // surface. Keyed on the user, not the company: the connection follows
-      // the person. Throws on a failed read: guessing "not connected" would
-      // re-open the connect step for a connected user.
-      readAiConnection(serviceClient, user.id),
-      // Accounted as ombud counts as connected too (lib/skatteverket/ombud-access.ts).
-      hasSkatteverketOmbudReadAccess(companyId),
-    ])
-
-  // A key only proves the sign-in. Until an agent has worked, Hem asks for a
-  // first task (Kopplingar chip), and that chip is the page's agent prompt.
-  const firstTask = await readFirstTaskClient(serviceClient, user.id, aiConnection)
-
   // A FAILED settings read must not masquerade as "onboarding not done":
   // that sent fully onboarded users back to the wizard on a transient query
   // failure (issue #1053). Throw to the error boundary (retryable) and only
   // redirect on a genuinely incomplete or missing settings row.
-  const { data: settings, error: settingsError } = settingsRes
+  const [{ data: settings, error: settingsError }, startPath] = await Promise.all([
+    getDashboardSettings(),
+    frontDoor ? resolveStartPath(supabase, user.id, companyId) : '/',
+  ])
   if (settingsError) {
     throw new Error(`company_settings fetch failed: ${settingsError.message}`)
   }
@@ -160,6 +133,11 @@ export default async function DashboardPage({
   // `!settings` cannot be true once the gate says 'render' (a missing row
   // reads as not onboarded); it is here to narrow the type for the code below.
   if (hemGate === 'onboarding' || !settings) redirect('/onboarding')
+
+  // People stay signed in for months, so the sign-in landing alone never
+  // reached them: the choice (lib/company/start-page.ts) holds here too, after
+  // the gates above. '/' is no choice, or one this person cannot open.
+  if (startPath !== '/') redirect(startPath)
 
   const initialSetup = {
     path: settings.initial_setup_path ?? null,
@@ -184,30 +162,11 @@ export default async function DashboardPage({
         userId={user.id}
         now={now}
         initialSetup={initialSetup}
-        hasMcpKey={aiConnection.connected}
         vatRegistered={settings.vat_registered}
         momsPeriod={settings.moms_period ?? null}
       />
     </Suspense>
   ) : null
-
-  // The ask whether Accounted's question agent may ask the company, under
-  // the headline before Kom igång: an owner or admin of a company with the
-  // question list switched on that has not answered (asksAboutAgentQuestions;
-  // nothing is read for any other company). Never in front of the page.
-  const agentQuestionsAsk =
-    vy === 'hem' && (await asksAboutAgentQuestions(companyId, user.id, settings)) ? (
-      <HemAgentQuestions companyId={companyId} filled={!setupOpen} />
-    ) : null
-  const afterHeadline =
-    vy !== 'hem' ? null : agentQuestionsAsk ? (
-      <>
-        {agentQuestionsAsk}
-        {checklist}
-      </>
-    ) : (
-      checklist
-    )
 
   // Hem (Att göra V8): the notice line, then the streamed pane, which opens
   // with the date and the headline and carries Kom igång right under it.
@@ -218,20 +177,19 @@ export default async function DashboardPage({
     <DashboardContent
       panes={
         vy === 'gjort' ? (
-          <HemDone />
+          // Everything handled where Gjort's switch is on, else the decided proposals.
+          isAttGoraListEnabled(companyId) ? <HemGjortLazy /> : <HemDone />
         ) : (
           <Suspense fallback={<PanesSkeleton view={vy} />}>
             {vy === 'hem' ? noticesSection : null}
             <HemPanesSection
               view={vy}
               initialStep={initialStep}
-              afterHeadline={afterHeadline}
+              checklist={checklist}
               companyId={companyId}
+              userId={user.id}
               now={now}
               setupOpen={setupOpen}
-              hasSkatteverketConnected={(skatteverketTokenCount || 0) > 0 || skvOmbudReadAccess}
-              aiConnection={aiConnection}
-              firstTaskClient={firstTask}
             />
           </Suspense>
         )
@@ -249,7 +207,7 @@ export default async function DashboardPage({
   const header = (
     <PageHeader
       title={title}
-      parent={vy === 'borja' ? { label: tHem('title'), href: '/' } : undefined}
+      parent={vy === 'borja' ? { label: tHem('title'), href: HEM_HREF } : undefined}
       help={vy === 'hem' ? <HelpPopover>{tHem('help')}</HelpPopover> : undefined}
       meta={
         vy === 'hem' ? (
@@ -259,7 +217,17 @@ export default async function DashboardPage({
         ) : undefined
       }
       reserveMeta={vy === 'hem'}
-      action={vy === 'gjort' ? undefined : <div id={HEM_ACTION_SLOT_ID} className="flex items-center justify-end" />}
+      action={
+        vy === 'gjort' ? undefined : (
+          <>
+            {/* On a phone the bar holds the upload, the start page's most common job there (HemPhoneUpload). */}
+            {vy === 'hem' && <HemPhoneUpload />}
+            {/* The view's primary is drawn here from md up only (on a phone it is a button in the
+                page), so on a phone the slot takes no room beside the upload. */}
+            <div id={HEM_ACTION_SLOT_ID} className="hidden items-center justify-end md:flex" />
+          </>
+        )
+      }
     />
   )
 
@@ -279,7 +247,6 @@ export default async function DashboardPage({
             now={now}
             notices={notices}
             hem={hem}
-            clients={aiConnection.clients}
           />
         </Suspense>
       ) : (

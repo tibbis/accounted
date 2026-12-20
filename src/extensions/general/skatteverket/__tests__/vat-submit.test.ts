@@ -28,10 +28,17 @@ vi.mock('@/lib/reports/rc-basis-gaps', () => ({
   findRcBasisGaps: (...a: unknown[]) => mockFindRcBasisGaps(...a),
 }))
 
-import { submitVatDeclarationChain } from '../lib/vat-submit'
+import { submitVatDeclarationChain, VAT_LOCKED_UNANSWERED_SV } from '../lib/vat-submit'
+import { SkatteverketUnavailableError } from '../lib/api-client'
 import type { ExtensionContext } from '@/lib/extensions/types'
 import { COMPLETE_VAT_DECLARATION, INCOMPLETE_VAT_DECLARATION } from './vat-declaration-fixture'
-import { RAML_INLAMNAT_GET, RAML_LAS_PUT } from '@/tests/fixtures/skatteverket-momsdeklaration'
+import {
+  KONTROLLERA_WARNING_ONLY,
+  RAML_INLAMNAT_GET,
+  RAML_KONTROLLERA_POST,
+  RAML_LAS_PUT,
+  RAML_UTKAST_GET,
+} from '@/tests/fixtures/skatteverket-momsdeklaration'
 
 const PARAMS = { periodType: 'monthly' as const, year: 2026, period: 6 }
 
@@ -103,16 +110,14 @@ describe('submitVatDeclarationChain: completeness gate', () => {
 })
 
 describe('submitVatDeclarationChain', () => {
+  // Skatteverket's own example answer (RAML 200_kontrollresultat.raml):
+  // Kontrollera answers the kontrollresultat itself, status and resultat at
+  // the top level, not nested as the utkast answer nests it.
   it('validation ERRORs abort before any write at SKV', async () => {
     mockSkvRequest.mockResolvedValueOnce({
       ok: true,
       status: 200,
-      json: async () => ({
-        kontrollResultat: {
-          status: 'ERROR',
-          resultat: [{ kod: '49', status: 'ERROR', beskrivning: 'Summan stämmer inte' }],
-        },
-      }),
+      json: async () => RAML_KONTROLLERA_POST,
     })
 
     const ctx = makeCtx()
@@ -123,23 +128,51 @@ describe('submitVatDeclarationChain', () => {
       stage: 'validation',
       httpStatus: 422,
       draftSaved: false,
+      kontrollresultat: RAML_KONTROLLERA_POST,
     })
+    if (result.ok) throw new Error('unreachable')
+    expect(result.error).toBe(
+      'Skatteverkets kontroll visade 1 fel: ruta 49 (Moms att betala eller få tillbaka): Det måste finnas ett belopp i fält 49.',
+    )
     // Only the kontrollera call: no utkast, no lås, no persisted state.
     expect(mockSkvRequest).toHaveBeenCalledTimes(1)
     expect(mockSkvRequest.mock.calls[0][4]).toBe('/kontrollera/165560000000/202606')
     expect((ctx.settings.set as ReturnType<typeof vi.fn>)).not.toHaveBeenCalled()
   })
 
+  it('a Kontrollera answer nested under kontrollResultat still stops the chain', async () => {
+    mockSkvRequest.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ kontrollResultat: RAML_KONTROLLERA_POST }),
+    })
+
+    const result = await submitVatDeclarationChain(makeCtx(), PARAMS, { validate: true })
+
+    expect(result).toMatchObject({ ok: false, stage: 'validation', httpStatus: 422, draftSaved: false })
+    expect(mockSkvRequest).toHaveBeenCalledTimes(1)
+  })
+
+  it('a status of ERROR without an itemised finding stops the chain too', async () => {
+    mockSkvRequest.mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: 'ERROR', resultat: [] }),
+    })
+
+    const result = await submitVatDeclarationChain(makeCtx(), PARAMS, { validate: true })
+
+    expect(result).toMatchObject({ ok: false, stage: 'validation', httpStatus: 422, draftSaved: false })
+    if (result.ok) throw new Error('unreachable')
+    expect(result.error).toBe('Skatteverket hittade 1 valideringsfel i deklarationen.')
+    expect(mockSkvRequest).toHaveBeenCalledTimes(1)
+  })
+
   it('validation warnings do not block: full chain runs to signing link', async () => {
     mockSkvRequest
       .mockResolvedValueOnce({
         ok: true, status: 200,
-        json: async () => ({
-          kontrollResultat: {
-            status: 'WARNING',
-            resultat: [{ kod: '10', status: 'WARNING', beskrivning: 'Ovanligt belopp' }],
-          },
-        }),
+        json: async () => KONTROLLERA_WARNING_ONLY,
       }) // kontrollera
       .mockResolvedValueOnce({
         ok: true, status: 200,
@@ -328,7 +361,7 @@ describe('submitVatDeclarationChain', () => {
     expect(result.skv).toEqual({ skv_step: 'lock', skv_status: 400, skv_kod: 400 })
   })
 
-  it('lås without signeringsLank -> stage lock 502 with draftSaved: true', async () => {
+  it('lås without signeringsLank -> stage lock 502, locked without a link, and where to sign', async () => {
     mockSkvRequest
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
       .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // lås, no link
@@ -336,7 +369,138 @@ describe('submitVatDeclarationChain', () => {
     const result = await submitVatDeclarationChain(makeCtx(), PARAMS)
 
     expect(result).toMatchObject({
-      ok: false, stage: 'lock', httpStatus: 502, draftSaved: true,
+      ok: false, stage: 'lock', httpStatus: 502, draftSaved: true, lockedWithoutLink: true,
     })
+    if (result.ok) throw new Error('unreachable')
+    expect(result.error).toBe(
+      'Skatteverket låste deklarationen men returnerade ingen signeringslänk. ' +
+        'Signera den i e-tjänsten Lämna momsdeklaration, eller lås upp utkastet under Fler åtgärder på momsdeklarationen och skicka igen för att få en signeringslänk.',
+    )
+  })
+})
+
+// MOMS-08. A lock with no answer in time may have been made at Skatteverket,
+// and a locked draft can be neither saved again nor deleted (Tjänstebeskrivning
+// Momsdeklaration 1.6, 4.1.1): told only that the lock failed, a person who
+// sent again met "Utkastet är låst" (409). GET /utkast says whether it is
+// locked (`last`, RAML 200_utkastGET).
+describe('submitVatDeclarationChain: a lock with no answer in time', () => {
+  const noAnswer = () => new SkatteverketUnavailableError(new DOMException('The operation was aborted due to timeout', 'TimeoutError'))
+  const draftRead = (body: unknown) => ({ ok: true, status: 200, json: async () => body })
+  // Skatteverket's own answer when its service does not answer in time (4.1.1.5).
+  const skvTimeout = () => ({
+    ok: false, status: 504,
+    text: async () => JSON.stringify({ kod: 504, meddelandeTillAnvandare: 'Tekniskt fel', meddelandeTillUtvecklare: 'Timeout' }),
+  })
+  const READ_DRAFT_AUDIT = {
+    endpoint: 'declaration/draft/read',
+    agRegistreradId: '165560000000',
+    redovisningsperiod: '202606',
+    okStatuses: [404],
+    expectJson: true,
+  }
+
+  it('made all the same: says the declaration is locked and where to sign, with no lock retry offered', async () => {
+    mockSkvRequest
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
+      .mockRejectedValueOnce(noAnswer()) // lås: no answer
+      .mockResolvedValueOnce(draftRead({ ...RAML_UTKAST_GET, last: true })) // utkast read
+
+    const ctx = makeCtx()
+    const result = await submitVatDeclarationChain(ctx, PARAMS)
+
+    expect(result).toMatchObject({
+      ok: false, stage: 'lock', httpStatus: 504, draftSaved: true, lockedWithoutLink: true,
+      error: VAT_LOCKED_UNANSWERED_SV,
+    })
+    expect(VAT_LOCKED_UNANSWERED_SV).toBe(
+      'Deklarationen är låst för signering hos Skatteverket, men svaret med signeringslänken kom inte fram i tid. ' +
+        'Signera den i e-tjänsten Lämna momsdeklaration, eller lås upp utkastet under Fler åtgärder på momsdeklarationen och skicka igen för att få en signeringslänk.',
+    )
+    expect(mockSkvRequest).toHaveBeenCalledTimes(3)
+    expect(mockSkvRequest.mock.calls[1].slice(3, 5)).toEqual(['PUT', '/las/165560000000/202606'])
+    expect(mockSkvRequest.mock.calls[2].slice(3)).toEqual(['GET', '/utkast/165560000000/202606', READ_DRAFT_AUDIT])
+    // No signing link to keep: the state stays as the saved draft left it.
+    const states = (ctx.settings.set as ReturnType<typeof vi.fn>).mock.calls.map((call) => JSON.parse(call[1] as string))
+    expect(states.map((state) => state.status)).toEqual(['draft_saved'])
+  })
+
+  it("Skatteverket's own 504 Timeout on the lock is read the same way", async () => {
+    mockSkvRequest
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
+      .mockResolvedValueOnce(skvTimeout()) // lås
+      .mockResolvedValueOnce(draftRead({ ...RAML_UTKAST_GET, last: true })) // utkast read
+
+    const result = await submitVatDeclarationChain(makeCtx(), PARAMS)
+
+    expect(result).toMatchObject({ ok: false, stage: 'lock', httpStatus: 504, lockedWithoutLink: true, error: VAT_LOCKED_UNANSWERED_SV })
+    if (result.ok) throw new Error('unreachable')
+    expect(result.skv).toBeUndefined()
+  })
+
+  it('not made: the 504 stays what Skatteverket answered, with the lock to retry', async () => {
+    mockSkvRequest
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
+      .mockResolvedValueOnce(skvTimeout()) // lås
+      .mockResolvedValueOnce(draftRead(RAML_UTKAST_GET)) // utkast read: saved, not locked
+
+    const result = await submitVatDeclarationChain(makeCtx(), PARAMS)
+
+    expect(result).toMatchObject({ ok: false, stage: 'lock', httpStatus: 504, draftSaved: true })
+    if (result.ok) throw new Error('unreachable')
+    expect(result.lockedWithoutLink).toBeUndefined()
+    expect(result.error).toBe(
+      'Utkastet är sparat hos Skatteverket. Skatteverket låste inte utkastet för signering: Tekniskt fel. ' +
+        'Skatteverkets detalj: Timeout. Skatteverkets tjänst har ett tekniskt fel just nu. Försök igen om en stund.',
+    )
+    expect(result.skv).toMatchObject({ skv_step: 'lock', skv_status: 504 })
+  })
+
+  it('not made: no answer stays no answer, thrown as it was', async () => {
+    const thrown = noAnswer()
+    mockSkvRequest
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
+      .mockRejectedValueOnce(thrown) // lås: no answer
+      .mockResolvedValueOnce(draftRead(RAML_UTKAST_GET)) // utkast read: saved, not locked
+
+    await expect(submitVatDeclarationChain(makeCtx(), PARAMS)).rejects.toBe(thrown)
+    expect(mockSkvRequest).toHaveBeenCalledTimes(3)
+  })
+
+  it('a draft that cannot be read says nothing either way: the no answer is thrown as it was', async () => {
+    const thrown = noAnswer()
+    mockSkvRequest
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
+      .mockRejectedValueOnce(thrown) // lås: no answer
+      .mockRejectedValueOnce(noAnswer()) // utkast read: no answer either
+
+    await expect(submitVatDeclarationChain(makeCtx(), PARAMS)).rejects.toBe(thrown)
+  })
+
+  it('a draft Skatteverket does not have (404) is not taken for locked', async () => {
+    const thrown = noAnswer()
+    mockSkvRequest
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
+      .mockRejectedValueOnce(thrown) // lås: no answer
+      .mockResolvedValueOnce({ ok: false, status: 404, json: async () => ({ kod: 404 }) }) // utkast read
+
+    await expect(submitVatDeclarationChain(makeCtx(), PARAMS)).rejects.toBe(thrown)
+  })
+
+  // 4.1.1.5: a 503 on the lock is Skatteverket saying it could not lock
+  // ("inte möjligt att låsa då det för tillfället inte går att nå tjänsten som
+  // behövs för att skriva under"): an answer, so nothing is read again.
+  it('an answer that says the lock was not made is not read again', async () => {
+    mockSkvRequest
+      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({}) }) // utkast
+      .mockResolvedValueOnce({
+        ok: false, status: 503,
+        text: async () => JSON.stringify({ kod: 503, meddelandeTillAnvandare: 'Tjänsten för att skriva under är inte tillgänglig just nu' }),
+      }) // lås
+
+    const result = await submitVatDeclarationChain(makeCtx(), PARAMS)
+
+    expect(result).toMatchObject({ ok: false, stage: 'lock', httpStatus: 503, draftSaved: true })
+    expect(mockSkvRequest).toHaveBeenCalledTimes(2)
   })
 })

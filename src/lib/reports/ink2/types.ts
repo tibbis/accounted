@@ -1,4 +1,6 @@
 import type { ArsredovisningUpplysningar } from './arsredovisning-upplysningar'
+import type { Ink2ConfirmedFigure } from './confirmed-figures'
+import type { Ink2ShareSales } from './share-sales'
 import type { EntityType } from '@/types'
 
 /**
@@ -127,6 +129,12 @@ export interface INK2SRutor {
   '7754': number  // 4.5c Andra ej skattepliktiga intäkter
   '7654': number  // 4.6a Schablonintäkt på periodiseringsfonder vid beskattningsårets ingång
   '7673': number  // 4.6d Uppräknat belopp vid återföring av periodiseringsfond
+  '7755': number  // 4.7a Avyttring av delägarrätter: bokförd vinst
+  '7656': number  // 4.7b Avyttring av delägarrätter: bokförd förlust
+  '7658': number  // 4.7e Kapitalvinst för beskattningsåret
+  '7757': number  // 4.7f Kapitalförlust som ska dras av
+  '7758': number  // 4.8a Andel i handelsbolag: bokförd intäkt/vinst (a sold andel)
+  '7660': number  // 4.8c Andel i handelsbolag: bokförd kostnad/förlust (a sold andel)
   '7763': number  // 4.14a Outnyttjat underskott från föregående beskattningsår
   '7671': number  // 4.14b Reduktion av outnyttjat underskott: beloppsspärr, ackord eller konkurs
   '7672': number  // 4.14c Reduktion av outnyttjat underskott: koncernbidragsspärr m.m. (även i punkt 1.2, INK2 7114)
@@ -179,6 +187,27 @@ export function ink2sSplitAdjustmentRows(
     ['7652', '4.3b', 'Nedskrivning av finansiella tillgångar'],
     ['7753', '4.5b', 'Utdelning'],
     ['7673', '4.6d', 'Uppräknat belopp vid återföring av periodiseringsfond'],
+  ] as const)
+    .filter(([field]) => ink2s[field] > 0)
+    .map(([field, code, label]) => ({ field, code, label, amount: ink2s[field] }))
+}
+
+/**
+ * INK2S 4.7 a, b, e and f and 4.8 a and c as the form names them
+ * (Skatteverket's labels, Swedish in every locale): the sales of aktier,
+ * andra delägarrätter and handelsbolagsandelar (./share-sales); only the rows
+ * with an amount.
+ */
+export function ink2sShareSaleRows(
+  ink2s: Pick<INK2SRutor, '7755' | '7656' | '7658' | '7757' | '7758' | '7660'>,
+): { field: '7755' | '7656' | '7658' | '7757' | '7758' | '7660'; code: string; label: string; amount: number }[] {
+  return ([
+    ['7755', '4.7a', 'Avyttring av delägarrätter: bokförd vinst'],
+    ['7656', '4.7b', 'Avyttring av delägarrätter: bokförd förlust'],
+    ['7658', '4.7e', 'Kapitalvinst för beskattningsåret'],
+    ['7757', '4.7f', 'Kapitalförlust som ska dras av'],
+    ['7758', '4.8a', 'Andel i handelsbolag: bokförd intäkt/vinst'],
+    ['7660', '4.8c', 'Andel i handelsbolag: bokförd kostnad/förlust'],
   ] as const)
     .filter(([field]) => ink2s[field] > 0)
     .map(([field, code, label]) => ({ field, code, label, amount: ink2s[field] }))
@@ -288,6 +317,19 @@ export interface INK2Declaration {
      */
     aretsResultat: number
   }
+  /**
+   * Årets resultat from the same rows before each drops its öre: what the
+   * resultatavslut of a closed year must have put on 2090-2099. The filed rows
+   * are a few kronor from it in books that tie.
+   */
+  resultWithOre: number
+  /**
+   * How much of årets resultat the books have not moved to equity, with its
+   * öre: the whole result until the bokslut, 0 after it. INK2R as it is filed
+   * lacks it; totals.totalEquityLiabilities has it added, so that the page can
+   * be followed during the year.
+   */
+  resultNotInEquity: number
   companyInfo: INK2CompanyInfo
   /**
    * Upplysningar om årsredovisningen (SFL 31 kap. 9 §), INK2S 8040/8041
@@ -295,14 +337,28 @@ export interface INK2Declaration {
    * null when not known, and then neither box of the pair is filed.
    */
   arsredovisningUpplysningar: ArsredovisningUpplysningar
+  /**
+   * INK2S figures the user confirms (4.17 and 4.18 värdeminskningsavdrag,
+   * 8020 and 8021, with such assets in the register; 4.20 Lån från
+   * aktieägare, 8026, for an aktiebolag; 4.21 Pensionskostnader, 8022): the
+   * proposal from the books and the confirmed amount, which alone is filed.
+   */
+  confirmedFigures: Ink2ConfirmedFigure[]
+  /**
+   * INK2S 4.7 (and 4.8 a/c): each verifikat that books a result on a
+   * share-sale account, with the company's answer to what was sold, and 4.7 e
+   * and f to confirm when a sale is taxed (./share-sales).
+   */
+  shareSales: Ink2ShareSales
   /** The SKV269 edition whose field table the file follows, e.g. '2026P4' (field-table.ts). */
   fieldTableEdition: string
   warnings: string[]
   /**
    * Why the SRU file is refused: the form does not tie to the books (an
-   * account without an SRU field, a balance sheet off by more than the
-   * truncation, a closed year whose declared result is not 2099). Empty when
-   * it can be filed; each text is also in warnings.
+   * account without an SRU field, or a balance sheet more than 2 kr apart, or
+   * a closed year's result that far from what its resultatavslut put on
+   * 2090-2099, before the rows drop their öre: ../declaration-tie.ts). Empty
+   * when it can be filed; each text is also in warnings.
    */
   sruBlockers: string[]
 }

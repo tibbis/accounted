@@ -5,7 +5,7 @@
 // can all share the rate and the line pair without dragging server-only
 // dependencies into client bundles.
 
-import { roundOre } from '@/lib/money'
+import { multiplyOre } from '@/lib/money'
 import type { CreateJournalEntryLineInput } from '@/types'
 
 /** Särskild löneskatt på pensionskostnader. 24.26 % per SLF 1991:687. */
@@ -16,13 +16,17 @@ export const SLP_DEBIT_ACCOUNT = '7533'
 export const SLP_CREDIT_ACCOUNT = '2514'
 
 /**
- * Accounts whose costs carry SLP when flagged on a supplier invoice line:
- * BAS 7410-7419 (pensionsförsäkringspremier m.m.). The same range the
- * bokslut calculator reads as the year-end SLP base
- * (lib/bokslut/tax-provision/sarskild-loneskatt-calculator.ts).
+ * BAS 7410-7419 (pensionsförsäkringspremier m.m.): the accounts whose costs
+ * carry SLP when flagged on a supplier invoice line, the year-end SLP base
+ * the bokslut calculator reads
+ * (lib/bokslut/tax-provision/sarskild-loneskatt-calculator.ts), and the
+ * premiums the K3 principle for pensions reads.
  */
+export const SLP_PENSION_ACCOUNTS: readonly string[] = Array.from({ length: 10 }, (_, digit) => `741${digit}`)
+
+/** Whether an account is one of SLP_PENSION_ACCOUNTS. */
 export function isSlpPensionAccount(accountNumber: string): boolean {
-  return /^741\d$/.test(accountNumber)
+  return SLP_PENSION_ACCOUNTS.includes(accountNumber)
 }
 
 /**
@@ -38,7 +42,7 @@ export function isSlpPensionAccount(accountNumber: string): boolean {
  */
 export function generateSlpLines(baseSek: number): CreateJournalEntryLineInput[] {
   if (baseSek <= 0) return []
-  const amount = roundOre(baseSek * SLP_RATE)
+  const amount = multiplyOre(baseSek, SLP_RATE)
   if (amount <= 0) return []
   const desc = 'Särskild löneskatt på pensionskostnader (24,26 %)'
   return [

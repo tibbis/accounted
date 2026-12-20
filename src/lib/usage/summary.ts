@@ -12,6 +12,7 @@ import { consentCovers, readOpenConsents } from './consent'
 import { countCompanyUsage } from './counters'
 import {
   billedUsageKinds,
+  canTurnUsageChargeOff,
   includedThisMonth,
   unitPriceOreFor,
   USAGE_GATED_KINDS,
@@ -27,11 +28,13 @@ import { readPeppolInPlan } from './peppol-addon'
 export interface CompanyUsageLine extends UsageLine {
   /** For a kind included once (signed documents), what the company's first units include in all; else null. */
   included_once: number | null
-  /** Whether the kind stops at the included amount and more can be asked for: it is billed, priced and gated. */
+  /** Whether the kind stops at the included amount and more can be opened: it is billed, priced and gated. */
   offered: boolean
-  /** Whether an operator opened the charge for the company at today's price (consent.ts). */
+  /** Whether the charge is open for the company at today's price (consent.ts). */
   accepted: boolean
   accepted_at: string | null
+  /** Whether the open charge is turned off with a press (kinds.ts canTurnUsageChargeOff). */
+  closable: boolean
   /** Whether units above the included amount are billed: offered, open, and someone pays (paying.ts). */
   billed: boolean
 }
@@ -39,10 +42,12 @@ export interface CompanyUsageLine extends UsageLine {
 export interface CompanyUsage {
   /** YYYY-MM in Stockholm time. */
   period: string
-  /** Whether someone pays for the company (its own subscription, or its byrå's agreement): without that, nothing above the included amount can be opened (paying.ts). */
+  /** Whether someone pays for the company (its own subscription, its byrå, or an agreement of its own): without that, nothing above the included amount can be opened (paying.ts). */
   paying: boolean
   /** Nobody pays yet, but the company's subscription, started during the trial, waits for its first charge (subscriptionStarting). */
   subscription_starting: boolean
+  /** The byrå that pays for the company, when one does: its people turn the charges on and off (openers.ts). */
+  byra_name: string | null
   lines: CompanyUsageLine[]
 }
 
@@ -88,9 +93,10 @@ export async function getCompanyUsage(
         offered,
         accepted,
         accepted_at: accepted ? consent!.accepted_at : null,
+        closable: accepted && canTurnUsageChargeOff(kind),
         billed: offered && accepted && paying,
       }
     }),
   )
-  return { period, paying, subscription_starting: !paying && payer.subscriptionStarting, lines }
+  return { period, paying, subscription_starting: !paying && payer.subscriptionStarting, byra_name: payer.payer?.kind === 'byra' ? payer.payer.teamName : null, lines }
 }

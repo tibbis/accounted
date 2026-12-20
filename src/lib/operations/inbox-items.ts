@@ -25,6 +25,7 @@ import {
   UpdateInboxItemFieldsSchema,
 } from '@/lib/documents/inbox-item-actions'
 import { accrualSuggestionForReading } from './stated-period-defaults'
+import { previewWarningsNote } from './preview-warnings-note'
 import {
   convertInboxItemToSupplierInvoice,
   stagedConversionParams,
@@ -38,6 +39,7 @@ import { loadDocumentReading } from '@/lib/documents/reading/load'
 import { peppolReader } from '@/lib/invoices/peppol-reading'
 import { BankMatchNoMatchReasonSchema, BankMatchSchema } from '@/lib/documents/inbox-bank-match'
 import { proposeBankMatchForInboxItem } from './inbox-bank-match'
+import { sortInboxItem } from './inbox-sort'
 import { defineOperation } from './types'
 import { stagedTitle, titleWithin, type StagedTitle } from '@/lib/pending-operations/staged-title'
 
@@ -55,8 +57,8 @@ const text = (value: unknown): string | null => (typeof value === 'string' && va
 export function deleteInboxItemTitle(preview: Record<string, unknown>): StagedTitle {
   const what = [text(preview.supplier_name), text(preview.file_name) ?? text(preview.email_subject)].filter(Boolean)
   return what.length > 0
-    ? titleWithin(200, what.join(', '), (named) => stagedTitle('delete_inbox_item')`Ta bort post ur inkorgen: ${named}`)
-    : stagedTitle('delete_inbox_item_unnamed')`Ta bort post ur inkorgen`
+    ? titleWithin(200, what.join(', '), (named) => stagedTitle('delete_inbox_item')`Ta bort post ur Inkorgen: ${named}`)
+    : stagedTitle('delete_inbox_item_unnamed')`Ta bort post ur Inkorgen`
 }
 
 const UNDERLAG_STATUS = z
@@ -527,6 +529,8 @@ export const inboxItemsUpdateExtractedData = defineOperation({
     if (!outcome.ok || outcome.dryRun) return outcome
     // A corrected amount, OCR or giro can pair another bank row, or none.
     await proposeBankMatchForInboxItem(ctx.supabase, ctx.companyId, inbox_item_id, ctx.log)
+    // And it can change where the item belongs: the inflow sorter reads it again. Never throws.
+    await sortInboxItem(ctx.supabase, ctx.companyId, inbox_item_id, ctx.log)
     return { ok: true, data: { inbox_item_id: outcome.data.id, extracted_data: outcome.data.extracted_data } }
   },
 })
@@ -623,7 +627,7 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
   docs: {
     summary: 'Register a supplier invoice from an inbox item, with its document as underlag.',
     description:
-      'Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item\'s document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken\'s rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer. Stageable: `?stage=true` answers 202 with a pending operation (create_supplier_invoice_from_inbox, as the MCP tool stages it) and registers nothing until it is approved; the approval registers the lines as the staging dry run priced them.',
+      'Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item\'s document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken\'s rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer. Stageable: `?stage=true` answers 202 with a pending operation (create_supplier_invoice_from_inbox, as the MCP tool stages it) and registers nothing until it is approved; the approval registers the lines as the staging dry run priced them, and the pending operation then answers `supplier_invoice_id`, `inbox_item_id`, `registration_journal_entry_id` and `arrival_number` in `result`.',
     useWhen: 'An inbox item is a supplier invoice the company will pay later (leverantörsskuld).',
     doNotUseFor:
       'A receipt the company already paid (book it against the bank transaction), a purchase paid privately (POST /expense-claims), a supplier credit note (credit the invoice it references: POST /supplier-invoices/{id}/credit with inbox_item_id), or registering an invoice without an inbox item (POST /supplier-invoices).',
@@ -712,6 +716,7 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
     'SI_CREATE_NO_FISCAL_PERIOD',
     'DIMENSION_VALIDATION_FAILED',
     'SI_CREATE_FAILED',
+    'SI_CREATE_KEPT_UNBOOKED',
   ],
   http: {
     method: 'POST',
@@ -729,8 +734,13 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
       })`,
     pinParams: stagedConversionParams,
     preview: stagedConversionPreview,
-    // The 202 says whether the invoice date's period is open, as the MCP tool's staging does.
-    extras: (_input, preview) => (typeof preview.invoice_date === 'string' ? { periodDate: preview.invoice_date } : {}),
+    // The 202 says whether the invoice date's period is open, as the MCP tool's
+    // staging does, and the card carries the dry run's warnings (a line on a
+    // balance sheet account).
+    extras: (_input, preview) => ({
+      ...previewWarningsNote(preview),
+      ...(typeof preview.invoice_date === 'string' ? { periodDate: preview.invoice_date } : {}),
+    }),
   },
   run: async (ctx, { inbox_item_id, ...body }, { dryRun }) => {
     // The cross-field rules (treatment vs VAT rate, periodisering dates) are
@@ -764,6 +774,7 @@ export const inboxItemsConvertToSupplierInvoice = defineOperation({
         inbox_item_id: outcome.data.inbox_item_id,
         ...(outcome.data.stated_period ? { stated_period: outcome.data.stated_period } : {}),
       },
+      ...(outcome.warnings && outcome.warnings.length > 0 ? { warnings: outcome.warnings } : {}),
     }
   },
 })

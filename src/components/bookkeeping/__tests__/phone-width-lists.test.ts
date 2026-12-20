@@ -30,7 +30,7 @@ describe('Verifikationer rows on a phone', () => {
   })
 
   it('opens from a tap and from Enter or Space, and lands under the sticky top bar', () => {
-    expect(LIST).toContain('onClick={(e) => toggleExpand(entry.id, e.currentTarget)}')
+    expect(LIST).toContain('onClick={(e) => actions.toggleExpand(entry.id, e.currentTarget)}')
     expect(LIST).toContain('toggleExpand(entry.id, e.currentTarget)\n')
     expect(LIST).toContain("'group cursor-pointer scroll-mt-14 transition-colors duration-150'")
   })
@@ -116,7 +116,7 @@ describe('Stacked receipt viewers on a phone', () => {
  * in a dialog about 320px wide on a phone, so it scrolled sideways.
  */
 describe('Bokför direkt lines on a phone', () => {
-  const lines = BOOK_DIRECTLY.slice(BOOK_DIRECTLY.indexOf('<th className={cn(VTH_CLASS, \'pr-3\')}>Konto</th>'), BOOK_DIRECTLY.indexOf('<tfoot>'))
+  const lines = BOOK_DIRECTLY.slice(BOOK_DIRECTLY.indexOf('<th className={cn(VTH_CLASS, \'pr-1 sm:pr-3\')}>Konto</th>'), BOOK_DIRECTLY.indexOf('<tfoot>'))
 
   it('narrow the amount fields and the account field below sm, and keep the account number', () => {
     expect(lines.match(/'w-\[88px\] pr-2 text-right sm:w-\[112px\]'/g)).toHaveLength(2)

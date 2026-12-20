@@ -8,7 +8,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { AttnLine } from '@/components/ui/attn-line'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { parseAmountInput } from '@/lib/money'
-import { earliestExecutionDateIso } from '@/lib/payments/bank-days'
+import { earliestExecutionDateIso, latestExecutionDateIso } from '@/lib/payments/bank-days'
 import { payingAccountName } from '@/lib/payments/paying-account-label'
 import { formatCurrency, formatDate } from '@/lib/utils'
 import { skattekontoBankAppQr, skattekontoPaymentQrDay } from '@/lib/payments/bank-app-qr'
@@ -16,14 +16,16 @@ import { BankAppQrDisclosure } from './BankAppQr'
 import { BankIdSigningFlow, type SigningFlowStage } from './BankIdSigningFlow'
 import { BankPaymentsAllowanceLine } from './BankPaymentsAllowance'
 import { BankPaymentDialogFrame, useBankPaymentDialog } from './bank-payment-dialog'
-import { rememberPaymentAccount } from './PaymentAccountPicker'
 import { SkattekontoDuplicateLines } from './SkattekontoDuplicateLines'
 import {
   approvePaymentOrders,
   PaymentsClientError,
+  PLUSGIRO_ACCOUNT_REQUIRED,
   prepareSkattekontoPayment,
   previewSkattekontoPayment,
   remainingBankPayments,
+  ownerMustSignFor,
+  signerKnownFor,
   type PaymentOrder,
   type SkattekontoPaymentPreview,
   type SkattekontoPaymentSourceInput,
@@ -39,12 +41,16 @@ type DeclarationRef = { source?: 'vat_declaration' | 'agi'; period?: string }
  *            PayViaBankDialog offers, opening on the primary bank account:
  *            the skattekonto inbetalning is booked against it and the
  *            Skatteverket payment file pays from it; another pick gets one
- *            muted line saying so), the amount (what the next charge lacks,
- *            changeable), the payment day (the banking day before Skatteverket
- *            draws, changeable) and the OCR number the money carries to
- *            bankgiro 5050-1055. Nothing is written: it is the server's dry
- *            run, and a day on or after the draw says Skatteverket charges
- *            interest.
+ *            muted line saying so; at Nordea the company's PlusGiro account
+ *            when the primary one pays no bankgiro number, and then the line
+ *            says to book from that account's bank row), the amount (what
+ *            the next charge lacks, or the debt, changeable), the payment day
+ *            (the banking day before Skatteverket draws, or the earliest one
+ *            for a debt, changeable) and the OCR
+ *            number the money carries to bankgiro 5050-1055. Nothing is
+ *            written: it is the server's dry run, and a day on or after the
+ *            draw says Skatteverket charges interest. From an account that
+ *            cannot pay it, all of it still stands for the bank's own app.
  *   sign:    one button creates the draft, approves it and starts the BankID
  *            signing at once, like a supplier payment. Unsigned, the payment
  *            stays under Betalningar for another signer.
@@ -71,6 +77,8 @@ const INLINE_REFUSALS: ReadonlySet<string> = new Set([
   'SKATTEKONTO_PAYMENT_ALREADY_IN_PAYMENT',
   'SKATTEKONTO_PAYMENT_NOTHING_DUE',
   'SKATTEKONTO_PAYMENT_OCR_MISSING',
+  'PAYMENT_DATE_TOO_FAR_AHEAD',
+  PLUSGIRO_ACCOUNT_REQUIRED,
 ])
 
 /** How long typing in the amount waits before the preview is asked again. */
@@ -94,6 +102,12 @@ const NOTHING_DUE_REASONS = [
 ] as const
 type NothingDueReason = (typeof NOTHING_DUE_REASONS)[number]
 
+/** The payment as the server worked it out, where only the account stands in its way (details.payment): to pay in the bank's own app. */
+function refusedPaymentOf(error: unknown): SkattekontoPaymentPreview | null {
+  if (!(error instanceof PaymentsClientError)) return null
+  return (error.body as { error?: { details?: { payment?: SkattekontoPaymentPreview } } } | null)?.error?.details?.payment ?? null
+}
+
 function nothingDueReasonOf(error: unknown): NothingDueReason | null {
   if (!(error instanceof PaymentsClientError)) return null
   const reason = (error.body as { error?: { details?: { reason?: unknown } } } | null)?.error?.details?.reason
@@ -105,7 +119,7 @@ interface PaySkattekontoViaBankDialogProps {
   onOpenChange: (open: boolean) => void
   /** Called when the dialog closes after anything changed (a draft made, approved or sent to the bank). */
   onDone?: () => void
-  /** The declaration paid; omitted, the next charge on the synced skattekonto. */
+  /** The declaration paid; omitted, what Hem asks for: the next charge, or a debt. */
   source?: SkattekontoPaymentSourceInput | null
   /** How the page names the declaration's period (e.g. Kvartal 3 2026); the period key otherwise. */
   sourceLabel?: string
@@ -114,14 +128,14 @@ interface PaySkattekontoViaBankDialogProps {
 export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone, source = null, sourceLabel }: PaySkattekontoViaBankDialogProps) {
   const t = useTranslations('skattekonto_bank_payment')
   const tb = useTranslations('bank_payments')
-  const bank = useBankPaymentDialog(open, { preferPrimary: true })
-  const { availability, usage, accountId, account, primaryAccount, fail } = bank
+  const bank = useBankPaymentDialog(open, { preferPrimary: true, toGiro: true })
+  const { availability, usage, accountId, account, primaryAccount, rememberAccount, accountRefusal, refuseAccount, fail } = bank
 
   const [phase, setPhase] = useState<Phase>('preview')
   /** What the person typed in the amount field; until they type, it shows the preview's amount. */
   const [amountText, setAmountText] = useState('')
   const [amountTouched, setAmountTouched] = useState(false)
-  /** The amount the preview is asked for; null leaves it to the server (what the next charge lacks). */
+  /** The amount the preview is asked for; null leaves it to the server (what the next charge lacks, or the debt). */
   const [amount, setAmount] = useState<number | null>(null)
   /** '' leaves the day to the server (the banking day before the draw). */
   const [executionDate, setExecutionDate] = useState('')
@@ -176,7 +190,8 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
       })
       .catch((error) => {
         if (cancelled) return
-        setPreview(null)
+        setPreview(refusedPaymentOf(error))
+        refuseAccount(error)
         const code = inlineRefusalOf(error)
         if (code) {
           setRefusal(code)
@@ -189,9 +204,10 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
     return () => {
       cancelled = true
     }
-  }, [open, accountId, amount, executionDate, phase, sourceKey, fail, tb])
+  }, [open, accountId, amount, executionDate, phase, sourceKey, refuseAccount, fail, tb])
 
   const overCap = usage !== null && remainingBankPayments(usage) < 1
+  const signable = preview !== null && refusal !== PLUSGIRO_ACCOUNT_REQUIRED
   // Signing pays exactly what the preview showed: never while the field says another amount.
   const inSync = preview !== null && (typedAmount === null || typedAmount === preview.amount)
   const late = preview?.warnings.find((w) => w.code === 'late')
@@ -213,7 +229,7 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
     if (!preview) return
     setBusy(true)
     try {
-      rememberPaymentAccount(accountId)
+      rememberAccount()
       const prepared = await prepareSkattekontoPayment({
         cashAccountId: accountId,
         amount: preview.amount,
@@ -228,7 +244,8 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
     } catch (error) {
       const code = inlineRefusalOf(error)
       if (code) {
-        setPreview(null)
+        setPreview(refusedPaymentOf(error))
+        refuseAccount(error)
         setRefusal(code)
       } else {
         fail(t('prepare_failed_title'), error)
@@ -249,7 +266,7 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
       onDone={onDone}
       changed={changed}
       action={
-        preview && (
+        signable && (
           <Button onClick={signNow} loading={busy} disabled={busy || previewing || !accountId || !inSync || amountInvalid || overCap}>
             {tb('sign_now', { count: 1 })}
           </Button>
@@ -260,7 +277,9 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
         order && (
           <BankIdSigningFlow
             orders={[{ id: order.id, payee_name: order.payee_name, amount: Number(order.amount), currency: order.currency }]}
-            signerKnown={availability.signer_known}
+            signerKnown={signerKnownFor(availability, accountId)}
+            signerRemembered={availability.signer_remembered}
+            ownerMustSign={ownerMustSignFor(availability, accountId)}
             bankName={account?.bank_name ?? null}
             closeButton={closeButton}
             onStageChange={setSigningStage}
@@ -270,10 +289,13 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
       }
     >
       <p className="text-[13px]">{t('destination')}</p>
-      {/* Paid from another account than the inbetalning is booked against, the bank and the books part ways: said, not refused. */}
-      {primaryAccount && accountId && accountId !== primaryAccount.id && (
+      {/* Paid from another account than the inbetalning is booked against, the bank and the books part ways: said, not
+          refused. Where that account cannot pay it, the line says how they are kept together instead. */}
+      {primaryAccount && account && account.id !== primaryAccount.id && (
         <p data-ph-mask="" className="text-xs text-muted-foreground">
-          {t('account_not_booked', { account: payingAccountName(primaryAccount) })}
+          {primaryAccount.giro_account_id === undefined
+            ? t('account_not_booked', { account: payingAccountName(primaryAccount) })
+            : t('book_from_bank_row', { account: payingAccountName(account), primary: payingAccountName(primaryAccount) })}
         </p>
       )}
 
@@ -315,6 +337,7 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
               id="skattekonto-payment-date"
               type="date"
               min={earliestExecutionDateIso(todayIsoStockholm())}
+              max={latestExecutionDateIso(todayIsoStockholm())}
               value={executionDate || preview?.requested_execution_date || ''}
               onChange={(e) => setExecutionDate(e.target.value)}
               className="h-8 w-[160px] tabular-nums"
@@ -379,11 +402,13 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
       )}
       {preview?.due && (
         <p className="text-xs text-muted-foreground">
-          {t('due_hint', {
-            date: formatDate(preview.due.date),
-            charge: formatCurrency(preview.due.charge),
-            missing: formatCurrency(preview.due.amount),
-          })}
+          {preview.due.kind === 'negative_balance'
+            ? t('due_hint_negative', { missing: formatCurrency(preview.due.amount) })
+            : t('due_hint', {
+                date: formatDate(preview.due.date),
+                charge: formatCurrency(preview.due.charge),
+                missing: formatCurrency(preview.due.amount),
+              })}
         </p>
       )}
       {preview?.date_moved_from && (
@@ -409,6 +434,12 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
         </p>
       )}
       {refusal === 'SKATTEKONTO_PAYMENT_OCR_MISSING' && <AttnLine>{t('ocr_missing')}</AttnLine>}
+      {refusal === 'PAYMENT_DATE_TOO_FAR_AHEAD' && <AttnLine>{t('date_too_far_ahead')}</AttnLine>}
+      {refusal === PLUSGIRO_ACCOUNT_REQUIRED && accountRefusal && (
+        <AttnLine>
+          <span data-ph-mask="">{accountRefusal}</span>
+        </AttnLine>
+      )}
 
       {/* The bank app instead of the connection: the same OCR and amount, scanned and approved in the app. The
           day is the connection's, except where the connection can only pay late: a bank app still pays in time
@@ -428,7 +459,7 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
         />
       )}
 
-      {preview && (
+      {signable && (
         <>
           {preview.merges_into && (
             <p className="text-xs text-muted-foreground">
@@ -440,7 +471,7 @@ export default function PaySkattekontoViaBankDialog({ open, onOpenChange, onDone
             </p>
           )}
           <p className="text-xs text-muted-foreground">{t('sign_hint')}</p>
-          <BankPaymentsAllowanceLine usage={usage} count={1} canRequest onIncluded={bank.raiseIncluded} />
+          <BankPaymentsAllowanceLine usage={usage} count={1} canRequest onIncluded={bank.raiseIncluded} onOpened={bank.chargeOpened} />
         </>
       )}
     </BankPaymentDialogFrame>

@@ -3,6 +3,8 @@
 import { useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
+import { useCompany } from '@/contexts/CompanyContext'
+import { paysSportsCompensation } from '@/lib/company/entity-type'
 import {
   Dialog,
   DialogContent,
@@ -12,6 +14,7 @@ import {
   useEditedSinceOpen,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
@@ -21,6 +24,7 @@ import {
   semestertillaggRateToPercent,
   STATUTORY_SEMESTERTILLAGG_RATE,
   vacationDaysFromInput,
+  vacationPayRateBasis,
   vacationPayRateFromPercentInput,
 } from '@/lib/salary/vacation-pay-rate'
 import { useToast } from '@/components/ui/use-toast'
@@ -193,6 +197,7 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
   const [salaryType, setSalaryType] = useState('monthly')
   const [personnummer, setPersonnummer] = useState('')
   const [vacationRule, setVacationRule] = useState('procentregeln')
+  const payRateBasis = vacationPayRateBasis(vacationRule)
   // Controlled so the below-0,43 % warning follows the typed value. crm#1529
   const [semestertillaggInput, setSemestertillaggInput] = useState(
     String(semestertillaggRateToPercent(STATUTORY_SEMESTERTILLAGG_RATE)),
@@ -206,11 +211,16 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
   // employee's salary-cost lines at booking. The fields render only when
   // company_settings.dimensions_enabled: same UI gate as the voucher form.
   const { settings: companySettings } = useCompanySettings()
+  const { company } = useCompany()
   const dimensionsEnabled = companySettings?.dimensions_enabled === true
+  // Regionalt stöd: asked only while the company claims the avdrag.
+  const asksRegionalSupport = companySettings?.salary_regional_support === true
+  const [regionalSupport, setRegionalSupport] = useState(false)
   const [dimensions, setDimensions] = useState<Record<string, string>>({})
   const [tax, setTax] = useState<EmployeeTaxValue>({
     f_skatt_status: 'a_skatt',
     is_sidoinkomst: false,
+    sports_compensation: false,
     tax_table_number: null,
     tax_column: 1,
     tax_municipality: '',
@@ -254,6 +264,8 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
     const body = {
       first_name: form.get('first_name') as string,
       last_name: form.get('last_name') as string,
+      // Optional: an empty field is left out, never sent as ''.
+      employee_number: (form.get('employee_number') as string | null)?.trim() || undefined,
       personnummer: personnummer.replace(/\D/g, ''),
       employment_type: employmentType,
       // Owners and board members book on their own accounts: the category is
@@ -269,6 +281,7 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
       hourly_rate: salaryType === 'hourly' ? (parseFloat(form.get('hourly_rate') as string) || undefined) : undefined,
       f_skatt_status: tax.f_skatt_status,
       is_sidoinkomst: tax.is_sidoinkomst,
+      sports_compensation: tax.sports_compensation ? true : undefined,
       tax_table_number: tax.tax_table_number ?? undefined,
       tax_column: tax.tax_column,
       tax_municipality: tax.tax_municipality || undefined,
@@ -288,7 +301,7 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
       // 0 is a real value (vacation_rule none, e.g. a company owner outside
       // semesterlagen); only an empty field falls back to the default 25.
       vacation_days_per_year: vacationDaysFromInput(form.get('vacation_days_per_year')) ?? 25,
-      // Empty (or hidden under sammalöneregeln/none) = statutory rate.
+      // Empty (or hidden under the rule none) = statutory rate.
       vacation_pay_rate: vacationPayRateFromPercentInput(form.get('vacation_pay_rate')),
       // Sammalöneregeln only (the one rule that reads it); otherwise left out
       // and the API default (0,43 %) applies. crm#1529
@@ -297,6 +310,7 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
         : undefined,
       // Always sent: {} means no default dimensions.
       default_dimensions: dimensions,
+      regional_support: asksRegionalSupport && regionalSupport ? true : undefined,
     }
 
     // `saving` is released in finally no matter how the request ends: a
@@ -369,6 +383,10 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
           </div>
           <Field label="Telefon" htmlFor="phone" className="max-w-xs">
             <Input id="phone" name="phone" />
+          </Field>
+          <Field label={tEmployee('form_employee_number')} htmlFor="employee_number" className="max-w-xs">
+            <Input id="employee_number" name="employee_number" maxLength={30} />
+            <p className="text-xs text-muted-foreground">{tEmployee('form_employee_number_hint')}</p>
           </Field>
         </section>
 
@@ -447,7 +465,7 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
             </Field>
             {salaryType === 'monthly' ? (
               <Field label="Månadslön (brutto)" htmlFor="monthly_salary" required>
-                <Input id="monthly_salary" name="monthly_salary" type="number" step="1" min="1" required />
+                <Input id="monthly_salary" name="monthly_salary" type="number" step="0.01" min="1" required />
               </Field>
             ) : (
               <Field label="Timlön (SEK)" htmlFor="hourly_rate" required>
@@ -455,12 +473,31 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
               </Field>
             )}
           </div>
+          {asksRegionalSupport && (
+            <div className="flex items-start gap-2">
+              <Checkbox
+                id="regional_support"
+                checked={regionalSupport}
+                onCheckedChange={(checked) => setRegionalSupport(checked === true)}
+                className="mt-0.5"
+              />
+              <div className="space-y-1">
+                <Label htmlFor="regional_support">{tEmployee('form_regional_support')}</Label>
+                <p className="text-xs text-muted-foreground">{tEmployee('form_regional_support_hint')}</p>
+              </div>
+            </div>
+          )}
         </section>
 
         {/* Skatt */}
         <section className="space-y-3 py-4">
           <h3 className={SECTION_HEADER}>Skatt</h3>
-          <EmployeeTaxCard personnummer={personnummer} onChange={setTax} flat />
+          <EmployeeTaxCard
+            personnummer={personnummer}
+            offersSportsCompensation={paysSportsCompensation(company?.entity_type)}
+            onChange={setTax}
+            flat
+          />
         </section>
 
         {/* Semester */}
@@ -505,11 +542,15 @@ function NewEmployeeForm({ onCreated, onCancel }: { onCreated: () => void; onCan
                   : tEmployee('form_vacation_days_hint')}
               </p>
             </Field>
-            {(vacationRule === 'procentregeln' || vacationRule === 'semesterersattning') && (
-              <Field label="Semesterlön, procentsats" htmlFor="vacation_pay_rate">
+            {payRateBasis && (
+              <Field
+                key={payRateBasis}
+                label={payRateBasis === 'variable_pay' ? tEmployee('form_vacation_pay_rate_variable') : tEmployee('form_vacation_pay_rate')}
+                htmlFor="vacation_pay_rate"
+              >
                 <Input id="vacation_pay_rate" name="vacation_pay_rate" type="number" step="0.01" min="12" max="30" placeholder="12" />
                 <p className="text-xs text-muted-foreground">
-                  Lämna tomt för lagens 12 % (14,4 % vid 30 dagar). Ange kollektivavtalets procentsats, t.ex. 13,5. Lagens nivå gäller alltid som golv.
+                  {payRateBasis === 'variable_pay' ? tEmployee('form_vacation_pay_rate_variable_hint') : tEmployee('form_vacation_pay_rate_hint')}
                 </p>
               </Field>
             )}

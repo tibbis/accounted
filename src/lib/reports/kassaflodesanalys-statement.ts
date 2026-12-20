@@ -1,6 +1,6 @@
 import type { TrialBalanceRow } from '@/types'
 import { roundOre } from '@/lib/money'
-import { isAccumulatedContraAccount } from '@/lib/bookkeeping/bas-data/accumulated-contra-accounts'
+import { isAccumulatedContraAccount } from '@/lib/bookkeeping/accumulated-contra-accounts'
 import { isAretsResultatAccount } from '@/lib/bookkeeping/bas-data/result-accounts'
 import { isCashFlowTaxBridgeAccount } from './cash-flow-tax'
 
@@ -205,6 +205,15 @@ function classifyFinancial(account: string): Bucket {
   // Outside every BAS range: the övriga finansiella poster line, which the
   // taxonomy has no concept for.
   return 'ovriga_finansiella_poster'
+}
+
+/**
+ * Whether an account holds dividends received, as the kassaflödesanalys
+ * shows them (erhållen utdelning): also the utdelning whose principle the
+ * K3 notes describe (K3 23.28).
+ */
+export function isReceivedDividendAccount(account: string): boolean {
+  return classifyFinancial(account) === 'erhallen_utdelning'
 }
 
 /** Avskrivningar, nedskrivningar and realised results inside rörelseresultat. */

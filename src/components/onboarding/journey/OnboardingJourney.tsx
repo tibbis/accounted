@@ -23,8 +23,6 @@ import {
   type CompanySearchHit,
   type CompanySuggestion,
 } from '@/lib/company-lookup/types'
-import { mapEntityType } from '@/lib/company-lookup/entity-type-map'
-import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import { FORMATION_PATH } from '@/lib/company/no-company-routes'
 import { useBranding } from '@/lib/branding/brand-context'
@@ -32,6 +30,7 @@ import { BOOKS_PATH } from '@/lib/onboarding/books-gate'
 import { useOnboardingNavigation } from '@/lib/hooks/use-onboarding-navigation'
 import { useOnboardingStepEvent } from '@/lib/hooks/use-onboarding-step-event'
 import {
+  fSkattOnCard,
   initJourney,
   journeyBack,
   journeyReducer,
@@ -64,6 +63,8 @@ import {
   type ExistingCompany,
   type ExistingCompanyMatch,
 } from '@/lib/onboarding-journey/duplicate-gate'
+import { companyLine } from '@/lib/onboarding-journey/company-line'
+import { WRONG_COMPANY_HREF } from '@/lib/company/wrong-company-route'
 import { companyRoleLabelKey, createdLabels, formatCreatedMoment } from '@/lib/company/company-copies'
 import { performCompanySwitch } from '@/lib/company/switch-client'
 import JourneyOrb, { type OrbState } from './JourneyOrb'
@@ -170,7 +171,7 @@ function logError(message: string, extra?: Record<string, unknown>) {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ message: `onboarding-journey: ${message}`, extra }),
-  }).catch(() => {})
+  }).catch(() => {}) // the line is already in the console; the report to /api/log is best effort
 }
 
 interface OnboardingJourneyProps {
@@ -258,14 +259,18 @@ export default function OnboardingJourney({
   const [dupSwitchFailed, setDupSwitchFailed] = useState(false)
   // The SCB picker: rows for the current text, whether SCB cut the list,
   // and the keyboard-highlighted row (-1: none, Enter runs the Enter path).
+  // Only the arrow keys move the highlight. A pointer resting where the list
+  // opens must not: Enter would then bind the company to a row nobody chose.
   const [suggestions, setSuggestions] = useState<CompanySuggestion[]>([])
   const [suggestTruncated, setSuggestTruncated] = useState(false)
   const [suggestActive, setSuggestActive] = useState(-1)
   // Set once the environment answers 503: stops every further call.
   const suggestDisabled = useRef(!companySearchEnabled)
   // The text the user last confirmed (Enter, or a picked row): the picker
-  // does not reopen for it, so the #2421 chip row or the nomatch note
-  // stands alone until the text changes.
+  // does not reopen for it, so the #2421 chip row stands alone until the
+  // text changes. A name search that found nothing is the exception: the
+  // register rows for that text come back under the note, since a förening
+  // is listed only there (the name search reads Bolagsverket).
   const lastConfirmed = useRef<string | null>(null)
   // One TIC call per orgnr: the answer is kept for the session so the
   // preview under the field and the Enter that follows share it. A failed
@@ -327,7 +332,7 @@ export default function OnboardingJourney({
         const { data } = await res.json()
         setDupMatch(canonical ? existingCompanyMatch(canonical, data?.companies) : null)
       })
-      .catch(() => {})
+      .catch(() => {}) // no answer: no duplicate notice; the company is created as asked
   }, [])
 
   // A restored draft (Back/refresh) lands past the orgnr step without the
@@ -403,7 +408,8 @@ export default function OnboardingJourney({
   // name of three or more characters. A newer keystroke aborts the request
   // in flight, and a response for text the user has since left is dropped,
   // so the list never lags behind the field. Costs no TIC. Quiet while the
-  // Enter path shows its chip row and for text already confirmed.
+  // Enter path shows its chip row and for text already confirmed, unless
+  // that Enter found nothing.
   useEffect(() => {
     const query = orgInput.trim()
     if (
@@ -411,7 +417,7 @@ export default function OnboardingJourney({
       state.step !== 'orgnr' ||
       state.lookupPending ||
       state.searchHits.length > 0 ||
-      query === lastConfirmed.current
+      (query === lastConfirmed.current && state.lookupNote !== 'nomatch')
     ) {
       setSuggestions([])
       setSuggestTruncated(false)
@@ -439,7 +445,7 @@ export default function OnboardingJourney({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [orgInput, state.step, state.lookupPending, state.searchHits.length])
+  }, [orgInput, state.step, state.lookupPending, state.searchHits.length, state.lookupNote])
 
   // A picked suggestion is an orgnr the user confirmed: the same single TIC
   // lookup as Enter on a typed number, plus the advisory dup check. The
@@ -684,22 +690,13 @@ export default function OnboardingJourney({
     if (lk.registration.fTax) facts.push({ text: 'F-skatt' })
     if (lk.registration.vat) facts.push({ text: t('journey_fact_vat') })
     if (lk.isCeased) facts.push({ text: t('journey_fact_ceased'), warn: true })
+    else if (lk.lacksTaxRegistrations) facts.push({ text: t('journey_fact_unregistered') })
     return facts
   }, [state.ticLookup, station, entity, t])
 
   /* ── per-step question rendering ──────────────────────────────── */
 
   const flyProps = { flyTargetRef: bandRef, flyTargetFrac: STATION_FRACS[station] }
-
-  // A form whose org number is the owner's personnummer (enskild firma)
-  // is identified by its form label in rows and previews, never by the
-  // number, which would print a personnummer in plain text.
-  function identFor(legalEntityType: string | null | undefined, orgNumber: string): string {
-    const mapped = mapEntityType(legalEntityType)
-    return mapped && usesPersonnummerAsOrgNumber(mapped)
-      ? t(FORM_LABEL_KEY[mapped])
-      : formatOrgNumberDisplay(orgNumber)
-  }
 
   function renderStep() {
     const s = state.settings
@@ -815,10 +812,12 @@ export default function OnboardingJourney({
               <>
                 <ul id="jny-suggest-list" role="listbox" aria-label={t('journey_suggest_label')} className="jny-suggest">
                   {suggestions.map((s, i) => {
-                    const ident = identFor(s.legalEntityType, s.orgNumber)
-                    const sub = [ident, s.city, s.active ? null : t('journey_suggest_inactive')]
-                      .filter(Boolean)
-                      .join(' · ')
+                    const sub = companyLine({
+                      legalEntityType: s.legalEntityType,
+                      orgNumber: s.orgNumber,
+                      city: s.city,
+                      note: s.active ? null : t('journey_fact_unregistered'),
+                    })
                     return (
                       <li
                         key={s.orgNumber}
@@ -826,7 +825,8 @@ export default function OnboardingJourney({
                         role="option"
                         aria-selected={i === suggestActive}
                         className={`${i === suggestActive ? 'is-active' : ''}${s.active ? '' : ' is-inactive'}`}
-                        onMouseEnter={() => setSuggestActive(i)}
+                        // No hover handler: the stylesheet tints the row under the
+                        // pointer, and only the arrow keys choose what Enter takes.
                         // mousedown, not click: the input's blur must not close the list first.
                         onMouseDown={(e) => {
                           e.preventDefault()
@@ -853,12 +853,15 @@ export default function OnboardingJourney({
                 </p>
                 <ChipRow
                   options={state.searchHits.map((h) => {
-                    const ident = identFor(h.result.legalEntityType, h.orgNumber)
-                    const city = h.result.address?.city
+                    const line = companyLine({
+                      legalEntityType: h.result.legalEntityType,
+                      orgNumber: h.orgNumber,
+                      city: h.result.address?.city,
+                    })
                     return {
                       key: h.orgNumber,
-                      label: h.result.companyName || ident,
-                      rec: h.result.companyName ? `${ident}${city ? ` · ${city}` : ''}` : undefined,
+                      label: h.result.companyName || line || t('journey_station_company'),
+                      rec: h.result.companyName && line ? line : undefined,
                     }
                   })}
                   onPick={(k) => {
@@ -877,12 +880,12 @@ export default function OnboardingJourney({
                   <p className="jny-found" aria-live="polite">
                     <InkText text={preview.result.companyName} step={40} />
                     <span className="jny-found-sub">
-                      {[
-                        identFor(preview.result.legalEntityType, preview.orgNumber),
-                        preview.result.address?.city,
-                      ]
-                        .filter(Boolean)
-                        .join(' · ')}
+                      {companyLine({
+                        legalEntityType: preview.result.legalEntityType,
+                        orgNumber: preview.orgNumber,
+                        city: preview.result.address?.city,
+                        note: preview.result.lacksTaxRegistrations ? t('journey_fact_unregistered') : null,
+                      })}
                     </span>
                   </p>
                 ) : null}
@@ -1314,9 +1317,21 @@ export default function OnboardingJourney({
       }
 
       case 'method':
+        // This answer creates the company (METHOD_PICKED submits), so the
+        // question names what it creates: the last place a company taken by
+        // mistake can be seen before it exists. In the sub line, which a
+        // phone shows too; the answers under the stations are hidden there.
         return (
           <Question
             title={personOwned ? t('journey_method_ef_title') : t('journey_method_ab_title')}
+            sub={t('journey_method_sub', {
+              company: companyLine({
+                name: s.company_name,
+                legalEntityType: s.entity_type,
+                orgNumber: s.org_number,
+                city: s.city,
+              }),
+            })}
             info={t('journey_method_info')}
             attn={state.serverError === 'generic' ? (submitErrorText ?? t('journey_err_generic')) : undefined}
           >
@@ -1416,9 +1431,22 @@ export default function OnboardingJourney({
 
         <div className="jny-balance" aria-hidden="true" />
         <div className="jny-backrow">
+          {state.step === 'done' ? (
+            // The company exists, so no question is left to go back to
+            // (journeyBack). What can still be wrong is the company itself:
+            // the row leads to the one place that undoes it, the delete with
+            // the typed name in Settings, which goes on to adding the right one.
+            <p className="jny-more jny-backnote">
+              {t('journey_done_wrong_company')}{' '}
+              <Link className="jny-link" href={WRONG_COMPANY_HREF}>
+                {t('journey_done_wrong_company_link')}
+              </Link>
+            </p>
+          ) : (
             <Button variant="ghost" className={canGoBack ? 'text-muted-foreground' : 'invisible'} disabled={!canGoBack || !navigation.ready || state.submitting || state.lookupPending} onClick={() => navigation.back(() => back.kind === 'step' ? navigation.stepBack(() => dispatch({ type: 'BACK' })) : back.kind === 'exit' && router.push(back.href))}>
               &lsaquo; {t('back')}
             </Button>
+          )}
         </div>
       </div>
     </div>
@@ -1427,7 +1455,8 @@ export default function OnboardingJourney({
 
 /** Keep the answer just entered when returning to its question. */
 function preserveQuestionAnswers(previous: { journey: JourneyState; orgInput: string }, current: { journey: JourneyState; orgInput: string }) {
-  return { ...previous, journey: { ...previous.journey, settings: current.journey.settings, submitting: false } }
+  const { settings, fSkattFromRegister } = current.journey
+  return { ...previous, journey: { ...previous.journey, settings, fSkattFromRegister, submitting: false } }
 }
 
 /* ── small step components ─────────────────────────────────────── */
@@ -1723,9 +1752,8 @@ function DoneStep({
   }
   if (registeredOffice) rows.push([t('journey_card_seat'), registeredOffice])
   if (fyAnswer) rows.push([t('journey_card_fy'), fyAnswer])
-  if (s.f_skatt !== undefined) {
-    rows.push([t('journey_card_fskatt'), s.f_skatt ? t('journey_card_fskatt_yes') : t('journey_card_fskatt_pending')])
-  }
+  const fSkatt = fSkattOnCard(state)
+  if (fSkatt) rows.push([t('journey_card_fskatt'), t(`journey_card_fskatt_${fSkatt}`)])
   if (momsAnswer) rows.push([t('journey_card_vat'), momsAnswer])
   if (methodAnswer) rows.push([t('journey_card_method'), methodAnswer])
 
@@ -1733,8 +1761,9 @@ function DoneStep({
   if (s.is_first_fiscal_year && s.first_year_start && s.first_year_end) {
     notes.push(t('journey_note_first_year', { start: s.first_year_start, end: s.first_year_end }))
   }
-  if (s.f_skatt === false) notes.push(t('journey_note_fskatt'))
+  if (fSkatt === 'pending') notes.push(t('journey_note_fskatt'))
   if (state.ticLookup?.isCeased) notes.push(t('journey_note_ceased'))
+  else if (state.ticLookup?.lacksTaxRegistrations) notes.push(t('journey_note_unregistered'))
 
   const revealDelay = notes.length > 0 ? 1400 + notes.length * 260 : 1200
   const actions = (

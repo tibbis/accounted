@@ -8,8 +8,10 @@ import {
   enrichChangedAccountMappingWithVat,
   enrichAccountMappingsWithVat,
   applyVatTreatmentReviewAll,
+  needsMomskodChoice,
   rcBasisPairFindings,
   rcMomskodSetAside,
+  vatReviewForRegistration,
 } from '../account-vat-treatment'
 import { suggestMappings } from '../account-mapper'
 import { buildSIEVatDefaults } from '../account-sync'
@@ -214,6 +216,86 @@ describe('applyVatTreatmentReviewAll', () => {
     expect(result.filter((m: { requiresVatTreatmentReview?: boolean; vatTreatmentReviewed?: boolean }) =>
       m.requiresVatTreatmentReview && !m.vatTreatmentReviewed
     )).toHaveLength(0)
+  })
+})
+
+describe('a sales account the file books with moms and no label names a sats for', () => {
+  const file = [
+    '#SIETYP 4', '#RAR 0 20260101 20261231',
+    '#KONTO 1510 "Kundfordringar"', '#KONTO 2611 "Utgående moms 25 %"', '#KONTO 2614 "Utgående moms omvänd"',
+    '#KONTO 3001 "Försäljning"', '#KONTO 3005 "Konsultarvode"', '#KONTO 3041 "Abonnemang"',
+    '#KONTO 3052 "Försäljning varor 25 %"', '#KONTO 3740 "Öresutjämning"', '#KONTO 3990 "Övriga intäkter"',
+    '#KONTO 4010 "Inköp"',
+    // An invoice on accounts with and without a sats in the name, rounded.
+    '#VER F 1 20260110 "Faktura"', '{', '#TRANS 1510 {} 5000', '#TRANS 3001 {} -1000', '#TRANS 3005 {} -1000',
+    '#TRANS 3052 {} -1999.60', '#TRANS 2611 {} -1000', '#TRANS 3740 {} -0.40', '}',
+    // A credit note: the same sale, the other way round.
+    '#VER F 2 20260115 "Kredit"', '{', '#TRANS 1510 {} -125', '#TRANS 3041 {} 100', '#TRANS 2611 {} 25', '}',
+    // No utgående moms on this income.
+    '#VER F 3 20260120 "Bidrag"', '{', '#TRANS 1510 {} 300', '#TRANS 3990 {} -300', '}',
+  ].join('\n')
+  const rows = (chart: Parameters<typeof enrichAccountMappingsWithVat>[1] = []) => {
+    const parsed = parseSIEFile(file)
+    return enrichAccountMappingsWithVat(
+      prepareSIEPreviewMappings(parsed, suggestMappings(parsed.accounts, chart)).mappings,
+      chart,
+    )
+  }
+  const waiting = (mappings: AccountMapping[]) =>
+    mappings.filter((m) => m.requiresVatTreatmentReview && !m.vatTreatmentReviewed).map((m) => m.sourceAccount)
+
+  it('stays in review after the bulk confirm, which settles every other row', () => {
+    const confirmed = applyVatTreatmentReviewAll(rows())
+    expect(waiting(confirmed)).toEqual(['3005', '3041'])
+    // Nothing of them reaches the chart as a reviewed "ingen momskod".
+    const defaults = buildSIEVatDefaults(confirmed)
+    expect(defaults.has('3005')).toBe(false)
+    expect(defaults.has('3041')).toBe(false)
+    expect(defaults.get('3052')).toEqual({ treatment: 'standard_25', rate: 0.25 })
+    // Booked without moms, or read by the declaration without a momskod.
+    expect(defaults.get('3990')).toEqual({ treatment: null, rate: null })
+    expect(defaults.has('3001')).toBe(true)
+    expect(defaults.has('3740')).toBe(true)
+  })
+
+  it.each([
+    ['a rent without moms beside a taxed sale', ['3001 {} -1000', '3911 {} -10000', '2611 {} -250'], []],
+    ['a gain on sold equipment, whose moms is on the whole price', ['3973 {} -16000', '1220 {} -40000', '2611 {} -14000'], []],
+    ['a discount that lowers the taxed sale', ['3041 {} -1000', '3730 {} 100', '2611 {} -225'], ['3041', '3730']],
+    ['a sale at two momssatser', ['3005 {} -1000', '3041 {} -500', '2611 {} -250', '2621 {} -60'], ['3005', '3041']],
+    ['an exempt sale in the same voucher', ['3005 {} -1000', '3041 {} -500', '2611 {} -250'], []],
+  ])('is an account of a sale taxed in full: %s', (_, lines, expected) => {
+    const accounts = new Set(lines.map((line) => line.slice(0, 4)))
+    const parsed = parseSIEFile([
+      '#SIETYP 4', '#RAR 0 20260101 20261231', '#KONTO 1510 "Kundfordringar"',
+      ...[...accounts].map((number) => `#KONTO ${number} "Konto ${number}"`),
+      '#VER F 1 20260110 "Verifikat"', '{',
+      `#TRANS 1510 {} ${-lines.reduce((sum, line) => sum + Number(line.split(' ').at(-1)), 0)}`,
+      ...lines.map((line) => `#TRANS ${line}`), '}',
+    ].join('\n'))
+    const { mappings } = prepareSIEPreviewMappings(parsed, suggestMappings(parsed.accounts, []))
+    expect(mappings.filter((m) => m.soldWithOutputVat).map((m) => m.sourceAccount).sort()).toEqual(expected)
+  })
+
+  it('is settled by the answer on its row, a deliberate "ingen momskod" included', () => {
+    const confirmed = applyVatTreatmentReviewAll(rows())
+    const answered = applyVatTreatmentReview(
+      applyVatTreatmentReview(confirmed, '3005', 'standard_25', 0.25), '3041', null, null)
+    expect(waiting(answered)).toEqual([])
+    expect(buildSIEVatDefaults(answered).get('3005')).toEqual({ treatment: 'standard_25', rate: 0.25 })
+    expect(buildSIEVatDefaults(answered).get('3041')).toEqual({ treatment: null, rate: null })
+  })
+
+  it('needs no choice where the kontoplan already has a momskod or a momssats, or the row points elsewhere', () => {
+    const account = (number: string, over: object) => ({ account_number: number, account_name: number, ...over })
+    const chart = [
+      account('3005', { default_vat_treatment: 'exempt', default_vat_rate: 0 }),
+      account('3041', { default_vat_treatment: null, default_vat_rate: 0.25 }),
+    ] as unknown as Parameters<typeof enrichAccountMappingsWithVat>[1]
+    expect(waiting(applyVatTreatmentReviewAll(rows(chart)))).toEqual([])
+    const [row] = rows().filter((m) => m.sourceAccount === '3005')
+    expect(needsMomskodChoice(row)).toBe(true)
+    expect(needsMomskodChoice({ ...row, targetAccount: '3001' })).toBe(false)
   })
 })
 
@@ -603,5 +685,76 @@ describe('a reverse-charge basis the file books on a separate pair (crm#1096)', 
     expect(defaults.get('5420')).toEqual({ treatment: null, rate: null })
     expect(defaults.get('6540')).toEqual({ treatment: 'reverse_charge_non_eu_services', rate: 0.25 })
     expect(defaults.get('6550')).toEqual({ treatment: 'reverse_charge_eu_services', rate: 0.25 })
+  })
+})
+
+describe('vatReviewForRegistration', () => {
+  const awaiting = (rows: AccountMapping[]) =>
+    rows.filter((row) => row.requiresVatTreatmentReview && !row.vatTreatmentReviewed).map((row) => row.sourceAccount)
+  // A chart from a system that puts a momskod on every account, whoever the company is.
+  const chart = () => enrichAccountMappingsWithVat(
+    applySourceVatCodes(
+      [
+        mapping('3010', 'Medlemsavgifter'),
+        mapping('3001', 'Försäljning varor'),
+        mapping('3004', 'Försäljning momsfri'),
+        mapping('4010', 'Inköp material'),
+        mapping('4535', 'Inköp tjänster EU 25%'),
+        mapping('5420', 'Programvaror'),
+      ],
+      new Map([['3001', 'MP1'], ['3004', 'MF'], ['5420', 'ITEU']]),
+      fortnoxVatCodeToTreatment,
+    ),
+    [],
+  )
+
+  it('asks a registered company, and one whose setting is unknown, as before', () => {
+    const rows = chart()
+    expect(awaiting(rows)).toEqual(['3010', '3001', '3004', '4010', '4535', '5420'])
+    for (const registered of [true, null, undefined]) {
+      expect(vatReviewForRegistration(rows, registered)).toBe(rows)
+    }
+  })
+
+  it('asks a company outside the VAT register only about the momskoder its registration does not settle', () => {
+    const rows = vatReviewForRegistration(chart(), false)
+    expect(awaiting(rows)).toEqual(['3004', '4535', '5420'])
+    expect(rows[1]).toMatchObject({
+      defaultVatTreatment: null,
+      vatTreatmentSuggested: false,
+      vatTreatmentReviewed: false,
+      requiresVatTreatmentReview: false,
+    })
+  })
+
+  it('writes nothing onto the kontoplan for a row nobody was asked about, also after the bulk confirm', () => {
+    const confirmed = applyVatTreatmentReviewAll(chart(), false)
+    const defaults = buildSIEVatDefaults(vatReviewForRegistration(confirmed, false))
+    expect([...defaults.keys()]).toEqual(['3004', '4535', '5420'])
+    // Momsfri survives: without it the account's number would read it into ruta 05 after a registration.
+    expect(defaults.get('3004')).toMatchObject({ treatment: 'exempt' })
+  })
+
+  it('asks about the rows it left out when the company turns out to be registered after the bulk confirm', () => {
+    const confirmed = applyVatTreatmentReviewAll(chart(), false)
+    const rows = vatReviewForRegistration(confirmed, true)
+    expect(awaiting(rows)).toEqual(['3010', '3001', '4010'])
+    expect(rows[1]).toMatchObject({ defaultVatTreatment: 'standard_25', vatTreatmentSuggested: true })
+  })
+
+  it('still asks where the file books the account with utgående moms: the file contradicts the setting', () => {
+    const rows = vatReviewForRegistration(
+      enrichAccountMappingsWithVat([{ ...mapping('3001', 'Försäljning varor'), soldWithOutputVat: true }], []),
+      false,
+    )
+    expect(awaiting(rows)).toEqual(['3001'])
+  })
+
+  it('keeps a momskod the user set by hand', () => {
+    const [, answered] = vatReviewForRegistration(
+      applyVatTreatmentReview(chart(), '3001', 'standard_25', 0.25),
+      false,
+    )
+    expect(answered).toMatchObject({ defaultVatTreatment: 'standard_25', vatTreatmentReviewed: true })
   })
 })

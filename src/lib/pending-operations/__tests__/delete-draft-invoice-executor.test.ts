@@ -98,7 +98,7 @@ describe('commitPendingOperation: delete_draft_invoice', () => {
       invoice_number: 'F-2026042',
     })
     // Makulering leaves its trail in the invoice row: no delete event.
-    expect(emitSpy).not.toHaveBeenCalled()
+    expect(emitSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'invoice.draft_deleted' }))
   })
 
   it('auto-rejects (409) when an unnumbered draft was finalized after staging (outcome pin)', async () => {
@@ -167,7 +167,7 @@ describe('commitPendingOperation: delete_draft_invoice', () => {
   it('auto-rejects (404) when the invoice no longer exists', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { id: 'op-delete-1' } }) // claim
-    enqueue({ data: null, error: { message: 'not found' } }) // fetch fails
+    enqueue({ data: null, error: null }) // no such invoice
     enqueue({ data: null }) // pending_operations rejected status update
 
     const result = await commitPendingOperation(

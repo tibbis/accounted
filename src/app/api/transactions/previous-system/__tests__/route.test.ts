@@ -7,7 +7,7 @@
  */
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { NextResponse } from 'next/server'
-import { createMockRequest, createRowsMockSupabase, parseJsonResponse, type TableMockResolver } from '@/tests/helpers'
+import { createMockRequest, createRowsMockSupabase, parseJsonResponse, withImportedEntries, type TableMockResolver } from '@/tests/helpers'
 
 const COMPANY = 'company-1'
 const CUTOFF = '2026-09-30'
@@ -16,6 +16,11 @@ type Row = Record<string, unknown>
 type Mock = ReturnType<typeof createRowsMockSupabase>
 
 let db: Mock
+// The sweep that runs first is covered against a real database (tests/pg/previous-system-sweep.pg.test.ts).
+vi.mock('@/lib/reconciliation/unattended-sweep', () => ({
+  runUnattendedReconciliationSweep: vi.fn().mockResolvedValue({ accounts: [], applied: 0, errors: 0, skippedBelowThreshold: 0, suggested: 0, unmatched: 0, matchedTransactionIds: [], failedAccounts: 0 }),
+}))
+
 vi.mock('@/lib/supabase/server', () => ({
   createClient: () => Promise.resolve(db.supabase),
 }))
@@ -81,7 +86,7 @@ function seed(
     lines = [],
   }: { imported?: boolean; importRow?: Row; cashAccounts?: Row[]; lines?: Row[] } = {},
 ) {
-  db = createRowsMockSupabase({
+  db = createRowsMockSupabase(withImportedEntries({
     sie_imports: imported ? [{ id: 'import-1', company_id: COMPANY, status: 'completed', ...importRow }] : [],
     journal_entries: [
       { id: 'e-1', company_id: COMPANY, entry_date: CUTOFF, status: 'posted', source_type: 'import', description: 'Bankavgift' },
@@ -89,7 +94,7 @@ function seed(
     journal_entry_lines: lines,
     cash_accounts: cashAccounts,
     open_bank_rows: open.map((r) => ({ ...r })),
-  })
+  }))
   db.setTable('transactions', writeTo(open))
   db.supabase.auth.getUser.mockResolvedValue({ data: { user: { id: 'user-1', email: 't@t.se' } }, error: null })
 }
@@ -130,7 +135,7 @@ describe('GET /api/transactions/previous-system', () => {
 
     const { status, body } = await parseJsonResponse<{ data: unknown }>(await get())
     expect(status).toBe(200)
-    expect(body.data).toEqual({ cutoff: null, count: 0, first_date: null, last_date: null, accounts: [] })
+    expect(body.data).toEqual({ cutoff: null, count: 0, transaction_ids: [], first_date: null, last_date: null, accounts: [] })
     expect(db.tables()).not.toContain('open_bank_rows')
   })
 
@@ -144,7 +149,7 @@ describe('GET /api/transactions/previous-system', () => {
 
     const { status, body } = await parseJsonResponse<{ data: unknown }>(await get())
     expect(status).toBe(200)
-    expect(body.data).toEqual({ cutoff: CUTOFF, count: 2, first_date: '2026-05-04', last_date: CUTOFF, accounts: [{ cash_account_id: null, count: 2 }] })
+    expect(body.data).toEqual({ cutoff: CUTOFF, count: 2, transaction_ids: ['a1', 'a2'], first_date: '2026-05-04', last_date: CUTOFF, accounts: [{ cash_account_id: null, count: 2 }] })
   })
 
   it('counts only the chosen bank account, and every account for an id that is not a uuid', async () => {
@@ -158,7 +163,7 @@ describe('GET /api/transactions/previous-system', () => {
 
     const scoped = await parseJsonResponse<{ data: unknown }>(await get(`?cash_account_id=${first}`))
     expect(scoped.status).toBe(200)
-    expect(scoped.body.data).toEqual({ cutoff: CUTOFF, count: 1, first_date: '2026-05-04', last_date: '2026-05-04', accounts: [{ cash_account_id: first, count: 1 }] })
+    expect(scoped.body.data).toEqual({ cutoff: CUTOFF, count: 1, transaction_ids: ['f1'], first_date: '2026-05-04', last_date: '2026-05-04', accounts: [{ cash_account_id: first, count: 1 }] })
 
     const fallback = await parseJsonResponse<{ data: { count: number } }>(await get('?cash_account_id=not-a-uuid'))
     expect(fallback.status).toBe(200)
@@ -257,7 +262,7 @@ describe('POST /api/transactions/previous-system', () => {
 
     const { status, body } = await parseJsonResponse<{ data: unknown }>(await post({ cutoff: CUTOFF, cash_account_id: first }))
     expect(status).toBe(200)
-    expect(body.data).toEqual({ cutoff: CUTOFF, transaction_ids: ['f1'] })
+    expect(body.data).toEqual({ cutoff: CUTOFF, transaction_ids: ['f1'], linked: 0, suggested: 0 })
     expect(rows.map((r) => [r.id, r.is_ignored])).toEqual([
       ['f1', true],
       ['s1', false],
@@ -271,7 +276,7 @@ describe('POST /api/transactions/previous-system', () => {
 
     const { status, body } = await parseJsonResponse<{ data: unknown }>(await post({ cutoff: CUTOFF }))
     expect(status).toBe(200)
-    expect(body.data).toEqual({ cutoff: CUTOFF, transaction_ids: ['a1', 'a2'] })
+    expect(body.data).toEqual({ cutoff: CUTOFF, transaction_ids: ['a1', 'a2'], linked: 0, suggested: 0 })
     expect(rows.map((r) => [r.id, r.is_ignored])).toEqual([
       ['a1', true],
       ['a2', true],

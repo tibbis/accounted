@@ -42,9 +42,11 @@ export const SE_EKONOMISK_FORENING: LegalFormProfile = {
   },
   filings: {
     incomeReturn: 'INK2',
+    incomeReturnDependsOnIncome: false,
     booksCurrentTax: true,
     corporateTaxDispositions: true,
     arsredovisning: true,
+    eflArsredovisning: true,
     frameworks: ['K2'],
     ixbrl: false,
     // The K3 document's equity specification follows the aktiebolag's.
@@ -55,5 +57,6 @@ export const SE_EKONOMISK_FORENING: LegalFormProfile = {
     cashFlowStatement: 'larger',
     housingKeyRatios: false,
   },
+  payroll: { sportsCompensation: false },
   glossary: { entity: 'föreningen', owner: 'Medlem', meeting: 'föreningsstämma' },
 }

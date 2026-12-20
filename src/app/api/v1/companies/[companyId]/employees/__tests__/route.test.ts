@@ -62,6 +62,7 @@ function makeFlexibleSupabase(byTable: Record<string, TableResp | TableResp[]>) 
   // Payloads handed to `.insert()` and `.eq()` filters, per table.
   const inserts: Record<string, unknown[]> = {}
   const eqs: Record<string, unknown[][]> = {}
+  const ins: Record<string, unknown[][]> = {}
   const buildChain = (table: string): unknown => {
     const handler: ProxyHandler<object> = {
       get(_target, prop) {
@@ -76,13 +77,14 @@ function makeFlexibleSupabase(byTable: Record<string, TableResp | TableResp[]>) 
           if (prop === 'update') (updates[table] ??= []).push(args[0])
           if (prop === 'insert') (inserts[table] ??= []).push(args[0])
           if (prop === 'eq') (eqs[table] ??= []).push(args)
+          if (prop === 'in') (ins[table] ??= []).push(args)
           return buildChain(table)
         }
       },
     }
     return new Proxy({}, handler)
   }
-  return { updates, inserts, eqs, from: vi.fn((table: string) => buildChain(table)) }
+  return { updates, inserts, eqs, ins, from: vi.fn((table: string) => buildChain(table)) }
 }
 
 const COMPANY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -190,6 +192,46 @@ describe('GET /api/v1/companies/:companyId/employees', () => {
     // The full personnummer must NEVER appear in the response, even in
     // unrelated fields.
     expect(JSON.stringify(body)).not.toContain(SAMPLE_PERSONNUMMER)
+  })
+
+  it('finds the employee another system names by its anställningsnummer, whatever the case', async () => {
+    const supabase = makeFlexibleSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      employees: [
+        // The lookup: the company's numbered employees.
+        { data: [{ id: EMPLOYEE_ID, employee_number: 'A12' }, { id: 'other', employee_number: 'A120' }], error: null },
+        // The list, narrowed to the ids found.
+        { data: [{ ...SAMPLE_EMPLOYEE, employee_number: 'A12' }], error: null },
+      ],
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await listEmployees(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/employees?employee_number=a12`),
+      companyParams(COMPANY_ID),
+    )
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data[0].employee_number).toBe('A12')
+    expect(supabase.ins.employees).toEqual([['id', [EMPLOYEE_ID]]])
+  })
+
+  it('lists nobody for an anställningsnummer no employee has', async () => {
+    const supabase = makeFlexibleSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      employees: [{ data: [], error: null }, { data: [], error: null }],
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await listEmployees(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/employees?employee_number=404`),
+      companyParams(COMPANY_ID),
+    )
+
+    expect(res.status).toBe(200)
+    expect((await res.json()).data).toEqual([])
+    expect(supabase.ins.employees).toEqual([['id', ['00000000-0000-0000-0000-000000000000']]])
   })
 
   it('rejects unknown filter values with 400 VALIDATION_ERROR', async () => {
@@ -480,6 +522,29 @@ describe('POST /api/v1/companies/:companyId/employees', () => {
     expect(JSON.stringify(body.error)).not.toContain(SAMPLE_PERSONNUMMER)
   })
 
+  it('returns 409 EMPLOYEE_NUMBER_TAKEN for a number another employee has, naming that employee, and inserts nothing', async () => {
+    const supabase = makeFlexibleSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      employees: { data: [{ id: EMPLOYEE_ID, employee_number: 'a-7' }], error: null },
+      idempotency_keys: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await createEmployee(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/employees`, {
+        method: 'POST',
+        body: JSON.stringify({ ...validBody, employee_number: 'A-7' }),
+      }),
+      companyParams(COMPANY_ID),
+    )
+
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('EMPLOYEE_NUMBER_TAKEN')
+    expect(body.error.details).toMatchObject({ field: 'employee_number', employee_id: EMPLOYEE_ID })
+    expect(supabase.inserts.employees).toBeUndefined()
+  })
+
   it('does not misattribute a 23505 from a future unique index to EMPLOYEE_DUPLICATE_PERSONNUMMER', async () => {
     // Defensive: if a future migration adds another unique constraint on
     // employees (e.g. (company_id, email)), a 23505 raised by that
@@ -546,6 +611,83 @@ describe('POST /api/v1/companies/:companyId/employees', () => {
     const body = await res.json()
     expect(body.data.preview.personnummer_masked).toBe('19000101-XXXX')
     expect(JSON.stringify(body)).not.toContain(SAMPLE_PERSONNUMMER)
+  })
+
+  describe('the tax column', () => {
+    // Skatteverket's published test personnummer, born 1950 and 1990.
+    const SENIOR = '195001182046'
+    const YOUNGER = '199001012385'
+    // The check digit does not cover the century, so a mistyped one passes.
+    const IMPOSSIBLE_YEAR = `20${YOUNGER.slice(2)}`
+
+    async function create(body: Record<string, unknown>, query = '') {
+      const supabase = makeFlexibleSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        employees: { data: SAMPLE_EMPLOYEE, error: null },
+        idempotency_keys: { data: null, error: null },
+      })
+      mockServiceClient.mockReturnValue(supabase)
+      const res = await createEmployee(
+        makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/employees${query}`, {
+          method: 'POST',
+          body: JSON.stringify({ ...validBody, ...body }),
+        }),
+        companyParams(COMPANY_ID),
+      )
+      const json = await res.json()
+      return { status: res.status, json, inserted: supabase.inserts.employees?.[0] as { tax_column: number } | undefined }
+    }
+
+    it('left out for a person over the age limit: stores 3, the column for salary, and says so', async () => {
+      const { status, json, inserted } = await create({ personnummer: SENIOR })
+      expect(status).toBe(201)
+      expect(inserted?.tax_column).toBe(3)
+      expect(json.meta.warnings).toEqual([expect.objectContaining({ code: 'EMPLOYEE_TAX_COLUMN_SENIOR' })])
+      expect(json.meta.warnings[0].message_en).toMatch(/column 3 .*salary.*tax_column to 2/)
+      expect(json.meta.warnings[0].message_sv).toMatch(/kolumn 3.*lön/)
+    })
+
+    it('left out on a dry run: the preview shows the column the write would store, with the same warning', async () => {
+      const { status, json, inserted } = await create({ personnummer: SENIOR }, '?dry_run=true')
+      expect(status).toBe(200)
+      expect(json.data.preview.tax_column).toBe(3)
+      expect(json.meta.warnings[0].code).toBe('EMPLOYEE_TAX_COLUMN_SENIOR')
+      expect(inserted).toBeUndefined()
+    })
+
+    it.each([1, 2])('named as %i: kept whatever the age, without a warning', async (tax_column) => {
+      const { status, json, inserted } = await create({ personnummer: SENIOR, tax_column })
+      expect(status).toBe(201)
+      expect(inserted?.tax_column).toBe(tax_column)
+      expect(json.meta.warnings).toBeUndefined()
+    })
+
+    it.each([{ is_sidoinkomst: true }, { f_skatt_status: 'f_skatt' }])('left out where no tax table is used (%o): stores 3 without a warning', async (fields) => {
+      const { status, json, inserted } = await create({ personnummer: SENIOR, ...fields })
+      expect(status).toBe(201)
+      expect(inserted?.tax_column).toBe(3)
+      expect(json.meta.warnings).toBeUndefined()
+    })
+
+    it('left out for a person under the age limit: stores 1, as before', async () => {
+      const { json, inserted } = await create({ personnummer: YOUNGER })
+      expect(inserted?.tax_column).toBe(1)
+      expect(json.meta.warnings).toBeUndefined()
+    })
+
+    it('left out with no possible birth year: stores 1, as before, and asks for a check', async () => {
+      const { status, json, inserted } = await create({ personnummer: IMPOSSIBLE_YEAR })
+      expect(status).toBe(201)
+      expect(inserted?.tax_column).toBe(1)
+      expect(json.meta.warnings).toEqual([expect.objectContaining({ code: 'EMPLOYEE_TAX_COLUMN_UNKNOWN_AGE' })])
+      expect(JSON.stringify(json)).not.toContain(IMPOSSIBLE_YEAR)
+    })
+
+    it('outside 1 to 6: still 400', async () => {
+      const { status, inserted } = await create({ personnummer: SENIOR, tax_column: 7 })
+      expect(status).toBe(400)
+      expect(inserted).toBeUndefined()
+    })
   })
 
   it('returns 400 when Idempotency-Key is missing', async () => {
@@ -741,6 +883,32 @@ describe('PATCH /api/v1/companies/:companyId/employees/:id', () => {
     expect(body.data.personnummer_masked).toBe('19000101-XXXX')
     expect(body.data.personnummer).toBeUndefined()
     expect(JSON.stringify(body)).not.toContain(SAMPLE_PERSONNUMMER)
+  })
+
+  it('returns 409 EMPLOYEE_NUMBER_TAKEN for a number another employee has, and writes nothing', async () => {
+    const supabase = makeFlexibleSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      employees: [
+        { data: SAMPLE_EMPLOYEE, error: null }, // the stored row
+        { data: [{ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', employee_number: '1001' }], error: null }, // the lookup
+      ],
+      idempotency_keys: { data: null, error: null },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await updateEmployee(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/employees/${EMPLOYEE_ID}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ employee_number: '1001' }),
+      }),
+      detailParams(COMPANY_ID, EMPLOYEE_ID),
+    )
+
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('EMPLOYEE_NUMBER_TAKEN')
+    expect(body.error.details).toMatchObject({ field: 'employee_number', employee_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' })
+    expect(supabase.updates.employees).toBeUndefined()
   })
 
   it('returns 404 EMPLOYEE_NOT_FOUND when the row is missing', async () => {

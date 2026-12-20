@@ -18,6 +18,7 @@ import {
 } from '@/lib/skatteverket/skattekonto-account'
 import { vatTreatmentForRegistration, type VatRegistration } from './vat-registration'
 import { FOOD_SIX_PERCENT_FROM, FOOD_SIX_PERCENT_UNTIL, foodVatRate } from './food-vat-rate'
+import { PERSONBIL_HIRE_VAT_SHARE } from './personbil-hire-vat'
 
 // ============================================================
 // Types
@@ -63,6 +64,13 @@ export interface BookingTemplate {
   vat_treatment: VatTreatment | null
   vat_rate: number
   deductibility: 'full' | 'non_deductible' | 'conditional'
+  /**
+   * The share of a purchase's moms booked as ingående moms; the rest stays
+   * on the cost account. Unset, all of it. Half on leasing or hiring a
+   * personbil (PERSONBIL_HIRE_VAT_SHARE). The underlag's moms (vat_amount)
+   * is split the same way (applyVatAmountOverride).
+   */
+  input_vat_share?: number
   deductibility_note_sv?: string
   special_rules_sv?: string
   mcc_codes: number[]
@@ -264,8 +272,9 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_treatment: 'standard_25',
     vat_rate: 0.25,
     deductibility: 'conditional',
+    input_vat_share: PERSONBIL_HIRE_VAT_SHARE,
     deductibility_note_sv: 'Max 50% momsavdrag för personbil',
-    special_rules_sv: 'Personbil: halvt momsavdrag. Lastbil/lätt lastbil: fullt avdrag.',
+    special_rules_sv: 'Personbil som används mer än ringa i verksamheten: halva momsen på hyran dras av, resten blir kostnad. Används den bara ringa i verksamheten dras ingen moms av. Ingår service eller drift i avgiften är momsen på den delen helt avdragsgill. Fullt avdrag på hyran bara för en lastbil som inte räknas som personbil (till exempel med flak, eller skåp med separat förarhytt) och för en bil som hyrs ut, körs som taxi, för transport av avlidna eller i trafikskola: välj då konto (5625 för lastbil) och moms själv.',
     mcc_codes: [7513],
     keywords: ['leasing', 'billeasing', 'car lease', 'leasingavgift'],
     risk_level: 'LOW',
@@ -747,7 +756,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     common: false,
   },
 
-  // --- INSURANCE (3) ---
+  // --- INSURANCE (2) ---
   {
     id: 'insurance_business',
     name_sv: 'Företagsförsäkring',
@@ -771,31 +780,6 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     fallback_category: 'expense_other',
     description_sv: 'Företags-, ansvars- och fordonsförsäkring (momsfritt)',
     common: true,
-  },
-  {
-    id: 'insurance_pension_ef',
-    name_sv: 'Pensionsförsäkring (EF)',
-    name_en: 'Pension insurance (EF)',
-    group: 'insurance',
-    direction: 'expense',
-    entity_applicability: 'enskild_firma',
-    debit_account: '6530',
-    credit_account: '1930',
-    vat_treatment: 'exempt',
-    vat_rate: 0,
-    deductibility: 'conditional',
-    deductibility_note_sv: 'Avdragsgill i NE-deklarationen, inte i bokföringen direkt',
-    special_rules_sv: 'EF: Pensionssparande dras av i NE-blanketten, inte som kostnad i rörelsen.',
-    mcc_codes: [],
-    keywords: ['pension', 'pensionsförsäkring', 'itp', 'avanza pension', 'spp'],
-    risk_level: 'MEDIUM',
-    requires_review: true,
-    impact_score: 4,
-    auto_match_confidence: 0.75,
-    default_private: false,
-    fallback_category: 'expense_other',
-    description_sv: 'Pensionssparande för enskild firma (granska avdragsregel)',
-    common: false,
   },
   {
     id: 'insurance_pension_ab',
@@ -1591,14 +1575,14 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     common: true,
   },
 
-  // --- PRIVATE TRANSFERS (5) ---
+  // --- PRIVATE TRANSFERS (6) ---
   {
     id: 'private_withdrawal_ef',
     name_sv: 'Eget uttag (EF)',
     name_en: 'Owner withdrawal (EF)',
     group: 'private_transfers',
     direction: 'transfer',
-    entity_applicability: 'enskild_firma',
+    entity_applicability: ['enskild_firma'],
     debit_account: '2013',
     credit_account: '1930',
     vat_treatment: null,
@@ -1621,7 +1605,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Owner deposit (EF)',
     group: 'private_transfers',
     direction: 'transfer',
-    entity_applicability: 'enskild_firma',
+    entity_applicability: ['enskild_firma'],
     debit_account: '1930',
     credit_account: '2018',
     vat_treatment: null,
@@ -1644,7 +1628,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Shareholder loan received (AB)',
     group: 'private_transfers',
     direction: 'transfer',
-    entity_applicability: 'aktiebolag',
+    entity_applicability: ['aktiebolag'],
     debit_account: '1930',
     credit_account: '2393',
     vat_treatment: null,
@@ -1667,7 +1651,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Shareholder loan disbursed (AB)',
     group: 'private_transfers',
     direction: 'transfer',
-    entity_applicability: 'aktiebolag',
+    entity_applicability: ['aktiebolag'],
     // BAS 1685 Kortfristiga fordringar hos delägare eller närstående: the
     // owner loan register's default and the årsredovisning's shareholder loans.
     debit_account: '1685',
@@ -1708,6 +1692,41 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     default_private: true,
     fallback_category: 'private',
     description_sv: 'Privat kostnad betald från företagskonto',
+    common: false,
+  },
+  {
+    // The owner's own pension premium or pensionssparkonto payment is an
+    // eget uttag in the books, and its avdrag is made only in NE R38
+    // (Skatteverket, "Fylla i NE-bilagan, Skattemässiga justeringar":
+    // "Utgifter för eget pensionssparande ska du ha bokfört mot eget kapital,
+    // som eget uttag. Du gör avdraget genom att fylla i beloppet i R38.").
+    // Booked as a cost it was deducted twice: in the booked result and again
+    // in R38. The id stays so rules that name it keep working. Listed after
+    // the plain withdrawal so an account lookup on 2013 (templatesForAccount)
+    // still finds that first. No 'itp': ITP is an employee's tjänstepension,
+    // never the owner's own.
+    id: 'insurance_pension_ef',
+    name_sv: 'Eget pensionssparande (EF)',
+    name_en: 'Own pension savings (EF)',
+    group: 'private_transfers',
+    direction: 'expense',
+    entity_applicability: ['enskild_firma'],
+    debit_account: '2013',
+    credit_account: '1930',
+    vat_treatment: null,
+    vat_rate: 0,
+    deductibility: 'conditional',
+    deductibility_note_sv: 'Avdraget görs i NE-bilagan, ruta R38, inte i bokföringen.',
+    special_rules_sv: 'Bokförs som eget uttag. Avdraget görs i NE-bilagan, ruta R38, inte i bokföringen. Beloppet förs även till Inkomstdeklaration 1 punkt 10.6. Inget avdrag vid passiv näringsverksamhet.',
+    mcc_codes: [],
+    keywords: ['pension', 'pensionsförsäkring', 'avanza pension', 'spp'],
+    risk_level: 'MEDIUM',
+    requires_review: true,
+    impact_score: 4,
+    auto_match_confidence: 0.75,
+    default_private: true,
+    fallback_category: 'private',
+    description_sv: 'Ägarens egen pensionsförsäkring eller pensionssparkonto (eget uttag, avdrag i NE R38)',
     common: false,
   },
 
@@ -2089,8 +2108,9 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     vat_treatment: 'standard_25',
     vat_rate: 0.25,
     deductibility: 'conditional',
+    input_vat_share: PERSONBIL_HIRE_VAT_SHARE,
     deductibility_note_sv: 'Max 50 % momsavdrag vid hyra av personbil',
-    special_rules_sv: 'Personbil: halvt momsavdrag, som vid leasing. Lastbil och lätt lastbil: fullt avdrag.',
+    special_rules_sv: 'Personbil som används mer än ringa i verksamheten: halva momsen på hyran dras av, resten blir kostnad, som vid leasing. Används den bara ringa i verksamheten dras ingen moms av. Momsen på drivmedel dras av helt. Fullt avdrag på hyran bara för en lastbil som inte räknas som personbil (till exempel med flak, eller skåp med separat förarhytt) och för en bil som hyrs ut, körs som taxi, för transport av avlidna eller i trafikskola: välj då konto och moms själv.',
     mcc_codes: [7512, 3355, 3357, 3366, 3381, 3387, 3389, 3393, 3405],
     keywords: ['hyrbil', 'hyra bil', 'biluthyrning', 'rental car', 'car rental', 'europcar', 'hertz', 'sixt', 'enterprise rent', 'kinto', 'recordgo', 'mabi'],
     risk_level: 'LOW',
@@ -2110,7 +2130,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Share capital paid in',
     group: 'private_transfers',
     direction: 'transfer',
-    entity_applicability: 'aktiebolag',
+    entity_applicability: ['aktiebolag'],
     debit_account: '1930',
     credit_account: '2081',
     vat_treatment: null,
@@ -2134,7 +2154,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Shareholder contribution',
     group: 'private_transfers',
     direction: 'transfer',
-    entity_applicability: 'aktiebolag',
+    entity_applicability: ['aktiebolag'],
     debit_account: '1930',
     credit_account: '2093',
     vat_treatment: null,
@@ -2158,7 +2178,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Dividend paid',
     group: 'private_transfers',
     direction: 'transfer',
-    entity_applicability: 'aktiebolag',
+    entity_applicability: ['aktiebolag'],
     debit_account: '2898',
     credit_account: '1930',
     vat_treatment: null,
@@ -2341,7 +2361,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Member contribution received',
     group: 'financial',
     direction: 'transfer',
-    entity_applicability: 'ekonomisk_forening',
+    entity_applicability: ['ekonomisk_forening'],
     debit_account: '1930',
     credit_account: '2083',
     vat_treatment: null,
@@ -2366,7 +2386,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Subordinated member contribution received',
     group: 'financial',
     direction: 'transfer',
-    entity_applicability: 'ekonomisk_forening',
+    entity_applicability: ['ekonomisk_forening'],
     debit_account: '1930',
     credit_account: '2084',
     vat_treatment: null,
@@ -2391,7 +2411,7 @@ export const BOOKING_TEMPLATES: readonly BookingTemplate[] = [
     name_en: 'Membership fee received',
     group: 'revenue',
     direction: 'income',
-    entity_applicability: 'ekonomisk_forening',
+    entity_applicability: ['ekonomisk_forening'],
     debit_account: '1930',
     credit_account: '3901',
     vat_treatment: 'exempt',
@@ -2760,6 +2780,8 @@ export function buildMappingResultFromTemplate(
         nature: isExpense ? 'expense' : 'income',
         reversal: false,
         reverseChargeKind: reverseChargeKindForSupplierType(template.reverse_charge_supplier_type ?? 'eu_business'),
+        // Half on a personbil's leasing or hire: the rest stays in the cost.
+        inputVatShare: template.input_vat_share,
       })
     : []
 

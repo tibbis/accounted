@@ -28,6 +28,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import ts from 'typescript'
 import { INBOX_ITEM_DOCUMENT_HOLD } from '@/lib/documents/inbox-item-state'
+import { INBOX_ITEM_SORTED_PLACE } from '@/lib/intake/sorted-place'
 
 // ---------------------------------------------------------------------------
 // Schema model
@@ -972,6 +973,8 @@ const SPREAD_COLUMN_HELPERS: Record<string, readonly string[]> = {
   scopeFreeLinkBasisColumns: ['link_basis', 'link_evidence'],
   // src/lib/pending-operations/agent-reason.ts: the agent's reason on a staged write.
   agentReasonColumn: ['agent_reason'],
+  // src/lib/bookkeeping/learned-reverse-charge-box.ts: the box a learned counterpart was booked in.
+  reverseChargeKindColumn: ['reverse_charge_kind'],
   // src/lib/observability/trace-column.ts: the request's trace id on a row it writes.
   traceIdColumn: ['trace_id'],
   // src/lib/pending-operations/staged-title-column.ts: a staged title's message.
@@ -980,6 +983,8 @@ const SPREAD_COLUMN_HELPERS: Record<string, readonly string[]> = {
   removedItemColumn: ['removed_item'],
   // lib/salary/line-item-roles.ts: the flags of a payslip row, from its type.
   payslipLineFlags: ['is_taxable', 'is_avgift_basis', 'is_vacation_basis', 'is_gross_deduction', 'is_net_deduction'],
+  // lib/salary/invalidate-calculation.ts: a roster row's calculation, cleared with its input.
+  calculationClearedColumn: ['calculation_breakdown'],
 }
 
 function spreadHelperColumns(expr: ts.Expression): readonly string[] | null {
@@ -992,7 +997,7 @@ function spreadHelperColumns(expr: ts.Expression): readonly string[] | null {
  * One embed many selects share stays one definition and every column around it
  * stays checked.
  */
-const SELECT_FRAGMENTS: Record<string, string> = { INBOX_ITEM_DOCUMENT_HOLD }
+const SELECT_FRAGMENTS: Record<string, string> = { INBOX_ITEM_DOCUMENT_HOLD, INBOX_ITEM_SORTED_PLACE }
 
 /** A `const NAME = '...'` at the top of the file the expression is in, else null. */
 function fileConstantText(name: string, from: ts.Node): string | null {

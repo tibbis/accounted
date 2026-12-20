@@ -41,6 +41,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import { arsredovisningDatering } from '@/lib/bokslut/arsredovisning/datering'
 import { signatureDate } from '@/lib/bokslut/arsredovisning/signature-pages'
 import { effectiveDisclosureTexts } from '@/lib/bokslut/arsredovisning/register-disclosures'
+import { statementNoteReferences } from '@/lib/bokslut/arsredovisning/note-references'
 import { k2EquityTableInput } from '@/lib/bokslut/arsredovisning/equity-specification'
 import { dispositionText, statedDividend } from '@/lib/bokslut/arsredovisning/disposition-text'
 import {
@@ -49,6 +50,7 @@ import {
   NO_SIGNERS_WARNING,
   NOT_ALL_SIGNED_WARNING,
 } from './input-warnings'
+import { requireFiscalPeriod } from '@/lib/bookkeeping/fiscal-period-row'
 
 /**
  * TA §4.3.4-4.3.5: "<leverantör> - <produkt>", version "<huvud>.<revision>".
@@ -111,8 +113,7 @@ export async function buildIxbrlInput(
   const { mapping, comparison } = built.statements
   const disclosed = effectiveDisclosureTexts(pdfData.disclosures, pdfData.disclosures.from_registers)
 
-  if (periodRow.error || !periodRow.data) throw new Error('Fiscal period not found')
-  const period = periodRow.data
+  const period = requireFiscalPeriod(periodRow)
 
   // K2 resolves to K2 AB risbs; K3 to K3 AB risbs only while the K3 iXBRL
   // document is switched on for the company and its form is one the K3
@@ -127,6 +128,7 @@ export async function buildIxbrlInput(
   // document the K2 mapping. A K3 report without them keeps the K2 posts,
   // and preflight refuses to file it (ACC-K3-POSTS-SOURCE).
   const presented = framework === 'k3' ? (built.statements.k3Presentation ?? mapping) : mapping
+  const noteReferences = statementNoteReferences(pdfData.noter, presented)
 
   // Previous period: jämförelsesiffror, when its trial balances loaded.
   let previousPeriod: { start: string; end: string } | null = null
@@ -423,7 +425,11 @@ export async function buildIxbrlInput(
         : {}),
       ...(note.concept ? { concept: note.concept } : {}),
       ...(note.conceptTexts && note.conceptTexts.length > 0 ? { conceptTexts: note.conceptTexts } : {}),
+      ...(note.figures ? { figures: note.figures } : {}),
     })),
+    // The statements' Not column, read from the same notes and statements as
+    // the PDF's (note-references.ts); spread only when a line has a note.
+    ...(Object.keys(noteReferences).length > 0 ? { noteReferences } : {}),
     disclosures: {
       longTermDebtOverFiveYears:
         pdfData.disclosures.long_term_debt_over_five_years ?? 0,

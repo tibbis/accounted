@@ -6,6 +6,7 @@ import type { PreviousYearEquityMovements } from './balance-file-equity'
 import type { DisclosureAnswers, DisclosureEvaluation, K3FirstYearStatus } from './disclosures/types'
 import type { PreviousYearGap } from './eligibility'
 import type { FixedAssetNoteTable } from './k2-fixed-asset-note'
+import type { NoteFigures } from './note-figures'
 
 /**
  * A förvaltningsberättelse text the K3 disclosure matrix adds, with the K3
@@ -104,6 +105,19 @@ export interface NoteEntry {
    * it no longer is (the user replaced the text), the parts no longer apply.
    */
   conceptTexts?: NoteConceptText[]
+  /**
+   * K3: a note of figures (note-figures.ts): the iXBRL document tags each
+   * row and the comment with its concept; the body is the same rows and
+   * comment as text. Absent on every other note and on versions locked
+   * before it existed.
+   */
+  figures?: NoteFigures
+  /**
+   * A note read from the ledger (ledger-fixed-asset-notes.ts): the balance
+   * sheet posts (concepts) its figures belong to, the lines the statements
+   * refer to it from (note-references.ts). Absent on every other note.
+   */
+  posts?: string[]
 }
 
 /** A part of a note's text and the taxonomy concept it is tagged with (null: none, printed untagged). */
@@ -170,6 +184,13 @@ export interface StatementRow {
   is_heading?: boolean
   /** Indent depth (0 = section, 1 = subsection, 2 = post under subsection). */
   indent?: number
+  /**
+   * The numbers of the notes on this line, printed in the statement's Not
+   * column (note-references.ts). Absent on a line no note is about, and on
+   * every line of a version saved before the column existed: such a version
+   * prints without it.
+   */
+  notes?: number[]
 }
 
 /**
@@ -236,6 +257,9 @@ export interface ArsredovisningData {
     important_events: string
     /** Har kontrollbalansräkning upprättats? */
     kontrollbalans_required: boolean
+    /** One entry per year, oldest first. Printed with flerarsoversiktTable
+     *  (flerarsoversikt-table.ts): a row per key figure, a column per year,
+     *  the newest year first. */
     flerarsoversikt: FlerarsoversiktRow[]
     /** The year states the flerårsöversikt's amounts in thousands of kronor
      *  (arsredovisning_narratives.flerarsoversikt_tkr). The rows above stay
@@ -391,6 +415,12 @@ export interface ArsredovisningData {
      *  for a year read from an SIE balance file (balance-file-equity.ts).
      *  Absent when none are stated. */
     previous_year_equity_movements?: PreviousYearEquityMovements
+    /** K2 only: the comparison figures the person stated in place of the
+     *  books', by K2 concept, whole kronor as printed, a cost negative
+     *  (comparison-figures.ts). The statements' comparison column prints
+     *  them. Absent when none are stated, so the content hash of every other
+     *  report is unchanged. */
+    comparison_figures?: Record<string, number>
     confirmations: {
       long_term_debt_over_five_years: boolean
       securities_pledged: boolean

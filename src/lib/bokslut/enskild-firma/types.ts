@@ -36,10 +36,11 @@ export interface EfDeclarationItem {
  * NE-bilaga sida 2 (SKV 2161) as the preview fills it, whole kronor, one
  * definition per ruta. The sums follow the form: R29 = R12 + R13..R28,
  * R33 = R29 - R30 + R31 + R32, R35 = R33 - R34,
- * R42 = R35 - R36 + R37 - R38 - R39 + R40 - R41. R12 is the booked result
- * (R11); R13 and R14 are read from the BAS accounts the chart names as not
- * deductible and not taxable; R38 is the owner's own pension savings, R39
- * 24,26 % of it; R15-R28 are not computed (0).
+ * R42 = R35 - R36 + R37 - R38 - R39 + R40 - R41, and R47 or R48 = R42 - R43
+ * (+ R44-R46). R12 is the booked result (R11); R13 and R14 are read from the
+ * BAS accounts the chart names as not deductible and not taxable; R38 is the
+ * owner's own pension savings, R39 24,26 % of it; R15-R28 and R44-R46 are not
+ * computed (0).
  */
 export interface EfNeRutor {
   /** Bokfört resultat, carried over from R11. */
@@ -65,6 +66,10 @@ export interface EfNeRutor {
   R41: number
   R42: number
   R43: number
+  /** Överskott: the result when it is 0 or more (ink1-transfers.ts, neResult). */
+  R47: number
+  /** Underskott, without its sign: the result when it is below 0. */
+  R48: number
 }
 
 /**
@@ -78,9 +83,13 @@ export const EF_NE_BOOKED_ROWS: ReadonlyArray<{ ruta: 'R12' | 'R13' | 'R14'; lab
   { ruta: 'R14', label: 'Bokförda intäkter som inte ska tas upp' },
 ]
 
-/** R38 and R39 as the form names them (SKV 2161), Swedish in every locale. */
+/**
+ * R38 and R39 as the blankett prints them (SKV 2161), Swedish in every
+ * locale. The field-name table words R38 differently ("som dras av i
+ * näringsverksamheten"); the owner reads the blankett.
+ */
 export const EF_NE_PENSION_ROWS: ReadonlyArray<{ ruta: 'R38' | 'R39'; label: string }> = [
-  { ruta: 'R38', label: 'Egna pensionspremier eller inbetalning på pensionssparkonto som dras av i näringsverksamheten' },
+  { ruta: 'R38', label: 'Egna pensionspremier eller inbetalning på pensionssparkonto i näringsverksamheten' },
   { ruta: 'R39', label: 'Särskild löneskatt på pensionssparavdrag i R38' },
 ]
 

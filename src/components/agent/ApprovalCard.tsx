@@ -20,21 +20,26 @@ import { CAPABILITY } from '@/lib/entitlements/keys'
 import type { PendingOperationRejectionCategory } from '@/types'
 import { cn } from '@/lib/utils'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
+import { unconfirmedPayslipsOf } from '@/lib/salary/payslips/delivery-status'
+import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { OperationPreview, AccountNamesContext } from '@/components/pending-operations/OperationPreview'
 import { useAccountNamesSource } from '@/components/pending-operations/use-account-names'
 import { REJECTION_CATEGORY_LABELS } from '@/components/pending-operations/vocabulary'
 import { proposalNumberLabel } from '@/components/pending-operations/ProposalNumber'
 import { useProposalTitle } from '@/components/pending-operations/proposal-title'
 import { operationTypeFromToolName } from '@/lib/pending-operations/tool-name'
+import { cannotBeUndone } from '@/lib/pending-operations/risk-tiers'
+import { approvesInCard, PersonApprovalElsewhere } from './person-approval-elsewhere'
 
 // Inline approval card for an agent-staged pending_operation.
 //
-// Risk tiers (plan §9, §12):
-//   low:    single-click "Godkänn". Trust UI for auto-approve lives
-//            post-V0 (data model supports it via agent_profiles.trust_per_tool).
-//   medium: single-click "Godkänn".
-//   high:   requires the user to type "godkänn" verbatim. Never auto-
-//            approvable, by design (legal compliance).
+// Approval follows what approving does (approvalConsequence in
+// lib/pending-operations/risk-tiers.ts), not the tier:
+//   cannot be taken back (sent, filed, closed or deleted): the user types
+//            "godkänn" verbatim, and the card says it cannot be undone.
+//   everything else, a booking included: single-click "Godkänn". A
+//            verifikat is corrected afterwards with rättelse or storno.
+// No tier is auto-approvable from the card.
 //
 // Reject is always one-click.
 //
@@ -99,6 +104,8 @@ interface CommitResultData {
   booked_count?: number
   skipped_count?: number
   booked?: Array<{ journal_entry_id?: string | null }>
+  // send_payslips: emails with no clear answer, which may have arrived.
+  unconfirmed?: number
 }
 
 export default function ApprovalCard({
@@ -147,10 +154,6 @@ export default function ApprovalCard({
   // (the op stays pending server-side, so retrying after activation works).
   const [accountsToActivate, setAccountsToActivate] = useState<string[] | null>(null)
 
-  const requiresTextConfirm = riskLevel === 'high'
-  const canCommit =
-    !requiresTextConfirm || confirmText.trim().toLowerCase() === 'godkänn'
-
   // Render key for the shared preview. Hydrated cards pass operation_type
   // straight from the pending_operations row; live streamed cards carry the
   // MCP tool name, which maps to the bare operation_type by stripping the
@@ -158,6 +161,16 @@ export default function ApprovalCard({
   // other hydrated type silently lost its specialized preview.
   const previewOperationType =
     operationType ?? (toolName ? operationTypeFromToolName(toolName) : '')
+  // A person's approval of payments to an unconfirmed account is approved in
+  // Att göra, where the account shows in full to whoever may decide it, or
+  // with BankID through its link: not here. A live card's type comes from
+  // the staging tool's name, which approvesInCard recognises too.
+  const approvableHere = approvesInCard(previewOperationType)
+
+  const final = cannotBeUndone(previewOperationType, riskLevel)
+  const requiresTextConfirm = final
+  const canCommit =
+    !requiresTextConfirm || confirmText.trim().toLowerCase() === 'godkänn'
 
   async function handleCommit() {
     setState('committing')
@@ -170,6 +183,10 @@ export default function ApprovalCard({
       const body = (await res.json().catch(() => ({}))) as {
         data?: CommitResultData
         error?: string | { code?: string; message?: string; account_numbers?: string[] }
+      }
+      // Accounts this approval added: the other cards stop saying they add them.
+      if (Array.isArray((preview as { will_activate_accounts?: unknown } | null | undefined)?.will_activate_accounts)) {
+        void invalidateReferenceData('ref:accounts')
       }
       if (!res.ok) {
         // Recoverable: the booking posts to BAS accounts not active in the
@@ -217,6 +234,7 @@ export default function ApprovalCard({
         setErrorMessage(getUserErrorMessage(body, { statusCode: res.status }))
         return
       }
+      void invalidateReferenceData('ref:accounts')
       setAccountsToActivate(null)
       await handleCommit()
     } catch (err) {
@@ -290,6 +308,7 @@ export default function ApprovalCard({
         label: 'Öppna kund',
       }
     }
+    const unclearPayslips = unconfirmedPayslipsOf(previewOperationType, commitResult)
     // Bulk operations (bulk_book_inbox_items) book N underlag at once and return
     // counts instead of a single id. Show the outcome ("N bokförda · M
     // överhoppade") (a bulk commit silently skips non-bookable items, so
@@ -327,6 +346,9 @@ export default function ApprovalCard({
             {bulkSummary.skipped > 0 ? ` · ${bulkSummary.skipped} överhoppade` : ''}
           </p>
         )}
+        {unclearPayslips > 0 && (
+          <p className="mt-1 text-xs text-muted-foreground">{t('payslips_unclear_description', { count: unclearPayslips })}</p>
+        )}
         {deepLink && (
           <Link
             href={deepLink.href}
@@ -361,21 +383,18 @@ export default function ApprovalCard({
   return (
     <div
       className={cn(
-        // Subtle accent border-top tells the eye what to do BEFORE reading
-        // the risk label. high = destructive red, medium = warning yellow,
-        // low = neutral foreground. animate-fade-in gives the card a soft
-        // entrance when it first lands inline in the conversation.
+        // The accent border-top marks the one exception before any reading:
+        // red when approving cannot be taken back, the neutral foreground for
+        // everything else. animate-fade-in gives the card a soft entrance
+        // when it first lands inline in the conversation.
         'rounded-lg border bg-card px-4 py-3 space-y-3 border-t-2 animate-fade-in',
-        riskLevel === 'high'
-          ? 'border-destructive/50 border-t-destructive'
-          : riskLevel === 'medium'
-            ? 'border-border border-t-warning'
-            : 'border-border border-t-foreground/30',
+        final ? 'border-destructive/50 border-t-destructive' : 'border-border border-t-foreground/30',
       )}
     >
       <div className="flex items-center justify-between gap-2 flex-wrap">
         <p className="text-xs text-muted-foreground">
-          {proposalNumberLabel({ operation_number: operationNumber }, t) ?? 'Förslag'} · risk {translateRisk(riskLevel)}
+          {proposalNumberLabel({ operation_number: operationNumber }, t) ?? 'Förslag'}
+          {final && ` · ${t('badge_cannot_be_undone')}`}
         </p>
         {periodStatus && <PeriodBadge status={periodStatus} />}
       </div>
@@ -394,11 +413,11 @@ export default function ApprovalCard({
         </div>
       )}
 
-      {requiresTextConfirm && (
+      {requiresTextConfirm && approvableHere && (
         <div className="space-y-1">
           <div className="flex items-center gap-2 text-xs text-destructive">
             <ExclamationTriangleIcon className="h-3.5 w-3.5" />
-            Hög risk: skriv <strong className="font-semibold">godkänn</strong> för att bekräfta.
+            Kan inte ångras: skriv <strong className="font-semibold">godkänn</strong> för att bekräfta.
           </div>
           <input
             type="text"
@@ -506,16 +525,19 @@ export default function ApprovalCard({
         </div>
       ) : (
         <>
+          {!approvableHere && <PersonApprovalElsewhere operationId={operationId} />}
           <div className="flex gap-2">
-            <Button
-              onClick={handleCommit}
-              disabled={!canWrite || isBusy || !canCommit}
-              title={lockedTitle}
-              loading={state === 'committing'}
-              className="flex-1"
-            >
-              Godkänn
-            </Button>
+            {approvableHere && (
+              <Button
+                onClick={handleCommit}
+                disabled={!canWrite || isBusy || !canCommit}
+                title={lockedTitle}
+                loading={state === 'committing'}
+                className="flex-1"
+              >
+                Godkänn
+              </Button>
+            )}
             <Button
               variant="outline"
               onClick={() => setShowRejectForm(true)}
@@ -558,10 +580,4 @@ function PeriodBadge({ status }: { status: PeriodStatus }) {
       <LockClosedIcon className="h-3 w-3" /> Period stängd
     </span>
   )
-}
-
-function translateRisk(risk: 'low' | 'medium' | 'high'): string {
-  if (risk === 'low') return 'låg'
-  if (risk === 'medium') return 'medel'
-  return 'hög'
 }

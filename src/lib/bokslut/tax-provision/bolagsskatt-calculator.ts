@@ -2,6 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { roundOre } from '@/lib/money'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
 import type { ProposedDisposition } from '../types'
+import { isYearTaxAccount } from '@/lib/bookkeeping/bas-data/result-accounts'
 import {
   BOLAGSSKATT_RATE,
   bolagsskattOn,
@@ -34,6 +35,8 @@ export interface BolagsskattInput {
     schablonintaktPeriodiseringsfond?: number
     /** INK2S 4.6d: uppräkning on periodiseringsfonder återförda this year. */
     uppraekningPeriodiseringsfond?: number
+    /** INK2S 4.7 and 4.8 a/c: the share sales' effect on the taxable result (shareSaleTaxEffect). */
+    shareSales?: number
     /** Other adjustments: free-form. */
     other?: number
   }
@@ -46,6 +49,7 @@ export interface BolagsskattComputation {
   deficitCarryforward: number
   schablonintaktPeriodiseringsfond: number
   uppraekningPeriodiseringsfond: number
+  shareSaleAdjustment: number
   otherAdjustments: number
   taxableResult: number
   /** Taxable result before tax, floored to a whole 10 SEK and clamped at zero. */
@@ -55,7 +59,8 @@ export interface BolagsskattComputation {
 }
 
 /**
- * Return the effective tax expense on 8910 for an open fiscal period.
+ * Return the effective tax expense on the year's tax accounts (8900, 8910 and its
+ * underkonton, isYearTaxAccount) for an open fiscal period.
  * Trial balance already nets storno and correction entries, which makes this
  * suitable as the idempotency check before a new tax voucher is posted.
  */
@@ -72,7 +77,7 @@ export async function getBookedBolagsskatt(
     closingEntry: 'include',
   })
   const amount = trialBalance.rows
-    .filter((row) => row.account_number === '8910')
+    .filter((row) => isYearTaxAccount(row.account_number))
     .reduce((sum, row) => sum + row.closing_debit - row.closing_credit, 0)
   return roundOre(Math.max(0, amount))
 }
@@ -96,6 +101,7 @@ export function calculateBolagsskatt(input: BolagsskattInput): ProposedDispositi
   const deficitCarryforward = adjustments.deficitCarryforward ?? 0
   const schablonintaktPeriodiseringsfond = adjustments.schablonintaktPeriodiseringsfond ?? 0
   const uppraekningPeriodiseringsfond = adjustments.uppraekningPeriodiseringsfond ?? 0
+  const shareSaleAdjustment = adjustments.shareSales ?? 0
   const otherAdjustments = adjustments.other ?? 0
 
   // roundOre the sum before it is floored below: five independently sourced
@@ -110,6 +116,7 @@ export function calculateBolagsskatt(input: BolagsskattInput): ProposedDispositi
     deficitCarryforward +
     schablonintaktPeriodiseringsfond +
     uppraekningPeriodiseringsfond +
+    shareSaleAdjustment +
     otherAdjustments,
   )
 
@@ -125,6 +132,7 @@ export function calculateBolagsskatt(input: BolagsskattInput): ProposedDispositi
     deficitCarryforward,
     schablonintaktPeriodiseringsfond,
     uppraekningPeriodiseringsfond,
+    shareSaleAdjustment,
     otherAdjustments,
     taxableResult,
     taxableResultClamped,

@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import { cashFlowKronor } from '@/lib/bokslut/ixbrl/k3-cash-flow-kronor'
 import { cashFlowYear, makeFullCashFlowStatement } from '@/lib/bokslut/ixbrl/__tests__/cash-flow-fixtures'
+import { keyRatioDefinitions } from '../k3-key-ratios'
 import { applyCashFlowOmission, applyK3Disclosures } from '../model'
 import { k3FirstYearStatus, k3PreviousYear } from '../k3-first-year'
 import type { buildArsredovisningData, K3BuildContext } from '../build-data'
@@ -257,6 +258,57 @@ describe('applyK3Disclosures', () => {
     expect(value.noter[2].concept).toBe('RedovisningsprinciperUpplysningForstaTillampningK3')
   })
 
+  it('prints a voluntary note on leasing only when the company gives it, as a note of figures in K3\'s order', () => {
+    const financeLeases = {
+      yearsBooked: true,
+      posts: [{ post: 'InventarierVerktygInstallationer', label: 'Inventarier, verktyg och installationer', amount: 66_316.05 }],
+    }
+    const apply = (answers: K3BuildContext['answers']) => {
+      const value = report()
+      applyK3Disclosures(
+        value,
+        { ...context({ 'pr.varulager': { choice: 'fifo' }, 'not.handelser_efter_balansdagen': { applies: false }, ...answers }), facts: { ...facts, financeLeases } },
+        eligibility('smaller'),
+        profile,
+        'not_first',
+      )
+      return value
+    }
+    const titles = (value: Report) => value.noter.map((note) => note.title)
+    expect(titles(apply({}))).not.toContain('Operationella leasingavtal')
+    expect(titles(apply({}))).not.toContain('Finansiella leasingavtal')
+
+    const given = apply({
+      'not.operationella_leasingavtal': {
+        applies: true,
+        amounts: { inom_ett_ar: 100_000, mellan_ett_och_fem_ar: 250_000, senare_an_fem_ar: 0 },
+      },
+      'not.finansiella_leasingavtal': { applies: true },
+    })
+    expect(given.noter.map((note) => [note.number, note.title])).toEqual([
+      [1, 'Redovisnings- och värderingsprinciper'],
+      [2, 'Operationella leasingavtal'],
+      [3, 'Medelantal anställda'],
+      [4, 'Finansiella leasingavtal'],
+      [5, 'Väsentliga händelser efter balansdagen'],
+    ])
+    const operational = given.noter[1]
+    expect(operational.concept).toBe('NotOperationellaLeasingavtalLeasetagare')
+    expect(operational.figures?.rows.at(-1)).toEqual({
+      kind: 'amount',
+      label: 'Summa',
+      concept: 'OperationellaLeasingavtalLeasetagareFramtidaMinimileaseavgifter',
+      amount: 350_000,
+      sum: true,
+    })
+    expect(given.noter[3].figures?.rows[1]).toEqual({
+      kind: 'amount',
+      label: 'Inventarier, verktyg och installationer',
+      concept: 'FinansiellaLeasingavtalLeasetagareInventarierVerktygInstallationer',
+      amount: 66_316.05,
+    })
+  })
+
   it('carries each principle and note with its taxonomy concept, the text unchanged', () => {
     const value = report()
     value.noter[0].conceptTexts = [{ concept: 'RedovisningsVarderingsprinciper', text: 'Årsredovisningen är upprättad enligt K3.' }]
@@ -275,8 +327,12 @@ describe('applyK3Disclosures', () => {
     expect(principles.conceptTexts).toEqual([
       { concept: 'RedovisningsVarderingsprinciper', text: 'Årsredovisningen är upprättad enligt K3.' },
       { concept: 'RedovisningsprinciperVarulager', text: expect.stringMatching(/^Varulager: Varulagret värderas/) },
+      // The flerårsöversikt's key ratios defined, last (k3-key-ratios.ts).
+      { concept: 'Nyckeltalsdefinitioner', text: keyRatioDefinitions() },
     ])
-    expect(principles.body).toBe(`Årsredovisningen är upprättad enligt K3.\n\n${principles.conceptTexts?.[1].text}`)
+    expect(principles.body).toBe(
+      `Årsredovisningen är upprättad enligt K3.\n\n${principles.conceptTexts?.[1].text}\n\n${keyRatioDefinitions()}`,
+    )
     expect(avvikelser.concept).toBe('RedovisningsprinciperAvvikelserGrundlaggandePrinciper')
     expect(avvikelser.body).toBe('Skälen för avvikelsen.')
     expect(medelantal.concept).toBeUndefined()
@@ -324,6 +380,7 @@ describe('applyK3Disclosures', () => {
     expect(principles.conceptTexts).toEqual([
       { concept: 'RedovisningsVarderingsprinciper', text: 'Årsredovisningen är upprättad enligt K3.' },
       { concept: 'RedovisningsprinciperVarulager', text: expect.stringMatching(/^Varulager: /) },
+      { concept: 'Nyckeltalsdefinitioner', text: keyRatioDefinitions() },
     ])
     expect(principles.body).toMatch(/^Årsredovisningen är upprättad enligt K3\.\n\nVarulager: /)
   })
@@ -357,14 +414,15 @@ describe('applyK3Disclosures', () => {
     const statement = { method: 'indirect' as const, current, previous: null, previous_status: 'no_previous_period' as const }
     value.kassaflodesanalys = { period_start: '2026-01-01', period_end: '2026-12-31', statement, kronor: cashFlowKronor(statement) }
     applyK3Disclosures(value, context({}), eligibility('smaller'), profile, 'not_first')
-    expect(value.noter[0].body).toMatch(/ Bolagets andel av medel på koncernkonto redovisas som likvida medel\.$/)
+    const cashFlow = value.noter[0].body.split('\n\n').find((paragraph) => paragraph.startsWith('Kassaflödesanalys:'))
+    expect(cashFlow).toMatch(/ Bolagets andel av medel på koncernkonto redovisas som likvida medel\.$/)
   })
 
   it('adds no principle for a statement left out', () => {
     const value = report()
     delete value.kassaflodesanalys
     applyK3Disclosures(value, context({}), eligibility('smaller'), profile, 'not_first')
-    expect(value.noter[0].body).toBe('Årsredovisningen är upprättad enligt K3.')
+    expect(value.noter[0].body).toBe(`Årsredovisningen är upprättad enligt K3.\n\n${keyRatioDefinitions()}`)
   })
 
   it('evaluates the större list for a större företag and leaves open questions open', () => {

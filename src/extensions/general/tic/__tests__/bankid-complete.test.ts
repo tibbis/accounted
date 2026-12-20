@@ -365,6 +365,7 @@ describe('POST /bankid/complete', () => {
       expect(sendBankIdSignupConfirmation).toHaveBeenCalledTimes(1)
       expect(sendBankIdSignupConfirmation).toHaveBeenCalledWith({
         supabase: client,
+        userId: 'new-user-uuid',
         email: 'fresh@example.com',
         host: 'app.gnubok.se',
       })
@@ -454,6 +455,27 @@ describe('POST /bankid/complete', () => {
       expect(admin.deleteUser).toHaveBeenCalledWith('new-user-uuid')
       // The rolled-back account accepted nothing.
       expect(recordSignupAcceptances).not.toHaveBeenCalled()
+    })
+
+    it('keeps the account when the mail may have gone out: its link must still work', async () => {
+      vi.mocked(collectBankIdResult).mockResolvedValue(makeSession())
+      const { admin } = mockServiceClient([
+        { data: null }, // pnr lookup → not linked
+        { error: null }, // identity insert OK
+      ])
+      vi.mocked(sendBankIdSignupConfirmation).mockResolvedValueOnce({ ok: false, step: 'send', message: 'timeout', outcomeUnknown: true })
+
+      const req = createMockRequest('/api/extensions/ext/tic/bankid/complete', {
+        method: 'POST',
+        headers: await flowCookie('signup'),
+        body: { email: 'fresh@example.com' },
+      })
+      const { status, body } = await parseJsonResponse<{ data?: Record<string, unknown> }>(await findCompleteHandler()(req))
+
+      expect(status).toBe(200)
+      expect(body.data).toEqual({ status: 'confirmation_sent', email: 'fresh@example.com', mail_unconfirmed: true })
+      expect(admin.deleteUser).not.toHaveBeenCalled()
+      expect(recordSignupAcceptances).toHaveBeenCalled()
     })
 
     it('deletes the created user when the app_metadata update fails', async () => {
@@ -667,10 +689,11 @@ describe('POST /bankid/complete', () => {
       expect(status).toBe(403)
       expect(body.error).toBe('email_unconfirmed')
       expect(body.message).toMatch(/^Bekräfta din e-postadress först/)
+      expect(body.message).toContain('Vi har skickat ett nytt bekräftelsemail')
       expect(raw).not.toContain('tokenHash')
       expect(admin.generateLink).not.toHaveBeenCalled()
       expect(sendBankIdSignupConfirmation).toHaveBeenCalledWith(
-        expect.objectContaining({ email: 'typed@example.com', host: 'app.gnubok.se' })
+        expect.objectContaining({ userId: 'pending-user', email: 'typed@example.com', host: 'app.gnubok.se' })
       )
       // The flag was already set, so nothing to heal; the row stays for the click.
       expect(admin.updateUserById).not.toHaveBeenCalled()
@@ -679,18 +702,59 @@ describe('POST /bankid/complete', () => {
       expect(clearedFlow(response)).toBe(true)
     })
 
-    it('login: heals a missing bankid_pending flag before re-sending (rows from the old flow)', async () => {
+    /** A pending login whose re-send ends as `sent` says; the answer it gets. */
+    async function pendingLoginWith(sent: Awaited<ReturnType<typeof sendBankIdSignupConfirmation>>) {
       vi.mocked(collectBankIdResult).mockResolvedValue(makeSession())
       const { admin } = mockServiceClient([
-        { data: { user_id: 'legacy-user', email_verified_at: null } },
+        { data: { user_id: 'pending-user', email_verified_at: null } },
+      ])
+      admin.getUserById.mockResolvedValue({ data: { user: pendingShell }, error: null } as never)
+      vi.mocked(sendBankIdSignupConfirmation).mockResolvedValueOnce(sent)
+
+      const response = await findCompleteHandler()(
+        createMockRequest('/api/extensions/ext/tic/bankid/complete', {
+          method: 'POST',
+          headers: await flowCookie('login'),
+        })
+      )
+      const { status, body } = await parseJsonResponse<{ error?: string; message?: string }>(response)
+      expect(sendBankIdSignupConfirmation).toHaveBeenCalledTimes(1)
+      expect(status).toBe(403)
+      expect(body.error).toBe('email_unconfirmed')
+      expect(body.message).toMatch(/^Bekräfta din e-postadress först/)
+      expect(clearedFlow(response)).toBe(true)
+      return body.message ?? ''
+    }
+
+    it.each([
+      ['refused by the email service', { ok: false, step: 'send', message: 'refused', outcomeUnknown: false }],
+      ['failed before the send', { ok: false, step: 'generate_link', message: 'link boom' }],
+    ] as const)('login: a re-send %s is reported as not sent', async (_case, sent) => {
+      const message = await pendingLoginWith(sent)
+
+      expect(message).toContain('Vi kunde inte skicka ett nytt bekräftelsemail just nu')
+      expect(message).not.toContain('Vi har skickat')
+    })
+
+    it('login: a re-send whose outcome is unknown is reported as possibly sent, never as sent or not sent', async () => {
+      const message = await pendingLoginWith({ ok: false, step: 'send', outcomeUnknown: true })
+
+      expect(message).toContain('Ett nytt bekräftelsemail kan ha skickats')
+      expect(message).toContain('Titta i din inkorg innan du försöker igen')
+      expect(message).not.toContain('Vi har skickat')
+      expect(message).not.toContain('Vi kunde inte skicka')
+    })
+
+    it('login: heals a missing bankid_pending flag before re-sending', async () => {
+      vi.mocked(collectBankIdResult).mockResolvedValue(makeSession())
+      const { admin } = mockServiceClient([
+        { data: { user_id: 'pending-user', email_verified_at: null } },
       ])
       admin.getUserById.mockResolvedValue({
         data: {
           user: {
             ...pendingShell,
-            id: 'legacy-user',
-            email_confirmed_at: '2026-09-02T08:00:00Z',
-            app_metadata: { bankid_linked: true, has_password: false },
+            app_metadata: { has_password: false },
           },
         },
         error: null,
@@ -707,8 +771,8 @@ describe('POST /bankid/complete', () => {
 
       expect(status).toBe(403)
       // /auth/callback only promotes when the flag is present.
-      expect(admin.updateUserById).toHaveBeenCalledWith('legacy-user', {
-        app_metadata: { bankid_linked: true, has_password: false, bankid_pending: true },
+      expect(admin.updateUserById).toHaveBeenCalledWith('pending-user', {
+        app_metadata: { has_password: false, bankid_pending: true },
       })
       expect(sendBankIdSignupConfirmation).toHaveBeenCalledTimes(1)
     })
@@ -759,7 +823,10 @@ describe('POST /bankid/complete', () => {
       expect(admin.deleteUser).not.toHaveBeenCalled()
     })
 
-    it('login: a pending identity whose user set a password is treated as adopted', async () => {
+    it.each<[string, Record<string, unknown>]>([
+      ['whose user set a password', { app_metadata: { bankid_pending: true, has_password: true } }],
+      ['whose address is already confirmed', { email_confirmed_at: '2026-12-20T08:00:00Z' }],
+    ])('login: a pending identity %s is treated as adopted', async (_case, over) => {
       vi.mocked(collectBankIdResult).mockResolvedValue(makeSession())
       const { admin } = mockServiceClient([
         { data: { user_id: 'victim-user', email_verified_at: null } },
@@ -767,7 +834,7 @@ describe('POST /bankid/complete', () => {
       ])
       admin.getUserById.mockResolvedValue({
         data: {
-          user: { ...pendingShell, id: 'victim-user', app_metadata: { bankid_pending: true, has_password: true } },
+          user: { ...pendingShell, id: 'victim-user', ...over },
         },
         error: null,
       } as never)
@@ -928,6 +995,7 @@ describe('POST /bankid/complete', () => {
       const { client } = mockServiceClient([
         { data: null }, // pnr lookup → not linked
         { error: null }, // bankid_identities insert OK
+        { data: { user_id: 'new-user-uuid' } }, // still the account's BankID once the roles are in
       ])
 
       // Intercept the bankid_enrichment upsert so we can assert the persisted shape
@@ -1013,6 +1081,7 @@ describe('POST /bankid/complete', () => {
       const { client } = mockServiceClient([
         { data: null }, // pnr lookup → not linked
         { error: null }, // bankid_identities insert OK
+        { data: { user_id: 'new-user-uuid' } }, // still the account's BankID once the roles are in
       ])
       const upsertSpy = vi.fn().mockResolvedValue({ error: null })
       const origFrom = client.from as unknown as ReturnType<typeof vi.fn>

@@ -65,6 +65,7 @@ import {
 } from '@/lib/bookkeeping/accruals/service'
 import { insertAuthUser, insertCompany, insertCompanyMember, insertFiscalPeriod } from './fixtures'
 import { getPool } from './setup'
+import { swedishDaysOf } from './swedish-days'
 import type { PgRest } from './postgrest-over-pg'
 
 const shim = vi.hoisted(() => ({
@@ -507,7 +508,7 @@ async function seedAll(): Promise<Seed> {
     await getPool().query(
       `INSERT INTO public.supplier_invoices (id, user_id, company_id, supplier_id, arrival_number, supplier_invoice_number, invoice_date,
                                              due_date, status, currency, subtotal, vat_amount, total, remaining_amount)
-       VALUES ($1, $2, $3, $4, floor(random() * 1000000)::int, $5, $6, $6, 'registered', 'SEK', $7, $8, $9, $9)`,
+       VALUES ($1, $2, $3, $4, floor(random() * 2000000000)::int, $5, $6, $6, 'registered', 'SEK', $7, $8, $9, $9)`,
       [id, userId, companyId, supplier, number, date, subtotal, vat, subtotal + vat],
     )
     return id
@@ -709,7 +710,7 @@ describe('posting port parity, periodiseringar (pg)', () => {
       vi.stubEnv('POSTING_EVENTS', 'off')
       const off = await runFlows()
       vi.stubEnv('POSTING_EVENTS', 'shadow')
-      const shadow = await runFlows()
+      const [shadow, days] = await swedishDaysOf(runFlows)
 
       expect({ dumps: shadow.dumps, register: shadow.register }).toEqual({ dumps: off.dumps, register: off.register })
       expect({ dumps: shadow.dumps, register: shadow.register }).toEqual(JSON.parse(fs.readFileSync(FIXTURE, 'utf8')))
@@ -726,7 +727,7 @@ describe('posting port parity, periodiseringar (pg)', () => {
       const links = await eventLinks(companyId)
       // One event per verifikat: each month posts on its own.
       expect(new Set(links.map((l) => l.id)).size).toBe(flowEntries.size)
-      const today = (await getPool().query<{ d: string }>(`SELECT (now() AT TIME ZONE 'Europe/Stockholm')::date::text AS d`)).rows[0]!.d
+      const today = expect.toBeOneOf(days)
       for (const [i, flow] of FLOWS.entries()) {
         const posted = shadow.posted[i]!
         const expectedEvents = EXPECTED[i]!

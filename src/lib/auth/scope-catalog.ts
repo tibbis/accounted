@@ -52,7 +52,7 @@ export const API_KEY_SCOPES = {
   'documents:write':    { label: 'Dokument: skriv',     description: 'Ladda upp och koppla dokument till verifikationer' },
   'compliance:read':    { label: 'Compliance: läs',     description: 'Pre-flight-kontroller: momsstängning, bokslutsberedskap, voucher-gap, IB/UB-kontinuitet; Skatteverket-status (moms + AGI)' },
   'skatteverket:write': { label: 'Skatteverket: skriv', description: 'Lämna momsdeklaration och arbetsgivardeklaration (AGI) till Skatteverket (stagas; signeras med BankID)' },
-  'agent:read':         { label: 'Agent: läs',          description: 'Specialiserad bokföringsassistent: profil, laddade specialister/atomer, minnen (briefing + skill-katalog)' },
+  'agent:read':         { label: 'Agent: läs',          description: 'Specialiserad bokföringsassistent: profil, laddade specialister/atomer, minnen (briefing + skill-katalog); mejla dig en sammanfattning, bara till din egen inloggningsadress' },
   'agent:write':        { label: 'Agent: skriv',        description: 'Spara och ta bort agentens minnen om företaget (remember_fact, forget_fact), ställa och stänga frågor till företaget och koppla egna förslag till en fråga (ask_question, close_question, link_question_operation) och spara, ändra och ta bort egna skills (create_skill)' },
   // Shown to users as "Agentförslag", the name of the review list under
   // Att göra (issue #3408): "stagade operationer" read as developer jargon.
@@ -309,6 +309,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_list_cash_accounts:                  'transactions:read',
   gnubok_list_transactions_without_documents: 'transactions:read',
   gnubok_get_transaction:                     'transactions:read',
+  // One affär's context bundle: the bank row, its documents and where it stands.
+  gnubok_get_affar_context:                   'transactions:read',
   gnubok_create_transactions:                 'transactions:write',
   gnubok_categorize_transaction:              'transactions:write',
   gnubok_ignore_transaction:                  'transactions:write',
@@ -405,6 +407,8 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   // Verifikat annotation (notes-only edit: allowed on posted entries)
   gnubok_set_voucher_note:                'bookkeeping:write',
   gnubok_set_eu_sale_buyer:               'bookkeeping:write',
+  // Post an existing draft in its own series (staged, high risk)
+  gnubok_post_draft_entry:                'bookkeeping:write',
   // Cancel an uncommitted draft (no voucher number, row kept as cancelled)
   gnubok_cancel_draft_entry:              'bookkeeping:write',
   gnubok_get_balance_sheet:               'reports:read',
@@ -422,6 +426,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_get_reconciliation_status:       'reports:read',
   gnubok_list_accrual_schedules:          'reports:read',
   gnubok_list_deadlines:                  'reports:read',
+  gnubok_get_fyllnadsinbetalning_estimate: 'reports:read',
   // Dimensions (kostnadsställe/projekt) registry: dimensions:read, which
   // reports:read and invoices:read include; the staged value-create is a
   // bookkeeping write (dimensions PR3).
@@ -470,6 +475,7 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_list_spend_items: 'transactions:read',
   gnubok_get_spend_item: 'transactions:read',
   gnubok_book_spend_item: 'bookkeeping:write',
+  gnubok_link_spend_item_to_voucher: 'bookkeeping:write',
   gnubok_book_spend_items: 'bookkeeping:write',
   // Collections (served while COLLECTIONS_ENABLED is set).
   gnubok_list_collection_candidates: 'invoices:read',
@@ -590,6 +596,30 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_list_employee_recurring_lines: 'payroll:read',
   gnubok_add_employee_recurring_line: 'payroll:write',
   gnubok_update_employee_recurring_line: 'payroll:write',
+  gnubok_list_salary_pay_types: 'payroll:read',
+  gnubok_create_salary_pay_type: 'payroll:write',
+  gnubok_update_salary_pay_type: 'payroll:write',
+  // The pay-input register (lib/operations/salary-pay-inputs.ts).
+  gnubok_list_pay_inputs: 'payroll:read',
+  gnubok_set_pay_inputs: 'payroll:write',
+  gnubok_delete_pay_inputs: 'payroll:write',
+  // What employees report through their own login (lib/operations/salary-employee-reports.ts).
+  gnubok_list_absence_requests: 'payroll:read',
+  gnubok_decide_absence_request: 'payroll:write',
+  gnubok_list_worked_hours_reports: 'payroll:read',
+  gnubok_decide_worked_hours_report: 'payroll:write',
+  // OB and övertid rules, a draft run's deletion and the semesterlöneskuld
+  // (lib/operations/salary-premium-rules.ts, salary-vacation-liability.ts).
+  gnubok_list_premium_rules: 'payroll:read',
+  gnubok_create_premium_rule: 'payroll:write',
+  gnubok_update_premium_rule: 'payroll:write',
+  gnubok_delete_premium_rule: 'payroll:write',
+  gnubok_delete_salary_run: 'payroll:write',
+  gnubok_reconcile_vacation_liability: 'payroll:write',
+  // The month's payroll as a checklist (lib/operations/salary-cycle.ts).
+  gnubok_get_payroll_cycle: 'payroll:read',
+  // A run as it is checked before approval (lib/operations/salary-run-review.ts).
+  gnubok_get_run_review: 'payroll:read',
   gnubok_delete_employee_recurring_line: 'payroll:write',
   gnubok_delete_employee: 'payroll:write',
   gnubok_preview_supplier_payment_batch: 'suppliers:read',
@@ -604,6 +634,11 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   gnubok_get_payments_verification: 'suppliers:read',
   gnubok_prepare_payments: 'suppliers:write',
   gnubok_cancel_payment_order: 'suppliers:write',
+  // An agent's approval of drafts to accounts paid before (lib/operations/payment-orders.ts).
+  gnubok_approve_payment_orders: 'suppliers:write',
+  // A person's approval of drafts to an account nobody confirmed: stages it for
+  // a person (web UI or BankID link only), like gnubok_confirm_supplier_payee.
+  gnubok_request_payment_approval: 'suppliers:write',
   gnubok_get_payments_signing_link: 'suppliers:read',
   gnubok_request_payment_signature: 'suppliers:write',
   // BankID document signing (lib/operations/signing-requests.ts).
@@ -844,6 +879,9 @@ export const TOOL_SCOPE_MAP: Record<string, ApiKeyScope> = {
   // list_skills adds private company skills only with agent:read.
   gnubok_get_agent_briefing:              'agent:read',
   gnubok_get_task:                        'agent:read',
+  // Writes nothing in the company and mails only the connection's own user:
+  // whoever may start a routine (gnubok_get_task) may have its summary mailed.
+  gnubok_email_summary:                   'agent:read',
   // Agent memory write (previously UNMAPPED → callable by any key). Mapping to
   // agent:write; existing non-revoked keys are grandfathered in the
   // 20260619140000 migration so this does not regress them.

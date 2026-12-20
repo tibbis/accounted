@@ -122,7 +122,18 @@ const FILED_WARNING = {
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { withUnusedVoucherAllocation } from '@/lib/bookkeeping/errors'
 import { POST } from '../route'
-import { createTableMockSupabase } from '@/tests/helpers'
+import { createTableMockSupabase, type TableMockResolver } from '@/tests/helpers'
+
+/**
+ * fiscal_periods answered by what is asked: checkPeriodLock's covering period
+ * (one row) or ensureFiscalPeriod's open period (a list). An item's lock is
+ * read beside its kontering, so an item refused before its lock still reads
+ * it, and a queue of per-item pairs would shift onto the next item.
+ */
+const openPeriodByQuery: TableMockResolver = (calls) =>
+  calls.some((call) => call.method === 'maybeSingle')
+    ? { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }
+    : { data: [{ id: 'period-1' }], error: null }
 
 const mockValidate = validateApiKey as ReturnType<typeof vi.fn>
 const mockServiceClient = createServiceClientNoCookies as ReturnType<typeof vi.fn>
@@ -637,13 +648,7 @@ describe('POST batch-categorize', () => {
           { data: null, error: { message: 'temporary lookup failure' } },
           { data: { ledger_account: '1931', currency: 'SEK' }, error: null },
         ],
-        fiscal_periods: [
-        // Per item: checkPeriodLock (the covering period's lock state),
-        // then ensureFiscalPeriod (an open period covers the date).
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-      ],
+        fiscal_periods: openPeriodByQuery,
       }).supabase,
     )
 
@@ -699,13 +704,7 @@ describe('POST batch-categorize', () => {
           error: null,
         },
         company_settings: { data: { entity_type: 'enskild_firma' }, error: null },
-        fiscal_periods: [
-        // Per item: checkPeriodLock (the covering period's lock state),
-        // then ensureFiscalPeriod (an open period covers the date).
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-      ],
+        fiscal_periods: openPeriodByQuery,
       }).supabase,
     )
 
@@ -935,7 +934,7 @@ describe('POST batch-categorize', () => {
 
     expect(res.status).toBe(200)
     const body = await res.json()
-    expect(body.data.results[0].error.code).toBe('TX_CATEGORIZE_RACE')
+    expect(body.data.results[0].error.code).toBe('VOUCHER_POSTED_NOT_LINKED')
 
     const gaps = payloads('voucher_gap_explanations', 'insert') as Record<string, unknown>[]
     expect(gaps).toHaveLength(1)
@@ -1233,13 +1232,7 @@ describe('POST batch-categorize double-booking guards (parity with :categorize a
         { data: [{ id: TX_B }], error: null }, // item B CAS update: owned
       ],
       company_settings: { data: { entity_type: 'enskild_firma' }, error: null },
-      fiscal_periods: [
-        // Per item: checkPeriodLock (the covering period's lock state),
-        // then ensureFiscalPeriod (an open period covers the date).
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-        { data: { id: 'period-1', is_closed: false, locked_at: null }, error: null }, { data: [{ id: 'period-1' }], error: null },
-      ],
+      fiscal_periods: openPeriodByQuery,
     })
     mockServiceClient.mockReturnValue(supabase)
     detectDupMock.mockResolvedValueOnce(candidate).mockResolvedValueOnce(null)
@@ -1307,10 +1300,12 @@ describe('POST batch-categorize double-booking guards (parity with :categorize a
 
     expect(res.status).toBe(200)
     expect(detectDupMock).toHaveBeenCalledTimes(2)
-    expect(detectDupMock.mock.calls[0][3]).toEqual({ excludeTransactionIds: [], excludeJournalEntryIds: [] })
+    expect(detectDupMock.mock.calls[0][3]).toEqual({ excludeTransactionIds: [], excludeJournalEntryIds: [], flagSecondLegs: true })
     expect(detectDupMock.mock.calls[1][3]).toEqual({
       excludeTransactionIds: [TX_A],
       excludeJournalEntryIds: ['je-a'],
+      // A transfer the batch booked from its other row is still found.
+      flagSecondLegs: true,
     })
   })
 

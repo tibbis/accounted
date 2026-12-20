@@ -54,6 +54,8 @@ import {
   type StatedEquityPost,
 } from './balance-file-equity'
 import { EQUITY_POST_LABELS } from './equity-specification'
+import { mergeComparisonFigures, type ComparisonFiguresPatch } from './comparison-figures'
+import { normalizeDisclosureAnswers } from './disclosures'
 import { equityMovementLabel, k3MatrixRefuses, type EquityMovementKind } from './equity-kinds'
 import {
   annualReportContentHash,
@@ -128,14 +130,50 @@ function mergeKeyed<T>(
   return merged
 }
 
+/**
+ * The answers with fields of some changed (disclosure_answer_fields): each
+ * field sent replaces that field of the answer, null clears it, the others
+ * stay. The answer is then read as every stored answer is read
+ * (normalizeDisclosureAnswers), and removed when nothing is left of it.
+ */
+function withAnswerFields(
+  answers: Record<string, unknown>,
+  fields: NonNullable<NarrativeUpdateInput['disclosure_answer_fields']>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...answers }
+  for (const [id, sent] of Object.entries(fields)) {
+    const current = merged[id]
+    const next: Record<string, unknown> = current && typeof current === 'object' ? { ...current } : {}
+    for (const [field, value] of Object.entries(sent ?? {})) {
+      if (value === null || value === undefined) delete next[field]
+      else next[field] = value
+    }
+    const answer = normalizeDisclosureAnswers({ [id]: next })[id]
+    if (answer) merged[id] = answer
+    else delete merged[id]
+  }
+  return merged
+}
+
 /** What a save writes: the fields it sends, its keyed fields merged into the stored ones. */
 function withMergedKeyedFields(stored: NarrativeRow | null, input: NarrativeUpdateInput): Partial<NarrativeOverrides> {
-  const { disclosure_answers, equity_movement_overrides, fixed_asset_note_rows, previous_year_equity_movements, ...rest } = input
+  const {
+    disclosure_answers,
+    disclosure_answer_fields,
+    equity_movement_overrides,
+    fixed_asset_note_rows,
+    previous_year_equity_movements,
+    comparison_figures,
+    ...rest
+  } = input
   const out: Partial<NarrativeOverrides> = { ...(rest as Partial<NarrativeOverrides>) }
-  const answers = mergeKeyed(
-    stored?.disclosure_answers as Record<string, unknown> | undefined,
-    disclosure_answers as Record<string, unknown> | undefined,
-  )
+  // Whole answers first (the one-page view, v1, MCP), then the fields the nine steps change.
+  const storedAnswers = stored?.disclosure_answers as Record<string, unknown> | undefined
+  const wholeAnswers = mergeKeyed(storedAnswers, disclosure_answers as Record<string, unknown> | undefined)
+  const answers =
+    disclosure_answer_fields === undefined
+      ? wholeAnswers
+      : withAnswerFields(wholeAnswers ?? storedAnswers ?? {}, disclosure_answer_fields)
   if (answers !== undefined) out.disclosure_answers = answers as NarrativeOverrides['disclosure_answers']
   const overrides = mergeKeyed(
     stored?.equity_movement_overrides as Record<string, unknown> | undefined,
@@ -155,6 +193,10 @@ function withMergedKeyedFields(stored: NarrativeRow | null, input: NarrativeUpda
       previous_year_equity_movements as PreviousYearEquityMovementsPatch,
     )
   }
+  // Post by post: a post sent replaces that post; null removes a post or all of them.
+  if (comparison_figures !== undefined) {
+    out.comparison_figures = mergeComparisonFigures(stored?.comparison_figures, comparison_figures as ComparisonFiguresPatch)
+  }
   return out
 }
 
@@ -173,9 +215,11 @@ function saveNarrative(
   const { supabase, companyId, userId } = ctx
   if (
     input.disclosure_answers === undefined
+    && input.disclosure_answer_fields === undefined
     && input.equity_movement_overrides === undefined
     && input.fixed_asset_note_rows === undefined
     && input.previous_year_equity_movements === undefined
+    && input.comparison_figures === undefined
   ) {
     return upsertNarrative(supabase, companyId, userId, fiscalPeriodId, withMergedKeyedFields(null, input))
   }
@@ -289,6 +333,72 @@ async function previousYearEquityRefusal(
   )
 }
 
+const COMPARISON_FIGURES_FIELD = 'comparison_figures'
+
+/**
+ * Why a save of stated comparison figures is refused, or null when it can be
+ * made (comparison-figures.ts). Removing figures is never refused. A figure
+ * is stated only where the report shows the column it takes: a K2 report
+ * whose comparison year is read from its books, a post of its statements,
+ * and a comparison year that is closed (an open one is corrected in its
+ * books instead). Refused instead of accepted and ignored.
+ */
+async function comparisonFiguresRefusal(
+  ctx: OperationContext,
+  fiscalPeriodId: string,
+  sent: NonNullable<NarrativeUpdateInput['comparison_figures']>,
+): Promise<Failure | null> {
+  const refused = (rule: string, messageSv: string, messageEn: string, extra: Record<string, unknown> = {}): Failure => ({
+    ok: false,
+    code: 'VALIDATION_ERROR',
+    details: { field: COMPARISON_FIGURES_FIELD, rule, ...extra },
+    messageSv,
+    messageEn,
+  })
+  const stating = Object.entries(sent)
+    .filter(([, amount]) => typeof amount === 'number')
+    .map(([concept]) => concept)
+  if (stating.length === 0) return null
+  const { framework } = await getFiscalPeriodFramework(ctx.supabase, ctx.companyId, fiscalPeriodId)
+  if (framework !== 'k2') {
+    return refused(
+      'k2_only',
+      'Jämförelsetal anges bara för en årsredovisning enligt K2. Räkenskapsåret redovisas enligt K3.',
+      'Comparison figures are stated only for a K2 annual report. This fiscal year is reported under K3.',
+    )
+  }
+  const model = await buildCanonicalAnnualReport(ctx.supabase, ctx.companyId, fiscalPeriodId, {
+    stage: 'draft',
+    includeIxbrl: false,
+  })
+  const state = model.comparison_figures
+  if (!state) {
+    return refused(
+      'no_comparison_year',
+      'Årsredovisningen har inget jämförelseår att ange belopp för: det finns inget föregående räkenskapsår i Accounted, eller dess bokföring kunde inte läsas.',
+      'The annual report has no comparison year to state figures for: there is no previous fiscal year in Accounted, or its books could not be read.',
+    )
+  }
+  if (state.refused === 'comparison_year_open') {
+    return refused(
+      'comparison_year_open',
+      `Räkenskapsåret ${state.year} är inte avslutat. Rätta bokföringen för det året i stället, så hämtas jämförelsetalen därifrån.`,
+      `The fiscal year ${state.year} is not closed. Correct that year's books instead, and the comparison figures are read from them.`,
+    )
+  }
+  const posts = new Set(state.posts.map((post) => post.concept))
+  const unknown = stating.filter((concept) => !posts.has(concept))
+  if (unknown.length > 0) {
+    return refused(
+      'unknown_post',
+      `${unknown.join(', ')} är ingen post i resultaträkningen eller balansräkningen som jämförelsetal anges för.`,
+      `${unknown.join(', ')} is not a post of the income statement or the balance sheet that comparison figures are stated for.`,
+      { posts: unknown, allowed: [...posts] },
+    )
+  }
+  return null
+}
+
 export async function updateArsredovisningNarrative(
   ctx: OperationContext,
   fiscalPeriodId: string,
@@ -338,6 +448,12 @@ export async function updateArsredovisningNarrative(
       if (refusal) return refusal
     }
 
+    // K2: the comparison figures stated in place of the books'. Clearing them states nothing.
+    if (input.comparison_figures) {
+      const refusal = await comparisonFiguresRefusal(ctx, fiscalPeriodId, input.comparison_figures)
+      if (refusal) return refusal
+    }
+
     if (dryRun) {
       return {
         ok: true,
@@ -383,6 +499,8 @@ export function complianceResponseData(model: CanonicalAnnualReport) {
       proposed_dividend: model.report.forvaltningsberattelse.proposed_dividend,
       distributable_equity: model.report.forvaltningsberattelse.resultatdisposition_amounts.total,
     },
+    // K2: the comparison column post by post (comparison-figures.ts), as GET .../arsredovisning answers it.
+    comparison_figures: model.comparison_figures ?? null,
   }
 }
 

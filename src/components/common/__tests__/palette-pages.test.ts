@@ -31,6 +31,8 @@ describe('palettePages: the shell tree is the page list', () => {
         if (item.requiresInkorgV2) continue
         // Fakta follows the Arkiv reading rollout; the wiki's Arbetssätt view yields to the Agenter page.
         if (item.requiresArkivBrain || item.hiddenWithAgents) continue
+        // One Att göra at a time: Inkorg only where the decision inbox is on, in place of the rows it gathers (next test).
+        if (item.requiresDecisionInbox) continue
         const page = pages.find((p) => p.href === item.href && p.id.startsWith('nav:'))
         expect(page, item.href).toBeDefined()
         expect(page!.label).toBe(nav[item.labelKey])
@@ -39,6 +41,34 @@ describe('palettePages: the shell tree is the page list', () => {
     }
     const groups = groupPalettePages(pages).map((g) => g.group)
     expect(groups.slice(0, 3)).toEqual([nav.v2_todo, nav.v3_money, nav.v3_sales])
+  })
+
+  it('lists Inkorg under Att göra where the decision inbox is on, in place of the rows it gathers', () => {
+    const todo = (overrides: Parameters<typeof gateContext>[0]) =>
+      pagesFor(overrides)
+        .filter((p) => p.group === nav.v2_todo)
+        .map((p) => [p.label, p.href])
+    expect(todo({ decisionInboxEnabled: true })).toEqual([
+      [nav.home, '/'],
+      [nav.v3_decision_inbox, '/att-gora'],
+      [nav.v3_done, '/?vy=gjort'],
+    ])
+    expect(todo({}).map(([, href]) => href)).toEqual(['/', '/att-bokfora', '/pending', '/questions', '/?vy=gjort'])
+  })
+
+  it('finds Inkorg by the names of the rows it gathers where the decision inbox is on', () => {
+    const pages = pagesFor({ decisionInboxEnabled: true })
+    const first = (query: string) => pages.find((p) => matches(p, query))?.href
+    expect(first('granskning')).toBe('/att-gora')
+    expect(first('agentförslag')).toBe('/att-gora')
+    expect(first(nav.v3_to_book.toLowerCase())).toBe('/att-gora')
+  })
+
+  it('finds Inkorg by its name and its former name Inkommande where the decision inbox is on, and lists no inbox page of its own', () => {
+    const pages = pagesFor({ decisionInboxEnabled: true, inkorgV2Enabled: true })
+    expect(pages.find((p) => matches(p, nav.v3_incoming.toLowerCase()))?.href).toBe('/att-gora')
+    expect(pages.find((p) => matches(p, 'inkommande'))?.href).toBe('/att-gora')
+    expect(pages.some((p) => p.href === '/inkorg')).toBe(false)
   })
 
   it('hides a row the sidebar hides for the company, and its alias with it', () => {
@@ -74,7 +104,16 @@ describe('palettePages: the shell tree is the page list', () => {
   it('lists Byrå only for a byrå team member', () => {
     expect(pagesFor().some((p) => p.group === nav.v3_byra)).toBe(false)
     const byra = pagesFor({}, { isByraMember: true }).filter((p) => p.group === nav.v3_byra)
-    expect(byra.map((p) => p.href)).toEqual(['/byra', '/clients', '/byra/tasks', '/byra/automations', '/byra/kpi'])
+    expect(byra.map((p) => p.href)).toEqual(['/byra', '/clients', '/byra/activity', '/byra/tasks', '/byra/kpi'])
+  })
+
+  it('lists Åtkomst only to the byrå team’s owners and admins', () => {
+    const hrefs = (byraRole: 'owner' | 'admin' | 'member' | null) =>
+      pagesFor({ byraRole }, { isByraMember: true }).filter((p) => p.group === nav.v3_byra).map((p) => p.href)
+    expect(hrefs('owner')).toContain('/byra/access')
+    expect(hrefs('admin')).toContain('/byra/access')
+    expect(hrefs('member')).not.toContain('/byra/access')
+    expect(hrefs(null)).not.toContain('/byra/access')
   })
 
   it('without a company offers only what opens without one', () => {
@@ -161,7 +200,8 @@ describe('the palette answers to the names the menu had before', () => {
     ['årsredovisning', '/bookkeeping/year-end'],
     ['inkomstdeklaration', '/reports'],
     ['importera', '/import'],
-    ['exportera', '/import'],
+    ['exportera', '/export'],
+    ['säkerhetskopia', '/export'],
     ['alla dokument', '/arkiv'],
     ['bolaget', '/bolaget'],
     ['api och mcp', '/settings/api'],

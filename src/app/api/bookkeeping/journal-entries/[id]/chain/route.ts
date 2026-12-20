@@ -1,23 +1,35 @@
 import { NextResponse } from 'next/server'
 import { withRouteContext } from '@/lib/api/with-route-context'
-import { readSieDeleteBlock, type SieDeleteBlock } from '@/lib/core/bookkeeping/voucher-delete-guard'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
+import {
+  readSieDeleteBlock,
+  readSpendItemDeleteBlock,
+  type SieDeleteBlock,
+  type SpendItemDeleteBlock,
+} from '@/lib/core/bookkeeping/voucher-delete-guard'
+import { k3TransitionRecordsVoucher } from '@/lib/core/bookkeeping/k3-transition-voucher'
+import { markedOpeningBalanceLeavesOut } from '@/lib/import/opening-balance/existing'
+import { toError } from '@/lib/errors/to-error'
+import { dbError } from '@/lib/errors/db-error'
+import { errorResponse } from '@/lib/errors/get-structured-error'
 
 export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   'bookkeeping.journal_entry.chain',
-  async (_request, { supabase, companyId }, { params }) => {
+  async (_request, { supabase, companyId, log, requestId }, { params }) => {
   const { id } = await params
 
   // Fetch the requested entry with lines
-  const { data: entry, error } = await supabase
+  const { data: found, error } = await supabase
     .from('journal_entries')
     .select('*, lines:journal_entry_lines(*)')
     .eq('id', id)
     .eq('company_id', companyId)
     .single()
 
-  if (error || !entry) {
+  if (error || !found) {
     return NextResponse.json({ error: 'Entry not found' }, { status: 404 })
   }
+  const entry = await withAllLines(supabase, found)
 
   // Collect all related entry IDs by following FK links iteratively
   const visited = new Set<string>([id])
@@ -28,12 +40,16 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
     if (fk && !visited.has(fk)) toVisit.add(fk)
   }
 
-  // Also find entries that reference this entry (reverse lookup)
-  const { data: referencing } = await supabase
+  // Also find entries that reference this entry (reverse lookup). A chain
+  // read that fails answers an error: a chain shown without its storno or
+  // correction says the verifikat was never corrected, and invites a second
+  // rättelse.
+  const { data: referencing, error: referencingError } = await supabase
     .from('journal_entries')
     .select('id')
     .eq('company_id', companyId)
     .or(`reverses_id.eq.${id},reversed_by_id.eq.${id},correction_of_id.eq.${id}`)
+  if (referencingError) return errorResponse(dbError(referencingError, 'Journal entry chain'), log, { requestId })
 
   if (referencing) {
     for (const r of referencing) {
@@ -48,11 +64,12 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
     toVisit.clear()
     for (const bid of batch) visited.add(bid)
 
-    const { data: batchEntries } = await supabase
+    const { data: batchEntries, error: batchError } = await supabase
       .from('journal_entries')
       .select('id, reverses_id, reversed_by_id, correction_of_id')
       .eq('company_id', companyId)
       .in('id', batch)
+    if (batchError) return errorResponse(dbError(batchError, 'Journal entry chain'), log, { requestId })
 
     if (!batchEntries) continue
 
@@ -72,11 +89,12 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
       ])
       .join(',')
 
-    const { data: refs } = await supabase
+    const { data: refs, error: refsError } = await supabase
       .from('journal_entries')
       .select('id')
       .eq('company_id', companyId)
       .or(batchOr)
+    if (refsError) return errorResponse(dbError(refsError, 'Journal entry chain'), log, { requestId })
 
     if (refs) {
       for (const r of refs) {
@@ -90,19 +108,21 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   let chain: typeof entry[] = []
 
   if (chainIds.length > 0) {
-    const { data: chainEntries } = await supabase
+    const { data: chainEntries, error: chainError } = await supabase
       .from('journal_entries')
       .select('*, lines:journal_entry_lines(*)')
       .eq('company_id', companyId)
       .in('id', chainIds)
       .order('created_at', { ascending: true })
+    if (chainError) return errorResponse(dbError(chainError, 'Journal entry chain'), log, { requestId })
 
-    chain = chainEntries || []
+    chain = await Promise.all((chainEntries || []).map((e) => withAllLines(supabase, e)))
   }
 
   // Check if entry is the last in its voucher series (enables delete button in UI)
   let isLastInSeries = false
   if (entry.status === 'posted') {
+    // read-error-ignored: an unread series end leaves isLastInSeries false, so the page only hides Radera; delete_last_voucher decides a delete itself
     const { data: maxResult } = await supabase
       .from('journal_entries')
       .select('voucher_number')
@@ -129,8 +149,55 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
     deleteBlock = await readSieDeleteBlock(supabase, companyId, entry, original)
   }
 
+  // The verifikat a booked transition to K3 was posted with: the database
+  // keeps its lines and its date and never deletes it, so the page offers
+  // neither and points to the storno. Every other verifikat answers false
+  // with no read. A failed read leaves the page offering what it did before
+  // and the refusal to the database.
+  let k3TransitionVoucher = false
+  try {
+    k3TransitionVoucher = await k3TransitionRecordsVoucher(supabase, companyId, entry)
+  } catch (err) {
+    log.warn('failed to read the K3 transition for the verifikat page', { entryId: id, error: toError(err).message })
+  }
+
+  // A card expense's verifikat that "Radera verifikat" would meet a refusal
+  // for (spend_item_entry_delete_refusal, the rule delete_last_voucher
+  // raises by): the page offers no delete and says what to do instead. Read
+  // only where the delete is offered for a posted verifikat; a draft is
+  // deleted whatever links it. A failed read leaves the page offering what
+  // it did before and the refusal to the database.
+  let spendItemDeleteBlock: SpendItemDeleteBlock | null = null
+  if (isLastInSeries) {
+    try {
+      spendItemDeleteBlock = await readSpendItemDeleteBlock(supabase, companyId, entry.id)
+    } catch (err) {
+      log.warn('failed to read the card expense delete rule for the verifikat page', { entryId: id, error: toError(err).message })
+    }
+  }
+
+  // The accounts a verifikat marked as the year's IB leaves out, where its mark
+  // can be taken away (#5524): the page then offers that. Asked for an IB
+  // only; a failed read offers nothing, as before.
+  let openingBalanceLeavesOut: string[] = []
+  if (entry.source_type === 'opening_balance' && entry.status === 'posted') {
+    try {
+      openingBalanceLeavesOut = await markedOpeningBalanceLeavesOut(supabase, companyId, entry.id)
+    } catch (err) {
+      log.warn('failed to read what the opening balance leaves out for the verifikat page', { entryId: id, error: toError(err).message })
+    }
+  }
+
   return NextResponse.json({
-    data: { entry, chain, is_last_in_series: isLastInSeries, delete_block: deleteBlock },
+    data: {
+      entry,
+      chain,
+      is_last_in_series: isLastInSeries,
+      delete_block: deleteBlock,
+      k3_transition_voucher: k3TransitionVoucher,
+      spend_item_delete_block: spendItemDeleteBlock,
+      opening_balance_leaves_out: openingBalanceLeavesOut,
+    },
   })
   },
 )

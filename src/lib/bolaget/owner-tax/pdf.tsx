@@ -74,6 +74,28 @@ export function K10UnderlagPDF({ data }: { data: K10PdfData }) {
             <Text style={{ width: '40%' }}>{l.detail_sv}</Text>
           </View>
         ))}
+        {owner.blankett ? (
+          <View>
+            <Text style={styles.section}>Till blankett K10 ({owner.blankett.blankett}), hela kronor</Text>
+            <View style={styles.headRow}>
+              <Text style={{ width: '10%' }}>Punkt</Text>
+              <Text style={{ width: '12%' }}>Fältkod</Text>
+              <Text style={{ width: '58%' }}>Text</Text>
+              <Text style={{ width: '20%', textAlign: 'right' }}>Belopp</Text>
+            </View>
+            {owner.blankett.fields.map((f) => (
+              <View key={f.code} style={styles.row} wrap={false}>
+                <Text style={{ width: '10%' }}>{f.point ?? ''}</Text>
+                <Text style={{ width: '12%' }}>{f.code}</Text>
+                <Text style={{ width: '58%' }}>{f.label_sv}</Text>
+                <Text style={{ width: '20%', textAlign: 'right' }}>{f.code === '4531' || f.code === '4532' ? SEK.format(f.value).replace(/\u00a0/g, ' ') : amount(f.value, 'sek')}</Text>
+              </View>
+            ))}
+            {owner.blankett.owner_completes_sv.map((text) => (
+              <Text key={text} style={styles.note}>{text}</Text>
+            ))}
+          </View>
+        ) : null}
         {owner.warnings.length > 0 ? (
           <View>
             <Text style={styles.section}>Att kontrollera</Text>
@@ -86,7 +108,9 @@ export function K10UnderlagPDF({ data }: { data: K10PdfData }) {
         <Text style={styles.note}>
           Underlaget är beräknat av Accounted ur bolagets aktiebok, utdelningar, lönekörningar och aktieägartillskott, med de belopp du själv har angett.
           Delägaren lämnar blankett K10 till Skatteverket med sin inkomstdeklaration och ansvarar för uppgifterna. Takbeloppet för utdelning som
-          beskattas i tjänst gäller per år för all utdelning från fåmansföretag; beräkningen här ser bara det här bolaget.
+          beskattas i tjänst, 90 inkomstbasbelopp, gäller per år och företag för dig och dina närstående tillsammans (57 kap. 20 a § IL).
+          Beräkningen här räknar med hela takbeloppet för dig: har en närstående också tagit upp utdelning från bolaget i tjänst under året,
+          minskar det vad du kan ta upp i tjänst.
         </Text>
         <Footer text={`Utskrivet ${data.generated_at}`} />
       </Page>

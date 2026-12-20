@@ -45,7 +45,7 @@
  * unbooked only where the company books in a separate step.
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
+import { checkBookingPeriod } from '@/lib/bookkeeping/booking-period'
 import { PINNED_JURISDICTION, resolveAccountRole } from '@/lib/bookkeeping/account-roles'
 import { invoiceBookingMoment } from '@/lib/bookkeeping/booking-mode'
 import type { EntryPreview } from '@/lib/bookkeeping/entry-preview'
@@ -164,7 +164,7 @@ async function settlementDateRefusal(
   settlementDate: string,
   codes: { locked: string; noPeriod: string } = PAYMENT_DATE_CODES,
 ): Promise<RegistrationFirstRefusal | null> {
-  const verdict = await checkPeriodLock(supabase, companyId, settlementDate)
+  const verdict = await checkBookingPeriod(supabase, companyId, settlementDate)
   if (verdict.locked) {
     return refusal(invoiceId, codes.locked, {
       reason: verdict.reason,
@@ -311,12 +311,16 @@ export async function bookRegistrationBeforeSettlement(
     }
     if (outcome.code === 'SI_BOOK_ALREADY_BOOKED') {
       // A concurrent Bokför (or another settlement) booked it: settle against that verifikat.
-      const { data } = await ctx.supabase
+      const { data, error: readError } = await ctx.supabase
         .from('supplier_invoices')
         .select('registration_journal_entry_id')
         .eq('id', invoiceId)
         .eq('company_id', ctx.companyId)
         .maybeSingle()
+      if (readError) {
+        ctx.log.error('registration-first: the booked registration could not be read', readError, { supplierInvoiceId: invoiceId })
+        return refusal(invoiceId, 'SI_BOOK_FAILED', undefined, readError)
+      }
       const existing = (data as { registration_journal_entry_id?: string | null } | null)?.registration_journal_entry_id
       if (existing) return { ok: true, journalEntryId: existing, bookedHere: false, warnings: [] }
     }

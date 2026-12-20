@@ -2,9 +2,11 @@
 
 import { useContext, useEffect, useState } from 'react'
 import Link from 'next/link'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
+import { Button } from '@/components/ui/button'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { LIST_BLEED_CLASS, QUIET_LINK_CLASS, TD_CLASS, TH_CLASS } from '@/components/ui/dry-table'
+import { pressRowLink } from '@/components/ui/row-press'
 import { createClient } from '@/lib/supabase/client'
 import { useCompanyOptional } from '@/contexts/CompanyContext'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
@@ -19,15 +21,24 @@ import type { IntakeSourceId } from '@/lib/intake/sources'
 import { INKORG_FOCUS_QUERY, INKORG_HREF } from '@/lib/inkorg/flag'
 import { PAYMENT_STATUSES_TO_BOOK, SETTLEMENT_STATUSES_TO_BOOK } from '@/lib/collections/settlements-ui'
 import { filterOpenDeadlines } from '@/lib/deadlines/open'
+import { filterTypeQuestions } from '@/lib/documents/type-questions'
+import { bookedDeclarationFor, readBookedDeclarations, type BookedDeclaration } from '@/lib/tax/skattekonto-declared-periods'
+import { useViewerLock } from '@/components/ui/viewer-lock'
+import { useToast } from '@/components/ui/use-toast'
+import { ToastAction } from '@/components/ui/toast'
+import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { readSkattekontoOpeningDate, whereSkattekontoRowOpen } from '@/lib/skatteverket/skattekonto-open-rows'
 import { readSkattekontoInBooksOrDefault } from '@/lib/company/skattekonto-in-books'
 import { bookingScreenHref } from '@/lib/bookkeeping/booking-screen'
-import { TO_BOOK_RETURN_PARAM } from '@/lib/bookkeeping/to-book'
+import { buildToBookRows, toBookListHref, toBookScreenSubject, TO_BOOK_RETURN_PARAM, type ToBookBankRow } from '@/lib/bookkeeping/to-book'
+import { readInboxItems, toBookDocuments } from '@/components/bookkeeping/to-book-documents'
+import { readInSlices } from '@/lib/supabase/read-in-slices'
+import { roundOre } from '@/lib/money'
 
 /**
  * What stands behind a count row, inside its Börja step: the first few items
  * (name, date, amount, each opening the item) and "Visa alla N" to the page
- * the row leads to. Read-only, one bounded read per kind, through the read
+ * the row leads to. One bounded read per kind, through the read
  * the destination page makes or the predicate its count is defined by
  * (lib/worklist/categories.ts), never a new route:
  *
@@ -39,16 +50,22 @@ import { TO_BOOK_RETURN_PARAM } from '@/lib/bookkeeping/to-book'
  *   inbox               GET /api/extensions/ext/invoice-inbox/items?limit=200, the
  *                       read Inkommande makes, in its Behöver dig queue order
  *   bank_rows, matches  transactions not yet booked (and with a proposed match)
- *   to_book             the open bank rows Att bokföra lists (open_bank_rows),
- *                       each opening the booking screen (Att bokföra's row,
- *                       with the booking screen switched on)
+ *   to_book             what Att bokföra lists, the three its count adds up:
+ *                       the open bank rows (open_bank_rows), each opening the
+ *                       booking screen, the documents without a bank row
+ *                       (the list's own read), each opening in Inkommande,
+ *                       and the open skattekonto events, each opening the
+ *                       list under Skattekonto (Att bokföra's row, with the
+ *                       booking screen switched on)
  *   skattekonto         skattekonto_transactions booked at Skatteverket, no verifikat
  *   settlements, collected_payments, collection_decision, collection_attention
  *                       the collection tables, by the statuses the counts use
  *   held_documents, unclassified, field_review
  *                       the arkiv tables, by the predicates the counts use
  *   peppol_failed       the peppol_failed_invoice_ids RPC, then those invoices
- *   deadlines           open deadlines that need action or are overdue
+ *   deadlines           open deadlines that need action or are overdue; one whose
+ *                       declaration Skatteverket has booked says so, and one
+ *                       press marks it as filed (the one action here)
  *   agreement_missed    agreement_obligations with status missed
  *   given               rows the page already holds (a batch, the bank consents)
  *
@@ -80,9 +97,6 @@ export type StepItemsKind =
 
 export const STEP_ITEMS_CAP = 8
 
-/** The window the unclassified-documents count looks back over (lib/worklist/categories REVIEW_RECENT_DAYS). */
-const REVIEW_RECENT_DAYS = 60
-
 /** How many inbox items the step asks Inkommande's read for: the newest, which hold every open one of an ordinary inbox. */
 const INBOX_READ_LIMIT = 200
 
@@ -95,6 +109,8 @@ export interface StepItem {
   href: string
   /** An inbox document: the door it came through. */
   door?: IntakeSourceId
+  /** A moms or AGI deadline whose declaration Skatteverket has booked: which, and the day. */
+  booked?: Pick<BookedDeclaration, 'kind' | 'booked_on'>
 }
 
 /** What a step's table tells the step's fields: the earliest date, and the sum when every item is listed. */
@@ -122,6 +138,27 @@ export function supplierInvoiceItem(row: SupplierInvoiceRow): StepItem {
     amount: row.remaining_amount ?? row.total ?? null,
     currency: row.currency ?? null,
     href: `/supplier-invoices/${row.id}`,
+  }
+}
+
+/**
+ * A deadline as a step item. One whose declaration Skatteverket has booked
+ * has no due date to show: it is not late, and the step's earliest date is
+ * that of the others.
+ */
+export function deadlineItem(row: Row, booked: readonly BookedDeclaration[], href: string): StepItem {
+  const declaration = bookedDeclarationFor(
+    { tax_deadline_type: text(row.tax_deadline_type), tax_period: text(row.tax_period) },
+    booked,
+  )
+  return {
+    id: String(row.id),
+    name: text(row.title),
+    date: declaration ? null : text(row.due_date) || null,
+    amount: null,
+    currency: null,
+    href,
+    ...(declaration ? { booked: { kind: declaration.kind, booked_on: declaration.booked_on } } : {}),
   }
 }
 
@@ -258,7 +295,7 @@ function stepBack(): string {
   return `${window.location.pathname}${window.location.search}`
 }
 
-async function loadFromTables(kind: StepItemsKind, companyId: string, href: string): Promise<StepItem[]> {
+export async function loadFromTables(kind: StepItemsKind, companyId: string, href: string): Promise<StepItem[]> {
   const supabase = createClient()
   const rows = async (query: PromiseLike<{ data: unknown; error: { message: string } | null }>): Promise<Row[]> => {
     const { data, error } = await query
@@ -267,26 +304,56 @@ async function loadFromTables(kind: StepItemsKind, companyId: string, href: stri
   }
   switch (kind) {
     case 'to_book': {
-      // Att bokföra's bank rows: the open_bank_rows view the list reads.
+      // What Att bokföra lists (lib/bookkeeping/to-book.ts buildToBookRows),
+      // oldest first: the open bank rows, the documents without a bank row
+      // and the open skattekonto events, the three the row's count adds up
+      // (need-rows.ts). A receipt found for an open bank row is that row, as
+      // on the list, however new the row is: those rows are read too.
       const back = stepBack()
-      return (
-        await rows(
+      const [oldest, documents, skattekonto] = await Promise.all([
+        rows(
           supabase
             .from('open_bank_rows')
-            .select('id, date, description, amount, currency')
+            .select('id, date, description, amount, currency, cash_account_id, document_id')
             .eq('company_id', companyId)
             .order('date', { ascending: true })
             .order('id', { ascending: true })
             .limit(STEP_ITEMS_CAP),
-        )
-      ).map((r) => ({
-        id: String(r.id),
-        name: text(r.description),
-        date: text(r.date) || null,
-        amount: num(r.amount),
-        currency: text(r.currency) || null,
-        href: bookingScreenHref({ kind: 'transaction', transactionId: String(r.id), account: null }, back),
-      }))
+        ),
+        readInboxItems().then(toBookDocuments),
+        loadFromTables('skattekonto', companyId, toBookListHref('skattekonto')),
+      ])
+      const read = new Set(oldest.map((r) => String(r.id)))
+      const paired = [...new Set(documents.map((d) => d.bankMatchTransactionId))].filter((id): id is string => !!id && !read.has(id))
+      const pairedRows = await readInSlices<Row>(paired, (slice) =>
+        supabase.from('open_bank_rows').select('id, date, description, amount, currency, cash_account_id, document_id').eq('company_id', companyId).in('id', slice),
+      )
+      if (pairedRows.error) throw new Error(pairedRows.error.message)
+      const bankRows = [...oldest, ...pairedRows.data].map(
+        (r): ToBookBankRow => ({
+          id: String(r.id),
+          date: text(r.date),
+          description: text(r.description),
+          amount: num(r.amount) ?? 0,
+          currency: text(r.currency) || null,
+          cash_account_id: text(r.cash_account_id) || null,
+          document_id: text(r.document_id) || null,
+        }),
+      )
+      const listed = buildToBookRows(bankRows, documents).map(
+        (row): StepItem => ({
+          id: row.transactionId ?? (row.inboxItemId as string),
+          name: row.name,
+          date: row.date,
+          amount: row.amount,
+          currency: row.currency,
+          href:
+            row.kind === 'bank'
+              ? bookingScreenHref(toBookScreenSubject(row), back)
+              : inboxFocusHref(INKORG_HREF, row.inboxItemId as string),
+        }),
+      )
+      return [...listed, ...skattekonto].sort(byDate).slice(0, STEP_ITEMS_CAP)
     }
     case 'bank_rows':
     case 'matches': {
@@ -409,17 +476,12 @@ async function loadFromTables(kind: StepItemsKind, companyId: string, href: stri
     case 'unclassified':
       return (
         await rows(
-          supabase
-            .from('document_classifications')
-            .select('id, document_id, created_at, document_attachments!inner(file_name, created_at, journal_entry_id, journal_entry_line_id)')
-            .eq('company_id', companyId)
-            .eq('is_current', true)
-            .eq('decided_by', 'model')
-            .eq('relevance', 'relevant')
-            .or('doc_type.eq.other,confidence.lt.0.6')
-            .gte('document_attachments.created_at', new Date(Date.now() - REVIEW_RECENT_DAYS * 86_400_000).toISOString())
-            .is('document_attachments.journal_entry_id', null)
-            .is('document_attachments.journal_entry_line_id', null)
+          filterTypeQuestions(
+            supabase
+              .from('document_classifications')
+              .select('id, document_id, created_at, document_attachments!inner(file_name, created_at)')
+              .eq('company_id', companyId),
+          )
             .order('created_at', { ascending: true })
             .limit(STEP_ITEMS_CAP),
         )
@@ -464,15 +526,19 @@ async function loadFromTables(kind: StepItemsKind, companyId: string, href: stri
         href: `/invoices/${r.id}`,
       }))
     }
-    case 'deadlines':
-      return (
-        await rows(
-          filterOpenDeadlines(supabase.from('deadlines').select('id, title, due_date').eq('company_id', companyId))
+    case 'deadlines': {
+      const [deadlines, booked] = await Promise.all([
+        rows(
+          filterOpenDeadlines(supabase.from('deadlines').select('id, title, due_date, tax_deadline_type, tax_period').eq('company_id', companyId))
             .in('status', ['action_needed', 'overdue'])
             .order('due_date', { ascending: true })
             .limit(STEP_ITEMS_CAP),
-        )
-      ).map((r) => ({ id: String(r.id), name: text(r.title), date: text(r.due_date) || null, amount: null, currency: null, href }))
+        ),
+        // An addition to the list: a failed read leaves the list without it.
+        readBookedDeclarations(supabase, companyId).catch((): BookedDeclaration[] => []),
+      ])
+      return deadlines.map((r) => deadlineItem(r, booked, href))
+    }
     case 'agreement_missed':
       return (
         await rows(
@@ -508,7 +574,7 @@ export function summarize(items: readonly StepItem[], total: number): StepItemsS
   const currencies = new Set(items.map((item) => item.currency ?? 'SEK'))
   const sum =
     complete && currencies.size === 1 && items.every((item) => item.amount != null)
-      ? { value: Math.round(items.reduce((acc, item) => acc + (item.amount as number), 0) * 100) / 100, currency: [...currencies][0] }
+      ? { value: roundOre(items.reduce((acc, item) => acc + (item.amount as number), 0)), currency: [...currencies][0] }
       : null
   return { earliest, sum }
 }
@@ -535,15 +601,23 @@ export function StepItems({
   total,
   href,
   items: given,
+  onActed,
 }: {
   kind: StepItemsKind
   total: number
   href: string
   /** kind 'given': the rows, which the page already holds. */
   items?: StepItem[]
+  /** An item was dealt with here: the page's counts are read again. */
+  onActed?: () => void
 }) {
   const t = useTranslations('hem')
   const tCommon = useTranslations('common')
+  // A booked declaration is worded and marked as filed as on Frister.
+  const tDeadlines = useTranslations('deadlines')
+  const errorLocale = useLocale() as ErrorLocale
+  const { canWrite, lockedTitle } = useViewerLock()
+  const { toast } = useToast()
   // An unread document is named as Inkommande names it.
   const tInkorg = useTranslations('inkorg')
   const doorName = useDoorName()
@@ -551,6 +625,49 @@ export function StepItems({
   const tellStep = useContext(StepSummarySink)
   const [state, setState] = useState<{ status: 'loading' } | { status: 'error' } | { status: 'ready'; items: StepItem[] }>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  const [markingId, setMarkingId] = useState<string | null>(null)
+  const [markError, setMarkError] = useState<string | null>(null)
+
+  /** Marks the deadline as filed on the day Skatteverket booked it, or (no day) puts it back: the tick Frister makes. */
+  async function setFiled(item: StepItem, bookedOn: string | null) {
+    setMarkingId(item.id)
+    setMarkError(null)
+    try {
+      const res = await fetch(`/api/deadlines/${item.id}/complete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(bookedOn ? { is_completed: true, done_on: bookedOn } : { is_completed: false }),
+      })
+      if (!res.ok) {
+        const message = getErrorMessage(await res.json().catch(() => null), { locale: errorLocale, statusCode: res.status })
+        // The step may be gone when Ångra is pressed: that refusal is a toast.
+        if (bookedOn) setMarkError(message)
+        else toast({ title: tDeadlines('undo_failed'), description: message, variant: 'destructive' })
+        return
+      }
+      if (bookedOn) {
+        setState((prev) => (prev.status === 'ready' ? { status: 'ready', items: prev.items.filter((other) => other.id !== item.id) } : prev))
+        toast({
+          title: tDeadlines('marked_filed', { title: item.name }),
+          action: (
+            <ToastAction altText={tDeadlines('undo')} onClick={() => void setFiled(item, null)}>
+              {tDeadlines('undo')}
+            </ToastAction>
+          ),
+        })
+      } else {
+        setAttempt((n) => n + 1)
+        toast({ title: tDeadlines('marked_not_done', { title: item.name }) })
+      }
+      onActed?.()
+    } catch (err) {
+      const message = getErrorMessage(err, { locale: errorLocale })
+      if (bookedOn) setMarkError(message)
+      else toast({ title: tDeadlines('undo_failed'), description: message, variant: 'destructive' })
+    } finally {
+      setMarkingId(null)
+    }
+  }
 
   useEffect(() => {
     if (kind === 'given') return
@@ -635,6 +752,7 @@ export function StepItems({
   const dateHead = t(DATE_HEAD[kind] ?? 'fact_date')
   const withAmount = !NO_AMOUNT.has(kind) && shown.some((item) => item.amount != null)
   const withDoor = shown.some((item) => item.door)
+  const withBooked = shown.some((item) => item.booked)
   return (
     <div className={LIST_BLEED_CLASS}>
       <table className="w-full border-collapse text-sm">
@@ -644,11 +762,12 @@ export function StepItems({
             {withDoor && <th className={cn(TH_CLASS, 'max-sm:hidden')}>{t('col_door')}</th>}
             <th className={cn(TH_CLASS, 'max-sm:hidden')}>{dateHead}</th>
             {withAmount && <th className={cn(TH_CLASS, 'text-right')}>{t('col_amount')}</th>}
+            {withBooked && <th className={TH_CLASS} />}
           </tr>
         </thead>
         <tbody>
           {shown.map((item) => (
-            <tr key={item.id} className="group relative hover:bg-secondary/35">
+            <tr key={item.id} className="group cursor-pointer hover:bg-secondary/35" onClick={pressRowLink}>
               <td className={cn(TD_CLASS, 'max-w-0')} data-ph-mask="">
                 <span className="flex min-w-0 items-center gap-2">
                   {/* On a phone the door is its mark beside the name; from sm up it has a column with its name. */}
@@ -657,13 +776,23 @@ export function StepItems({
                       <DoorMark door={item.door} />
                     </span>
                   )}
-                  {/* The name is the link, stretched over the row: one tab stop, the whole row to press. */}
+                  {/* The name is the link: one tab stop, and a press anywhere on the row presses it (pressRowLink). */}
                   <Link
                     href={item.href}
-                    className="min-w-0 truncate text-strong after:absolute after:inset-0 focus-visible:outline-none focus-visible:after:ring-2 focus-visible:after:ring-inset focus-visible:after:ring-ring/70"
+                    data-row-link=""
+                    className={cn(
+                      'min-w-0 truncate rounded-sm text-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70',
+                      // On a phone the name gives way before the sentence beside it does.
+                      item.booked && 'max-sm:min-w-10 max-sm:shrink-[99]',
+                    )}
                   >
                     {item.name || (item.door ? tInkorg('row_unknown') : t('step_item_unnamed'))}
                   </Link>
+                  {item.booked && (
+                    <span className="min-w-0 truncate text-xs text-muted-foreground">
+                      {tDeadlines(item.booked.kind === 'agi' ? 'booked_agi' : 'booked_vat', { date: formatDate(item.booked.booked_on) })}
+                    </span>
+                  )}
                 </span>
               </td>
               {withDoor && (
@@ -682,10 +811,27 @@ export function StepItems({
                   {item.amount == null ? '' : amountText({ value: item.amount, currency: item.currency })}
                 </td>
               )}
+              {withBooked && (
+                <td className={cn(TD_CLASS, 'w-px whitespace-nowrap pl-4 text-right')}>
+                  {item.booked && (
+                    <Button
+                      type="button"
+                      variant="outline"
+                      disabled={!canWrite || markingId !== null}
+                      title={lockedTitle}
+                      loading={markingId === item.id}
+                      onClick={() => void setFiled(item, item.booked!.booked_on)}
+                    >
+                      {tDeadlines('mark_filed')}
+                    </Button>
+                  )}
+                </td>
+              )}
             </tr>
           ))}
         </tbody>
       </table>
+      {markError && <p className="px-2 pt-3 text-[13px] text-destructive">{markError}</p>}
       {(total > shown.length || ready.length > shown.length) && (
         <p className="px-2 pt-3">
           <Link href={href} className={QUIET_LINK_CLASS}>

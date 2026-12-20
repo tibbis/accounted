@@ -14,6 +14,8 @@ const detectMocks = vi.hoisted(() => ({
   bankSwitch: vi.fn(),
   pos: vi.fn(),
   kivra: vi.fn(),
+  mail: vi.fn(),
+  voucherFiles: vi.fn(),
 }))
 
 // The Skatteverket predicate reads a column end-user roles cannot, so the
@@ -34,6 +36,8 @@ vi.mock('../categories', () => ({
   detectBankSwitchNotices: detectMocks.bankSwitch,
   detectPosConnectionAction: detectMocks.pos,
   detectKivraActivationWaiting: detectMocks.kivra,
+  detectMailConnectionBroken: detectMocks.mail,
+  detectVoucherFilesMissing: detectMocks.voucherFiles,
 }))
 
 import { getCompanyNotices } from '../aggregate'
@@ -62,6 +66,8 @@ beforeEach(() => {
   detectMocks.bankSwitch.mockResolvedValue([])
   detectMocks.pos.mockResolvedValue(null)
   detectMocks.kivra.mockResolvedValue(null)
+  detectMocks.mail.mockResolvedValue(null)
+  detectMocks.voucherFiles.mockResolvedValue(null)
   mockResult({ data: [] }) // notice_dismissals: none
 })
 
@@ -132,6 +138,19 @@ describe('getCompanyNotices', () => {
     await getCompanyNotices(supabase, 'company-1', { userId: 'user-1', now })
     expect(detectMocks.skv).toHaveBeenCalledWith(serviceClient, 'user-1', 'company-1', now)
     expect(detectMocks.expiring).toHaveBeenCalledWith(supabase, 'company-1', now)
+  })
+
+  it('reads the stopped mailboxes on the service role, for the caller only', async () => {
+    await getCompanyNotices(supabase, 'company-1', { userId: 'user-1' })
+    expect(detectMocks.mail).toHaveBeenCalledWith(serviceClient, 'user-1', 'company-1')
+  })
+
+  it('shows a stopped mailbox below a failing backup and above an expiring consent', async () => {
+    detectMocks.expiring.mockResolvedValue(notice('bank_connection_expiring', 'bank_connection_expiring:x'))
+    detectMocks.mail.mockResolvedValue(notice('mail_connection_broken', 'mail_connection_broken:m1=needs_reconsent'))
+    detectMocks.backup.mockResolvedValue(notice('backup_failing', 'backup_failing:x'))
+    const out = await getCompanyNotices(supabase, 'company-1', { userId: 'user-1' })
+    expect(out.map((n) => n.category)).toEqual(['backup_failing', 'mail_connection_broken', 'bank_connection_expiring'])
   })
 
   it('reads the Skatteverket token row on the service role, never the session client', async () => {
@@ -217,6 +236,13 @@ describe('stale-dismissal reaping (contract in lib/notices/types.ts)', () => {
     expect(
       (await getCompanyNotices(qSupabase, 'company-1', { userId: 'user-1' })).map((n) => n.id),
     ).toEqual([BACKUP_ID])
+  })
+
+  it('keeps a dismissal while its category cannot be judged, and shows nothing', async () => {
+    detectMocks.voucherFiles.mockResolvedValue({ unsettled: 'voucher_files_missing' })
+    queued.enqueue({ data: [{ notice_id: 'voucher_files_missing:consent-1' }] })
+    expect(await getCompanyNotices(qSupabase, 'company-1', { userId: 'user-1' })).toEqual([])
+    expect(queued.findCalls('notice_dismissals', 'delete')).toEqual([])
   })
 
   it('never reaps other_account_hint: its id has no category-prefix discriminator', async () => {

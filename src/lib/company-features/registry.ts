@@ -77,6 +77,14 @@ export const COMPANY_FEATURES = {
     env: 'BOOKING_SCREEN_COMPANY_IDS',
     gates: 'Att bokföra and the booking screen (/bokfor)',
   },
+  att_gora_list: {
+    env: 'ATT_GORA_LIST_COMPANY_IDS',
+    gates: 'Att bokföra as one list of what needs the person, grouped by the next step (where booking_screen is on too)',
+  },
+  hem_next_step: {
+    env: 'HEM_NEXT_STEP_COMPANY_IDS',
+    gates: 'Hem names the next step under its headline: approving what is prepared or letting the connected AI prepare is the page\'s button, connecting an AI and a weekly run are offers in the line',
+  },
   booking_precedent: {
     env: 'BOOKING_PRECEDENT_COMPANY_IDS',
     gates: 'Bank row proposals led by how the counterparty was last booked',
@@ -96,6 +104,19 @@ export const COMPANY_FEATURES = {
   google_mail_connect: {
     env: 'GOOGLE_MAIL_CONNECT_COMPANY_IDS',
     gates: 'Starting a Gmail consent on the hosted app',
+  },
+  mail_reader: {
+    env: 'MAIL_READER_COMPANY_IDS',
+    // `*` opens it for every company. The switch only makes reading
+    // possible: a mailbox is read once the person who connected it agreed
+    // (reader_consented_at: connecting a new mailbox, or the switch on Vägar in).
+    gates: 'Reading the company\'s connected Gmail mailboxes whose owner consented (the mail reader cron and Gmail push, through Connect\'s mail family), their business mail filed into the Inkorg; connecting a new mailbox gives that consent',
+  },
+  inflow_sorter: {
+    env: 'INFLOW_SORTER_COMPANY_IDS',
+    // Named companies only: the sorter's decisions roll out one company at a time.
+    allTokens: [],
+    gates: 'The inflow sorter writing its decision on each inbox item as the reading lands: an exact reminder or copy linked to its supplier invoice, a letter to handle as a task in Att göra (Hantera), and the lists reading those decisions',
   },
   receipt_hunt: {
     env: 'RECEIPT_HUNT_COMPANY_IDS',
@@ -123,6 +144,10 @@ export const COMPANY_FEATURES = {
     // flags (NEXT_PUBLIC_K3_ARSREDOVISNING_ENABLED, NEXT_PUBLIC_K3_IXBRL_ENABLED).
     allTokens: [],
     gates: 'K3 årsredovisning as if NEXT_PUBLIC_K3_ARSREDOVISNING_ENABLED and NEXT_PUBLIC_K3_IXBRL_ENABLED were on, for the company alone: a final K3 report (lock, BankID signatures, paper) and its K3 iXBRL document. Direct filing of K3 stays behind the global flags',
+  },
+  income_tax_filing: {
+    env: 'INCOME_TAX_FILING_COMPANY_IDS',
+    gates: 'Sending the INK2 or INK3 to the company\'s eget utrymme at Skatteverket from the declaration page, and the status read back (where SKATTEVERKET_INKOMSTDEKLARATION_API_BASE_URL is set)',
   },
   open_payments: {
     env: 'OPENPAYMENTS_COMPANY_IDS',

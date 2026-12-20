@@ -45,6 +45,11 @@ describe('supportSystemPrompt', () => {
     expect(full).toContain('Hitta ALDRIG på en knapp')
   })
 
+  it('believes a user who says that something is not on the page', () => {
+    expect(full).toContain('Säger användaren att något inte finns på sidan: tro användaren')
+    expect(full).toContain('skriv aldrig att du har kontrollerat sidan eller att det ska finnas där')
+  })
+
   it('answers a question about the bank from the company bank switch block, and says nothing of a switch without it', () => {
     expect(full).toContain('Står blocket "Bankkopplingen" nedan')
     expect(full).toContain('De länkarna får du använda fast de inte står i menyn')
@@ -75,6 +80,11 @@ describe('supportSystemPrompt', () => {
   it('requires a page read behind every step it describes, also after it has declined to do the thing', () => {
     expect(full).toContain('ska bygga på ett read_page-anrop för just den sidan')
     expect(full).toContain('när du först säger nej')
+  })
+
+  it('never offers a fact that is only shown as a field, and looks for the real one', () => {
+    expect(full).toContain('En text märkt (uppgift) visas bara')
+    expect(full).toContain('sök med find_in_app efter en text märkt (fält) för samma sak')
   })
 
   it('names a text as a button or a tab only when read_page marks it so', () => {

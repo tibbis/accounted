@@ -6,31 +6,45 @@ import type {
   VatPeriodType,
   VatRevenueAccountWithoutRuta,
   VatAccountWithoutRuta,
+  VatVmbForenklad,
 } from '@/types'
-import { multiplyOre, ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
-import { VAT_ACCOUNT_TABLE } from '@/lib/vat/moms-box-mapping'
+import { multiplyOre, roundOre } from '@/lib/money'
+import { isRevenueAccountReadByNumber, VAT_ACCOUNT_TABLE } from '@/lib/vat/moms-box-mapping'
+import {
+  carryVmbForward,
+  declareForenkladVmb,
+  isVmbRate,
+  vmbMarginsByGroup,
+  type VmbRate,
+} from './vat-vmb-forenklad'
+import { readVmbForenklad } from '@/lib/company/vat-vmb-forenklad'
+import { mapWithConcurrency } from '@/lib/concurrency'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import type { VatCheckAccountTotals } from './vat-declaration-checks'
 import { rcBasisTotalsByRate } from './vat-filing-gate'
 import {
   fetchDynamicVatAccounts,
-  isUnclassifiedRevenueAccount,
+  revenueAccountNeedsVatCode,
+  vmbMarginGroups,
   type DynamicVatAccounts,
-  type VatAccountClassificationRow,
 } from './vat-revenue-accounts'
 import { createLogger } from '@/lib/logger'
 import { codedRefusal } from '@/lib/errors/refusal'
 import { calculatePeriodDates, fiscalPeriodForVatYear } from './period-dates'
 import { buildFiledAmounts } from './vat-manual-filing'
-import { todayIsoStockholm } from '@/lib/dates/iso'
+import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { isInterimBalanceAccount } from '@/lib/bookkeeping/accruals/account-suggestions'
 import { readVatDecisions, redovisningsperiodOf, yearAfterDecidedPeriods } from './vat-skatteverket-decisions'
+import { fiscalPeriodOrNull } from '@/lib/bookkeeping/fiscal-period-row'
 
 const log = createLogger('reports/vat-declaration')
 
 // Calendar period bounds are shared with periodisk sammanställning; re-exported
 // because callers have always imported them from here.
 export { calculatePeriodDates }
+// The kontoplan half of revenueAccountsWithoutRuta, kept where the account
+// classification is so the import wizard can read it without this module.
+export { revenueAccountNeedsVatCode }
 
 /**
  * Calculate VAT declaration (Momsdeklaration) for a given period.
@@ -178,12 +192,13 @@ export async function resolvePeriodDates(
 ): Promise<ResolvedVatPeriod> {
   if (periodType === 'yearly') {
     if (fiscalPeriodId) {
-      const { data: fp } = await supabase
+      const periodRead = await supabase
         .from('fiscal_periods')
         .select('period_start, period_end')
         .eq('id', fiscalPeriodId)
         .eq('company_id', companyId)
         .maybeSingle()
+      const fp = fiscalPeriodOrNull(periodRead)
       if (fp?.period_start && fp?.period_end) {
         return placeYearByDecisions(supabase, companyId, fp)
       }
@@ -832,38 +847,6 @@ export function rcInputTotalsFromDeclaration(
 }
 
 /**
- * Class 3 accounts that are not omsättning at all and that Accounted's own
- * flows book without moms on ordinary sales and payments: 3740 Öres- och
- * kronutjämning (invoice and payment rounding, the momsredovisning's own
- * rounding line) and 3960 Valutakursvinster (exchange differences on
- * receivables and payables). Neither belongs in any ruta and no momskod fits
- * them, so listing them in REVENUE_ACCOUNT_WITHOUT_RUTA would fire for nearly
- * every invoicing company every period with advice that cannot be followed.
- * Any other account that is not a sale is silenced by setting momssats 0 %.
- */
-const NON_TURNOVER_REVENUE_ACCOUNTS: ReadonlySet<string> = new Set([
-  ORE_ROUNDING_ACCOUNT,
-  '3960',
-])
-
-/** A class 3 account the declaration needs no momskod for: a ruta sums it by its number, or it carries no omsättning. */
-function isRevenueAccountReadByNumber(account: string): boolean {
-  return Boolean(ACCOUNT_RUTA[account]) || NON_TURNOVER_REVENUE_ACCOUNTS.has(account)
-}
-
-/**
- * Whether a class 3 account needs a momskod before the declaration can read
- * it: no momskod, no momssats (configured, or inferred from its number and
- * name), not summed by its number and not an account without omsättning. The
- * account's half of revenueAccountsWithoutRuta, which adds the period's
- * balance: the same resolution fetchDynamicVatAccounts runs, for a caller
- * that holds the kontoplan and no period (the import result of the books act).
- */
-export function revenueAccountNeedsVatCode(row: VatAccountClassificationRow): boolean {
-  return isUnclassifiedRevenueAccount(row) && !isRevenueAccountReadByNumber(row.account_number)
-}
-
-/**
  * 3950 Återvunna, tidigare avskrivna kundfordringar. A recovery booked by
  * lib/customer-loss reaches ruta 05 through the customer-loss rule below (its
  * recorded base), so only that part of the account's balance is left out of
@@ -955,6 +938,143 @@ export function applyCustomerLossVatAdjustment<T extends { ruta05: number; ruta0
   rutor.ruta07 = roundOre(rutor.ruta07 + adjustment.ruta07)
   rutor.ruta08 = roundOre(rutor.ruta08 + adjustment.ruta08)
   return rutor
+}
+
+/**
+ * Ruta 07 as it is declared. Ruta 07 is the beskattningsunderlag at
+ * vinstmarginalbeskattning, read from the books as the VMB sales less the
+ * purchase price of the goods sold (3211 less 4211), and that can come out
+ * below 0. Skatteverket: "Beskattningsunderlaget är det belopp som momsen
+ * beräknas på. Om vinstmarginalen är negativ skriver du 0 kronor." (Fylla i
+ * momsdeklarationen, Fält 07). So a negative ruta 07 is set to 0, and the
+ * margin it held is returned (0 when none) for VMB_NEGATIVE_MARGIN to show.
+ *
+ * It is not carried into another period here: a loss on one item may be set
+ * off against other goods only under förenklad vinstmarginalbeskattning (ML
+ * 2023:200 20 kap. 13 §), and only then may purchases above the period's sales
+ * be added to the purchases of a later period, at the same skattesats
+ * (20 kap. 15 §). A company that has said it applies förenklad VMB has that
+ * carry made before this runs (vmbForenkladOfPeriod), so what is left below 0
+ * here comes from the kundförlust adjustment. Run after every adjustment of
+ * ruta 07 (applyCustomerLossVatAdjustment).
+ */
+export function declareVinstmarginal(rutor: VatDeclarationRutor): number {
+  if (rutor.ruta07 >= 0) return 0
+  const negative = rutor.ruta07
+  rutor.ruta07 = 0
+  return negative
+}
+
+/**
+ * The company's VAT periods of `periodType` before the one starting on
+ * `start`, oldest first, from the first räkenskapsår in its books: calendar
+ * months or quarters, or for helårsmoms each räkenskapsår that ends before it
+ * (and the months of its own räkenskapsår before it, when Skatteverket's
+ * decisions start it later, as one period). The periods a förenklad VMB excess
+ * is rolled through (vmbForenkladOfPeriod). Earlier periods are read in the
+ * company's present cadence: the books do not say which cadence a past period
+ * was declared in.
+ */
+export async function earlierVatPeriods(
+  supabase: SupabaseClient,
+  companyId: string,
+  periodType: VatPeriodType,
+  start: string,
+): Promise<Array<{ start: string; end: string }>> {
+  const { data, error } = await supabase
+    .from('fiscal_periods')
+    .select('period_start, period_end')
+    .eq('company_id', companyId)
+    .order('period_start', { ascending: true })
+  if (error) throw new Error(`fiscal_periods read failed: ${error.message}`)
+  const years = ((data ?? []) as Array<{ period_start: string; period_end: string }>)
+    .filter((fy) => fy.period_start && fy.period_end && fy.period_start < start)
+  if (years.length === 0) return []
+
+  if (periodType === 'yearly') {
+    return years.map((fy) => ({ start: fy.period_start, end: fy.period_end < start ? fy.period_end : addDaysIso(start, -1) }))
+  }
+
+  const periods: Array<{ start: string; end: string }> = []
+  const perYear = periodType === 'monthly' ? 12 : 4
+  const firstMonth = Number(years[0].period_start.slice(5, 7))
+  let year = Number(years[0].period_start.slice(0, 4))
+  let period = periodType === 'monthly' ? firstMonth : Math.ceil(firstMonth / 3)
+  for (;;) {
+    const dates = calculatePeriodDates(periodType, year, period)
+    if (dates.start >= start) break
+    periods.push(dates)
+    period += 1
+    if (period > perYear) {
+      period = 1
+      year += 1
+    }
+  }
+  return periods
+}
+
+/** The momssats set on each of `accounts` in the kontoplan, where it is one a VMB margin is computed at. */
+async function fetchVmbStatedRates(
+  supabase: SupabaseClient,
+  companyId: string,
+  accounts: readonly string[],
+): Promise<Map<string, VmbRate>> {
+  const { data, error } = await supabase
+    .from('chart_of_accounts')
+    .select('account_number, default_vat_rate')
+    .eq('company_id', companyId)
+    .in('account_number', [...accounts])
+  if (error) throw new Error(`chart_of_accounts read failed: ${error.message}`)
+  const rates = new Map<string, VmbRate>()
+  for (const row of (data ?? []) as Array<{ account_number: string; default_vat_rate: number | string | null }>) {
+    const rate = row.default_vat_rate === null ? null : Number(row.default_vat_rate)
+    if (isVmbRate(rate)) rates.set(row.account_number, rate)
+  }
+  return rates
+}
+
+/**
+ * Förenklad vinstmarginalbeskattning for the period (./vat-vmb-forenklad.ts).
+ * Null for a company without accounts in ruta 07, which is read no further.
+ * Otherwise its answer (readVmbForenklad); and when it applies förenklad VMB,
+ * ruta 07 as the momssatser declare it: each one's margin in the period less
+ * the excess its margins in the earlier periods carried in (ML 2023:200 20
+ * kap. 15 §, rolled on with no limit in time).
+ *
+ * Each earlier period's margin is read the way its own declaration reads it,
+ * through get_vat_declaration_totals over the period (fetchVatAccountTotals)
+ * and the company's present classification of its accounts: a raw read of
+ * the lines would count the bokslut and every momsredovisning the declaration
+ * leaves out. ruta07 is null when the company does not apply förenklad VMB.
+ */
+export async function vmbForenkladOfPeriod(
+  supabase: SupabaseClient,
+  companyId: string,
+  periodType: VatPeriodType,
+  start: string,
+  totals: Map<string, { debit: number; credit: number }>,
+  dynamicVatAccounts: DynamicVatAccounts,
+): Promise<{ forenklad: VatVmbForenklad; ruta07: number | null } | null> {
+  const ruta07Accounts = [...dynamicVatAccounts.mappingByAccount]
+    .filter(([, mapping]) => mapping.box === 'ruta07')
+    .map(([account]) => account)
+  if (ruta07Accounts.length === 0) return null
+  const answer = await readVmbForenklad(supabase, companyId)
+  if (answer !== true) return { forenklad: { answer }, ruta07: null }
+
+  const statedRates = await fetchVmbStatedRates(supabase, companyId, ruta07Accounts)
+  const groups = vmbMarginGroups(ruta07Accounts, (account) => statedRates.get(account) ?? null)
+  const earlier = await earlierVatPeriods(supabase, companyId, periodType, start)
+  const history = await mapWithConcurrency(earlier, 4, async (earlierPeriod) => {
+    const ledger = await fetchVatAccountTotals(supabase, companyId, earlierPeriod.start, earlierPeriod.end, ruta07Accounts)
+    return vmbMarginsByGroup(vatRutaContributions(ledger.totals, dynamicVatAccounts), groups)
+  })
+  const declared = declareForenkladVmb(
+    vmbMarginsByGroup(vatRutaContributions(totals, dynamicVatAccounts), groups),
+    carryVmbForward(history),
+    groups,
+  )
+  return { forenklad: { answer, groups: declared.groups }, ruta07: declared.ruta07 }
 }
 
 /**
@@ -1201,7 +1321,15 @@ export async function computeVatDeclaration(
   const rcDeductionShareStated = rutor.ruta30 + rutor.ruta31 + rutor.ruta32 > rcInputBalance + 0.5
     ? await fetchRcDeductionShareStated(supabase, companyId, start, end)
     : false
+  // Förenklad vinstmarginalbeskattning (ML 20 kap. 14 and 15 §§): a company
+  // that has said it applies it declares ruta 07 per momssats, each margin
+  // less the excess carried from the earlier periods (vmbForenkladOfPeriod).
+  // Before the kundförlust adjustment, which stays as it was.
+  const vmbForenklad = await vmbForenkladOfPeriod(supabase, companyId, periodType, start, totals, dynamicVatAccounts)
+  if (vmbForenklad && vmbForenklad.ruta07 !== null) rutor.ruta07 = vmbForenklad.ruta07
   applyCustomerLossVatAdjustment(rutor, customerLoss)
+  // A negative vinstmarginal is declared as 0 in ruta 07 (declareVinstmarginal).
+  const negativeVinstmarginal = declareVinstmarginal(rutor)
 
   // Compute per-rate base amounts from individual revenue accounts. The
   // company's own accounts carry their rate on the konto itself, so they land
@@ -1275,6 +1403,12 @@ export async function computeVatDeclaration(
     // The VMB moms on 2616/2626/2636, for VMB_BASE_VAT_MISMATCH: see
     // VatDeclaration.vmbOutputVatByRate.
     vmbOutputVatByRate: vmbOutputVatByRate(totals, dynamicVatAccounts),
+    // The negative margin ruta 07 does not carry, for VMB_NEGATIVE_MARGIN: see
+    // VatDeclaration.negativeVinstmarginal.
+    ...(negativeVinstmarginal < 0 ? { negativeVinstmarginal } : {}),
+    // The answer on förenklad VMB and what it carried: see
+    // VatDeclaration.vmbForenklad.
+    ...(vmbForenklad ? { vmbForenklad: vmbForenklad.forenklad } : {}),
     // Class 3 balances that reach no ruta, for REVENUE_ACCOUNT_WITHOUT_RUTA:
     // see VatDeclaration.revenueAccountsWithoutRuta.
     revenueAccountsWithoutRuta: revenueAccountsWithoutRuta(totals, dynamicVatAccounts, customerLoss),

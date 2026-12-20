@@ -196,7 +196,7 @@ describe('searchTemplates', () => {
     const results = searchTemplates('pension', 'enskild_firma')
     // Should include EF-specific and 'all', but not AB-only
     for (const t of results) {
-      expect(t.entity_applicability).not.toBe('aktiebolag')
+      expect(templateAppliesToForm(t, 'enskild_firma')).toBe(true)
     }
   })
 
@@ -314,7 +314,7 @@ describe('findMatchingTemplates', () => {
     const matches = findMatchingTemplates(tx, 'enskild_firma')
     // Personnel salary is AB-only, should not appear
     for (const m of matches) {
-      expect(m.template.entity_applicability).not.toBe('aktiebolag')
+      expect(templateAppliesToForm(m.template, 'enskild_firma')).toBe(true)
     }
   })
 
@@ -707,6 +707,28 @@ describe('buildMappingResultFromTemplate', () => {
     expect(abResult.debit_account).toBe('2893')
   })
 
+  // Skatteverket, "Fylla i NE-bilagan, Skattemässiga justeringar", R38:
+  // "Utgifter för eget pensionssparande ska du ha bokfört mot eget kapital,
+  // som eget uttag. Du gör avdraget genom att fylla i beloppet i R38." On a
+  // cost account the premium lowered the booked result and R38 took it again.
+  it("books the owner's own pension premium as an eget uttag (2013), never as a cost", () => {
+    const template = getTemplate('insurance_pension_ef')
+    const result = buildMappingResultFromTemplate(template, makeTransaction({ amount: -2_000, description: 'AVANZA PENSION' }), 'enskild_firma')
+
+    expect(result.debit_account).toBe('2013')
+    expect(result.credit_account).toBe('1930')
+    expect(result.default_private).toBe(true)
+    expect(result.vat_lines).toEqual([])
+    expect(template.group).toBe('private_transfers')
+    expect(template.special_rules_sv).toContain('R38')
+  })
+
+  it("does not take an employee's ITP premium for the owner's own pension", () => {
+    const tx = makeTransaction({ amount: -3_000, description: 'ITP PREMIE', merchant_name: null, mcc_code: null })
+    const ids = findMatchingTemplates(tx, 'enskild_firma').map((m) => m.template.id)
+    expect(ids).not.toContain('insurance_pension_ef')
+  })
+
   it('books an ideell förening private expense to the member account 2890, never an owner account', () => {
     const tx = makeTransaction({ amount: -300 })
     const privat = buildMappingResultFromTemplate(getTemplate('private_expense'), tx, 'ideell_forening')
@@ -819,7 +841,7 @@ describe('getCommonTemplates', () => {
   it('filters by entity type', () => {
     const efCommon = getCommonTemplates('enskild_firma')
     for (const t of efCommon) {
-      expect(t.entity_applicability).not.toBe('aktiebolag')
+      expect(templateAppliesToForm(t, 'enskild_firma')).toBe(true)
     }
   })
 
@@ -925,7 +947,7 @@ describe('new and split templates', () => {
     expect(t).toBeDefined()
     expect(t!.debit_account).toBe('1930')
     expect(t!.credit_account).toBe('2393')
-    expect(t!.entity_applicability).toBe('aktiebolag')
+    expect(t!.entity_applicability).toEqual(['aktiebolag'])
     expect(t!.common).toBe(true)
   })
 
@@ -934,7 +956,7 @@ describe('new and split templates', () => {
     expect(t).toBeDefined()
     expect(t!.debit_account).toBe('1685')
     expect(t!.credit_account).toBe('1930')
-    expect(t!.entity_applicability).toBe('aktiebolag')
+    expect(t!.entity_applicability).toEqual(['aktiebolag'])
     expect(t!.common).toBe(false)
   })
 

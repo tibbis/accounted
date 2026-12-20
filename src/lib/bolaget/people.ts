@@ -15,6 +15,7 @@ import crypto from 'crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { decryptStoredPersonalNumber, encryptPersonalNumberForStorage, maskPersonalNumber } from '@/lib/auth/bankid'
 import { normalizeSignerPersonalNumber } from '@/lib/auth/bankid-signer'
+import { dbError } from '@/lib/errors/db-error'
 import { looksLikeSwedishPersonalNumber } from '@/lib/invariants/personal-number-shape'
 import { formatOrgNumberDisplay, isValidOrgNumber, normalizeOrgNumber } from '@/lib/invariants/org-number'
 import { createServiceClient } from '@/lib/supabase/server'
@@ -309,6 +310,13 @@ export interface PersonPrivateInput {
   country?: string | null
   email?: string | null
   phone?: string | null
+  /**
+   * A foreign tax identification number (TIN) and the country that issued
+   * it: the kontrolluppgifter of a recipient living abroad carry both
+   * (fields 252 and 076; SFF 11 c §). null clears it.
+   */
+  tin?: string | null
+  tin_country?: string | null
 }
 
 export type PersonPrivateOutcome =
@@ -339,13 +347,15 @@ export async function savePersonPrivate(companyId: string, partyId: string, inpu
       const full = normalizeSignerPersonalNumber(input.personnummer)
       if (!full) return { ok: false, code: 'BOLAGET_PERSONNUMMER_INVALID' }
       hmac = personnummerHmac(full)
-      const { data: other } = await service
+      const { data: other, error: otherError } = await service
         .from('party_person_private')
         .select('party_id')
         .eq('company_id', companyId)
         .eq('personnummer_hmac', hmac)
         .neq('party_id', partyId)
         .maybeSingle()
+      // Unread is not "nobody else has it": the same person would be registered twice.
+      if (otherError) throw dbError(otherError, 'party_person_private lookup failed')
       if (other) return { ok: false, code: 'BOLAGET_PERSONNUMMER_TAKEN' }
       masked = maskPersonalNumber(full)
       encrypted = encryptPersonalNumberForStorage(full)
@@ -374,11 +384,28 @@ export async function savePersonPrivate(companyId: string, partyId: string, inpu
     if (error.code === '23505') return { ok: false, code: 'BOLAGET_PERSONNUMMER_TAKEN' }
     throw new Error(`party_person_private upsert failed: ${error.message}`)
   }
+  if (input.tin !== undefined || input.tin_country !== undefined) {
+    // A write of its own, after the row exists: Vercel ships the code before
+    // the migration adds the columns, and until then (42703, PGRST204) the
+    // rest of the person still saves; the KU status asks for a missing TIN.
+    const { error: tinError } = await service
+      .from('party_person_private')
+      .update({ tin: text(input.tin), tin_country: text(input.tin_country, true) })
+      .eq('company_id', companyId)
+      .eq('party_id', partyId)
+    if (tinError && !isMissingColumn(tinError)) throw new Error(`party_person_private tin update failed: ${tinError.message}`)
+  }
   if (masked === undefined) {
+    // read-error-ignored: the person is saved; the masked number only echoes back what is stored
     const { data } = await service.from('party_person_private').select('personnummer_masked').eq('party_id', partyId).maybeSingle()
     masked = (data as { personnummer_masked: string | null } | null)?.personnummer_masked ?? null
   }
   return { ok: true, personnummer_masked: masked }
+}
+
+/** PostgREST refused a column it does not know yet: PGRST204 on a write, 42703 on a read. */
+function isMissingColumn(error: { code?: string } | null | undefined): boolean {
+  return error?.code === 'PGRST204' || error?.code === '42703'
 }
 
 interface PrivateRow {
@@ -411,13 +438,14 @@ export async function loadRegisterParties(companyId: string, partyIds: string[])
   const out = new Map<string, RegisterParty>()
   if (unique.length === 0) return out
   const service = createServiceClient()
-  const [parties, privates] = await Promise.all([
+  const [parties, privates, tins] = await Promise.all([
     partiesInCompany(service, companyId, unique),
     service
       .from('party_person_private')
       .select('party_id, personnummer_masked, foreign_id, birth_date, address_line1, address_line2, postal_code, city, country, email')
       .eq('company_id', companyId)
       .in('party_id', unique),
+    loadForeignTaxIds(companyId, unique),
   ])
   if (privates.error) throw new Error(`party_person_private read failed: ${privates.error.message}`)
   const privateById = new Map(((privates.data ?? []) as PrivateRow[]).map((p) => [p.party_id, p]))
@@ -439,7 +467,66 @@ export async function loadRegisterParties(companyId: string, partyIds: string[])
       birth_date: priv?.birth_date ?? null,
       address,
       email: priv?.email ?? null,
+      tin_masked: tins.get(id)?.tin ? maskForeignId(tins.get(id)?.tin ?? '') : null,
+      tin_country: tins.get(id)?.tin_country ?? null,
     })
+  }
+  return out
+}
+
+/**
+ * The country saved for each party's postal address, upper-cased, also when
+ * nothing else of the address is saved: loadRegisterParties gives no address
+ * then, and a kontrolluppgift must still treat the person as living abroad
+ * (ku20.ts). Service role, like the rest of party_person_private.
+ */
+export async function loadSavedCountries(companyId: string, partyIds: string[]): Promise<Map<string, string>> {
+  const out = new Map<string, string>()
+  const unique = [...new Set(partyIds)]
+  if (unique.length === 0) return out
+  const { data, error } = await createServiceClient()
+    .from('party_person_private')
+    .select('party_id, country')
+    .eq('company_id', companyId)
+    .in('party_id', unique)
+    .not('country', 'is', null)
+  if (error) throw new Error(`party_person_private country read failed: ${error.message}`)
+  for (const row of (data ?? []) as Array<{ party_id: string; country: string | null }>) {
+    const country = row.country?.trim().toUpperCase()
+    if (country) out.set(row.party_id, country)
+  }
+  return out
+}
+
+/**
+ * The foreign tax identification number (TIN) per party and the country
+ * that issued it (KU fields 252 and 076), in full: for the kontrolluppgift
+ * file an owner or admin downloads, and masked by loadRegisterParties for
+ * everyone else. A party with only one of the two saved is in the map too,
+ * so the dialog shows a country saved before its TIN. Empty while the
+ * columns are not in the database yet (the code ships before the migration).
+ */
+export async function loadForeignTaxIds(
+  companyId: string,
+  partyIds: string[],
+): Promise<Map<string, { tin: string | null; tin_country: string | null }>> {
+  const out = new Map<string, { tin: string | null; tin_country: string | null }>()
+  const unique = [...new Set(partyIds)]
+  if (unique.length === 0) return out
+  const { data, error } = await createServiceClient()
+    .from('party_person_private')
+    .select('party_id, tin, tin_country')
+    .eq('company_id', companyId)
+    .in('party_id', unique)
+    .or('tin.not.is.null,tin_country.not.is.null')
+  if (error) {
+    if (isMissingColumn(error)) return out
+    throw new Error(`party_person_private tin read failed: ${error.message}`)
+  }
+  for (const row of (data ?? []) as Array<{ party_id: string; tin: string | null; tin_country: string | null }>) {
+    const tin = row.tin?.trim() || null
+    const tinCountry = row.tin_country?.trim().toUpperCase() || null
+    if (tin || tinCountry) out.set(row.party_id, { tin, tin_country: tinCountry })
   }
   return out
 }

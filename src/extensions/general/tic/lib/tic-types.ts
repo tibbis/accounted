@@ -36,6 +36,7 @@ export interface TICCompanyDocument {
   isRegisteredForVAT?: boolean
   isRegisteredForFTax?: boolean
   isRegisteredForPayroll?: boolean
+  /** Bolagsverket's strike-off; activityStatus is SCB's Företagsstatus. Read both through lib/lens-status.ts. */
   isCeased?: boolean
   activityStatus?: string
   cSector?: {
@@ -69,11 +70,17 @@ export interface TICCompanyDocument {
   // Top-level fields the Lens search index already returns alongside the
   // company core. /lookup reads these directly instead of fanning out to
   // dedicated v2 endpoints: saves 5 calls per invocation.
+  // One entry per code in the classification it is registered in: SNI 2007
+  // entries carry sni_2007*, SNI 2025 entries sni_2025*, each list ranked
+  // from 1. Read through currentSniCodes (lib/sni-codes.ts).
   sniCodes?: Array<{
     rank?: number
     sni_2007Code?: string
     sni_2007Name?: string
     sni_2007Section?: string
+    sni_2025Code?: string
+    sni_2025Name?: string
+    sni_2025Section?: string
   }>
   bankAccounts?: Array<{
     accountNumber?: string | number
@@ -451,4 +458,46 @@ export class TICAPIError extends Error {
     super(message)
     this.name = 'TICAPIError'
   }
+}
+
+/** One share source on a link in Lens `/companies/{id}/ownership-tree`. */
+export interface TICOwnershipSource {
+  source?: string | null
+  percentage?: number | null
+  numberOfShares?: number | null
+  numberOfVotes?: number | null
+  shareClass?: string | null
+  asOfDate?: string | null
+  validFrom?: string | null
+  validTo?: string | null
+  isCurrent?: boolean | null
+}
+
+/**
+ * A beneficial owner on a tree node. The raw answer also carries the
+ * person's personalIdentityNumber: it is deliberately absent here, and the
+ * mapper (lib/ownership-tree.ts) reads only the fields below.
+ */
+export interface TICTreeBeneficialOwner {
+  name?: string | null
+  extentCode?: string | null
+  extentDescription?: string | null
+  intermediaryCompanyName?: string | null
+  isCurrent?: boolean | null
+  source?: string | null
+}
+
+/** A node of `/companies/{id}/ownership-tree`: parents are owners, children are holdings. */
+export interface TICOwnershipTreeNode {
+  companyId?: number | null
+  name?: string | null
+  registrationNumber?: string | null
+  countryCode?: string | null
+  isPlaceholder?: boolean | null
+  ownershipPercentage?: number | null
+  numberOfShares?: number | null
+  sources?: TICOwnershipSource[] | null
+  children?: TICOwnershipTreeNode[] | null
+  parents?: TICOwnershipTreeNode[] | null
+  beneficialOwners?: TICTreeBeneficialOwner[] | null
 }

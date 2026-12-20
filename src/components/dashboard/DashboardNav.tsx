@@ -36,24 +36,30 @@ import { useWorklistBadges } from '@/lib/hooks/use-worklist-badges'
 import { SidebarFiscalYear } from './SidebarFiscalYear'
 import { passesNavGates, type NavGateContext, type ShellNavGate } from '@/lib/navigation/nav-gates'
 import { resolveFavorites } from '@/lib/navigation/favorites'
+import { menuAddress } from '@/lib/navigation/hem-address'
 import { isInvoicerPagePath, isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { signOutAndNavigate } from '@/lib/auth/session-client'
 import { SettingsRail } from '@/components/settings/SettingsRail'
 import NewClientCompanyDialog from './NewClientCompanyDialog'
-import { AREA_SIDEBAR_ID, AreaSidebar, type AreaRow, type AreaRowGroup } from './AreaSidebar'
-import { ShellRail, type RailCreate, type RailEntry } from './ShellRail'
-import { useNeedCount } from './need-count'
+import { AREA_SIDEBAR_ID, AreaSidebar, type AreaRow, type AreaRowGroup, type AreaSubRow } from './AreaSidebar'
+import { ShellRail, type RailEntry } from './ShellRail'
+import { useInboxCount, useNeedCount } from './need-count'
+import { useInboxPlaces } from './inbox-places'
+import { DECISION_INBOX_PLACE_PARAM } from '@/lib/worklist/decision-inbox-address'
 import { useInboxUpload } from '@/components/inkorg/UploadButton'
-import { NAV_ROW_ICON_CLASS } from './nav-row-class'
+import { ShellUploadContext, type ShellUpload } from './HemPhoneUpload'
+import { NAV_LINK_BUSY_CLASS, NAV_ROW_ICON_CLASS } from './nav-row-class'
 import type { NavGateFlags } from './nav-v2'
 import { NAV_V3_AREAS, areaCreate, areaCreatePage, areaItems, createOpenForRole, gateAreas, hrefPath, resolveNavPlace, type NavAreaId, type NavV3Area, type NavV3Item } from './nav-v3'
 import { useNavRowClaim } from './nav-row-claim'
 import { useNavFavorites } from './use-nav-favorites'
-import { NavSideHiddenContext, useNavSideHidden } from './use-nav-side-hidden'
+import { NavSideHiddenContext, useNavSideHidden, useNoSidebarWidth } from './use-nav-side-hidden'
 import { openCommandPalette } from '@/components/common/open-command-palette'
 
 /** The phone bar's areas beside "Mer" (the prototype's phone shell). */
 const PHONE_BAR_AREAS: readonly NavAreaId[] = ['todo', 'money', 'sales']
+/** The cockpit's pages beside "Mer", which lists every page of it: more than these and the labels run together. */
+const PHONE_BAR_COCKPIT_PAGES: readonly string[] = ['/byra', '/clients', '/byra/tasks']
 
 interface ExtensionNavItem {
   href: string
@@ -149,6 +155,19 @@ const sheetRowClass = (enabled: boolean, active: boolean) =>
       : 'text-muted-foreground',
   )
 
+/** The end of a row in the phone's "Mer" sheet: its tag (Beta, Ny), else its count. */
+function SheetRowEnd({ tag, badge }: { tag: string | undefined; badge: number | null }) {
+  if (tag) {
+    return <span className="rounded-md bg-muted/60 px-1.5 py-0.5 text-xs font-medium text-muted-foreground">{tag}</span>
+  }
+  if (badge === null) return null
+  return (
+    <span data-ph-mask className="text-[12px] tabular-nums text-muted-foreground">
+      {badge > 99 ? '99+' : badge}
+    </span>
+  )
+}
+
 export default function DashboardNav({ navGate, isSandbox = false, extensionNavItems = [], userName = null, userEmail = null, showDiscordInvite = false, navFavorites, navSideHidden = false, children }: DashboardNavProps) {
   const pathname = usePathname()
   const navRowClaim = useNavRowClaim(pathname)
@@ -185,6 +204,11 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
   // Behöver dig's count: the number Hem's "Visa alla N som lista" shows,
   // published by the page that builds the rows (need-count.ts).
   const needCount = useNeedCount(company?.id)
+  // Inkorg's count: the decisions its list says wait, published by the inbox (need-count.ts).
+  const inboxDecisions = useInboxCount(company?.id)
+  // Inkorg's groups, as the inbox lists them (inbox-places.ts): its rows while it is open.
+  const inboxPlaces = useInboxPlaces(company?.id)
+  const tPlaces = useTranslations('att_gora_list')
   const router = useRouter()
   // "Ladda upp underlag": files land in the inbox; the page showing re-reads so its counts follow.
   const inboxUpload = useInboxUpload(async () => router.refresh())
@@ -210,6 +234,10 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
   }
   const cockpitMode =
     !!byraTeam && (onSettings ? lastNonSettingsCockpit || ctxByra : onCockpitPath)
+  // The cockpit has one area, so its rows are the rail's own rows and there is
+  // no second column beside them: only settings, whose sections need one.
+  const hasAreaSidebar = !cockpitMode || onSettings
+  useNoSidebarWidth(!hasAreaSidebar || sideMenu.hidden)
   // Where "Tillbaka till klienter" points (home-domain rule, WL-01): absolute
   // URL when the byrå cockpit is homed on another host (resolveCockpitHref in
   // the layout), relative '/clients' otherwise. The layout's pre-brand
@@ -225,7 +253,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     : null
   // Byrå-scope surfaces, not company surfaces: they must stay reachable even
   // when the active company is unresolved.
-  const ALWAYS_ENABLED = new Set(['/settings', '/clients', '/byra', '/byra/tasks', '/byra/automations', '/byra/kpi'])
+  const ALWAYS_ENABLED = new Set(['/settings', '/clients', '/byra', '/byra/activity', '/byra/access', '/byra/tasks', '/byra/automations', '/byra/kpi'])
   const isItemEnabled = (href: string) => {
     // The back-to-clients link may be absolute (cross-host cockpit); judge
     // it by its path so it stays as reachable as the relative form.
@@ -306,6 +334,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     capabilities,
     hiddenNavHrefs,
     role,
+    byraRole: byraTeam?.role ?? null,
   }
   const passesGates = (item: NavGateFlags) => passesNavGates(item, gateContext)
 
@@ -358,12 +387,14 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
 
   const byraArea = visibleAreas.find((area) => area.id === 'byra')
   const mobileNavItems: { href: string; label: string; icon: Icon; active: boolean }[] = cockpitMode
-    ? (byraArea ? areaItems(byraArea) : []).map((item) => ({
-        href: item.href,
-        label: tNav(item.labelKey as never),
-        icon: item.icon,
-        active: isActive(item.href),
-      }))
+    ? (byraArea ? areaItems(byraArea) : [])
+        .filter((item) => PHONE_BAR_COCKPIT_PAGES.includes(item.href))
+        .map((item) => ({
+          href: item.href,
+          label: tNav(item.labelKey as never),
+          icon: item.icon,
+          active: isActive(item.href),
+        }))
     : isInvoicerRole(role)
       ? [
           // The invoicing-only role opens only the invoicing pages.
@@ -384,28 +415,50 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     item.betaBadge ? tNav('badge_beta') : item.newBadge ? tNav('badge_new') : undefined
 
   // Design convention 18: counts sit only where waiting work is the page's
-  // point: Hem (the things it lists), Rutin (the agent's proposals) and
-  // Inkommande (the inbox). Every other page shows its own.
-  const badgeFor = (href: string): number | null =>
-    cockpitMode
-      ? null
-      : href === '/' && needCount !== null && needCount > 0
-        ? needCount
-        : href === '/pending' && pendingOpsCount > 0
-          ? pendingOpsCount
-          : href === '/inkorg' && inboxCount > 0
-            ? inboxCount
-            : null
+  // point: Hem (the things it lists), Rutin (the agent's proposals),
+  // Inkommande (the inbox) and, where it is switched on, Inkorg (the
+  // decisions its list says wait). Every other page shows its own.
+  const badgeFor = (item: NavGateFlags): number | null => {
+    const href = item.href
+    if (cockpitMode) return null
+    if (href === '/') return needCount !== null && needCount > 0 ? needCount : null
+    if (item.requiresDecisionInbox) return inboxDecisions !== null && inboxDecisions > 0 ? inboxDecisions : null
+    if (href === '/pending') return pendingOpsCount > 0 ? pendingOpsCount : null
+    if (href === '/inkorg') return inboxCount > 0 ? inboxCount : null
+    return null
+  }
 
-  const toRow = (item: NavV3Item): AreaRow => ({
-    href: item.href,
-    label: tNav(item.labelKey as never),
-    icon: renderNavIcon(item, cn(NAV_ROW_ICON_CLASS, isActive(item.href) && 'text-strong')),
-    active: isActive(item.href),
-    enabled: isItemEnabled(item.href) && !item.comingSoon,
-    count: badgeFor(item.href),
-    tag: rowTag(item),
-  })
+  /** A menu row can be opened here: its page is not gated off and is not still coming. */
+  const rowOpens = (item: NavV3Item) => isItemEnabled(item.href) && !item.comingSoon
+
+  // The decision inbox's groups under its row while it is open, as a mail app's folders: each a
+  // view of the page (?grupp=), with its count; the one the page shows is the open row.
+  const inboxGroupRows = (item: NavV3Item): AreaSubRow[] | undefined => {
+    if (!item.requiresDecisionInbox || cockpitMode || !isActive(item.href) || !inboxPlaces) return undefined
+    return inboxPlaces.places.map(({ place, count }) => ({
+      href: `${item.href}?${new URLSearchParams({ [DECISION_INBOX_PLACE_PARAM]: place })}`,
+      label: tPlaces(`group_${place}` as never),
+      count,
+      active: place === inboxPlaces.shown,
+      quiet: place === 'pa_vag',
+    }))
+  }
+
+  const toRow = (item: NavV3Item): AreaRow => {
+    const children = inboxGroupRows(item)
+    // With its groups under it, the open one is the place: the row itself is not lit as well.
+    const active = isActive(item.href) && !children?.some((child) => child.active)
+    return {
+      href: item.href,
+      label: tNav(item.labelKey as never),
+      icon: renderNavIcon(item, cn(NAV_ROW_ICON_CLASS, isActive(item.href) && 'text-strong')),
+      active,
+      enabled: rowOpens(item),
+      count: badgeFor(item),
+      tag: rowTag(item),
+      children,
+    }
+  }
   const rowGroups: AreaRowGroup[] = (shownArea?.groups ?? []).map((group, index) => ({
     key: `${shownArea?.id}-${index}`,
     label: group.labelKey ? tNav(group.labelKey as never) : undefined,
@@ -419,38 +472,41 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
   // of the tree. A favourite outside them is not drawn and stays stored, and
   // so is one whose row cannot be opened here (a shell with no company, a
   // page that is still coming): the group holds shortcuts, never dead rows.
+  // The phone has no sidebar, so its "Mer" sheet lists the same favourites
+  // first.
   const menuRows = visibleAreas.filter((area) => area.id !== 'byra' || cockpitMode).flatMap(areaItems)
-  const favoriteRows = resolveFavorites(favorites.stored, menuRows)
-    .map(toRow)
-    .filter((row) => row.enabled)
+  const favoriteItems = resolveFavorites(favorites.stored, menuRows).filter(rowOpens)
+  const favoriteRows = favoriteItems.map(toRow)
   const favoriteHrefs = new Set(favorites.stored)
 
   // Byrå owner/admin add a client through the "Nytt klientbolag" confirm,
   // the same dialog the user menu opens (NewClientCompanyDialog).
   const canCreateClient = !isSandbox && (byraTeam?.role === 'owner' || byraTeam?.role === 'admin')
-  /** An area's create action as the shell offers it; undefined when it cannot be used here. */
-  const createFor = (area: NavV3Area | undefined): (RailCreate & { onClick?: () => void }) | undefined => {
+  /** An area's create action as its sidebar offers it; undefined when it cannot be used here. */
+  const createFor = (
+    area: NavV3Area | undefined,
+  ): { label: string; symbol?: 'upload'; href?: string; onClick?: () => void } | undefined => {
     const create = area && areaCreate(area)
     if (!create || !createOpenForRole(create, role)) return undefined
     // A create page under a page the brand hides (/invoices/new under /invoices) goes with it.
     const createPath = hrefPath(create.href)
     if ([...hiddenNavHrefs].some((hidden) => createPath.startsWith(`${hidden}/`))) return undefined
-    const base = { key: create.href, label: tNav(create.labelKey as never), symbol: create.symbol }
+    const base = { label: tNav(create.labelKey as never), symbol: create.symbol }
     if (create.action === 'new-client') return canCreateClient ? { ...base, onClick: () => setClientDialogOpen(true) } : undefined
     if (create.action === 'upload-inbox') {
       // The inbox's own upload, opened from this click; the label counts the files while they go up.
-      return hasCompany ? { ...base, key: 'upload-inbox', label: inboxUpload.label ?? base.label, onClick: inboxUpload.pick } : undefined
+      return hasCompany ? { ...base, label: inboxUpload.label ?? base.label, onClick: inboxUpload.pick } : undefined
     }
     return isItemEnabled(create.href) ? { ...base, href: create.href } : undefined
   }
   const shownCreate = createFor(shownArea)
-  // The rail's plus: every area's create action, one line per target.
-  const railCreates: RailCreate[] = []
-  for (const area of visibleAreas) {
-    const create = createFor(area)
-    if (!create || railCreates.some((c) => c.key === create.key)) continue
-    railCreates.push({ ...create, icon: area.icon, onSelect: create.onClick })
-  }
+  // The Att göra area's upload, for Hem's top bar on a phone (HemPhoneUpload),
+  // where no sidebar holds it: offered exactly where the sidebar offers it.
+  const todoArea = visibleAreas.find((area) => area.id === 'todo')
+  const todoUpload = todoArea && areaCreate(todoArea)?.action === 'upload-inbox' ? createFor(todoArea) : undefined
+  const shellUpload: ShellUpload | null = todoUpload?.onClick
+    ? { label: todoUpload.label, pick: todoUpload.onClick, busy: inboxUpload.progress !== null }
+    : null
 
   // The area's settings pages, behind its one Inställningar row. Company settings need a
   // company, and the invoicing-only role opens only its own pages.
@@ -464,9 +520,9 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     const backToClients = area.id === 'byra' && !cockpitMode
     return {
       id: area.id,
-      // The area's name, shown under the icon. One source: the sidebar's heading reads the same key.
+      // The area's name, shown beside the icon. One source: the sidebar's heading reads the same key.
       label: tNav(area.labelKey as never),
-      icon: <AreaIcon className="h-5 w-5" />,
+      icon: <AreaIcon className="h-4 w-4 flex-shrink-0" />,
       href: areaLanding(area),
       active: area.id === activeAreaId,
       // The name says "Byrå"; the tooltip says where the button leads.
@@ -474,90 +530,126 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
       hint: backToClients && cockpitExternal ? cockpitHint : null,
     }
   }
-  const railGroups = ([0, 1, 2, 3] as const).map((group) => visibleAreas.filter((area) => area.rail === group).map(railEntry))
-  // In the cockpit Byrå is the one area, so it leads the rail; inside a
-  // company it sits at the foot with Agenter and Inställningar.
-  if (cockpitMode && byraArea) railGroups[0] = [railEntry(byraArea)]
+  /** A menu row drawn on the rail itself: the cockpit's pages. */
+  const railRow = (item: NavV3Item): RailEntry => ({
+    id: item.href,
+    label: tNav(item.labelKey as never),
+    icon: renderNavIcon(item, 'h-4 w-4 flex-shrink-0'),
+    href: rowOpens(item) ? item.href : null,
+    active: isActive(item.href),
+  })
+  // In the cockpit Byrå is the one area, so the rail lists its pages instead
+  // of its name; inside a company Byrå sits at the foot with Agenter and
+  // Inställningar, and leads back to the clients.
+  const railGroups =
+    cockpitMode && byraArea
+      ? byraArea.groups.map((group) => group.items.map(railRow))
+      : ([0, 1, 2, 3] as const).map((group) => visibleAreas.filter((area) => area.rail === group).map(railEntry))
   const railFoot = visibleAreas.filter((area) => area.rail === 'foot' && !(cockpitMode && area.id === 'byra')).map(railEntry)
+
+  // A byrå's own mark (usually a wide wordmark) heads the area sidebar, or the
+  // rail in the cockpit. The default mark has no place in the shell: the
+  // browser tab and the sign-in page carry the brand.
+  const brandMark = brand ? <BrandHomeLink showLabel /> : undefined
 
   return (
     <>
       {/* Desktop shell: the icon rail on the frame, and one panel holding the
-          active area's sidebar and the page. Under md the rail and the
-          sidebar are hidden and the mobile nav below takes over. */}
+          active area's sidebar and the page. In the byrå cockpit the rail
+          holds the pages and the person's menu, and the panel is the page
+          alone. Under md the rail and the sidebar are hidden and the mobile
+          nav below takes over. */}
       <div className="md:flex md:min-h-0 md:flex-1">
         <ShellRail
           ariaLabel={tNav('main_navigation')}
-          creates={railCreates}
-          createLabel={tNav('v3_create')}
           searchLabel={tNav('v3_search')}
           onSearch={openCommandPalette}
           groups={railGroups}
           foot={railFoot}
           disabledTitle={tNav('needs_company_tooltip')}
-          sidebarToggle={{
-            hidden: sideMenu.hidden,
-            label: tNav(sideMenu.hidden ? 'v3_menu_show' : 'v3_menu_hide'),
-            controls: AREA_SIDEBAR_ID,
-            onToggle: sideMenu.toggle,
-          }}
+          sidebarToggle={
+            hasAreaSidebar
+              ? {
+                  hidden: sideMenu.hidden,
+                  label: tNav(sideMenu.hidden ? 'v3_menu_show' : 'v3_menu_hide'),
+                  controls: AREA_SIDEBAR_ID,
+                  onToggle: sideMenu.toggle,
+                }
+              : undefined
+          }
+          brand={
+            // An uploaded logo only: a brand without one is its name, which the
+            // cockpit's own Hem is titled with and the rail is too narrow for.
+            // A logo is drawn for the panel's colour, and a brand tints the
+            // frame: the logo keeps the panel's colour behind it.
+            cockpitMode && brand?.logoUrl ? (
+              <div className="flex min-w-0 rounded-md bg-background px-2 py-1.5">{brandMark}</div>
+            ) : undefined
+          }
+          user={
+            cockpitMode ? (
+              <UserMenu compact userName={userName} userEmail={userEmail} isSandbox={isSandbox} cockpitMode onLogout={handleLogout} />
+            ) : undefined
+          }
         />
         <div data-shell-panel="" className={SHELL_PANEL_CLASS}>
-          <AreaSidebar
-            // A byrå's own logo (usually a wide wordmark) heads the sidebar.
-            // The default mark has no place in the shell: the browser tab
-            // and the sign-in page carry the brand.
-            brand={brand ? <BrandHomeLink showLabel /> : undefined}
-            areaLabel={shownArea ? tNav(shownArea.labelKey as never) : ''}
-            // The sidebar is headed by the company it acts on, so a byrå moving
-            // between clients sees which books it is in (crm#1279). The cockpit
-            // is above the companies: it names the byrå, and a client is
-            // entered through Klienter.
-            companyRow={
-              cockpitMode ? (
-                <div className="flex h-7.5 items-center gap-2 px-2">
-                  <CompanyTile name={byraTeam?.name ?? ''} />
-                  <span data-ph-mask className="min-w-0 flex-1 truncate text-[13px] font-medium text-strong">
-                    {byraTeam?.name ?? ''}
-                  </span>
-                </div>
-              ) : (
-                <CompanySwitcher variant="row" trailing={company ? <SidebarFiscalYear /> : undefined} />
-              )
-            }
-            create={shownCreate}
-            groups={rowGroups}
-            favorites={{
-              label: tNav('v3_favorites'),
-              rows: favoriteRows,
-              hrefs: favoriteHrefs,
-              addLabel: tNav('v3_favorite_add'),
-              removeLabel: tNav('v3_favorite_remove'),
-              onToggle: favorites.toggle,
-            }}
-            settingsLabel={tNav('settings')}
-            settingsLinks={areaSettingsLinks}
-            disabledTitle={tNav('needs_company_tooltip')}
-            hidden={sideMenu.hidden}
-            userBlock={
-              <div className="flex-shrink-0">
-                {showDiscordInvite && <DiscordInviteCard />}
-                <SubscriptionTouchpoint variant="sidebar" />
-                <div className="border-t-hairline px-2.5 py-1.5">
-                  <UserMenu
-                    userName={userName}
-                    userEmail={userEmail}
-                    isSandbox={isSandbox}
-                    cockpitMode={cockpitMode}
-                    onLogout={handleLogout}
-                  />
-                </div>
-              </div>
-            }
-          >
-            {shownArea?.id === 'settings' ? <SettingsRail display="rail" /> : undefined}
-          </AreaSidebar>
-          <NavSideHiddenContext value={sideMenu.hidden}>{children}</NavSideHiddenContext>
+          {hasAreaSidebar && (
+            <AreaSidebar
+              brand={cockpitMode ? undefined : brandMark}
+              areaLabel={shownArea ? tNav(shownArea.labelKey as never) : ''}
+              // The sidebar is headed by the company it acts on, so a byrå moving
+              // between clients sees which books it is in (crm#1279). The cockpit's
+              // settings are above the companies: there the row names the byrå.
+              companyRow={
+                cockpitMode ? (
+                  <div className="flex h-7.5 items-center gap-2 px-2">
+                    <CompanyTile name={byraTeam?.name ?? ''} />
+                    <span data-ph-mask className="min-w-0 flex-1 truncate text-[13px] font-medium text-strong">
+                      {byraTeam?.name ?? ''}
+                    </span>
+                  </div>
+                ) : (
+                  <CompanySwitcher variant="row" trailing={company ? <SidebarFiscalYear /> : undefined} />
+                )
+              }
+              create={shownCreate}
+              groups={rowGroups}
+              // Not in the cockpit: its few pages are on the rail, always one press away.
+              favorites={
+                cockpitMode
+                  ? undefined
+                  : {
+                      label: tNav('v3_favorites'),
+                      rows: favoriteRows,
+                      hrefs: favoriteHrefs,
+                      addLabel: tNav('v3_favorite_add'),
+                      removeLabel: tNav('v3_favorite_remove'),
+                      onToggle: favorites.toggle,
+                    }
+              }
+              settingsLabel={tNav('settings')}
+              settingsLinks={areaSettingsLinks}
+              disabledTitle={tNav('needs_company_tooltip')}
+              hidden={sideMenu.hidden}
+              // The cockpit's menu is at the foot of the rail, on every page of it.
+              userBlock={
+                cockpitMode ? null : (
+                  <div className="flex-shrink-0">
+                    {showDiscordInvite && <DiscordInviteCard />}
+                    <SubscriptionTouchpoint variant="sidebar" />
+                    <div className="border-t-hairline px-2.5 py-1.5">
+                      <UserMenu userName={userName} userEmail={userEmail} isSandbox={isSandbox} onLogout={handleLogout} />
+                    </div>
+                  </div>
+                )
+              }
+            >
+              {shownArea?.id === 'settings' ? <SettingsRail display="rail" /> : undefined}
+            </AreaSidebar>
+          )}
+          <ShellUploadContext value={shellUpload}>
+            <NavSideHiddenContext value={sideMenu.hidden}>{children}</NavSideHiddenContext>
+          </ShellUploadContext>
         </div>
       </div>
       {inboxUpload.input}
@@ -585,9 +677,10 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                   // A tap on the tab of the page already showing, scrolled
                   // down: back to the top (the phone tab-bar convention)
                   // instead of a refresh that changes nothing visible. At the
-                  // top, NavLink refreshes and the tab dims while it runs.
+                  // top, NavLink refreshes and the tab dims while it runs, as
+                  // any tab does while the page it leads to loads.
                   if (window.scrollY < 8) return
-                  if (!isCurrentPageHref(item.href, window.location.pathname, window.location.search)) return
+                  if (!isCurrentPageHref(menuAddress(item.href), window.location.pathname, window.location.search)) return
                   e.preventDefault()
                   const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches
                   window.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' })
@@ -595,7 +688,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                 className={cn(
                   'relative flex flex-col items-center justify-center flex-1 min-w-0 h-full text-xs',
                   enabled
-                    ? cn('transition-[color,opacity] duration-150 data-[refreshing]:opacity-50', item.active ? 'text-strong' : 'text-muted-foreground')
+                    ? cn(NAV_LINK_BUSY_CLASS, item.active ? 'text-strong' : 'text-muted-foreground')
                     : 'text-muted-foreground',
                 )}
               >
@@ -703,6 +796,37 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                   <div className="mx-3 mt-1.5 h-px bg-border/30" />
                 </div>
               )}
+              {/* Favoriter: the sidebar's group, first in the sheet, so a
+                  pinned page is two taps away on a phone too. Without a
+                  favourite there is no group. */}
+              {favoriteItems.length > 0 && (
+                <nav aria-label={tNav('v3_favorites')} className="mb-1.5">
+                  <div className="flex items-center gap-3 mb-1.5 px-3">
+                    <span className="text-xs font-semibold text-muted-foreground">{tNav('v3_favorites')}</span>
+                    <div className="flex-1 h-px bg-border/30" />
+                  </div>
+                  <div className="space-y-0.5">
+                    {favoriteItems.map((item) => {
+                      const active = isActive(item.href)
+                      return (
+                        <PhoneNavRow
+                          key={item.href}
+                          enabled
+                          href={item.href}
+                          onClick={closeMobileMenu}
+                          aria-current={active ? 'page' : undefined}
+                          className={sheetRowClass(true, active)}
+                        >
+                          {renderNavIcon(item, cn('h-[18px] w-[18px] flex-shrink-0', active ? 'text-strong' : 'text-muted-foreground'))}
+                          <span className="text-sm flex-1">{tNav(item.labelKey as never)}</span>
+                          <SheetRowEnd tag={rowTag(item)} badge={badgeFor(item)} />
+                        </PhoneNavRow>
+                      )
+                    })}
+                  </div>
+                  <div className="mx-3 mt-1.5 h-px bg-border/30" />
+                </nav>
+              )}
               {/* Every area and its menu ("Mer" lists them all): an area
                   folds open to its rows, the one the user is in first. */}
               <div className="space-y-0.5">
@@ -738,8 +862,6 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                             {[...areaItems(area), ...(createPage ? [createPage] : [])].map((item) => {
                               const active = isActive(item.href) || (item === createPage && current && pathname === hrefPath(item.href))
                               const enabled = isItemEnabled(item.href) && !item.comingSoon
-                              const badge = badgeFor(item.href)
-                              const tag = rowTag(item)
                               return (
                                 <PhoneNavRow
                                   key={item.href}
@@ -750,15 +872,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
                                   className={sheetRowClass(enabled, active)}
                                 >
                                   <span className="text-sm flex-1">{tNav(item.labelKey as never)}</span>
-                                  {tag ? (
-                                    <span className="rounded-md bg-muted/60 px-1.5 py-0.5 text-xs font-medium text-muted-foreground">{tag}</span>
-                                  ) : (
-                                    badge !== null && (
-                                      <span data-ph-mask className="text-[12px] tabular-nums text-muted-foreground">
-                                        {badge > 99 ? '99+' : badge}
-                                      </span>
-                                    )
-                                  )}
+                                  <SheetRowEnd tag={rowTag(item)} badge={badgeFor(item)} />
                                 </PhoneNavRow>
                               )
                             })}

@@ -49,7 +49,8 @@ export interface TrialBalanceRowLike {
 
 /**
  * Per-year trial balance pair. The year-end closing entry (source_type
- * 'year_end') zeroes every class 3-8 account into 2099, so a single TB can
+ * 'year_end') books the year's result through 8999 into 2099 (a closing from
+ * an earlier version zeroed every class 3-8 account), so a single TB can
  * never serve both statements:
  *   - `full` (including the closing entry) carries the booked 2099 and the
  *     correct equity: it drives the BR concepts.
@@ -699,6 +700,16 @@ export interface K2MappingOptions {
    * preflight's ACC-2099).
    */
   currentYearOpen?: boolean
+  /**
+   * The comparison year's figures the user stated for its posts, by K2
+   * concept, in whole kronor and in the concept's own orientation (cost posts
+   * positive): the column then prints these instead of the books for those
+   * posts, and every sum is computed from them
+   * (lib/bokslut/arsredovisning/comparison-figures.ts). Ignored without a
+   * comparison year. The books' checks of the comparison year are not made
+   * on a stated column: completeness checks what it prints.
+   */
+  statedPrevious?: Readonly<Record<string, number>>
 }
 
 /**
@@ -729,8 +740,15 @@ export const K2_BR_MAPPINGS_EKONOMISK_FORENING: PostMapping[] = K2_BR_MAPPINGS.f
   },
 )
 
-function brMappingsFor(legalForm: K2LegalForm): PostMapping[] {
-  return legalForm === 'ekonomisk_forening' ? K2_BR_MAPPINGS_EKONOMISK_FORENING : K2_BR_MAPPINGS
+/** The balansräkning posts of each equity table. A third table does not compile until it is listed. */
+const BR_MAPPINGS_BY_TABLE: Readonly<Record<K2LegalForm, PostMapping[]>> = {
+  aktiebolag: K2_BR_MAPPINGS,
+  ekonomisk_forening: K2_BR_MAPPINGS_EKONOMISK_FORENING,
+}
+
+/** The balansräkning posts of the equity table `legalForm` names. */
+export function k2BrMappingsFor(legalForm: K2LegalForm): PostMapping[] {
+  return BR_MAPPINGS_BY_TABLE[legalForm]
 }
 
 /**
@@ -778,7 +796,7 @@ export function k2BrSectionForAccount(
  * range only, as k2BrSectionForAccount. Null when no post covers the account.
  */
 export function k2BrPostForAccount(accountNumber: string, legalForm: K2LegalForm): string | null {
-  return brMappingsFor(legalForm).find((m) => inRanges(accountNumber, m.ranges))?.concept ?? null
+  return k2BrMappingsFor(legalForm).find((m) => inRanges(accountNumber, m.ranges))?.concept ?? null
 }
 
 const RECLASSIFIED_ACCOUNTS_EKONOMISK_FORENING: Record<string, string> = {
@@ -788,6 +806,11 @@ const RECLASSIFIED_ACCOUNTS_EKONOMISK_FORENING: Record<string, string> = {
   '2097': 'Överkursfond (2097) finns inte i en ekonomisk förening: granska klassificeringen (insatser hör till 2083/2087, förlagsinsatser till 2084).',
   '2088': RECLASSIFIED_ACCOUNTS['2088'],
   '2089': RECLASSIFIED_ACCOUNTS['2089'],
+}
+
+const RECLASSIFIED_ACCOUNTS_BY_TABLE: Readonly<Record<K2LegalForm, Record<string, string>>> = {
+  aktiebolag: RECLASSIFIED_ACCOUNTS,
+  ekonomisk_forening: RECLASSIFIED_ACCOUNTS_EKONOMISK_FORENING,
 }
 
 export interface K2MappingResult {
@@ -833,6 +856,11 @@ export interface K2MappingResult {
    * closed into equity yet. Absent otherwise.
    */
   currentYearDerived?: { result: number; carriedIn: number }
+  /**
+   * With `statedPrevious`: the posts whose comparison figure is the stated
+   * one, not the books'. Absent when nothing is stated.
+   */
+  previousStated?: string[]
 }
 
 function netBalance(row: TrialBalanceRowLike, orientation: 'debit' | 'credit'): number {
@@ -1032,8 +1060,9 @@ function sumConcepts(
  * Map current + previous trial balance pairs onto the K2 risbs posts.
  *
  * RR concepts come from the pre-closing TB (year-end closing excluded: the
- * closing entry zeroes class 3-8); BR concepts come from the full TB (the
- * closing entry books 2099). See TrialBalancePair.
+ * closing entry books the result through 8999, or a closing from an earlier
+ * version zeroed class 3-8); BR concepts come from the full TB (the closing
+ * entry books 2099). See TrialBalancePair.
  *
  * The current year must be closed in the books: an unbooked result is
  * reported, never filled in. Only a year the caller marks as still open
@@ -1051,9 +1080,8 @@ export function mapTrialBalancesToK2(
   options: K2MappingOptions = {},
 ): K2MappingResult {
   const legalForm: K2LegalForm = options.legalForm ?? 'aktiebolag'
-  const brMappings = brMappingsFor(legalForm)
-  const reclassifiedAccounts =
-    legalForm === 'ekonomisk_forening' ? RECLASSIFIED_ACCOUNTS_EKONOMISK_FORENING : RECLASSIFIED_ACCOUNTS
+  const brMappings = k2BrMappingsFor(legalForm)
+  const reclassifiedAccounts = RECLASSIFIED_ACCOUNTS_BY_TABLE[legalForm]
   const warnings: string[] = []
   const rr: ConceptAmounts = {}
   const rrExact: ConceptAmounts = {}
@@ -1190,6 +1218,19 @@ export function mapTrialBalancesToK2(
   }
   if (smoothedAny) totals = computeTotals(rr, br)
 
+  const statedPrevious = previous ? statedPreviousOf(options.statedPrevious, K2_RR_MAPPINGS, brMappings) : []
+  // The comparison figures the user stated replace the books' for their
+  // posts, after the books' rounding: they are whole kronor as printed in
+  // last year's årsredovisning, and every sum is computed from them.
+  if (statedPrevious.length > 0) {
+    const stated = options.statedPrevious ?? {}
+    for (const concept of statedPrevious) {
+      const amounts = concept in rr ? rr : br
+      amounts[concept] = { ...amounts[concept], previous: stated[concept] }
+    }
+    totals = computeTotals(rr, br)
+  }
+
   // Internal consistency: the RR result must equal BR 2099 (årets resultat)
   // EXACTLY: if the year-end closing hasn't booked the result yet, warn
   // (the BR will not balance against RR otherwise). Rounding residuals were
@@ -1210,8 +1251,12 @@ export function mapTrialBalancesToK2(
   // never closed has been derived above and passes them; what is left is a
   // difference the books do not explain, and a comparison figure is never
   // adjusted on a guess: the figures stay as booked and the reader is told.
-  warnings.push(...unclosedYearNotices)
-  if (previous) {
+  // A stated column is checked by completeness on what it prints
+  // (comparison-figures.ts), so these two checks of the books are not made on
+  // it. The posts left unstated still print the books, so what is said about
+  // the books stays, unless it is about the result and the result is stated.
+  if (!statedPrevious.includes(ARETS_RESULTAT_EGET_KAPITAL)) warnings.push(...unclosedYearNotices)
+  if (previous && statedPrevious.length === 0) {
     if (totals.aretsResultat.previous !== brResult.previous) {
       warnings.push(
         `Jämförelseårets resultat enligt resultaträkningen (${totals.aretsResultat.previous ?? 0} kr) stämmer inte med konto ${resultAccount} (${brResult.previous ?? 0} kr), och skillnaden kan inte förklaras av ett år som aldrig avslutades. Jämförelsetalen visas som de är bokförda: stäm av dem mot föregående års fastställda årsredovisning.`,
@@ -1232,7 +1277,24 @@ export function mapTrialBalancesToK2(
     warnings,
     unmappedAccounts,
     ...(currentYearDerived ? { currentYearDerived } : {}),
+    ...(statedPrevious.length > 0 ? { previousStated: statedPrevious } : {}),
   }
+}
+
+/**
+ * The concepts of `stated` that are posts of these tables, in table order:
+ * a concept the tables do not have (another legal form's equity post) is
+ * not a post of this report and is left out.
+ */
+function statedPreviousOf(
+  stated: Readonly<Record<string, number>> | undefined,
+  rrMappings: PostMapping[],
+  brMappings: PostMapping[],
+): string[] {
+  if (!stated) return []
+  return [...rrMappings, ...brMappings]
+    .map((mapping) => mapping.concept)
+    .filter((concept, index, all) => Number.isFinite(stated[concept]) && all.indexOf(concept) === index)
 }
 
 function adjustConcept(

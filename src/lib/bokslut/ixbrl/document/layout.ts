@@ -20,6 +20,9 @@ import { el, selfClosing, escapeText, escapeAttr } from './xml'
 // the structure from plain block elements. In print a page has no padding
 // under its last element: nothing but content can reach the foot of a sheet
 // (print-model.ts measures pages against these rules; change them together).
+// A figure never wraps, nor does a column heading outside the equity table
+// and the flerårsöversikt: in those a heading may wrap between its words
+// (four years named "Räkenskapsår 2025/2026" fit an A4 sheet only so).
 export const CSS = `
 body { font-family: 'Times New Roman', Times, serif; margin: 0 auto; max-width: 46em; color: #000; }
 .ar-page { padding: 2em 2.5em; margin: 1em 0; border: 1px solid #eee; page-break-after: always; }
@@ -36,8 +39,11 @@ tr { page-break-inside: avoid; }
 th, td { text-align: left; vertical-align: bottom; padding: 0.15em 0.4em 0.15em 0; font-size: 95%; }
 th.indent { padding-left: 1.2em; }
 th.num, td.num { text-align: right; white-space: nowrap; }
+th.note, td.note { text-align: center; }
+td.note a { color: #000; text-decoration: none; }
 .nowrap { white-space: nowrap; }
 table.ar-equity th.num { white-space: normal; }
+table.ar-flerars th.num { white-space: normal; }
 table.ar-cols-m th, table.ar-cols-m td { font-size: 80%; }
 table.ar-cols-l th, table.ar-cols-l td { font-size: 65%; }
 table.ar-cols-xl th, table.ar-cols-xl td { font-size: 55%; }
@@ -103,20 +109,44 @@ export function registerContexts(writer: FactWriter, input: IxbrlArsredovisningI
   }
 }
 
-/** Two-amount row where the concept is tagged in both year columns. */
+/**
+ * The Not column's cell: the numbers of the notes on the line, each a link
+ * to its note's heading (renderNotes gives it the id not-N), as in
+ * Bolagsverket's examples. Text only, never a fact.
+ */
+export function noteCell(notes: readonly number[]): string {
+  return el(
+    'td',
+    { class: 'num note' },
+    notes.map((number) => el('a', { href: `#not-${number}` }, String(number))).join(', '),
+  )
+}
+
+/**
+ * Two-amount row where the concept is tagged in both year columns. With
+ * `notes` the row has the statement's Not column between the label and the
+ * amounts (empty when no note is about the line).
+ */
 export function moneyRow(
   writer: FactWriter,
   label: string,
   concept: string,
   amount: ConceptAmount | undefined,
   ctx: { current: string; previous: string | null },
-  opts: { displayMinus?: boolean; rowClass?: string; indent?: boolean; alwaysShow?: boolean } = {},
+  opts: {
+    displayMinus?: boolean
+    rowClass?: string
+    indent?: boolean
+    alwaysShow?: boolean
+    notes?: readonly number[]
+  } = {},
 ): string {
   const current = amount?.current ?? 0
   const previous = amount?.previous ?? null
   if (!opts.alwaysShow && current === 0 && (previous === null || previous === 0)) return ''
   const cells = [
     el('th', { scope: 'row', class: opts.indent ? 'indent' : null }, escapeText(label)),
+    ...(opts.notes ? [noteCell(opts.notes)] : []),
     el(
       'td',
       { class: 'num' },
@@ -133,8 +163,9 @@ export function moneyRow(
   return el('tr', { class: opts.rowClass ?? null }, cells.join(''))
 }
 
-export function sectionRow(label: string, cls: 'section' | 'subsection' = 'section'): string {
-  return el('tr', { class: cls }, el('th', { colspan: '3' }, escapeText(label)))
+/** A rubrik across the table: three columns, four with a statement's Not column. */
+export function sectionRow(label: string, cls: 'section' | 'subsection' = 'section', columns = 3): string {
+  return el('tr', { class: cls }, el('th', { colspan: String(columns) }, escapeText(label)))
 }
 
 function pageHeader(

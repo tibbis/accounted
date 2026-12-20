@@ -24,7 +24,7 @@ export type SupplierInvoiceListTab = (typeof SUPPLIER_INVOICE_LIST_TABS)[number]
  * The view the list opens on: Att hantera, what is left to handle (crm#2249).
  * Paid and credited invoices stay one choice away, under Alla.
  */
-const DEFAULT_SUPPLIER_INVOICE_LIST_TAB: SupplierInvoiceListTab = 'outstanding'
+export const DEFAULT_SUPPLIER_INVOICE_LIST_TAB: SupplierInvoiceListTab = 'outstanding'
 
 /**
  * The view a ?tab= value opens: the tab it names, else the default. The links
@@ -58,10 +58,11 @@ export interface ListTabInvoice {
 /**
  * The markers that keep an invoice out of Att betala: a bank payment order
  * covers it (at the bank, or prepared and waiting for its signature on
- * Betalningar, where Att göra's Signera row leads), or the tick holds. No new
+ * Betalningar, where Att göra's Signera row leads), a payment provider holds
+ * it to be paid there, or the tick holds. No new
  * payment is made of such an invoice.
  */
-const AT_THE_BANK: ReadonlySet<OpenPaymentMarker> = new Set(['bank_payment', 'bank_payment_unsigned', 'bank_entered'])
+const AT_THE_BANK: ReadonlySet<OpenPaymentMarker> = new Set(['bank_payment', 'bank_payment_unsigned', 'payment_provider', 'bank_entered'])
 
 /**
  * Att hantera: every invoice that is not settled, whatever step it waits at

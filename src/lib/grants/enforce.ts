@@ -46,6 +46,7 @@
  * it always has. Every failure here is logged and answered the same way.
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { stagedAccountsToAdd } from '@/lib/bookkeeping/accounts-on-approval'
 import type { Logger } from '@/lib/logger'
 import { appendProcessingHistory } from '@/lib/processing-history/append'
 import { commitPendingOperation, type CommitResult } from '@/lib/pending-operations/commit'
@@ -166,6 +167,20 @@ export async function applyCompanyGrant(
   if (staged?.operation_type === 'categorize_transaction' && (staged.params as Record<string, unknown> | null)?.document_id != null) {
     log.info('grant did not apply: the booking attaches a document', { operationId })
     return { applied: false, reason: 'document_attach' }
+  }
+  // A booking whose approval adds an account to the chart waits for a person:
+  // a rule names accounts the chart has, and only a person adds one.
+  if (stagedAccountsToAdd(staged?.preview_data).length > 0) {
+    log.info('grant did not apply: the booking adds an account to the chart', { operationId })
+    return { applied: false, reason: 'adds_account' }
+  }
+  // A representation meal staged with its head count waits for a person: the
+  // deduction rests on who took part and why, which a rule never covers, and
+  // the claim does not read the head count or the receipt's VAT per rate.
+  const stagedParams = staged?.operation_type === 'categorize_transaction' ? (staged.params as Record<string, unknown> | null) : null
+  if (stagedParams?.representation_participants != null || stagedParams?.representation_vat_breakdown != null) {
+    log.info('grant did not apply: the booking states a representation head count', { operationId })
+    return { applied: false, reason: 'representation' }
   }
 
   let claim: ClaimResult

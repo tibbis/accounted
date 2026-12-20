@@ -1,8 +1,10 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { eventBus } from '@/lib/events'
 import { createLogger } from '@/lib/logger'
+import { dbError } from '@/lib/errors/db-error'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { validatePeriodDuration } from '@/lib/bookkeeping/validate-period-duration'
+import { previousSystemEntries } from '@/lib/bookkeeping/imported-entries'
 import { fiscalYearName, nextFiscalYearRange, type FiscalYearRange } from '@/lib/bookkeeping/suggest-fiscal-period'
 import { addDaysIso, hasEnded, todayIsoStockholm } from '@/lib/dates/iso'
 import { countUnbookedBankTransactions } from '@/lib/transactions/unbooked'
@@ -11,6 +13,7 @@ import { codedRefusal } from '@/lib/errors/refusal'
 import { userFacing } from '@/lib/errors/user-facing'
 import { createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import type { FiscalPeriod } from '@/types'
+import { requireFiscalPeriod } from '@/lib/bookkeeping/fiscal-period-row'
 
 const log = createLogger('period-service')
 
@@ -87,7 +90,10 @@ export async function getEarliestFiscalPeriodStart(
     .order('period_start', { ascending: true })
     .limit(1)
 
-  if (error || !data || data.length === 0) return null
+  // A failed read is not "no fiscal period yet": the skattekonto sync would
+  // fetch without its lower bound and import rows from before the books.
+  if (error) throw dbError(error, 'Failed to read the earliest fiscal period')
+  if (!data || data.length === 0) return null
   const start = (data[0] as { period_start?: unknown }).period_start
   return typeof start === 'string' ? start : null
 }
@@ -104,16 +110,13 @@ export async function lockPeriod(
 ): Promise<FiscalPeriod> {
 
   // Fetch period
-  const { data: period, error: fetchError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-
-  if (fetchError || !period) {
-    throw codedRefusal('PERIOD_NOT_FOUND', 'Fiscal period not found')
-  }
+  const period = requireFiscalPeriod(periodRead)
 
   if (period.is_closed) {
     throw codedRefusal('PERIOD_ALREADY_CLOSED', 'Period is already closed')
@@ -270,16 +273,13 @@ export async function unlockPeriod(
   userId: string,
   fiscalPeriodId: string
 ): Promise<FiscalPeriod> {
-  const { data: period, error: fetchError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-
-  if (fetchError || !period) {
-    throw codedRefusal('PERIOD_NOT_FOUND', 'Fiscal period not found')
-  }
+  const period = requireFiscalPeriod(periodRead)
 
   if (period.is_closed) {
     throw codedRefusal('PERIOD_UNLOCK_CLOSED', 'Cannot unlock a closed period')
@@ -338,16 +338,13 @@ export async function closePeriod(
   fiscalPeriodId: string
 ): Promise<FiscalPeriod> {
 
-  const { data: period, error: fetchError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-
-  if (fetchError || !period) {
-    throw codedRefusal('PERIOD_NOT_FOUND', 'Fiscal period not found')
-  }
+  const period = requireFiscalPeriod(periodRead)
 
   if (period.is_closed) {
     throw codedRefusal('PERIOD_ALREADY_CLOSED', 'Period is already closed')
@@ -474,7 +471,9 @@ export async function assertPeriodExternallyClosable(
   // bokslutsverifikat leaves 3xxx-8xxx untransferred and the next year
   // without IB (BFL 5-6 kap), with no clean way back once locked.
   // "Migrated" is read from the ledger itself. The period passes when it
-  // contains SIE-imported verifikat (source_type='import'), or when it holds
+  // contains SIE-imported verifikat (source_type='import') that no mailed SIE
+  // file brought: a cash register mailing its days books the year here
+  // (lib/bookkeeping/imported-entries.ts). Or when it holds
   // no verifikat at all (year closed elsewhere, never imported here), or
   // when its native verifikat touch balance-sheet accounts only AND the
   // next period already carries its IB. That third leg is the migrated
@@ -485,11 +484,8 @@ export async function assertPeriodExternallyClosable(
   // this leg existed the year could not be closed by any path. A native
   // balance-sheet-only year whose next period lacks IB stays refused: there
   // the normal year-end works and is what carries the balances forward.
-  const { count: importedCount, error: importedError } = await supabase
-    .from('journal_entries')
-    .select('id', { count: 'exact', head: true })
+  const { count: importedCount, error: importedError } = await previousSystemEntries(supabase, 'id', { count: 'exact', head: true })
     .eq('company_id', companyId)
-    .eq('source_type', 'import')
     .gte('entry_date', period.period_start)
     .lte('entry_date', period.period_end)
   if (importedError) {
@@ -599,16 +595,13 @@ export async function markPeriodClosedExternally(
   userId: string,
   fiscalPeriodId: string
 ): Promise<FiscalPeriod> {
-  const { data: period, error: fetchError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-
-  if (fetchError || !period) {
-    throw codedRefusal('PERIOD_NOT_FOUND', 'Fiscal period not found')
-  }
+  const period = requireFiscalPeriod(periodRead)
 
   await assertPeriodExternallyClosable(supabase, companyId, period as FiscalPeriod)
 
@@ -680,16 +673,13 @@ export async function reopenExternallyClosedPeriod(
   userId: string,
   fiscalPeriodId: string
 ): Promise<FiscalPeriod> {
-  const { data: period, error: fetchError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-
-  if (fetchError || !period) {
-    throw codedRefusal('PERIOD_NOT_FOUND', 'Fiscal period not found')
-  }
+  const period = requireFiscalPeriod(periodRead)
 
   if (!period.is_closed) {
     throw codedRefusal('PERIOD_REOPEN_NOT_CLOSED', 'Period is not closed')
@@ -768,16 +758,13 @@ export async function createNextPeriod(
   currentPeriodId: string
 ): Promise<FiscalPeriod> {
 
-  const { data: current, error: fetchError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', currentPeriodId)
     .eq('company_id', companyId)
     .single()
-
-  if (fetchError || !current) {
-    throw codedRefusal('PERIOD_NOT_FOUND', 'Current fiscal period not found')
-  }
+  const current = requireFiscalPeriod(periodRead)
 
   return insertFiscalYearAfter(supabase, companyId, userId, currentPeriodId, nextFiscalYearRange(current.period_end))
 }
@@ -852,6 +839,7 @@ export async function insertFiscalYearAfter(
   // cannot match: it does not start the day after itself. Best-effort: the
   // period is created either way, and findNextPeriod no longer trusts a
   // non-adjacent link.
+  // read-error-ignored: the period is already created; a failed read only skips healing the chain, which findNextPeriod does not trust anyway
   const { data: mischained } = await supabase
     .from('fiscal_periods')
     .select('id')
@@ -892,23 +880,16 @@ export async function findNextPeriod(
   companyId: string,
   currentPeriodId: string
 ): Promise<FiscalPeriod | null> {
+  // A failed read is not "no current period": readiness would then skip the
+  // next year's checks, and the close reuse a year it never checked.
   const { data: current, error: fetchError } = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('id', currentPeriodId)
     .eq('company_id', companyId)
-    .single()
-
-  if (fetchError || !current) {
-    return null
-  }
-
-  const { data: chained } = await supabase
-    .from('fiscal_periods')
-    .select('*')
-    .eq('company_id', companyId)
-    .eq('previous_period_id', currentPeriodId)
     .maybeSingle()
+  if (fetchError) throw dbError(fetchError, 'next fiscal period: the current one')
+  if (!current) return null
 
   // UTC-only arithmetic: anchor the date string at UTC midnight, then
   // advance via setUTCDate. Using Date(string) + setDate/getDate causes an
@@ -917,33 +898,33 @@ export async function findNextPeriod(
   // and toISOString() converts back through the shifted offset.
   const expectedStartStr = addDaysIso(current.period_end, 1)
 
-  // The chain is only trusted when it is date-adjacent. SIE import used to
-  // point previous_period_id at the NEAREST later period regardless of the
-  // gap (40 such rows in production as of 2026-08-24), and year-end then seeded a
+  // The chain is only trusted when it is date-adjacent, so the link is read
+  // with the day the next period must start. SIE import used to point
+  // previous_period_id at the NEAREST later period regardless of the gap (40
+  // such rows in production as of 2026-08-24), and year-end then seeded a
   // whole missing year's opening balances into a period two years out
   // because this returned the chained row unchecked (feedback seq 249297).
-  // A non-adjacent link means the true next period is missing or unlinked:
-  // fall through to the date lookup and let the caller create it.
-  if (chained) {
-    const chainedPeriod = chained as FiscalPeriod
-    if (chainedPeriod.period_start === expectedStartStr) {
-      return chainedPeriod
-    }
-    log.warn('fiscal period chain is not date-adjacent: ignoring previous_period_id link', {
-      companyId,
-      currentPeriodId,
-      chainedPeriodId: chainedPeriod.id,
-      expectedStart: expectedStartStr,
-      chainedStart: chainedPeriod.period_start,
-    })
-  }
+  // Filling such a gap leaves two rows linked to one year; the start day
+  // picks at most one of them (fiscal periods do not overlap), so .maybeSingle()
+  // never meets two rows. A failed read is not "no next period": the callers
+  // create one, or book opening balances, on that answer.
+  const { data: chained, error: chainedError } = await supabase
+    .from('fiscal_periods')
+    .select('*')
+    .eq('company_id', companyId)
+    .eq('previous_period_id', currentPeriodId)
+    .eq('period_start', expectedStartStr)
+    .maybeSingle()
+  if (chainedError) throw dbError(chainedError, 'next fiscal period: by chain')
+  if (chained) return chained as FiscalPeriod
 
-  const { data: byDate } = await supabase
+  const { data: byDate, error: byDateError } = await supabase
     .from('fiscal_periods')
     .select('*')
     .eq('company_id', companyId)
     .eq('period_start', expectedStartStr)
     .maybeSingle()
+  if (byDateError) throw dbError(byDateError, 'next fiscal period: by date')
 
   return (byDate as FiscalPeriod | null) ?? null
 }

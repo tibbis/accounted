@@ -1,18 +1,20 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createLogger } from '@/lib/logger'
 import { createServiceClient } from '@/lib/supabase/server'
-import { NOTICE_PRIORITY, type Notice } from './types'
+import { NOTICE_PRIORITY, type Notice, type NoticeCategory } from './types'
 import {
   detectBackupFailing,
   detectBankSwitchNotices,
   detectBrokenBankConnections,
   detectExpiringBankConnections,
   detectKivraActivationWaiting,
+  detectMailConnectionBroken,
   detectNoFiscalYear,
   detectOtherAccountHint,
   detectPosConnectionAction,
   detectSkvDisconnected,
   detectSkvUnexplained,
+  detectVoucherFilesMissing,
 } from './categories'
 
 const log = createLogger('notices')
@@ -61,27 +63,33 @@ export async function getCompanyNotices(
       detectSkvDisconnected(createServiceClient(), userId, companyId, now),
       detectPosConnectionAction(supabase, companyId),
       detectKivraActivationWaiting(supabase, companyId, now),
+      detectVoucherFilesMissing(supabase, companyId, userId),
       detectBackupFailing(supabase, companyId),
+      // Service role: mail_connections has no policies for end-user roles.
+      // userId and companyId are the authenticated caller's.
+      detectMailConnectionBroken(createServiceClient(), userId, companyId),
       detectExpiringBankConnections(supabase, companyId, now),
-      detectSkvUnexplained(supabase, companyId),
+      detectSkvUnexplained(supabase, companyId, now),
       detectOtherAccountHint(supabase, companyId, userId),
     ]),
     fetchDismissedIds(supabase, companyId, userId),
   ])
 
-  const byCategory = new Map(
-    candidates
-      .flat()
-      .filter((n): n is Notice => n !== null)
-      .map((n) => [n.category, n]),
-  )
+  const byCategory = new Map<NoticeCategory, Notice>()
+  const unsettled = new Set<NoticeCategory>()
+  for (const found of candidates.flat()) {
+    if (found === null) continue
+    if ('unsettled' in found) unsettled.add(found.unsettled)
+    else byCategory.set(found.category, found)
+  }
 
   // Stale = dismissed under a category (id prefix 'category:') that is
-  // currently healthy. other_account_hint's exact id carries no ':' and is
-  // deliberately never reaped: its condition either holds or stops holding.
+  // currently healthy; one that cannot be judged now is not known to be.
+  // other_account_hint's exact id carries no ':' and is deliberately never
+  // reaped: its condition either holds or stops holding.
   const staleIds = [...dismissedIds].filter((id) => {
     const category = NOTICE_PRIORITY.find((c) => id.startsWith(`${c}:`))
-    return category !== undefined && !byCategory.has(category)
+    return category !== undefined && !byCategory.has(category) && !unsettled.has(category)
   })
   if (deferReap) deferReap(() => reapStaleDismissals(supabase, companyId, userId, staleIds))
   else await reapStaleDismissals(supabase, companyId, userId, staleIds)

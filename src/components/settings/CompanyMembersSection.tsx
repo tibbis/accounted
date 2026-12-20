@@ -2,9 +2,11 @@
 
 import { useState, useEffect, useCallback } from 'react'
 import Link from 'next/link'
+import { useRouter } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Button } from '@/components/ui/button'
+import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { SettingsListSkeleton } from '@/components/settings/SettingsLoadingSkeleton'
 import { useToast } from '@/components/ui/use-toast'
 import { useCompany } from '@/contexts/CompanyContext'
@@ -42,6 +44,8 @@ interface CompanyInvitation {
   status: string
   expires_at: string
   created_at: string
+  /** When the link in force was sent at the invited person's own request; null when the inviter sent it. */
+  invitee_asked_for_link_at: string | null
 }
 
 /**
@@ -65,7 +69,8 @@ export function CompanyMembersSection() {
   const locale = useLocale()
   const errorLocale = locale as ErrorLocale
   const { toast } = useToast()
-  const { company } = useCompany()
+  const { company, showsEmployees } = useCompany()
+  const router = useRouter()
 
   const roleLabels: Record<string, string> = {
     owner: t('members_role_owner'),
@@ -117,6 +122,9 @@ export function CompanyMembersSection() {
   // own 403 stays the real enforcement.
   const [inviteRequiresUpgrade, setInviteRequiresUpgrade] = useState(false)
   const [shareInvite, setShareInvite] = useState<ShareableInvite | null>(null)
+  // The admin the owner is about to hand the company over to: the confirm
+  // dialog is open while it is set.
+  const [ownerTarget, setOwnerTarget] = useState<CompanyMemberItem | null>(null)
   // The byrå's profile pick for a client company (Profiles and Suggestions):
   // null for every other company, whose invite form is unchanged. The pick
   // starts at what the server preselects (the stored profile, else the one
@@ -376,19 +384,56 @@ export function CompanyMembersSection() {
     }
   }
 
+  // The owner hands the company to an admin: the admin becomes the owner and
+  // the caller an admin, in one step on the server. The layout's role is read
+  // again so the rest of the app stops offering the owner's actions.
+  const handleMakeOwner = async (member: CompanyMemberItem) => {
+    try {
+      const res = await fetch(`/api/company/members/${member.id}/owner`, { method: 'POST' })
+      const data = await res.json().catch(() => null)
+      if (!res.ok) {
+        toast({
+          title: t('members_owner_transfer_failed'),
+          description: getErrorMessage(data, {
+            statusCode: res.status,
+            locale: errorLocale,
+            fallback: t('members_owner_transfer_failed'),
+          }),
+          variant: 'destructive',
+        })
+        return
+      }
+      toast({ title: t('members_owner_transfer_done', { email: member.email }) })
+      router.refresh()
+    } catch {
+      toast({ title: t('members_owner_transfer_failed'), variant: 'destructive' })
+    } finally {
+      void fetchMembers()
+    }
+  }
+
   // The role as text, or, for those who manage members, a picker of the
-  // roles an invitation can grant (never owner).
+  // roles an invitation can grant (never owner). Given onMakeOwner (the
+  // owner looking at an admin's row), the picker also offers Ägare, which
+  // asks before handing the company over.
   const roleCell = (
     target: { id: string; isInvite: boolean },
     role: string,
     email: string,
     editable: boolean,
     suffix?: React.ReactNode,
+    onMakeOwner?: () => void,
   ) =>
     editable ? (
       <Select
         value={role}
-        onValueChange={(value) => void handleRoleChange(target, value)}
+        onValueChange={(value) => {
+          if (value === 'owner') {
+            onMakeOwner?.()
+            return
+          }
+          void handleRoleChange(target, value)
+        }}
         disabled={changingRoleIds.has(target.id) || [removingId, revokingId, resendingId].includes(target.id)}
       >
         <SelectTrigger
@@ -401,6 +446,7 @@ export function CompanyMembersSection() {
           {GRANTABLE_COMPANY_ROLES.map((r) => (
             <SelectItem key={r} value={r}>{roleLabels[r]}</SelectItem>
           ))}
+          {onMakeOwner && <SelectItem value="owner">{roleLabels.owner}</SelectItem>}
         </SelectContent>
       </Select>
     ) : (
@@ -447,6 +493,18 @@ export function CompanyMembersSection() {
   // invites); a pending invitation's role by anyone who may invite.
   const callerIsOwner = members.some((m) => m.is_current_user && m.role === 'owner')
 
+  // An employee who only reports their own time, absence and expenses has a
+  // login of their own, free of seats and roles. Said where people look for it:
+  // at the role, and where the paid plan stands in the way of an invite.
+  const employeeLoginNote = showsEmployees && (
+    <p className="text-xs leading-5 text-muted-foreground">
+      {t('members_employee_login_note')}{' '}
+      <Link href="/salary/employees" className="underline underline-offset-2 hover:text-foreground">
+        {t('members_employee_login_cta')}
+      </Link>
+    </p>
+  )
+
   const inviteButton = (
     <Button size={topBar ? 'toolbar' : 'default'} onClick={() => setInviteOpen(true)}>
       <PlusIcon className="h-4 w-4" aria-hidden />
@@ -480,6 +538,8 @@ export function CompanyMembersSection() {
             member.email,
             callerIsOwner && manageable(member),
             member.source === 'team' && <> · {t('members_team_badge')}</>,
+            // Ownership goes to a direct admin only; the database refuses the rest.
+            member.role === 'admin' ? () => setOwnerTarget(member) : undefined,
           )}
           {manageable(member) && (
             <Button
@@ -515,6 +575,9 @@ export function CompanyMembersSection() {
               {isInviteExpired(inv.expires_at)
                 ? t('invitations_expired')
                 : t('invitations_expires', { date: formatDateLong(inv.expires_at) })}
+              {inv.invitee_asked_for_link_at && (
+                <> · {t('invitations_asked_for_link', { date: formatDateLong(inv.invitee_asked_for_link_at) })}</>
+              )}
             </span>
           </p>
           {roleCell({ id: inv.id, isInvite: true }, inv.role, inv.email, canInvite)}
@@ -586,15 +649,18 @@ export function CompanyMembersSection() {
       {/* Multi-user seat gate: no invite form without the paid plan. One
           muted sentence with the billing link, not a dead form. */}
       {canInvite && inviteRequiresUpgrade && (
-        <p className="px-1 pt-3 text-xs leading-5 text-muted-foreground">
-          {t('members_invite_upgrade')}{' '}
-          <Link
-            href="/settings/billing"
-            className="underline underline-offset-2 hover:text-foreground"
-          >
-            {t('members_invite_upgrade_cta')}
-          </Link>
-        </p>
+        <div className="space-y-1.5 px-1 pt-3">
+          <p className="text-xs leading-5 text-muted-foreground">
+            {t('members_invite_upgrade')}{' '}
+            <Link
+              href="/settings/billing"
+              className="underline underline-offset-2 hover:text-foreground"
+            >
+              {t('members_invite_upgrade_cta')}
+            </Link>
+          </p>
+          {employeeLoginNote}
+        </div>
       )}
 
       {/* Bjud in is the page's one primary, in the settings top bar; outside
@@ -646,6 +712,7 @@ export function CompanyMembersSection() {
                   ))}
                 </SettingsSelect>
                 {inviteRole === 'invoicer' && <SettingsRowNote>{t('members_role_invoicer_note')}</SettingsRowNote>}
+                {employeeLoginNote}
               </div>
               {/* The byrå's client: the profile is part of the invitation, picked
                   here and shown to the client when the invitation opens. */}
@@ -693,6 +760,32 @@ export function CompanyMembersSection() {
           {t('members_count', { count: members.length, companyName: company?.name ?? '' })}
         </SettingsRowNote>
       </p>
+
+      <ConfirmDialog
+        open={ownerTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setOwnerTarget(null)
+        }}
+        title={t('members_owner_transfer_title')}
+        description={
+          ownerTarget ? (
+            <>
+              {t('members_owner_transfer_description', {
+                email: ownerTarget.email,
+                companyName: company?.name ?? '',
+              })}
+              {/* Frozen (no multi-user plan, which is what inviteRequiresUpgrade
+                  says for the owner): only the owner keeps access, so the
+                  former owner loses the company at the hand-over. */}
+              {inviteRequiresUpgrade && <> {t('members_owner_transfer_frozen')}</>}
+            </>
+          ) : undefined
+        }
+        confirmLabel={t('members_owner_transfer_confirm')}
+        onConfirm={async () => {
+          if (ownerTarget) await handleMakeOwner(ownerTarget)
+        }}
+      />
     </SettingsGroup>
   )
 }

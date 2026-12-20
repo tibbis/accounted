@@ -10,7 +10,9 @@
  *     holder, booked or paid, with a betalningsdag in the year (the rule
  *     KU31 uses); a payout booked on 2898 in the year that no dividend in
  *     the register is linked to has no recipient, so the year names it and
- *     the PDF waits until it is linked;
+ *     the PDF waits until it is linked. It waits for a dividend of the year
+ *     still only decided too, and a payout straight from eget kapital that no
+ *     dividend names is warned about: what KU31 does with them (ku31.ts);
  *   - löneunderlag: the payroll's cash pay the year before (payroll.ts), or
  *     what the owner entered by hand; when the year has no payroll runs
  *     but salary costs in the ledger (BAS 7000-7299), or the company holds
@@ -18,8 +20,10 @@
  *     owner is asked for it;
  *     for a share held only part of that year the pay paid from the day
  *     the aktiebok says it was acquired (IL 57:16 a, holding-periods.ts);
- *   - the owner's own cash pay: the payroll employees with the owner's name,
- *     and their spouse's when both are delägare;
+ *   - the cash pay of the 50 times cap: the payroll employees with the
+ *     owner's name, or with their spouse's when both are delägare and the
+ *     spouse was paid more: the highest single pay, not the sum (IL 57:16
+ *     tredje stycket, as Skatteverket's example for makar reads it);
  *   - makar: the pair an owner names (k10_owner_inputs.spouse_party_id, on
  *     both rows) share one lönebaserat utrymme (IL 57:16 andra stycket);
  *   - omkostnadsbelopp: the aktiebok prices plus ovillkorade tillskott
@@ -32,7 +36,15 @@
  *   - kvalificerade andelar (IL 57:4): the owner's answer; unanswered, an
  *     owner who (or whose spouse) had cash pay from the company the year
  *     before counts as qualified, and otherwise the PDF waits for the
- *     answer. No K10 for shares that are not qualified.
+ *     answer. No K10 for shares that are not qualified;
+ *   - the takbelopp (90 IBB) is for the owner and the närstående in the
+ *     same närståendekrets together, per company and year (IL 57:20 a):
+ *     each underlag gives its owner the whole of it, so makar who both take
+ *     dividend in tjänst and together pass it are warned, without a split
+ *     being guessed;
+ *   - a minskning av aktiekapitalet för återbetalning registered in the
+ *     year is not counted yet: each owner's underlag says so, with
+ *     Skatteverket's rule (../capital/repayment-reporting.ts).
  *
  * Only natural persons file K10; a company holder is left out. The
  * computation is k10-math.ts. Names and masked identities only.
@@ -40,15 +52,17 @@
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { roundOre } from '@/lib/money'
 import { loadContributions } from '../capital/contributions'
-import { listLedgerDividendPayouts, loadDistributions, loadDividends, type LedgerPayout } from '../capital/dividends'
+import { countedAsReceivedIn, dividendsUnpaidAtYearEnd, equityPayoutsAwaitingRecipients, equityPayoutsSv, loadDistributions, loadDividends, payoutsNotCountedAsReceived, unbookedDividendsSv, unbookedIn, unpaidDividendsSv, type LedgerPayout } from '../capital/dividends'
 import { deriveFamansforetag } from '../capital/famans'
 import { loadKu31Settings } from '../capital/ku31'
+import { loadRegisteredRepayments, registeredRepaymentSv } from '../capital/repayment-reporting'
 import { loadRegisterParties } from '../people'
 import { loadShareRegisterData } from '../share-register'
 import { COST_BASIS_GAP_TEXT_SV, costBasisFromRegister, type CostBasisResult } from './cost-basis'
-import { holdingPeriodsInYear } from './holding-periods'
-import { computeK10, payrollShareOf, type K10Figure, type K10HoldingPayroll, type K10Result, type K10Spouse } from './k10-math'
-import { K10_FIRST_YEAR, k10Parameters, supportedK10Years, type K10Parameters } from './k10-parameters'
+import { holdingPeriodsInYear, transfersOutInYear } from './holding-periods'
+import { k10Blankett, type K10Blankett } from './k10-blankett'
+import { computeK10, payrollShareOf, type K10Figure, type K10HoldingPayroll, type K10Input, type K10Result, type K10Spouse } from './k10-math'
+import { K10_FIRST_YEAR, k10Parameters, serviceCeiling, supportedK10Years, type K10Parameters } from './k10-parameters'
 import { accountRangeBalance, accountRangeMovement } from './ledger'
 import { ownerTaxFailure } from './loans'
 import { boardFeesFromPayroll, evenlyPaidFrom, loadPayrollCashPay, ownPayFromPayroll, payrollPaidFrom, type PayrollYear } from './payroll'
@@ -108,6 +122,8 @@ export interface K10OwnerView {
   own_pay_employees: Array<{ employee_id: string; name: string; amount: number }>
   /** Null when the shares are not kvalificerade: no K10 for them. */
   result: K10Result | null
+  /** The result laid out as blankett K10, in hela kronor; null without a result or a published edition for the year. */
+  blankett: K10Blankett | null
   warnings: Array<{ code: string; message_sv: string }>
 }
 
@@ -136,7 +152,9 @@ export interface K10YearView {
    */
   payroll_ledger: { salary_cost: number | null; group_shares: number | null }
   owners: K10OwnerView[]
-  /** Payouts on 2898 in the year with no dividend in the register: their recipients count 0 kr until they are linked. */
+  /** Dividends with a betalningsdag in the year that are still only decided (unbookedIn): they count 0 kr, so the K10 underlag waits for them. */
+  unbooked_dividends: number
+  /** Payouts on 2898 in the year that no dividend in the register accounts for (payoutsNotCountedAsReceived): the K10 underlag waits for them. */
   unlinked_dividend_payouts: LedgerPayout[]
   /** Company holders at the start of the year: no K10 for them. */
   company_holders: Array<{ party_id: string; name: string; shares: number }>
@@ -221,18 +239,25 @@ function payrollDetail(payroll: PayrollYear): string {
 export async function loadK10Year(ctx: OperationContext, year: number): Promise<K10YearView> {
   const params = k10Parameters(year)
   const startDate = `${year - 1}-12-31`
-  const [register, dividends, inputs, payroll, contributions, ku31, unlinkedPayouts] = await Promise.all([
+  const dividendsRead = loadDividends(ctx.supabase, ctx.companyId)
+  const [register, dividends, inputs, payroll, contributions, ku31, unlinkedPayouts, equityPayouts, unpaidDividends, repayments] = await Promise.all([
     // Who owned the shares at the start of the year, by the day each event happened (IL 57:11).
     loadShareRegisterData(ctx, startDate, { days: 'event' }),
-    loadDividends(ctx.supabase, ctx.companyId),
+    dividendsRead,
     loadK10Inputs(ctx, year),
     loadPayrollCashPay(ctx.supabase, ctx.companyId, year - 1),
     loadContributions(ctx),
     loadKu31Settings(ctx, year),
-    listLedgerDividendPayouts(ctx.supabase, ctx.companyId, year),
+    // The 2898 payouts no dividend accounts for, matched as KU31 matches them: a dividend
+    // paid with a transfer to each holder is no unlinked money, one only decided is.
+    dividendsRead.then((all) => payoutsNotCountedAsReceived(ctx.supabase, ctx.companyId, year, all)),
+    equityPayoutsAwaitingRecipients(ctx.supabase, ctx.companyId, year),
+    dividendsRead.then((all) => dividendsUnpaidAtYearEnd(ctx.supabase, ctx.companyId, year, all)),
+    // A minskning för återbetalning registered in the year: not in the underlag yet (OWNER-08).
+    loadRegisteredRepayments(ctx, year),
   ])
 
-  const ofYear = dividends.filter((d) => (d.status === 'booked' || d.status === 'paid') && Number(d.payment_date.slice(0, 4)) === year)
+  const ofYear = dividends.filter((d) => countedAsReceivedIn(d, year))
   const distributions = await loadDistributions(ctx.supabase, ctx.companyId, ofYear.map((d) => d.id))
   const received = new Map<string, number>()
   for (const list of distributions.values()) for (const row of list) received.set(row.party_id, roundOre((received.get(row.party_id) ?? 0) + row.amount))
@@ -307,10 +332,18 @@ export async function loadK10Year(ctx: OperationContext, year: number): Promise<
       asOf: startDate,
       contributions: contributions.map((c) => ({ party_id: c.party_id, kind: c.kind, conditional: c.conditional, status: c.status, promised_on: c.promised_on, amount: c.amount })),
     })
+    // The 50 times cap reads the cash pay "som delägaren eller någon närstående
+    // har fått" (IL 57:16 tredje stycket): the highest single pay, never the
+    // sum. Skatteverket, Beräkna ditt gränsbelopp, "Lönebaserat utrymme för
+    // makar": "Eftersom de är närstående och Amy hade högst kontant ersättning
+    // (500 000 kronor) använder de Amys ersättning som underlag i beräkningen."
     const ownMatch = ownPayFromPayroll(payroll, name)
-    // The spouse is a närstående: their cash pay counts toward the 50 times cap too.
-    const spouseMatch = spouse ? ownPayFromPayroll(payroll, spouse.name) : { amount: 0, employees: [] }
-    const own = { amount: roundOre(ownMatch.amount + spouseMatch.amount), employees: [...ownMatch.employees, ...spouseMatch.employees] }
+    const spouseMatch = spouse ? ownPayFromPayroll(payroll, spouse.name) : null
+    const own = spouseMatch && spouseMatch.amount > ownMatch.amount ? spouseMatch : ownMatch
+    const paidPeople = [
+      { name, amount: ownMatch.amount },
+      { name: spouse?.name ?? '', amount: spouseMatch?.amount ?? 0 },
+    ].filter((p) => p.amount > 0)
     const dividend = received.get(partyId) ?? 0
     const warnings: K10OwnerView['warnings'] = []
     if (!cost.complete && ownerInputs.cost_basis_override === null && (holding?.shares ?? 0) > 0) {
@@ -318,9 +351,9 @@ export async function loadK10Year(ctx: OperationContext, year: number): Promise<
     }
     const boardFees = boardFeesFromPayroll(payroll, name)
     if (own.employees.length === 0 && ownerInputs.own_pay_override === null && boardFees > 0) {
-      warnings.push({ code: 'K10_OWN_PAY_BOARD_FEE', message_sv: `${name || 'Ägaren'} fick ${krText(boardFees)} i styrelsearvode genom lönekörningarna ${year - 1}. Styrelsearvode är ingen kontant lön i löneunderlaget och räknas inte i spärren på 50 gånger din eller närståendes lön (57 kap. 16-17 §§ IL). Ange din och närståendes kontanta lön om ni hade annan lön från bolaget, annars blir det lönebaserade utrymmet 0 kr.` })
+      warnings.push({ code: 'K10_OWN_PAY_BOARD_FEE', message_sv: `${name || 'Ägaren'} fick ${krText(boardFees)} i styrelsearvode genom lönekörningarna ${year - 1}. Styrelsearvode är ingen kontant lön i löneunderlaget och räknas inte i spärren på 50 gånger din eller närståendes lön (57 kap. 16-17 §§ IL). Ange den högsta kontanta lönen hos dig eller en närstående om ni hade annan lön från bolaget, annars blir det lönebaserade utrymmet 0 kr.` })
     } else if (own.employees.length === 0 && ownerInputs.own_pay_override === null && payroll.total > 0) {
-      warnings.push({ code: 'K10_OWN_PAY_UNMATCHED', message_sv: `Ingen anställd i lönekörningarna ${year - 1} har namnet ${name || 'på ägaren'}. Ange din och närståendes kontanta lön, annars blir det lönebaserade utrymmet 0 kr.` })
+      warnings.push({ code: 'K10_OWN_PAY_UNMATCHED', message_sv: `Ingen anställd i lönekörningarna ${year - 1} har namnet ${name || 'på ägaren'}. Ange den högsta kontanta lönen hos dig eller en närstående, annars blir det lönebaserade utrymmet 0 kr.` })
     }
     if (ownerInputs.payroll_base_override === null && person.shares > 0 && (salaryCost ?? 0) > 0) {
       warnings.push({ code: 'K10_PAYROLL_OUTSIDE', message_sv: `Det finns inga lönekörningar ${year - 1} i Accounted, men bokföringen har lönekostnader på ${krText(salaryCost!)} (konto 7000-7299). Ange löneunderlaget för hand, annars blir det lönebaserade utrymmet 0 kr.` })
@@ -355,11 +388,14 @@ export async function loadK10Year(ctx: OperationContext, year: number): Promise<
         : ownPayAmount > 0
           ? { value: true, source: 'pay' }
           : { value: null, source: null }
+    if (equityPayouts.length > 0) warnings.push({ code: 'K10_EQUITY_PAYOUT', message_sv: equityPayoutsSv(year, equityPayouts, 'K10-underlaget') })
+    if (unpaidDividends) warnings.push({ code: 'K10_UNPAID_DIVIDEND', message_sv: unpaidDividendsSv(year, unpaidDividends, 'K10-underlaget') })
+    for (const r of repayments) warnings.push({ code: 'K10_REPAYMENT_NOT_INCLUDED', message_sv: registeredRepaymentSv(r) })
     if (qualified.value === null && person.shares > 0) {
       warnings.push({ code: 'K10_QUALIFIED_UNANSWERED', message_sv: `Svara om dina aktier är kvalificerade andelar (57 kap. 4 § IL): K10 gäller bara kvalificerade andelar, och underlaget kan skrivas ut när frågan är besvarad.` })
     }
-    const computed = params && notApplicable === null
-      ? computeK10({
+    const k10Input: K10Input | null = params && notApplicable === null
+      ? {
           params,
           shares_at_start: holding?.shares ?? 0,
           total_shares_at_start: totalShares,
@@ -370,7 +406,15 @@ export async function loadK10Year(ctx: OperationContext, year: number): Promise<
           own_pay:
             ownerInputs.own_pay_override !== null
               ? figure(ownerInputs.own_pay_override, 'owner', 'Ditt belopp')
-              : figure(own.amount, 'payroll', own.employees.length > 0 ? `Lön till ${own.employees.map((e) => e.name).join(', ')} ${year - 1}` : `Ingen lön med ditt namn ${year - 1}`),
+              : figure(
+                  own.amount,
+                  'payroll',
+                  paidPeople.length > 1
+                    ? `Den högsta av makarnas löner ${year - 1}: ${[...paidPeople].sort((a, b) => b.amount - a.amount).map((p) => `${p.name} ${krText(p.amount)}`).join(', ')}`
+                    : own.employees.length > 0
+                      ? `Lön till ${own.employees.map((e) => e.name).join(', ')} ${year - 1}`
+                      : `Ingen lön med ditt namn ${year - 1}`,
+                ),
           cost_basis:
             ownerInputs.cost_basis_override !== null
               ? figure(ownerInputs.cost_basis_override, 'owner', 'Ditt belopp')
@@ -381,10 +425,20 @@ export async function loadK10Year(ctx: OperationContext, year: number): Promise<
                 ),
           saved_dividend_space: figure(ownerInputs.saved_dividend_space, 'owner', `Från din K10 för ${year - 1}`),
           dividend: figure(dividend, 'ledger', dividend > 0 ? `Bokförd utdelning med betalningsdag ${year}` : `Ingen utdelning med betalningsdag ${year}`),
+        }
+      : null
+    if (!k10Input) continue
+    const computed = computeK10(k10Input)
+    const result = qualified.value === false ? null : computed
+    const blankett = result
+      ? k10Blankett({
+          input: k10Input,
+          result,
+          payroll_part_year: partYear || Boolean(spouse && spousePerson?.periods.some((g) => g.from > `${year - 1}-01-01`)),
+          transfers_out: transfersOutInYear({ partyId, events: register.events, year }),
+          has_subsidiaries: (groupShares ?? 0) > 0,
         })
       : null
-    if (!computed) continue
-    const result = qualified.value === false ? null : computed
     owners.push({
       party_id: partyId,
       name,
@@ -398,9 +452,28 @@ export async function loadK10Year(ctx: OperationContext, year: number): Promise<
       cost_basis: { register_amount: cost.register_amount, contributions_amount: cost.contributions_amount, amount: cost.amount, complete: cost.complete, gaps: cost.gaps, gaps_sv: cost.gaps.map((g) => COST_BASIS_GAP_TEXT_SV[g]) },
       own_pay_employees: own.employees,
       result,
+      blankett,
       // Shares that are not qualified get no K10: nothing to check in its figures.
       warnings: result ? warnings : [],
     })
+  }
+  // The takbelopp is shared in the närståendekrets, per company and year (IL 57:20 a). Skatteverket,
+  // Utdelning från ditt fåmansföretag: "Den innebär att du och dina närstående inte ska betala skatt
+  // för mer än 90 inkomstbasbelopp som inkomst av tjänst. Det kallas takbelopp för utdelning och
+  // regeln gäller per år och företag." How makar split it is theirs to settle: only the fact is told.
+  if (params) {
+    const ceiling = serviceCeiling(params)
+    for (const owner of owners) {
+      const spouse = owner.spouse ? owners.find((o) => o.party_id === owner.spouse!.party_id) : undefined
+      if (!owner.result || !spouse?.result) continue
+      const together = roundOre(owner.result.dividend_service + spouse.result.dividend_service)
+      if (owner.result.dividend_service > 0 && spouse.result.dividend_service > 0 && together > ceiling) {
+        owner.warnings.push({
+          code: 'K10_SERVICE_CEILING_SHARED',
+          message_sv: `Du och ${spouse.name || 'din make eller maka'} tar båda upp utdelning från bolaget i tjänst, sammanlagt ${krText(together)} i underlagen. Takbeloppet, 90 inkomstbasbelopp (${krText(ceiling)} för ${year}), gäller för er tillsammans per år och företag (57 kap. 20 a § IL), men varje underlag här räknar med hela takbeloppet. Ni får sammanlagt ta upp högst ${krText(ceiling)} i tjänst (p. 2.3); resten av utdelningen tas upp som inkomst av kapital (p. 2.9).`,
+        })
+      }
+    }
   }
   owners.sort((a, b) => b.shares_at_start - a.shares_at_start || a.name.localeCompare(b.name, 'sv'))
 
@@ -419,6 +492,7 @@ export async function loadK10Year(ctx: OperationContext, year: number): Promise<
     payroll: { year: payroll.year, total: payroll.total, runs: payroll.runs, opening_balance_amount: payroll.opening_balance_amount, employees: payroll.employees.length },
     payroll_ledger: { salary_cost: salaryCost, group_shares: groupShares },
     owners,
+    unbooked_dividends: dividends.filter((d) => unbookedIn(d, year)).length,
     unlinked_dividend_payouts: unlinkedPayouts,
     company_holders: companyHolders,
   }
@@ -444,12 +518,21 @@ export function k10OwnerPdfBlockedReason(owner: Pick<K10OwnerView, 'qualified'>)
   return null
 }
 
-/** Why the year's K10 PDF waits, in Swedish; null when it does not. */
-export function k10PdfBlockedReason(view: Pick<K10YearView, 'income_year' | 'unlinked_dividend_payouts'>): string | null {
+/** Why the year's K10 PDF and SRU file wait, in Swedish, with the code they are refused with; null when they do not. */
+export function k10PdfBlockedReason(
+  view: Pick<K10YearView, 'income_year' | 'unbooked_dividends' | 'unlinked_dividend_payouts'>,
+): { code: 'K10_DIVIDEND_UNBOOKED' | 'K10_DIVIDENDS_UNLINKED'; messageSv: string } | null {
   const payouts = view.unlinked_dividend_payouts
-  if (payouts.length === 0) return null
+  if (payouts.length === 0) {
+    if (view.unbooked_dividends === 0) return null
+    const { which, fix } = unbookedDividendsSv(view.income_year, view.unbooked_dividends)
+    return { code: 'K10_DIVIDEND_UNBOOKED', messageSv: `K10-underlaget kan inte skrivas ut än: ${which} och räknas som 0 kr. ${fix}` }
+  }
   const list = payouts.map((p) => `${p.voucher} ${p.entry_date} (${new Intl.NumberFormat('sv-SE', { maximumFractionDigits: 2 }).format(p.amount).replace(/\u00a0/g, ' ')} kr)`).join(', ')
-  return `Utdelning på 2898 under ${view.income_year} saknar mottagare: ${list}. Ange vem som fick utdelningen under Kapital innan K10-underlaget skrivs ut.`
+  return {
+    code: 'K10_DIVIDENDS_UNLINKED',
+    messageSv: `K10-underlaget kan inte skrivas ut än: utbetalningar på 2898 under ${view.income_year} är inte kopplade till någon utdelning (${list}). Finns utdelningen redan under Kapital, bokför beslutet om det inte är bokfört och koppla verifikatet under Markera utbetald. Är den redan markerad som utbetald, kontrollera dess belopp, betalningsdag och verifikat. Finns den inte där, ange vem som fick den under Kapital, Mer, Utdelning som redan är bokförd.`,
+  }
 }
 
 // ── The owner's inputs ───────────────────────────────────────────────

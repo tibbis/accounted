@@ -52,8 +52,8 @@
     "version": 2
   },
   "horizontal/swedish-daily-bookkeeping/cost-types-and-underlag": {
-    "hash": "e5f0eaa9ce49d9855f6e36714fbd166be07d3f07c1a35813006806bab2ad035b",
-    "version": 3
+    "hash": "d573d1c68ccf43eb182282d506f8872d2e51ecd6bb701454d611d74e68c8a5b8",
+    "version": 4
   },
   "horizontal/swedish-daily-bookkeeping/foreign-purchases": {
     "hash": "f0495335bac1b825ee725202057dc4c828a800177509dd0018c34502397fd962",
@@ -104,8 +104,8 @@
     "version": 2
   },
   "horizontal/swedish-ef-skatteplanering/egenavgifter-sgi-pgi-jsa": {
-    "hash": "8768366c6371fa73f5e0b4f54d9d6d8b917ab106c8f91afd2c47075b701e096d",
-    "version": 2
+    "hash": "0d96e4aa7fee6a077ce1da61dcc1d82fc1c8ce82a48ce12beb724abf9673b760",
+    "version": 3
   },
   "horizontal/swedish-ef-skatteplanering/ersattningsfond": {
     "hash": "e2db7ce261d3049c9cb70e3f21c1bc0a69a600ba906b44be5dff079c945484a9",
@@ -164,8 +164,8 @@
     "version": 1
   },
   "horizontal/swedish-invoice-compliance": {
-    "hash": "d1bab6601cb129154558d8dc82463905a3b88b2249428318c6c1f4b15bddf7e6",
-    "version": 15
+    "hash": "67a55b20bfb5785f72debefce2e66e392f216a3d0c92c0bb8a9e150435074609",
+    "version": 16
   },
   "horizontal/swedish-invoice-compliance/decision-trees": {
     "hash": "49b476639567eafc5f0ef6bbd734b5f53feaecbb6289255f7fc7ce2408ecaeaa",
@@ -240,8 +240,8 @@
     "version": 3
   },
   "horizontal/swedish-payroll/tax-tables": {
-    "hash": "e1a2b83e4a645100ef78637292e8495ea75a0dff563b72ea7037023abf744dc6",
-    "version": 2
+    "hash": "1cd57e558f469ac5b20fe9493fbb0072777809c1fbc0cfe6c446f51430164c5c",
+    "version": 3
   },
   "horizontal/swedish-payroll/travel-expenses": {
     "hash": "c4a57aad49a1884f6cc2752ff92aec888e32745f7dec231ab92663cb38464d38",
@@ -284,12 +284,12 @@
     "version": 3
   },
   "horizontal/swedish-sru-filing": {
-    "hash": "2f67f8efb3c462e9e1cca303ada95bebf0f6870001440d2ff52a6fbe1f76ffeb",
-    "version": 8
+    "hash": "6ca455c91de3ae7e79c2f9ce7911e38a7d71c3f17b43fafa578c182daaf84b20",
+    "version": 9
   },
   "horizontal/swedish-sru-filing/file-format": {
-    "hash": "fb349c933d9f0a053fe8cc631ae6e39142f9456e19f9ad37957e1f176cf08bf8",
-    "version": 1
+    "hash": "d6ae9a08e1a0c641c7602a36d20f4195c69dccb35692bd58ac0b01a0cfaec281",
+    "version": 2
   },
   "horizontal/swedish-sru-filing/sru-codes": {
     "hash": "9801ff73106085015eed53baa608295dffe142762a583a607f2af162d0b34dd2",
@@ -352,8 +352,8 @@
     "version": 5
   },
   "horizontal/swedish-vat/vat-compliance-reference": {
-    "hash": "4cc2268d190b94682381223f7bba701ca397fe0d97d6674f926ab7bf1ba3c68e",
-    "version": 6
+    "hash": "bc8023dfc494d2f55ef31557b601b7953a72d76fe781047971ba46d7cd595d07",
+    "version": 7
   },
   "horizontal/swedish-year-end-closing": {
     "hash": "c506507bc0a4705586074f8648c18bff15b3cf1adffeb0acba2caabfb92fcccc",

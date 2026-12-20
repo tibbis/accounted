@@ -37,6 +37,7 @@
  * failed submission at the access point (replacesSubmissionId). The buyer's
  * business rejection is final: credit the invoice and issue a new one.
  */
+import { dbError } from '@/lib/errors/db-error'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
@@ -61,6 +62,7 @@ import {
   getPeppolAccessSummary,
   type PeppolAccessSummary,
 } from '@/lib/invoices/peppol-access'
+import { openNextFiscalYear } from '@/lib/bookkeeping/next-fiscal-year'
 import {
   findReplaceableSubmission,
   isFiscalPeriodMissingError,
@@ -578,9 +580,17 @@ async function submitStagedDocument(args: {
   try {
     let delivery: PeppolDeliverySummary
     try {
-      delivery = args.stageAsSession
-        ? await stagePeppolDelivery({ supabase, companyId, invoiceId, document })
-        : await stagePeppolDeliveryAsActor({ supabase: service, companyId, invoiceId, actorId: userId, document })
+      const stage = () =>
+        args.stageAsSession
+          ? stagePeppolDelivery({ supabase, companyId, invoiceId, document })
+          : stagePeppolDeliveryAsActor({ supabase: service, companyId, invoiceId, actorId: userId, document })
+      delivery = await stage().catch(async (err: unknown) => {
+        // The invoice of a year not recorded yet opens it, as the issue step does on every other send door.
+        if (isFiscalPeriodMissingError(err) && (await openNextFiscalYear(supabase, companyId, invoice.invoice_date, 'customer_invoice'))) {
+          return stage()
+        }
+        throw err
+      })
     } catch (err) {
       // No fiscal year covers the invoice date: the date and the way on, as
       // the issue step says it on every other send door.
@@ -1113,8 +1123,9 @@ export async function listInvoicePeppolDeliveries(
     .select('id')
     .eq('id', invoiceId)
     .eq('company_id', companyId)
-    .single()
-  if (invoiceError || !invoice) return { ok: false, code: 'INVOICE_NOT_FOUND' }
+    .maybeSingle()
+  if (invoiceError && invoiceError.code !== '22P02') throw dbError(invoiceError, 'Failed to read the invoice for its Peppol deliveries')
+  if (!invoice) return { ok: false, code: 'INVOICE_NOT_FOUND' }
 
   try {
     const deliveries = await listPeppolDeliveriesForInvoice({ service, companyId, invoiceId })

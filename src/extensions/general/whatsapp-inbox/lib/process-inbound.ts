@@ -27,7 +27,7 @@ import { createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { checkInboxUploadRateLimit } from '@/lib/rate-limits/inbox'
 import { checkAgentRateLimit } from '@/lib/rate-limits/agent'
 import { appendProcessingHistory } from '@/lib/processing-history/append'
-import { computeSHA256 } from '@/lib/core/documents/document-service'
+import { uploadAnswerPlace } from '@/lib/inkorg/underlag-place-read'
 import { createLogger } from '@/lib/logger'
 import { uploadAndExtract } from '@/extensions/general/invoice-inbox/lib/upload-and-extract'
 import { recordWhatsAppArrival } from './arrival'
@@ -84,7 +84,7 @@ const log = createLogger('whatsapp-inbox/process-inbound')
 
 import { CHAT_ALLOWED_MIME_TYPES, normalizeChatMime } from './chat-mime'
 import { todayIsoStockholm } from '@/lib/dates/iso'
-import { formatCurrency } from '@/lib/utils'
+import { formatCurrency, formatDateLong } from '@/lib/utils'
 
 /** M17 is sent at most once per this window per sender, not once per file. */
 const RATE_LIMIT_NOTICE_WINDOW_MS = 10 * 60 * 1000
@@ -748,29 +748,22 @@ async function processMediaMessage(
     // ── Download (fresh URL per media id; 10 MB stream-checked cap) ──
     const media = await downloadMedia(row.media_id)
 
-    // ── Exact duplicate check within the company ───────────
-    const sha256 = await computeSHA256(media.buffer)
-    const { data: duplicate } = await supabase
-      .from('document_attachments')
-      .select('id')
-      .eq('company_id', companyId)
-      .eq('sha256_hash', sha256)
-      .limit(1)
-      .maybeSingle()
-    if (duplicate) {
-      // The receipt is already archived; the message still arrived.
-      await recordWhatsAppArrival(supabase, { row, link, companyId, documentId: (duplicate as { id: string }).id })
-      await sendText(supabase, { to, body: copy.m4Duplicate(), template: TEMPLATE.m4Duplicate, ...replyBase })
-      await markStatus(supabase, row.id, 'skipped', { errorMessage: 'Duplicate document (sha256)' })
-      return { kind: 'media_processed', conversationId: conversation?.id ?? null }
-    }
-
     // ── Upload + extract (the shared invoice-inbox funnel) ──
-    let inboxItemId: string
+    // A file the company already had is the funnel's to read, as for every
+    // door: it joins the item its earlier copy is on (and records the
+    // repeat), or, when that copy never passed the Inkorg, is filed for it.
+    // A company link has no person: its receipts are filed on behalf of the
+    // member who made the link (routing checked they are still a member).
+    const uploaderId = link.user_id ?? link.created_by
+    if (!uploaderId) {
+      await markStatus(supabase, row.id, 'error', { errorMessage: 'Company link without a member to file for' })
+      return { kind: 'none' }
+    }
+    let filed: Awaited<ReturnType<typeof uploadAndExtract>>
     try {
-      const result = await uploadAndExtract(
+      filed = await uploadAndExtract(
         supabase,
-        link.user_id,
+        uploaderId,
         companyId,
         { name: row.media_filename || fallbackFilename(mime, row), buffer: media.buffer, type: mime },
         'whatsapp',
@@ -781,8 +774,6 @@ async function processMediaMessage(
           actorId: 'whatsapp-inbound',
         },
       )
-      inboxItemId = result.inbox_item_id
-      await recordWhatsAppArrival(supabase, { row, link, companyId, documentId: result.document_id, inboxItemId })
     } catch (uploadErr) {
       // invoice_inbox_items_whatsapp_msg is a unique index: a concurrent
       // worker that got there first is a success, not a failure.
@@ -791,6 +782,28 @@ async function processMediaMessage(
       await markStatus(supabase, row.id, 'done', { inboxItemId: adopted })
       return { kind: 'media_processed', conversationId: conversation?.id ?? null }
     }
+
+    const repeat = repeatOf(filed)
+    if (repeat) {
+      // The message still arrived. One short reply, the upload's answer:
+      // when the earlier copy came in and where it is now. No burst ack:
+      // nothing new waits in the Inkorg.
+      await recordWhatsAppArrival(supabase, {
+        row,
+        link,
+        companyId,
+        documentId: filed.document_id,
+        // An item filed for it now (booked at birth on its verifikat) is this message's.
+        ...(repeat.joined ? {} : { inboxItemId: filed.inbox_item_id }),
+      })
+      const place = await uploadAnswerPlace(supabase, companyId, filed)
+      const date = repeat.receivedAt ? formatDateLong(todayIsoStockholm(new Date(repeat.receivedAt)), 'sv') : null
+      await sendText(supabase, { to, body: copy.m4Duplicate({ date, place }), template: TEMPLATE.m4Duplicate, ...replyBase })
+      await markStatus(supabase, row.id, 'skipped', { errorMessage: 'Duplicate document (sha256)' })
+      return { kind: 'media_processed', conversationId: conversation?.id ?? null }
+    }
+    const inboxItemId = filed.inbox_item_id
+    await recordWhatsAppArrival(supabase, { row, link, companyId, documentId: filed.document_id, inboxItemId })
 
     // Record how the company was chosen (audit + FieldsRail in PR5).
     await updateItemContext(supabase, inboxItemId, (context) => ({
@@ -838,6 +851,21 @@ async function processMediaMessage(
     }
     return { kind: 'media_processed', conversationId: row.conversation_id }
   }
+}
+
+/**
+ * The funnel's answer for a file the company already had, or null for a new
+ * one: it joined the earlier copy's item (with when that came in), or was
+ * filed onto the verifikat that already holds it. Either way nothing new
+ * waits in the Inkorg, and the reply says where it is instead of "received".
+ */
+function repeatOf(result: object): { joined: boolean; receivedAt: string | null } | null {
+  const answer = result as { duplicate?: unknown; already_on_verifikat?: unknown; duplicate_of?: { received_at?: unknown } | null }
+  if (answer.duplicate === true) {
+    const receivedAt = answer.duplicate_of?.received_at
+    return { joined: true, receivedAt: typeof receivedAt === 'string' ? receivedAt : null }
+  }
+  return answer.already_on_verifikat === true ? { joined: false, receivedAt: null } : null
 }
 
 /** Mark the awaiting_resend question answered: old item superseded. */
@@ -1377,7 +1405,9 @@ async function processAnswerMessage(
       // parse, validation) degrades to storing the raw text: never a retry
       // loop, never a user-visible error.
       let interpretation: Awaited<ReturnType<typeof interpretChatAnswer>> = { ok: false }
-      const rate = await checkAgentRateLimit(supabase, link.user_id)
+      // A company link counts against the member who made it.
+      const quotaUserId = link.user_id ?? link.created_by
+      const rate = quotaUserId ? await checkAgentRateLimit(supabase, quotaUserId) : { ok: false }
       if (rate.ok) {
         interpretation = await interpretChatAnswer({ text, questionType: target.type })
       }

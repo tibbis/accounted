@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeEach } from 'vitest'
 import type { MessageTree, PageTextIndex } from '../page-text-index'
-import { isPageTextIndex } from '../page-text-index'
+import { isPageTextIndex, mergedPageTextRole } from '../page-text-index'
 import {
   examplePath,
+  loadMessageTree,
   matchRoute,
   pageParts,
   plainText,
@@ -167,9 +168,39 @@ const parts = [{ name: 'page', texts: [{ text: 'x'.repeat(40) }, { text: 'y'.rep
   })
 })
 
+describe('a fact that is only shown', () => {
+  it('is marked as one, so the assistant does not offer it as a field', () => {
+    expect(withRole({ text: 'Nummer', role: 'i' })).toBe('Nummer (uppgift)')
+  })
+
+  it('gives way to a role the user can act on, in either order', () => {
+    expect(mergedPageTextRole('i', 'f')).toBe('f')
+    expect(mergedPageTextRole('f', 'i')).toBe('f')
+    expect(mergedPageTextRole('i', undefined)).toBe('i')
+    expect(mergedPageTextRole(undefined, 'i')).toBe('i')
+    expect(mergedPageTextRole('b', 'h')).toBe('b')
+  })
+})
+
+describe('the credit page', () => {
+  // The assistant answers "how do I credit part of an invoice" from this text.
+  // Each row's Antal is a field there, except on an invoice that can only be
+  // credited in full, where the page says why under the rows: the text says
+  // both, so the assistant never sends someone to a field that is not there.
+  it.each([
+    ['sv', 'Sänk antalet på en rad för att kreditera bara en del av fakturan', 'Vissa fakturor går bara att kreditera i sin helhet, och då står det varför under raderna.'],
+    ['en', 'Lower the quantity on a row to credit only part of the invoice', 'Some invoices can only be credited in full, and the reason is shown under the rows.'],
+  ] as const)('says in %s how to credit part of the invoice, and that some can only be credited in full', async (locale, how, exception) => {
+    const messages = await loadMessageTree(locale)
+    const help = (messages.invoice_credit as MessageTree).warning_description
+    expect(help).toContain(how)
+    expect(help).toContain(exception)
+  })
+})
+
 describe('stripRoleMarks', () => {
   it('takes out every mark withRole writes, and leaves the text', () => {
-    for (const role of ['b', 't', 'h', 'f', 'p', 'c', 'm', 'o', 'l', 'd', 's'] as const) {
+    for (const role of ['b', 't', 'h', 'f', 'p', 'c', 'm', 'o', 'l', 'd', 's', 'i'] as const) {
       expect(stripRoleMarks(`Öppna ${withRole({ text: 'Alla', role })}.`)).toBe('Öppna Alla.')
     }
   })

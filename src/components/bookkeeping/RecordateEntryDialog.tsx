@@ -1,6 +1,6 @@
 'use client'
 
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import Link from 'next/link'
 import { useTranslations } from 'next-intl'
 import {
@@ -10,10 +10,13 @@ import {
   DialogTitle,
   DialogFooter,
 } from '@/components/ui/dialog'
+import { submitOnEnter } from '@/components/ui/dialog-keyboard'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import RattelseExplainer from '@/components/bookkeeping/RattelseExplainer'
+import { useVoucherWarningsAsk } from '@/components/bookkeeping/VoucherWarningsDialog'
+import { voucherWarningsOfRefusal } from '@/lib/bookkeeping/voucher-warnings-refusal'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
@@ -22,6 +25,13 @@ import { formatDate } from '@/lib/utils'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import type { JournalEntry } from '@/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { ISO_DATE_RE } from '@/lib/invariants/iso-date'
+
+/** What a send carries past the server's questions. */
+interface RecordateFlags {
+  allowDeepChain?: boolean
+  acknowledgedWarnings?: string[]
+}
 
 interface Props {
   entry: JournalEntry
@@ -39,8 +49,6 @@ type PeriodStatus = {
   filed_vat?: { tax_period: string; filed_on: string } | null
 }
 
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
-
 export default function RecordateEntryDialog({ entry, open, onOpenChange, onMoved }: Props) {
   const { toast } = useToast()
   const t = useTranslations('journal_detail')
@@ -52,6 +60,13 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
   // Non-null when the server refused with CORRECTION_CHAIN_TOO_DEEP: holds the
   // reported chain depth and opens the bypass confirm ("Flytta ändå").
   const [deepChainDepth, setDeepChainDepth] = useState<number | null>(null)
+  // The answers the last send carried, so a later confirm keeps the ones
+  // already given, and the server's question about a date after today.
+  const lastFlags = useRef<RecordateFlags>({})
+  const warningsAsk = useVoucherWarningsAsk(
+    (codes) => void handleSubmit({ ...lastFlags.current, acknowledgedWarnings: codes }),
+    isSubmitting,
+  )
 
   // Reset to the original date each time the dialog opens.
   useEffect(() => {
@@ -65,7 +80,7 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
   // Resolve the target period status whenever a valid, changed date is entered.
   useEffect(() => {
     if (!open) return
-    if (!ISO_DATE.test(newDate) || newDate === entry.entry_date) {
+    if (!ISO_DATE_RE.test(newDate) || newDate === entry.entry_date) {
       setPreview(null)
       setPreviewError(null)
       return
@@ -99,7 +114,7 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
     }
   }, [newDate, open, entry.entry_date])
 
-  const dateChanged = ISO_DATE.test(newDate) && newDate !== entry.entry_date
+  const dateChanged = ISO_DATE_RE.test(newDate) && newDate !== entry.entry_date
   const targetOpen = preview?.status === 'open' && !!preview?.period_id
   const noCoveringPeriod = preview?.status === 'open' && !preview?.period_id
   // Soft, non-blocking advisory when moving into a past date: the moms for
@@ -107,10 +122,13 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
   const today = todayIsoStockholm()
   const movingIntoPast = dateChanged && newDate < today
 
-  const canSubmit = dateChanged && targetOpen && !isSubmitting
+  // previewLoading: while the check for the date on screen has not answered,
+  // `preview` still holds the previous date's answer, so nothing moves.
+  const canSubmit = dateChanged && targetOpen && !previewLoading && !isSubmitting
 
-  async function handleSubmit(allowDeepChain = false) {
+  async function handleSubmit(flags: RecordateFlags = {}) {
     if (!canSubmit) return
+    lastFlags.current = flags
     setIsSubmitting(true)
     try {
       const res = await fetch(`/api/bookkeeping/journal-entries/${entry.id}/recordate`, {
@@ -118,10 +136,20 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           new_entry_date: newDate,
-          ...(allowDeepChain ? { allow_deep_chain: true } : {}),
+          ...(flags.allowDeepChain ? { allow_deep_chain: true } : {}),
+          ...(flags.acknowledgedWarnings && flags.acknowledgedWarnings.length > 0
+            ? { acknowledged_warnings: flags.acknowledgedWarnings }
+            : {}),
         }),
       })
       const result = await res.json()
+      // A date after today (VOUCHER_NEEDS_CONFIRMATION): "Bokför ändå"
+      // moves it with the codes shown.
+      const warnings = voucherWarningsOfRefusal(result)
+      if (warnings) {
+        warningsAsk.ask(warnings)
+        return
+      }
       if (!res.ok) {
         // Chain-depth guard: open the bypass confirm instead of a dead-end
         // toast. "Flytta ändå" resubmits with allow_deep_chain=true.
@@ -160,9 +188,15 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
     }
   }
 
+  // "Flytta ändå" past the chain-depth guard, with the answers already given.
+  function moveAnyway() {
+    setDeepChainDepth(null)
+    void handleSubmit({ ...lastFlags.current, allowDeepChain: true })
+  }
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent size="form">
+      <DialogContent size="form" onKeyDown={(e) => submitOnEnter(e, () => void handleSubmit(), canSubmit)}>
         <DialogHeader>
           {/* Convention 7: the how-it-works copy lives behind the "?", not in
               the dialog flow. */}
@@ -297,7 +331,7 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
                 {t('deep_chain_cancel')}
               </Button>
               <Button
-                onClick={() => { setDeepChainDepth(null); void handleSubmit(true) }}
+                onClick={moveAnyway}
                 disabled={isSubmitting}
               >
                 {t('deep_chain_move_anyway')}
@@ -306,6 +340,8 @@ export default function RecordateEntryDialog({ entry, open, onOpenChange, onMove
           </DialogContent>
         </Dialog>
       </DialogContent>
+
+      {warningsAsk.dialog}
     </Dialog>
   )
 }

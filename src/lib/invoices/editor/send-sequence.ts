@@ -1,4 +1,5 @@
 import type { InvoiceDocumentType } from '@/types'
+import { isUnconfirmedSend } from '@/lib/invoices/unconfirmed-send'
 
 /**
  * The invoice editor's "send from the editor" sequence, behind the confirm
@@ -12,8 +13,8 @@ import type { InvoiceDocumentType } from '@/types'
  *       did; a quote or följesedel is numbered at insert).
  *     - Saved draft (edit mode): PATCH /api/invoices/{id}; an unnumbered
  *       faktura is then finalized (POST /finalize numbers it and emits
- *       invoice.created), the same step the detail page requires before a
- *       send.
+ *       invoice.created, finalizeUnnumbered), the same step the detail page
+ *       takes before it sends an unnumbered draft.
  *  2. Attach (email and Peppol, #79, crm#1545): the files picked in the confirm
  *     before the document existed are already in the archive (uploaded
  *     there as they were picked); POST /api/invoices/{id}/attachments links
@@ -96,6 +97,8 @@ export type SendSequenceResult =
       message: string | null
       /** Kontantfaktura by email: the invoice is issued paid, but the receipt mail failed. */
       receiptFailed?: boolean
+      /** As receiptFailed, but the provider gave no clear answer: the receipt may have arrived. */
+      receiptUnclear?: boolean
     }
   | {
       ok: false
@@ -113,6 +116,7 @@ async function readJson(response: Response): Promise<Record<string, unknown> | n
   try {
     return (await response.json()) as Record<string, unknown>
   } catch {
+    // No JSON body: the step is judged on its status.
     return null
   }
 }
@@ -171,6 +175,35 @@ export function buildSendStepBody(
   return null
 }
 
+/** The finalize step's answer: the number the faktura holds now, or why it got none. */
+export type FinalizeStep =
+  | { ok: true; invoiceNumber: string | null }
+  | { ok: false; status: number; error: unknown }
+
+/**
+ * Step 1 of a saved draft, after any save: an unnumbered faktura is finalized
+ * (POST /finalize numbers it and emits invoice.created), the step "Skapa utan
+ * att skicka" takes on the invoice page. A faktura that already holds its
+ * number, and any other document type, goes on as it is without a request,
+ * so a press after the number was given never asks for one again. Shared by
+ * the editor (persistAndSend) and the invoice page's send of an unnumbered
+ * draft (lib/invoices/create-before-send.ts).
+ */
+export async function finalizeUnnumbered(
+  input: { invoiceId: string; invoiceNumber: string | null; documentType: InvoiceDocumentType },
+  fetchImpl: FetchLike = fetch,
+): Promise<FinalizeStep> {
+  if (input.documentType !== 'invoice' || input.invoiceNumber) {
+    return { ok: true, invoiceNumber: input.invoiceNumber }
+  }
+  const finalized = await step(fetchImpl, `/api/invoices/${encodeURIComponent(input.invoiceId)}/finalize`, {
+    method: 'POST',
+  })
+  if (!finalized.ok) return { ok: false, status: finalized.status, error: finalized.error }
+  const data = finalized.json?.data as { invoice_number?: string | null } | undefined
+  return { ok: true, invoiceNumber: data?.invoice_number ?? null }
+}
+
 export async function persistAndSend(
   input: SendSequenceInput,
   fetchImpl: FetchLike = fetch,
@@ -191,17 +224,14 @@ export async function persistAndSend(
       return { ok: false, stage: 'persist', invoiceId: null, status: saved.status, error: saved.error }
     }
     invoiceId = input.invoiceId
-    invoiceNumber = input.invoiceNumber ?? null
-    if (input.documentType === 'invoice' && !invoiceNumber) {
-      const finalized = await step(fetchImpl, `/api/invoices/${encodeURIComponent(invoiceId)}/finalize`, {
-        method: 'POST',
-      })
-      if (!finalized.ok) {
-        return { ok: false, stage: 'finalize', invoiceId, status: finalized.status, error: finalized.error }
-      }
-      const data = finalized.json?.data as { invoice_number?: string | null } | undefined
-      invoiceNumber = data?.invoice_number ?? null
+    const finalized = await finalizeUnnumbered(
+      { invoiceId, invoiceNumber: input.invoiceNumber ?? null, documentType: input.documentType },
+      fetchImpl,
+    )
+    if (!finalized.ok) {
+      return { ok: false, stage: 'finalize', invoiceId, status: finalized.status, error: finalized.error }
     }
+    invoiceNumber = finalized.invoiceNumber
   } else {
     const created = await step(fetchImpl, '/api/invoices', jsonInit('POST', input.payload))
     if (!created.ok) {
@@ -289,5 +319,14 @@ async function issuePaid(
     `/api/invoices/${encodeURIComponent(invoiceId)}/send-payment-confirmation`,
     { method: 'POST' },
   )
-  return { ok: true, invoiceId, invoiceNumber, partial, message: null, receiptFailed: !receipt.ok }
+  const receiptUnclear = !receipt.ok && isUnconfirmedSend(receipt.error)
+  return {
+    ok: true,
+    invoiceId,
+    invoiceNumber,
+    partial,
+    message: null,
+    receiptFailed: !receipt.ok && !receiptUnclear,
+    ...(receiptUnclear ? { receiptUnclear } : {}),
+  }
 }

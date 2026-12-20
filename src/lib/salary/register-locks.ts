@@ -2,8 +2,8 @@
  * Register locks: which salary run reads a register day, and whether a write
  * may touch it.
  *
- * A row in salary_absence_days or salary_worked_days is read by one run: the
- * run it is carried to (carried_to_run_id, a late day, lib/salary/late-days.ts)
+ * A row in salary_absence_days, salary_worked_days or salary_pay_inputs is
+ * read by one run: the run it is carried to (carried_to_run_id, a late day, lib/salary/late-days.ts)
  * or else the run whose avvikelseperiod (deviation window,
  * salary_runs.deviation_period_start..deviation_period_end, NULL = the pay
  * month) holds its date. A run in review, approved, paid or booked has
@@ -13,7 +13,15 @@
  * from the register. So the registers refuse with
  * SALARY_REGISTER_DATES_LOCKED_BY_RUN, before any write and in dry runs too
  * (a preview that hides the lock is not a preview of what the write would
- * do). lib/salary/absence.ts and lib/salary/worked-days.ts ask this module.
+ * do). lib/salary/absence.ts, lib/salary/worked-days.ts and
+ * lib/salary/pay-inputs.ts ask this module. A pay input is judged like a
+ * worked hour: what it pays was never paid, so a late one is owed, whatever
+ * the employee's pay type was then.
+ *
+ * The lock is asked in one request and the day written in the next, so the
+ * write names the drafts that read its days and the database refuses it once
+ * one of them is past draft (draftReaderRunIds; clearsOpenRuns, open-run.ts).
+ * The door then asks the lock again and answers what it says.
  *
  * Draft runs never lock: they recalculate on demand. A corrected original
  * never locks the days already registered: its correction run reads them in
@@ -45,6 +53,7 @@ import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { isSalaryExtraRunsEnabled } from '@/lib/env/salary-extra-runs-switch'
 import { SalaryCalculationPolicySchema } from './calculation-policy'
 import { runDeviationWindow, type DateWindow } from './deviation-period'
+import { pricedPayType } from './line-item-roles'
 import {
   CALENDAR_PRICED_ABSENCE_TYPES,
   FRANVARO_ABSENCE_TYPES,
@@ -304,7 +313,26 @@ export function registerRefusalMessageSv(
 }
 
 /** Which register a write targets. */
-export type RegisterKind = 'absence' | 'worked'
+export type RegisterKind = 'absence' | 'worked' | 'pay_input'
+
+/**
+ * A pay input's natural key besides the employee and the date
+ * (salary_pay_inputs_natural_key, migration 20261211130000): the rows a plan
+ * judges are the ones with this key, as absenceType does for absence.
+ */
+export interface PayInputKey {
+  payTypeId: string
+  source: string
+  externalRef: string
+}
+
+/**
+ * The company's runs, read once for several plans: a pay-input write plans
+ * each key group of each employee on the same runs (loadRegisterRuns).
+ */
+export interface RegisterRunsSnapshot {
+  readonly runs: readonly CompanyRun[]
+}
 
 /** What an upsert stores: the carried_to_run_id of each target date. */
 export interface RegisterUpsertPlan {
@@ -315,11 +343,20 @@ export interface RegisterUpsertPlan {
    * calculation for the employee is cleared with the write.
    */
   carriedReaderRunIds: string[]
+  /**
+   * The drafts whose lock would refuse the write once they are past draft:
+   * the runs that read the days. The write names them and is refused when one
+   * has moved on since this plan read it (clearsOpenRuns, open-run.ts).
+   */
+  draftReaderRunIds: string[]
 }
 
 export type RegisterUpsertPlanResult = { ok: true; plan: RegisterUpsertPlan } | RegisterLockFailure
 
-export type RegisterDeleteCheckResult = { ok: true; carriedReaderRunIds: string[] } | RegisterLockFailure
+/** draftReaderRunIds: as in RegisterUpsertPlan. */
+export type RegisterDeleteCheckResult =
+  | { ok: true; carriedReaderRunIds: string[]; draftReaderRunIds: string[] }
+  | RegisterLockFailure
 
 interface CompanyRun {
   id: string
@@ -394,6 +431,16 @@ async function loadCompanyRuns(
     .eq('company_id', companyId)
   if (error) return { error: error.message }
   return { runs: ((Array.isArray(data) ? data : []) as CompanyRun[]).slice().sort(byPeriod) }
+}
+
+/** The company's runs for several plans in one write (RegisterRunsSnapshot). */
+export async function loadRegisterRuns(
+  supabase: SupabaseClient,
+  companyId: string,
+): Promise<{ ok: true; snapshot: RegisterRunsSnapshot } | RegisterLockFailure> {
+  const loaded = await loadCompanyRuns(supabase, companyId)
+  if ('error' in loaded) return internal(loaded.error)
+  return { ok: true, snapshot: { runs: loaded.runs } }
 }
 
 /**
@@ -638,14 +685,34 @@ function rowRefusal(runs: CompanyRun[], row: RegisterRow, employeeRuns?: Readonl
   return { run, date: row.date, reason: runIsSettled(run) ? 'read_by_settled_run' : 'run_not_settled' }
 }
 
+/**
+ * The drafts that would hold a day had they been approved: the lock's own
+ * rule (`holder`, the run it refuses a day for), asked with one draft at a
+ * time taken as approved.
+ */
+function draftReaders<T>(
+  runs: CompanyRun[],
+  days: readonly T[],
+  holder: (runs: CompanyRun[], day: T) => CompanyRun | null | undefined,
+): string[] {
+  return runs
+    .filter((run) => run.status === 'draft')
+    .filter((draft) => {
+      const approved = runs.map((run) => (run.id === draft.id ? { ...run, status: 'approved' } : run))
+      return days.some((day) => holder(approved, day)?.id === draft.id)
+    })
+    .map((draft) => draft.id)
+}
+
 function toRegisterRows(kind: RegisterKind, data: unknown): RegisterRow[] {
   const rows = (Array.isArray(data) ? data : []) as Array<{
     absence_date?: string
     work_date?: string
+    input_date?: string
     carried_to_run_id?: string | null
   }>
   return rows.map((row) => ({
-    date: (kind === 'absence' ? row.absence_date : row.work_date) as string,
+    date: (kind === 'absence' ? row.absence_date : kind === 'worked' ? row.work_date : row.input_date) as string,
     carried_to_run_id: row.carried_to_run_id ?? null,
   }))
 }
@@ -654,8 +721,25 @@ function toRegisterRows(kind: RegisterKind, data: unknown): RegisterRow[] {
 async function loadExistingRows(
   supabase: SupabaseClient,
   companyId: string,
-  args: { kind: RegisterKind; employeeId: string; dates: string[]; absenceType?: string },
+  args: { kind: RegisterKind; employeeId: string; dates: string[]; absenceType?: string; payInputKey?: PayInputKey },
 ): Promise<{ rows: RegisterRow[] } | { error: string }> {
+  if (args.kind === 'pay_input') {
+    let inputQuery = supabase
+      .from('salary_pay_inputs')
+      .select('input_date, carried_to_run_id')
+      .eq('company_id', companyId)
+      .eq('employee_id', args.employeeId)
+      .in('input_date', args.dates)
+    if (args.payInputKey) {
+      inputQuery = inputQuery
+        .eq('pay_type_id', args.payInputKey.payTypeId)
+        .eq('source', args.payInputKey.source)
+        .eq('external_ref', args.payInputKey.externalRef)
+    }
+    const { data, error } = await inputQuery
+    if (error) return { error: error.message }
+    return { rows: toRegisterRows('pay_input', data) }
+  }
   if (args.kind === 'absence') {
     let query = supabase
       .from('salary_absence_days')
@@ -682,11 +766,26 @@ async function loadExistingRows(
 async function loadRangeRows(
   supabase: SupabaseClient,
   companyId: string,
-  args: { kind: RegisterKind; employeeId: string; from: string; to: string; absenceType?: string },
+  args: { kind: RegisterKind; employeeId: string; from: string; to: string; absenceType?: string; payInputSource?: string },
 ): Promise<{ rows: RegisterRow[] } | { error: string }> {
   // Every row of the range, past PostgREST's 1 000-row page: a row left
   // unread would be deleted without its lock being judged.
   try {
+    if (args.kind === 'pay_input') {
+      const data = await fetchAllRows<{ input_date: string; carried_to_run_id: string | null }>(({ from, to }) => {
+        let inputQuery = supabase
+          .from('salary_pay_inputs')
+          .select('input_date, carried_to_run_id')
+          .eq('company_id', companyId)
+          .eq('employee_id', args.employeeId)
+          .gte('input_date', args.from)
+          .lte('input_date', args.to)
+        if (args.payInputSource) inputQuery = inputQuery.eq('source', args.payInputSource)
+        // id is unique: a total order for paging.
+        return inputQuery.order('input_date').order('id').range(from, to)
+      })
+      return { rows: toRegisterRows('pay_input', data) }
+    }
     if (args.kind === 'absence') {
       const data = await fetchAllRows<{ absence_date: string; carried_to_run_id: string | null }>(({ from, to }) => {
         let query = supabase
@@ -815,8 +914,8 @@ async function checkLaterRun(
   }
   const payslip = args.payslips.get(target.id)
   if (!payslip) return invalid('employee_not_on_run')
-  // The employee's own pay type, as the calculation prices it, else the payslip's.
-  const payType = payslip.employee?.salary_type ?? payslip.salary_type ?? null
+  // The pay type the calculation prices the payslip on (a correction's own).
+  const payType = pricedPayType(target, payslip.salary_type, payslip.employee?.salary_type)
 
   // What a late day settles is what its own period paid: a full monthly
   // salary to deduct from, or hours never paid. The payslip of the run that
@@ -831,7 +930,11 @@ async function checkLaterRun(
       if (args.kind === 'absence') return invalid('not_paid_then', { periodRun })
       continue
     }
-    if (slip.salary_type && payType && slip.salary_type !== payType) return invalid('pay_type_changed', { periodRun })
+    // A pay input carries its own quantity and price: what it pays does not
+    // depend on how the employee was paid then.
+    if (args.kind !== 'pay_input' && slip.salary_type && payType && slip.salary_type !== payType) {
+      return invalid('pay_type_changed', { periodRun })
+    }
   }
 
   // Hourly pay deducts nothing for a VAB or parental day: the frånvarouppgift
@@ -876,15 +979,19 @@ export async function planRegisterUpsert(
     dates: readonly string[]
     /** Absence only: the natural key is (employee, date, type). */
     absenceType?: string
+    /** Pay inputs only: the natural key is (employee, date, pay type, source, external_ref). */
+    payInputKey?: PayInputKey
     /** The later run (a draft) that takes the late days among the dates. */
     carriedToRunId?: string | null
+    /** The company's runs, when the caller plans several writes on them (loadRegisterRuns). */
+    companyRuns?: RegisterRunsSnapshot
   },
 ): Promise<RegisterUpsertPlanResult> {
   const dates = Array.from(new Set(args.dates)).sort()
-  const plan: RegisterUpsertPlan = { carriedTo: new Map(), carriedReaderRunIds: [] }
+  const plan: RegisterUpsertPlan = { carriedTo: new Map(), carriedReaderRunIds: [], draftReaderRunIds: [] }
   if (dates.length === 0) return { ok: true, plan }
 
-  const loaded = await loadCompanyRuns(supabase, companyId)
+  const loaded = args.companyRuns ? { runs: args.companyRuns.runs as CompanyRun[] } : await loadCompanyRuns(supabase, companyId)
   if ('error' in loaded) return internal(loaded.error)
   const { runs } = loaded
   const employeeRunsLoad = await loadEmployeeRuns(supabase, companyId, args.employeeId)
@@ -896,6 +1003,7 @@ export async function planRegisterUpsert(
     employeeId: args.employeeId,
     dates,
     absenceType: args.absenceType,
+    payInputKey: args.kind === 'pay_input' ? args.payInputKey : undefined,
   })
   if ('error' in existing) return internal(existing.error)
   const existingByDate = new Map(existing.rows.map((row) => [row.date, row]))
@@ -1026,6 +1134,14 @@ export async function planRegisterUpsert(
   }
 
   plan.carriedReaderRunIds = Array.from(readers)
+  const drafts = new Set(
+    draftReaders(runs, dates, (asRead, date) => {
+      const row = existingByDate.get(date)
+      return row ? rowRefusal(asRead, row, employeeRuns)?.run : newDayWindowRun(asRead, date, paidByCorrected, employeeRuns)
+    }),
+  )
+  if (lateDates.length > 0 && args.carriedToRunId) drafts.add(args.carriedToRunId)
+  plan.draftReaderRunIds = Array.from(drafts)
   return { ok: true, plan }
 }
 
@@ -1038,11 +1154,19 @@ export async function planRegisterUpsert(
 export async function checkRegisterRangeDelete(
   supabase: SupabaseClient,
   companyId: string,
-  args: { kind: RegisterKind; employeeId: string; from: string; to: string; absenceType?: string },
+  args: {
+    kind: RegisterKind
+    employeeId: string
+    from: string
+    to: string
+    absenceType?: string
+    /** Pay inputs only: judge the rows one sender sent. */
+    payInputSource?: string
+  },
 ): Promise<RegisterDeleteCheckResult> {
   const loadedRows = await loadRangeRows(supabase, companyId, args)
   if ('error' in loadedRows) return internal(loadedRows.error)
-  if (loadedRows.rows.length === 0) return { ok: true, carriedReaderRunIds: [] }
+  if (loadedRows.rows.length === 0) return { ok: true, carriedReaderRunIds: [], draftReaderRunIds: [] }
 
   const loaded = await loadCompanyRuns(supabase, companyId)
   if ('error' in loaded) return internal(loaded.error)
@@ -1063,5 +1187,9 @@ export async function checkRegisterRangeDelete(
   }
   const locked = lockFailure(refusals, runs, new Set())
   if (locked) return locked
-  return { ok: true, carriedReaderRunIds: Array.from(readers) }
+  return {
+    ok: true,
+    carriedReaderRunIds: Array.from(readers),
+    draftReaderRunIds: draftReaders(runs, loadedRows.rows, (asRead, row) => rowRefusal(asRead, row, employeeRunsLoad.runs)?.run),
+  }
 }

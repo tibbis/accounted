@@ -15,6 +15,8 @@ import {
   EfDeclarationNotApplicableError,
   R29_FROM_BOOKED_RESULT,
 } from '../enskild-firma/ef-declaration-preview'
+import { PENSIONSSPARANDE_BOOKED_AS_COST } from '../enskild-firma/pensionssparande-calculator'
+import { R44_R46_NOT_COMPUTED, R48_TO_R24_NEXT_YEAR } from '../enskild-firma/ink1-transfers'
 
 // The real NE engine runs on top of a mocked trial balance, so the preview
 // base is whatever NE R11 says for these rows.
@@ -50,19 +52,27 @@ function useRows(rowsFor: (closingEntry: string | undefined) => Row[]) {
 
 /**
  * Table-routed mock: companies.entity_type, the fiscal period row, and the
- * company_settings row the NE engine reads its form from.
+ * company_settings row the NE engine reads its form and the firm's
+ * personnummer from (born 1980 unless the test says otherwise).
  */
-function makeSupabase(entityType: string | null, settingsEntityType: string | null = 'enskild_firma') {
+function makeSupabase(
+  entityType: string | null,
+  settingsEntityType: string | null = 'enskild_firma',
+  orgNumber = '800374-0118',
+  period: typeof PERIOD = PERIOD,
+) {
   const reads: string[] = []
   const rows: Record<string, unknown> = {
     companies: entityType ? { entity_type: entityType } : null,
-    fiscal_periods: { ...PERIOD, is_closed: false },
-    company_settings: settingsEntityType ? { entity_type: settingsEntityType, org_number: '800374-0118' } : null,
+    fiscal_periods: { ...period, is_closed: false },
+    company_settings: settingsEntityType ? { entity_type: settingsEntityType, org_number: orgNumber } : null,
   }
   const from = vi.fn((table: string) => {
     reads.push(table)
     const chain: Record<string, unknown> = {}
-    for (const name of ['select', 'eq']) chain[name] = () => chain
+    for (const name of ['select', 'eq', 'not', 'order']) chain[name] = () => chain
+    // The NE engine's paged read of the class 3 momskoder: none here.
+    chain.range = async () => ({ data: [], error: null })
     chain.maybeSingle = async () => ({ data: rows[table] ?? null, error: null })
     chain.single = async () => ({ data: rows[table] ?? null, error: null })
     return chain
@@ -157,6 +167,19 @@ describe('computeEfDeclarationPreview: base is NE R11', () => {
     }
   })
 
+  it('takes R11, R13 and R14 from a declaration the caller passes, without building another', async () => {
+    const { supabase } = makeSupabase('enskild_firma')
+    const ne = await generateNEDeclaration(supabase, 'co-1', 'fp-1')
+    vi.mocked(generateTrialBalance).mockClear()
+    const passed = { ...ne, rutor: { ...ne.rutor, R11: 90_000 }, sida2: { ...ne.sida2, R13: 4_000, R14: 1_000 } }
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { pfondDesiredAmount: 0 }, passed)
+
+    expect(generateTrialBalance).not.toHaveBeenCalled()
+    expect(preview.bookedSurplus).toBe(90_000)
+    expect(preview.rutor).toMatchObject({ R12: 90_000, R13: 4_000, R14: 1_000, R29: 93_000 })
+  })
+
   it('computes egenavgifter on that base', async () => {
     const { supabase } = makeSupabase('enskild_firma')
 
@@ -166,6 +189,80 @@ describe('computeEfDeclarationPreview: base is NE R11', () => {
 
     expect(egenavgifter?.computation).toMatchObject({ surplusBeforeEgenavgifter: 130_000 })
     expect(preview.rutor).toMatchObject({ R29: 130_000, R42: 130_000, R43: 32_500 })
+  })
+})
+
+describe('computeEfDeclarationPreview: R42 under 1 000 kr', () => {
+  // One sale of 900 kr, no periodiseringsfond: R42 = 900. No egenavgifter are
+  // taken under 1 000 kr (socialavgiftslagen 3 kap. 14 §), and Skatteverket's
+  // NE instruction for R42: "Du behöver inte göra något schablonavdrag i ruta 43".
+  it('makes no schablonavdrag in R43 and carries all of R42 to R47', async () => {
+    useRows(() => [row('3001', 'credit', 900)])
+    const { supabase } = makeSupabase('enskild_firma')
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { pfondDesiredAmount: 0 })
+
+    expect(preview.rutor).toMatchObject({ R42: 900, R43: 0, R47: 900, R48: 0 })
+  })
+})
+
+describe('computeEfDeclarationPreview: the egenavgift category from the birth year (Skatteverket, inkomstår 2025 and 2026)', () => {
+  // NE R11 = 120 000 (one sale), no periodiseringsfond: R42 = 120 000. The
+  // numbers are fictitious (check digits 0000).
+  const PERIOD_2026 = { id: 'fp-1', name: '2026', period_start: '2026-01-01', period_end: '2026-12-31' }
+  const egenavgifterOf = (items: Array<{ kind: string; warnings: string[] }>) => items.find((i) => i.kind === 'egenavgifter')!
+
+  it('uses 10 % for an owner born 1938-1958 who has chosen no category', async () => {
+    const { supabase } = makeSupabase('enskild_firma', 'enskild_firma', '500615-0000', PERIOD_2026)
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { pfondDesiredAmount: 0 })
+
+    expect(preview.egenavgiftCategory).toEqual({ category: 'pensioner', source: 'birth_year', birthYear: 1950 })
+    expect(preview.rutor).toMatchObject({ R42: 120_000, R43: 12_000 })
+    expect(egenavgifterOf(preview.items).warnings.join(' ')).toMatch(/födelseår 1950.*inkomstår 2026.*10,21 procent/)
+  })
+
+  it('uses 0 % for an owner born 1937 or earlier, the over-100 plus included', async () => {
+    const { supabase } = makeSupabase('enskild_firma', 'enskild_firma', '250615+0000')
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { pfondDesiredAmount: 0 })
+
+    expect(preview.egenavgiftCategory).toEqual({ category: 'none', source: 'birth_year', birthYear: 1925 })
+    expect(preview.rutor.R43).toBe(0)
+  })
+
+  it('keeps the category the owner chose and says what the birth year gives', async () => {
+    const { supabase } = makeSupabase('enskild_firma', 'enskild_firma', '500615-0000')
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { category: 'full', pfondDesiredAmount: 0 })
+
+    expect(preview.egenavgiftCategory).toEqual({ category: 'full', source: 'chosen', birthYear: 1950 })
+    expect(preview.rutor.R43).toBe(30_000)
+    expect(egenavgifterOf(preview.items).warnings.join(' ')).toMatch(/Kontrollera vald kategori/)
+  })
+
+  it('stays full for an owner born 1959 or later and for a firm number with no birth year', async () => {
+    const young = await computeEfDeclarationPreview(makeSupabase('enskild_firma').supabase, 'co-1', 'fp-1', { pfondDesiredAmount: 0 })
+    expect(young.egenavgiftCategory).toEqual({ category: 'full', source: 'birth_year', birthYear: 1980 })
+    expect(egenavgifterOf(young.items).warnings.join(' ')).not.toMatch(/födelseår/)
+
+    const legalPerson = await computeEfDeclarationPreview(
+      makeSupabase('enskild_firma', 'enskild_firma', '969000-0000').supabase,
+      'co-1',
+      'fp-1',
+      { pfondDesiredAmount: 0 },
+    )
+    expect(legalPerson.egenavgiftCategory).toEqual({ category: 'full', source: 'default', birthYear: null })
+    expect(legalPerson.rutor.R43).toBe(30_000)
+  })
+
+  it('never proposes passive: R38 stays allowed for an owner the birth year gives the reduced rate', async () => {
+    const { supabase } = makeSupabase('enskild_firma', 'enskild_firma', '500615-0000')
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { pensionPremiums: 10_000, pfondDesiredAmount: 0 })
+
+    // Born 1950, no category chosen: pensioner, not passive, so R38 is allowed.
+    expect(preview.rutor).toMatchObject({ R38: 10_000, R39: 2_426 })
   })
 })
 
@@ -430,7 +527,14 @@ describe('computeEfDeclarationPreview: NE sida 2 from R29 to R43 (SKV 2161)', ()
       // Before this fix R43 was 25 % of R11 + R40 - R41 = 126 250, with
       // every deduction above it left out.
       R43: 33_570,
+      R47: 100_710, // R42 - R43, R44-R46 not computed
+      R48: 0,
     })
+    expect(preview.ink1.map((row) => [row.ruta, row.punkt, row.amount])).toEqual([
+      ['R47', '10.1', 100_710],
+      ['R30', '11.1', 79_600],
+      ['R36', '12.1', 200_000],
+    ])
     expect(preview.items.map((i) => [i.ne_ruta, i.amount])).toEqual([
       ['R30', 79_600],
       ['R32', 50_000],
@@ -442,6 +546,29 @@ describe('computeEfDeclarationPreview: NE sida 2 from R29 to R43 (SKV 2161)', ()
       { faltkod: '8009', label: 'Kapitalunderlag för räntefördelning (positivt)', amount: 1_000_000 },
       { faltkod: '8012', label: 'Kapitalunderlag expansionsfond (positivt)', amount: 400_000 },
     ])
+  })
+
+  it('puts a loss in R48 for punkt 10.2, says it goes to R24 next year, and names what R47 and R48 leave out', async () => {
+    useRows(() => [row('3001', 'credit', 20_000), row('5010', 'debit', 50_000)])
+    const { supabase } = makeSupabase('enskild_firma')
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { kapitalunderlag: 0 })
+
+    expect(preview.rutor).toMatchObject({ R42: -30_000, R43: 0, R47: 0, R48: 30_000 })
+    expect(preview.ink1).toEqual([{ ruta: 'R48', punkt: '10.2', label: 'Underskott av aktiv näringsverksamhet', amount: 30_000 }])
+    expect(preview.warnings).toContain(R48_TO_R24_NEXT_YEAR)
+    expect(preview.warnings).toContain(R44_R46_NOT_COMPUTED)
+  })
+
+  it('sends a passive överskott to punkt 10.3', async () => {
+    const { supabase } = makeSupabase('enskild_firma')
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { category: 'passive', kapitalunderlag: 0, pfondDesiredAmount: 0 })
+
+    // R42 120 000, schablonavdrag 20 % = 24 000.
+    expect(preview.rutor).toMatchObject({ R47: 96_000, R48: 0 })
+    expect(preview.ink1).toEqual([{ ruta: 'R47', punkt: '10.3', label: 'Överskott av passiv näringsverksamhet', amount: 96_000 }])
+    expect(preview.warnings).not.toContain(R48_TO_R24_NEXT_YEAR)
   })
 
   it('caps R30 at R29 and reports the saved fördelningsbelopp under Övriga uppgifter', async () => {
@@ -490,6 +617,27 @@ describe('computeEfDeclarationPreview: NE sida 2 from R29 to R43 (SKV 2161)', ()
     expect(preview.items.map((i) => i.ne_ruta)).toEqual(['R34', 'R38', 'R43'])
   })
 
+  // Skatteverket on R13: "Om du har bokfört pensionsförsäkringspremier ska
+  // beloppet skrivas in här. Den som betalat premien drar av det belopp som
+  // får dras av i R38." The books cannot say whether the owner's premium was
+  // booked as a cost, so every claimed R38 carries the text: a premium left
+  // in the booked result and taken again in R38 is deducted twice.
+  it('quotes the R13 text with every R38 claim, and says nothing without one', async () => {
+    useRows(() => [row('3001', 'credit', 400_000)])
+    const { supabase } = makeSupabase('enskild_firma')
+
+    const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1', { pensionPremiums: 50_000 })
+    const card = preview.items.find((item) => item.kind === 'pensionssparande')
+    expect(card!.warnings).toContain(PENSIONSSPARANDE_BOOKED_AS_COST)
+    expect(PENSIONSSPARANDE_BOOKED_AS_COST).toContain(
+      '"Om du har bokfört pensionsförsäkringspremier ska beloppet skrivas in här. Den som betalat premien drar av det belopp som får dras av i R38."',
+    )
+
+    const without = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1')
+    expect(without.items.some((item) => item.kind === 'pensionssparande')).toBe(false)
+    expect(JSON.stringify(without)).not.toContain('Skatteverket om R13')
+  })
+
   it('allows no pension avdrag for passive näringsverksamhet', async () => {
     useRows(() => [row('3001', 'credit', 400_000)])
     const { supabase } = makeSupabase('enskild_firma')
@@ -503,14 +651,16 @@ describe('computeEfDeclarationPreview: NE sida 2 from R29 to R43 (SKV 2161)', ()
     const card = preview.items.find((item) => item.kind === 'pensionssparande')
     expect(card?.amount).toBe(0)
     expect(card?.warnings[0]).toContain('passiv näringsverksamhet')
+    // No avdrag at all, so a premium booked as a cost goes back in R13 too.
+    expect(card?.warnings).toContain(PENSIONSSPARANDE_BOOKED_AS_COST)
   })
 
-  it('tells the owner that R13-R28 are not included', async () => {
+  it('tells the owner that R13-R28 and R44-R46 are not included', async () => {
     const { supabase } = makeSupabase('enskild_firma')
 
     const preview = await computeEfDeclarationPreview(supabase, 'co-1', 'fp-1')
 
-    expect(preview.warnings).toEqual([R29_FROM_BOOKED_RESULT])
+    expect(preview.warnings).toEqual([R29_FROM_BOOKED_RESULT, R44_R46_NOT_COMPUTED])
     expect(preview.ovrigaUppgifter).toEqual([])
   })
 })

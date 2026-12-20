@@ -13,13 +13,18 @@ import { CreateJournalEntrySchema } from '@/lib/api/schemas'
 import { updateDraftJournalEntry } from '@/lib/core/bookkeeping/journal-entry-edits'
 import { sessionFailureResponse } from '@/lib/operations/session'
 import { bookkeepingErrorResponse } from '@/lib/bookkeeping/errors'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
 import { reanchorOrphanedSupplierInvoiceDocuments } from '@/lib/core/documents/supplier-invoice-underlag'
-import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { dbError } from '@/lib/errors/db-error'
+import { foreignKeyRefusal } from '@/lib/errors/foreign-key-refusal'
 import { conflictCode } from '@/lib/errors/structured-errors'
 import {
   SIE_DELETE_BLOCK_CODE,
+  SPEND_ITEM_DELETE_BLOCK_CODE,
   readSieDeleteBlock,
   sieDeleteBlockFromDbError,
+  spendItemDeleteBlockOf,
 } from '@/lib/core/bookkeeping/voucher-delete-guard'
 
 const logger = createLogger('journal-entries')
@@ -45,7 +50,7 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
       )
     }
 
-    return NextResponse.json({ data })
+    return NextResponse.json({ data: await withAllLines(supabase, data) })
   },
 )
 
@@ -66,12 +71,17 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
   //   - customer invoice payments: the TS sync below. Their remaining_amount
   //     is the ROT/RUT customer share defined once in
   //     lib/bookkeeping/customer-share.ts, which is not duplicated into SQL.
-  const { data: entryBefore } = await supabase
+  //
+  // This read and the linked documents' read below stop the delete when they
+  // fail: read as nothing, the delete would go ahead without the payment sync
+  // or the document re-anchoring that hang on them.
+  const { data: entryBefore, error: entryBeforeError } = await supabase
     .from('journal_entries')
     .select('id, source_type, source_id, import_batch_id, reverses_id')
     .eq('id', id)
     .eq('company_id', companyId)
-    .single()
+    .maybeSingle()
+  if (entryBeforeError) return errorResponse(dbError(entryBeforeError, 'Journal entry'), log, { requestId })
 
   // An SIE-imported verifikat, or the storno of an undone SIE import, is
   // never deletable: the database refuses it (retain_sie_batch_entry,
@@ -104,11 +114,12 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
   // afterwards, or the invoice's remaining verifikat is left showing the PDF
   // while every missing-underlag surface (which requires an anchored doc)
   // keeps warning "Underlag saknas" with no way for the user to resolve it.
-  const { data: linkedDocs } = await supabase
+  const { data: linkedDocs, error: linkedDocsError } = await supabase
     .from('document_attachments')
     .select('id')
     .eq('company_id', companyId)
     .eq('journal_entry_id', id)
+  if (linkedDocsError) return errorResponse(dbError(linkedDocsError, 'Linked documents'), log, { requestId })
 
   const { data, error } = await supabase.rpc('delete_last_voucher', {
     p_company_id: companyId,
@@ -132,6 +143,22 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
         requestId,
         details: { entry_id: id },
       })
+    }
+    // A card expense's verifikat (spend_item_entry_delete_refusal): the one
+    // it is linked to, corrected by storno, or a storno that released it,
+    // which stays. Refused by its registered name, answered as a 409.
+    const spendBlock = error.code === 'PT409' ? spendItemDeleteBlockOf(conflictCode(error.message)) : null
+    if (spendBlock) {
+      return errorResponseFromCode(SPEND_ITEM_DELETE_BLOCK_CODE[spendBlock], log, {
+        requestId,
+        details: { entry_id: id },
+      })
+    }
+    // A register still points at the verifikat (a periodisering, an asset or
+    // a payroll run): its foreign key refuses the delete on purpose, and the
+    // mapped sentence names the register's own way back.
+    if (foreignKeyRefusal(error)?.code === 'JOURNAL_ENTRY_DELETE_BLOCKED_BY_REGISTER') {
+      return errorResponse(error, log, { requestId, details: { entry_id: id } })
     }
     logger.error('delete_last_voucher failed', { entryId: id, error })
     return NextResponse.json(

@@ -86,6 +86,23 @@ import {
   employeesWorkedDaysList,
   employeesWorkedDaysUpsert,
 } from './salary-employee-setup'
+import { salaryPayInputsDelete, salaryPayInputsList, salaryPayInputsUpsert } from './salary-pay-inputs'
+import {
+  salaryAbsenceRequestsDecide,
+  salaryAbsenceRequestsList,
+  salaryWorkedHoursReportsDecide,
+  salaryWorkedHoursReportsList,
+} from './salary-employee-reports'
+import {
+  salaryPremiumRulesCreate,
+  salaryPremiumRulesDelete,
+  salaryPremiumRulesList,
+  salaryPremiumRulesUpdate,
+  salaryRunsDelete,
+} from './salary-premium-rules'
+import { salaryCycleGet } from './salary-cycle'
+import { salaryRunsReviewGet } from './salary-run-review'
+import { salaryPayTypesCreate, salaryPayTypesList, salaryPayTypesUpdate } from './salary-pay-types'
 import { salaryRunsPaymentFilesList } from './salary-payment-files'
 import { salaryRunsPrepareBankPayment } from './salary-run-bank-payment'
 import { salaryForaReportGet } from './salary-fora-report'
@@ -99,6 +116,7 @@ import { invoicesCancel } from './invoice-cancel'
 import { invoicesLinkCreditNote } from './invoice-credit-link'
 import { invoicesUnderlagAttach, invoicesUnderlagDetach, invoicesUnderlagList } from './invoice-underlag'
 import { invoicesSendPaymentConfirmation } from './invoice-payment-confirmation'
+import { invoicesSendDigitalMailbox } from './invoice-digital-mailbox'
 import { invoicesAttachmentsAttach, invoicesAttachmentsDetach, invoicesAttachmentsList } from './invoice-attachments'
 import { invoicesLatePaymentInterestGet } from './late-payment-interest'
 import {
@@ -152,10 +170,12 @@ import {
 } from './supplier-payment-batches'
 import {
   paymentOrdersApprove,
+  paymentOrdersAttest,
   paymentOrdersCancel,
   paymentOrdersGet,
   paymentOrdersList,
   paymentOrdersPrepare,
+  paymentOrdersRequestApproval,
   paymentOrdersUnapprove,
   paymentsAvailability,
   paymentsSigningLink,
@@ -224,6 +244,7 @@ import {
   journalEntriesStrikeLines,
   journalEntriesUpdateDraft,
   journalEntriesCancelDraft,
+  journalEntriesPostDraft,
 } from './journal-entries'
 import { accrualSchedulesCancel, accrualSchedulesCreate, accrualSchedulesReplan } from './accrual-schedules'
 import {
@@ -252,8 +273,9 @@ import {
 import { vatCheckReviewsMark } from './vat-check-reviews'
 import { vatMomsredovisningMarksMark, vatMomsredovisningMarksWithdraw } from './vat-momsredovisning-marks'
 import { agiFilingsMark } from './agi-filings'
-import { deadlinesComplete, deadlinesCreate, deadlinesDelete, deadlinesList } from './deadlines'
+import { deadlinesComplete, deadlinesCreate, deadlinesDelete, deadlinesFyllnadsinbetalningEstimate, deadlinesList } from './deadlines'
 import { byraTasksComplete, byraTasksCreate, byraTasksRemove, byraTasksUpdate } from './byra-tasks'
+import { clientLinksSend } from './client-links'
 import { counterpartyTemplatesRename, counterpartyTemplatesUpdate } from './counterparty-templates'
 import { arsredovisningFiles } from './arsredovisning-files'
 import {
@@ -290,7 +312,7 @@ import {
   posSalesUpdateSettings,
   posSalesVenuesList,
 } from './pos-sales'
-import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersCreateInvoice, webshopOrdersGet, webshopOrdersList, webshopOrdersOssUnderlag } from './webshop-orders'
+import { webshopOrdersBook, webshopOrdersBookDay, webshopOrdersCreateInvoice, webshopOrdersGet, webshopOrdersImport, webshopOrdersList, webshopOrdersOssUnderlag } from './webshop-orders'
 import { SPEND_OPERATIONS_LIST } from './spend'
 import { COLLECTIONS_OPERATION_LIST } from './collections'
 import { PACKAGE_OPERATIONS } from './packages'
@@ -403,6 +425,29 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   employeesRecurringLinesUpdate,
   employeesRecurringLinesDelete,
   employeesDelete,
+  // salary-pay-types (löneartsregister)
+  salaryPayTypesList,
+  salaryPayTypesCreate,
+  salaryPayTypesUpdate,
+  // salary-pay-inputs (löneunderlag from other systems)
+  salaryPayInputsList,
+  salaryPayInputsUpsert,
+  salaryPayInputsDelete,
+  // salary-employee-reports (what employees report through their own login)
+  salaryAbsenceRequestsList,
+  salaryAbsenceRequestsDecide,
+  salaryWorkedHoursReportsList,
+  salaryWorkedHoursReportsDecide,
+  // salary-premium-rules (OB and övertid rules; deleting a draft run)
+  salaryPremiumRulesList,
+  salaryPremiumRulesCreate,
+  salaryPremiumRulesUpdate,
+  salaryPremiumRulesDelete,
+  salaryRunsDelete,
+  // salary-cycle (the month's payroll as a checklist)
+  salaryCycleGet,
+  // salary-run-review (Kontroll before approval)
+  salaryRunsReviewGet,
   // invoice-booking
   invoicesBook,
   invoicesBulkBook,
@@ -430,6 +475,8 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   invoicesPeppolReadiness,
   invoicesSendPeppol,
   invoicesPeppolDeliveries,
+  // Kivra and Billo (v1 only: gnubok_send_invoice stages the same send with its channel)
+  invoicesSendDigitalMailbox,
   peppolGetRegistration,
   peppolRegister,
   peppolRequestAccess,
@@ -478,11 +525,15 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   supplierPaymentBatchesGet,
   supplierPaymentBatchesFile,
   supplierPaymentBatchesCancel,
-  // payment-orders (bank payments; approve is v1 only, signing is a person's act: no door starts a BankID signing)
+  // payment-orders (bank payments; signing is a person's act: no door starts a BankID signing)
   paymentOrdersList,
   paymentOrdersGet,
   paymentOrdersPrepare,
   paymentOrdersApprove,
+  // MCP only, staged: an agent approves drafts to accounts paid before (v1 keeps payment-orders.approve)
+  paymentOrdersAttest,
+  // MCP only, staged: a person approves drafts to an account nobody confirmed, with BankID or in the app
+  paymentOrdersRequestApproval,
   paymentOrdersUnapprove,
   paymentOrdersCancel,
   // Bankgiro Lookup (premium, behind OPENPAYMENTS_BANKGIRO_LOOKUP): reads only.
@@ -545,6 +596,7 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   // journal-entries
   journalEntriesUpdateDraft,
   journalEntriesCancelDraft,
+  journalEntriesPostDraft,
   journalEntriesSetNote,
   journalEntriesSetEuSaleBuyer,
   journalEntriesCorrectMetadata,
@@ -593,11 +645,15 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   // MCP only: the dashboard removes a deadline, and adds one by hand, through the same services.
   deadlinesDelete,
   deadlinesCreate,
+  // v1 and MCP: the deadlines page reads the same estimate (GET /api/tax-deadlines/fyllnadsinbetalning).
+  deadlinesFyllnadsinbetalningEstimate,
   // byra-tasks (v1 and MCP, written directly: the dashboard's Uppgifter writes through the same service, #4166)
   byraTasksCreate,
   byraTasksUpdate,
   byraTasksRemove,
   byraTasksComplete,
+  // client-links (v1 only: a firm's own portal sends the client connect link, as Skicka länk on Klienter does)
+  clientLinksSend,
   // counterparty-templates (MCP only: Bokföringsregler and the settings panel
   // change a rule through the same service)
   counterpartyTemplatesRename,
@@ -638,10 +694,12 @@ const CORE_OPERATIONS: readonly AnyOperation[] = [
   posSalesDayBook,
   posSalesClearingBalance,
   posSalesFetch,
-  // webshop-orders (Shopify, WooCommerce, Zettle): read the synced rows, book one with the caller's lines,
-  // book a day and payment method as one verifikat, and the OSS underlag the booked orders add up to
+  // webshop-orders (Shopify, WooCommerce, Zettle, and stores that send their own): read the rows, send a
+  // store's orders and refunds (v1 only), book one with the caller's lines, book a day and payment method as
+  // one verifikat, and the OSS underlag the booked orders add up to
   webshopOrdersList,
   webshopOrdersGet,
+  webshopOrdersImport,
   webshopOrdersBook,
   webshopOrdersCreateInvoice,
   webshopOrdersBookDay,

@@ -17,6 +17,11 @@
  *    dedup across vouchers. This matters because a receipt linked to a posted
  *    verifikat becomes räkenskapsinformation and is undeletable
  *    (BFL 7 kap 2§ / WORM triggers).
+ *  - A Bokio upload an earlier run recorded against its file
+ *    (record_bokio_upload) is known to be on its verifikat without a
+ *    download. It used to be fetched again just to compare its content, so a
+ *    re-run of a whole archive met Bokio's rate limit and named a file that
+ *    was in place as one that could not be fetched.
  *  - Never adds to a verifikat that already carries underlag from another
  *    path (the underlag wizard, an API client, a manual upload): those are
  *    skipped without a download. Only this import's own earlier files let a
@@ -42,12 +47,15 @@
  *    once (ProviderConnectionRefusedError) instead of failing every file left.
  *    Nor is a write the database refuses the session in this company
  *    (refusedByCompanyContext): the slice ends before that file instead.
+ *    A link an SIE import in the company holds back for a moment (55P03 on
+ *    the verifikat's fiscal year row) is tried again after short waits
+ *    (retryWhileLocked) before it counts as failed.
  *
  * Driven from its own /import-documents route rather than the migration's
  * critical path: provider document APIs are rate-limited and a full sweep can
  * issue hundreds of download calls. Fortnox's voucher and supplier-invoice
- * files need the archive and connectfile scopes, which only the underlag
- * reconnect asks for; without them the customer invoice copies (below) still
+ * files need the archive and connectfile scopes, which a connection made
+ * before every login asked for them lacks; without them the customer invoice copies (below) still
  * come, and the files they hold back are reported.
  *
  * Fortnox keeps underlag in two places: on the verifikat (voucher file
@@ -168,6 +176,7 @@ import {
   isLiveCopy,
   resolveLiveDatedRef,
   type UnresolvedRefReason,
+  type VoucherRow,
 } from '@/lib/documents/voucher-ref-resolver'
 import {
   fetchInvoicesWithImportedCopy,
@@ -181,6 +190,7 @@ import {
   ExecutionBudgetExceeded,
   withExecutionDeadline,
 } from '@/lib/http/execution-budget'
+import { isLockNotAvailable, retryWhileLocked } from '@/lib/supabase/retry-while-locked'
 import { supportsUnderlagImport } from '@/lib/providers/underlag-import'
 import { isPeriodLocked } from '@/lib/documents/underlag-import'
 import { createLogger } from '@/lib/logger'
@@ -449,6 +459,8 @@ interface ProviderAttachment {
   ref: AttachmentRef | null
   /** The ref needs one more provider read (resolveRef) before it is known. */
   refPending?: boolean
+  /** The document an earlier run recorded this very file as (Bokio uploads). */
+  recordedDocumentId?: string
   /** A migrated customer invoice whose own PDF the sweep archives (Fortnox, Visma, Bokio). */
   customerInvoice?: CustomerInvoiceCopy
 }
@@ -577,11 +589,34 @@ function fileNameFor(
 }
 
 /**
+ * The document each Bokio upload was archived as by an earlier run, by upload
+ * id: what record_bokio_upload keeps, one document per upload for good.
+ */
+async function recordedBokioUploads(
+  supabase: SupabaseClient,
+  companyId: string,
+  accountKey: string,
+): Promise<Map<string, string>> {
+  const records = await fetchAllRows<{ id: string; source_id: string; target_id: string }>(({ from, to }) =>
+    supabase
+      .from('migration_source_records')
+      .select('id, source_id, target_id')
+      .eq('company_id', companyId)
+      .eq('provider', 'bokio')
+      .eq('account_key', accountKey)
+      .eq('resource', 'uploads')
+      .order('id', { ascending: true })
+      .range(from, to),
+  )
+  return new Map(records.map((record) => [record.source_id, record.target_id]))
+}
+
+/**
  * Bokio: the uploads behind each verifikat, and the customer invoices' and
  * credit notes' own PDFs (importedCustomerInvoiceCopies). No resolveRef: a
  * copy goes on the verifikat the migration linked the invoice to, or on the
- * invoice only. The copies' listing is a database read; a failed one fails
- * the call, which is retried as a whole.
+ * invoice only. The copies' listing and the recorded uploads are database
+ * reads; a failed one fails the call, which is retried as a whole.
  */
 function bokioSource(
   client: BokioClient,
@@ -598,10 +633,11 @@ function bokioSource(
 
   return {
     async list() {
-      const [uploads, voucherIndex, customerInvoiceCopies] = await Promise.all([
+      const [uploads, voucherIndex, customerInvoiceCopies, recordedUploads] = await Promise.all([
         fetchBokioUploads(client, accessToken, providerCompanyId),
         fetchBokioVoucherIndex(client, accessToken, providerCompanyId),
         importedCustomerInvoiceCopies(supabase, companyId, 'bokio', accountKey),
+        recordedBokioUploads(supabase, companyId, accountKey),
       ])
 
       const attachments = uploads
@@ -614,6 +650,7 @@ function bokioSource(
           fileNameIsBaseName: true,
           declaredContentType: upload.contentType,
           ref: voucherIndex.get(upload.journalEntryId as string) ?? null,
+          recordedDocumentId: recordedUploads.get(upload.id),
         }))
       return { attachments: [...attachments, ...customerInvoiceCopies], unreachable: [] }
     },
@@ -1059,7 +1096,7 @@ interface ExistingAttachmentRow {
 /**
  * Every document_attachments row of the company, in id order, for the dedup
  * sets each slice builds. Keyset pages: each page is the next thousand ids
- * after the last one read, a range of idx_document_attachments_company_id_id.
+ * after the last one read, a range of document_attachments_company_id_id_key.
  * The offset pages this replaces made every page fetch and sort all of the
  * company's rows again (27 pages of 26 000 rows in 7 300 heap blocks for the
  * largest archive), and a page that met a cold cache passed the 8 s
@@ -1296,29 +1333,56 @@ export async function importProviderDocuments(
       .filter((r) => r.journal_entry_id != null)
       .map((r) => [attachmentKey(r.sha256_hash, r.journal_entry_id as string), r.id]),
   )
-  // Content an earlier run archived on a copy a re-run migration has since
-  // reversed (#51). The run before the re-run recorded each Bokio upload
-  // against that document, and record_bokio_upload keeps an upload's first
-  // document, so it refuses the live copy's document for the same upload.
-  const reversedEntryIds = new Set(vouchers.filter((voucher) => !isLiveCopy(voucher)).map((voucher) => voucher.id))
-  const contentOnReversedCopy = new Set(
-    existingAttachments
-      .filter((row) => row.journal_entry_id != null && reversedEntryIds.has(row.journal_entry_id))
-      .map((row) => row.sha256_hash),
-  )
-  const recordUpload = async (uploadId: string, documentId: string, sha256: string) => {
+  const existingById = new Map(existingAttachments.map((row) => [row.id, row]))
+  /**
+   * The document that holds this attachment on that verifikat, known from what
+   * an earlier run recorded and not from a download. By the recorded file's
+   * content: after a re-sync the record keeps naming the document on the
+   * reversed copy, while the live copy holds the same content in its own.
+   */
+  const recordedOn = (
+    attachment: ProviderAttachment,
+    journalEntryId: string,
+  ): { documentId: string; sha256: string } | null => {
+    const row = attachment.recordedDocumentId ? existingById.get(attachment.recordedDocumentId) : undefined
+    if (!row) return null
+    const documentId =
+      row.journal_entry_id === journalEntryId
+        ? row.id
+        : seenAttachments.get(attachmentKey(row.sha256_hash, journalEntryId))
+    return documentId ? { documentId, sha256: row.sha256_hash } : null
+  }
+  /**
+   * Tells the database which document holds this Bokio upload, `documentId`
+   * being the file on the verifikat at hand. record_bokio_upload keeps the
+   * first document an upload was recorded against, for good
+   * (supplier-invoice completion takes it), and refuses any other. The same
+   * upload comes back on another verifikat when Bokio lists it under another
+   * verifikat than before (one that corrects the first), when a re-run
+   * migration reversed the first copy (#51), or when a storno correction
+   * carried the first file onto its correction. This verifikat then holds
+   * its own copy (the same content may back several verifikat), and the
+   * upload is recorded as its first document again, which holds the same
+   * file. A record this run does not know, or other content under the same
+   * upload id, is still refused and counts as failed.
+   */
+  const recordUpload = async (attachment: ProviderAttachment, documentId: string, sha256: string) => {
     if (provider !== 'bokio') return
+    const recorded = attachment.recordedDocumentId ? existingById.get(attachment.recordedDocumentId) : undefined
+    const sameFile = recorded?.sha256_hash === sha256
+    // The database accepts the first document again while it is on a verifikat.
+    const firstDocument = sameFile && recorded?.journal_entry_id ? recorded.id : null
     const { error } = await supabase.rpc('record_bokio_upload', {
-      p_company_id: companyId, p_consent_id: consentId, p_upload_id: uploadId, p_document_id: documentId,
+      p_company_id: companyId,
+      p_consent_id: consentId,
+      p_upload_id: attachment.id,
+      p_document_id: firstDocument ?? documentId,
     })
     if (!error) return
-    // The file is on its live verifikat already; the upload keeps naming the
-    // same content on the reversed copy. Counting it failed would make every
-    // run after a re-run report these files as missing.
-    if (error.message?.includes('BOKIO_UPLOAD_IDENTITY_CONFLICT') && contentOnReversedCopy.has(sha256)) {
-      log.info('bokio upload keeps its document on the reversed copy', { uploadId, documentId })
-      return
-    }
+    // The first document has left its verifikat (a reset or undone year, a
+    // duplicate taken off): the database accepts no document for the upload
+    // any more, and this verifikat holds the same file.
+    if (sameFile && !firstDocument && error.message?.includes('BOKIO_UPLOAD_IDENTITY_CONFLICT')) return
     throw new Error('BOKIO_UPLOAD_MAPPING_FAILED')
   }
 
@@ -1371,13 +1435,18 @@ export async function importProviderDocuments(
     journalEntryId: string,
   ): Promise<boolean> => {
     try {
+      const recorded = recordedOn(attachment, journalEntryId)
+      if (recorded) {
+        await recordUpload(attachment, recorded.documentId, recorded.sha256)
+        return true
+      }
       const { bytes } = await withUnauthorizedRefresh(() =>
         source().download(attachment),
       )
       const sha256 = await computeSHA256(bytes)
       const archivedId = seenAttachments.get(attachmentKey(sha256, journalEntryId))
       if (!archivedId) return false
-      await recordUpload(attachment.id, archivedId, sha256)
+      await recordUpload(attachment, archivedId, sha256)
       return true
     } catch (error) {
       if (stopsTheSweep(error)) throw error
@@ -1492,23 +1561,47 @@ export async function importProviderDocuments(
   }
 
   /**
+   * Whether a verifikat is still the live copy, read again after a wait for
+   * its held year (retryWhileLocked): the SIE import that held it may have
+   * been a re-sync that reversed it, and a file can never be moved off the
+   * reversed copy to the live one. An answer that cannot be read is a no, so
+   * the file counts as failed, as it did before any wait.
+   */
+  const stillLiveCopy = (journalEntryId: string) => async (): Promise<boolean> => {
+    const { data, error } = await supabase
+      .from('journal_entries')
+      .select('status')
+      .eq('id', journalEntryId)
+      .eq('company_id', companyId)
+      .maybeSingle()
+    return !error && data != null && isLiveCopy(data as VoucherRow)
+  }
+
+  /**
    * Link a held copy to its verifikat (NULL to the entry, which the
    * document immutability trigger allows). False when the database refused:
    * the copy then stays on the invoice only.
    */
   const anchorCopyOnVerifikat = async (documentId: string, journalEntryId: string): Promise<boolean> => {
     try {
-      const { data, error } = await supabase
-        .from('document_attachments')
-        .update({
-          journal_entry_id: journalEntryId,
-          // The old system's own copy of the invoice this verifikat booked.
-          ...linkBasisColumns('import_carried_over', { source_system: 'provider_migration' }),
-        })
-        .eq('id', documentId)
-        .eq('company_id', companyId)
-        .is('journal_entry_id', null)
-        .select('id')
+      // The same moment's lock as a voucher file's (retryWhileLocked). Left
+      // on the invoice only, the copy would stay off its verifikat: a later
+      // run skips an invoice that holds its copy.
+      const { data, error } = await retryWhileLocked(async () => {
+        const answer = await supabase
+          .from('document_attachments')
+          .update({
+            journal_entry_id: journalEntryId,
+            // The old system's own copy of the invoice this verifikat booked.
+            ...linkBasisColumns('import_carried_over', { source_system: 'provider_migration' }),
+          })
+          .eq('id', documentId)
+          .eq('company_id', companyId)
+          .is('journal_entry_id', null)
+          .select('id')
+        if (isLockNotAvailable(answer.error)) throw dbError(answer.error, null)
+        return answer
+      }, stillLiveCopy(journalEntryId))
       if (error || !data || data.length === 0) {
         log.warn('invoice copy left on the invoice only: verifikat link refused', {
           documentId,
@@ -1878,19 +1971,28 @@ export async function importProviderDocuments(
       continue
     }
 
+    const recorded = recordedOn(attachment, journalEntryId)
     if (dryRun) {
       // We can resolve the target without spending a download: count it as a
       // would-link so the preview reflects the real plan.
-      result.linked++
+      if (recorded) result.skipped++
+      else result.linked++
       continue
     }
 
     const importAttachment = async () => {
+      if (recorded) {
+        // Recorded again all the same: a supplier invoice that came in since
+        // gets its document from this record.
+        await recordUpload(attachment, recorded.documentId, recorded.sha256)
+        result.skipped++
+        return
+      }
       const { bytes, contentType } = await source().download(attachment)
 
       const sha256 = await computeSHA256(bytes)
       if (seenAttachments.has(attachmentKey(sha256, journalEntryId))) {
-        await recordUpload(attachment.id, seenAttachments.get(attachmentKey(sha256, journalEntryId))!, sha256)
+        await recordUpload(attachment, seenAttachments.get(attachmentKey(sha256, journalEntryId))!, sha256)
         result.skipped++
         return
       }
@@ -1911,28 +2013,35 @@ export async function importProviderDocuments(
           ? declaredType
           : undefined)
 
-      const document = await uploadDocument(
-        supabase,
-        userId,
-        companyId,
-        {
-          name: fileNameFor(attachment, target, effectiveType ?? declaredType),
-          buffer: bytes,
-          type: effectiveType,
-        },
-        {
-          upload_source: 'api',
-          journal_entry_id: journalEntryId,
-          // The old system attached this file to the verifikat migrated here.
-          linkBasis: linkBasisColumns('import_carried_over', { source_system: 'provider_migration' }),
-          idempotency_key: journalEntryId,
-          // Already booked: the verifikat is the booking. No model pass.
-          extractionOwner: 'none',
-        },
+      // An SIE import in this company may hold the verifikat's year for a
+      // moment (retryWhileLocked): the same write goes through after it. A
+      // wait that does not fit the slice's hard stop is a cut in flight
+      // (cutInFlight), so the next slice tries the file again.
+      const document = await retryWhileLocked(() =>
+        uploadDocument(
+          supabase,
+          userId,
+          companyId,
+          {
+            name: fileNameFor(attachment, target, effectiveType ?? declaredType),
+            buffer: bytes,
+            type: effectiveType,
+          },
+          {
+            upload_source: 'api',
+            journal_entry_id: journalEntryId,
+            // The old system attached this file to the verifikat migrated here.
+            linkBasis: linkBasisColumns('import_carried_over', { source_system: 'provider_migration' }),
+            idempotency_key: journalEntryId,
+            // Already booked: the verifikat is the booking. No model pass.
+            extractionOwner: 'none',
+          },
+        ),
+        stillLiveCopy(journalEntryId),
       )
 
       seenAttachments.set(attachmentKey(sha256, journalEntryId), document.id)
-      await recordUpload(attachment.id, document.id, sha256)
+      await recordUpload(attachment, document.id, sha256)
       // How it came in: the provider's file, fetched by the migration. The
       // document is its own original; best effort, never fails the sweep.
       await recordDocumentArrival(supabase, {

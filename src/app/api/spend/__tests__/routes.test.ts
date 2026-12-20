@@ -46,6 +46,8 @@ const svc = vi.hoisted(() => ({
   bookSpendItem: vi.fn(),
   bookSpendItems: vi.fn(),
   syncSpendConnection: vi.fn(),
+  linkSpendItemToVoucher: vi.fn(),
+  listSpendVoucherCandidates: vi.fn(),
 }))
 vi.mock('@/lib/spend/service', () => ({
   listSpendConnections: svc.listSpendConnections,
@@ -61,6 +63,10 @@ vi.mock('@/lib/spend/service', () => ({
 }))
 vi.mock('@/lib/spend/book-item', () => ({ bookSpendItem: svc.bookSpendItem, bookSpendItems: svc.bookSpendItems }))
 vi.mock('@/lib/spend/sync', () => ({ syncSpendConnection: svc.syncSpendConnection }))
+vi.mock('@/lib/spend/link-entry', () => ({
+  linkSpendItemToVoucher: svc.linkSpendItemToVoucher,
+  listSpendVoucherCandidates: svc.listSpendVoucherCandidates,
+}))
 vi.mock('@/lib/auth/api-keys', () => ({ createServiceClientNoCookies: () => ({}) }))
 vi.mock('next/server', async (importOriginal) => ({
   ...(await importOriginal<typeof import('next/server')>()),
@@ -79,9 +85,12 @@ import { GET as listItems } from '../items/route'
 import { GET as getItem } from '../items/[id]/route'
 import { POST as bookItem } from '../items/[id]/book/route'
 import { POST as bookItems } from '../items/book/route'
+import { POST as linkVoucher } from '../items/[id]/link-voucher/route'
+import { GET as voucherCandidates } from '../items/[id]/voucher-candidates/route'
 
 const ID = '550e8400-e29b-41d4-a716-446655440000'
 const ID_2 = '550e8400-e29b-41d4-a716-446655440001'
+const ENTRY = '550e8400-e29b-41d4-a716-446655440002'
 const NO_PARAMS = { params: Promise.resolve({}) }
 const WITH_ID = { params: Promise.resolve({ id: ID }) }
 const SHA = 'a'.repeat(64)
@@ -103,6 +112,7 @@ const writes = () => [
   fetchNow(req('/api/spend/fetch', 'POST', {}), NO_PARAMS),
   bookItem(req(`/api/spend/items/${ID}/book`, 'POST', {}), WITH_ID),
   bookItems(req('/api/spend/items/book', 'POST', { item_ids: [ID] }), NO_PARAMS),
+  linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', { journal_entry_id: ENTRY }), WITH_ID),
 ]
 
 const reads = () => [
@@ -110,6 +120,7 @@ const reads = () => [
   listProviders(req('/api/spend/providers', 'GET'), NO_PARAMS),
   listItems(req('/api/spend/items', 'GET'), NO_PARAMS),
   getItem(req(`/api/spend/items/${ID}`, 'GET'), WITH_ID),
+  voucherCandidates(req(`/api/spend/items/${ID}/voucher-candidates`, 'GET'), WITH_ID),
 ]
 
 describe('/api/spend routes', () => {
@@ -138,8 +149,9 @@ describe('/api/spend routes', () => {
     svc.listAvailableSpendProviders.mockResolvedValue({ ok: true, data: { providers: [] } })
     svc.listSpendItems.mockResolvedValue({ ok: true, data: { items: [], total: 0 } })
     svc.getSpendItem.mockResolvedValue({ ok: true, data: { item: { id: ID } } })
+    svc.listSpendVoucherCandidates.mockResolvedValue({ ok: true, data: { candidates: [], linkable: true } })
     for (const response of await Promise.all(writes())) expect(response.status).toBe(403)
-    for (const fn of [svc.startSpendConnect, svc.connectSpendWithApiKey, svc.updateSpendSettings, svc.disconnectSpendConnection, svc.fetchSpendNow, svc.bookSpendItem, svc.bookSpendItems]) {
+    for (const fn of [svc.startSpendConnect, svc.connectSpendWithApiKey, svc.updateSpendSettings, svc.disconnectSpendConnection, svc.fetchSpendNow, svc.bookSpendItem, svc.bookSpendItems, svc.linkSpendItemToVoucher]) {
       expect(fn).not.toHaveBeenCalled()
     }
     for (const response of await Promise.all(reads())) expect(response.status).toBe(200)
@@ -156,6 +168,21 @@ describe('/api/spend routes', () => {
       listItems(req('/api/spend/items?limit=500', 'GET'), NO_PARAMS),
       bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { expected_raw_sha256: 'short' }), WITH_ID),
       bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { debit_account: '19' }), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { representation_participants: -1 }), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { representation_participants: 2.5 }), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { representation_participants: 1001 }), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { confirm_representation_meal: 'yes' }), WITH_ID),
+      getItem(req(`/api/spend/items/${ID}?representation_participants=two`, 'GET'), WITH_ID),
+      getItem(req(`/api/spend/items/${ID}?representation_participants=-1`, 'GET'), WITH_ID),
+      getItem(req(`/api/spend/items/${ID}?representation_participants=1001`, 'GET'), WITH_ID),
+      getItem(req(`/api/spend/items/${ID}?confirm_representation_meal=yes`, 'GET'), WITH_ID),
+      getItem(req(`/api/spend/items/${ID}?confirm_separate_occasion=yes`, 'GET'), WITH_ID),
+      getItem(req(`/api/spend/items/${ID}?representation_participant_names=${'x'.repeat(121)}`, 'GET'), WITH_ID),
+      getItem(req(`/api/spend/items/${ID}?representation_participant_names=${encodeURIComponent(Array.from({ length: 51 }, (_, i) => `Gäst ${i}`).join('\n'))}`, 'GET'), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { representation_participant_names: 'Sara Holm' }), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { representation_participant_names: ['  '] }), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { representation_participant_names: Array.from({ length: 51 }, (_, i) => `Gäst ${i}`) }), WITH_ID),
+      bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { confirm_separate_occasion: 'yes' }), WITH_ID),
       bookItems(req('/api/spend/items/book', 'POST', { item_ids: [] }), NO_PARAMS),
       bookItems(req('/api/spend/items/book', 'POST', { item_ids: ['not-a-uuid'] }), NO_PARAMS),
       bookItems(req('/api/spend/items/book', 'POST', { item_ids: [ID], expected_raw_sha256: { [ID]: 'short' } }), NO_PARAMS),
@@ -165,6 +192,11 @@ describe('/api/spend routes', () => {
         NO_PARAMS,
       ),
       fetchNow(req('/api/spend/fetch', 'POST', { connection_id: 'nope' }), NO_PARAMS),
+      linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', {}), WITH_ID),
+      linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', { journal_entry_id: 'not-a-uuid' }), WITH_ID),
+      linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', { journal_entry_id: ENTRY, expected_raw_sha256: 'short' }), WITH_ID),
+      linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', { journal_entry_id: ENTRY, expected_current_entry_id: 'nope' }), WITH_ID),
+      voucherCandidates(req(`/api/spend/items/${ID}/voucher-candidates?voucher=${'A'.repeat(41)}`, 'GET'), WITH_ID),
     ])
     for (const response of responses) expect(response.status).toBe(400)
     for (const fn of Object.values(svc)) expect(fn).not.toHaveBeenCalled()
@@ -175,6 +207,13 @@ describe('/api/spend routes', () => {
     svc.bookSpendItem.mockResolvedValue({ ok: false, code: 'SPEND_ITEM_NOT_FOUND', details: { item_id: ID } })
     svc.disconnectSpendConnection.mockResolvedValue({ ok: false, code: 'SPEND_CONNECTION_NOT_FOUND' })
     svc.updateSpendSettings.mockResolvedValue({ ok: false, code: 'SPEND_CONNECTION_NOT_FOUND' })
+    svc.linkSpendItemToVoucher.mockResolvedValue({ ok: false, code: 'SPEND_ITEM_NOT_FOUND', details: { item_id: ID } })
+    svc.listSpendVoucherCandidates.mockResolvedValue({ ok: false, code: 'SPEND_ITEM_NOT_FOUND', details: { item_id: ID } })
+    expect((await linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', { journal_entry_id: ENTRY }), WITH_ID)).status).toBe(404)
+    expect((await voucherCandidates(req(`/api/spend/items/${ID}/voucher-candidates`, 'GET'), WITH_ID)).status).toBe(404)
+    // An id that is no uuid never reaches the rules.
+    expect((await linkVoucher(req('/api/spend/items/nope/link-voucher', 'POST', { journal_entry_id: ENTRY }), { params: Promise.resolve({ id: 'nope' }) })).status).toBe(404)
+    expect(svc.linkSpendItemToVoucher).toHaveBeenCalledTimes(1)
     const item = await parseJsonResponse<Envelope>(await getItem(req(`/api/spend/items/${ID}`, 'GET'), WITH_ID))
     expect(item.status).toBe(404)
     expect(item.body.error?.code).toBe('SPEND_ITEM_NOT_FOUND')
@@ -261,6 +300,14 @@ describe('/api/spend routes', () => {
     svc.getSpendItem.mockResolvedValue({ ok: true, data: { item: { id: ID }, proposal: { lines: [] }, reasons: [] } })
     expect((await getItem(req(`/api/spend/items/${ID}`, 'GET'), WITH_ID)).status).toBe(200)
     expect(svc.getSpendItem.mock.calls[0][1]).toEqual({ item_id: ID })
+    // Representation: the proposal for the head count and the meal a person sets, before they book.
+    expect((await getItem(req(`/api/spend/items/${ID}?representation_participants=4&confirm_representation_meal=true`, 'GET'), WITH_ID)).status).toBe(200)
+    expect(svc.getSpendItem.mock.calls[1][1]).toEqual({ item_id: ID, representation_participants: 4, confirm_representation_meal: true })
+    expect((await getItem(req(`/api/spend/items/${ID}?representation_participants=0&confirm_representation_meal=false`, 'GET'), WITH_ID)).status).toBe(200)
+    expect(svc.getSpendItem.mock.calls[2][1]).toEqual({ item_id: ID, representation_participants: 0, confirm_representation_meal: false })
+    const names = encodeURIComponent(' Sara Holm \n\nPer Ek')
+    expect((await getItem(req(`/api/spend/items/${ID}?representation_participant_names=${names}&confirm_separate_occasion=true`, 'GET'), WITH_ID)).status).toBe(200)
+    expect(svc.getSpendItem.mock.calls[3][1]).toEqual({ item_id: ID, representation_participant_names: ['Sara Holm', 'Per Ek'], confirm_separate_occasion: true })
 
     svc.fetchSpendNow.mockResolvedValue({ ok: true, data: { results: [] } })
     expect((await fetchNow(req('/api/spend/fetch', 'POST', { connection_id: ID }), NO_PARAMS)).status).toBe(200)
@@ -282,6 +329,49 @@ describe('/api/spend routes', () => {
     const [ctx, input] = svc.bookSpendItem.mock.calls[0] as [{ companyId: string; userId: string }, unknown]
     expect(ctx).toMatchObject({ companyId: 'company-1', userId: 'user-1' })
     expect(input).toEqual({ item_id: ID, expected_raw_sha256: SHA, acknowledge_review: true, debit_account: '1685' })
+  })
+
+  it('passes the head count and the meal confirmation of representation on to the booking', async () => {
+    svc.bookSpendItem.mockResolvedValue({
+      ok: true,
+      created: true,
+      data: { journal_entry_id: 'je-1', voucher_series: 'A', voucher_number: 7, entry_date: '2026-10-05', amount: 500, linked_documents: 1 },
+    })
+    const body = {
+      expected_raw_sha256: SHA,
+      acknowledge_review: true,
+      representation_participants: 3,
+      confirm_representation_meal: true,
+      representation_participant_names: ['Sara Holm'],
+      confirm_separate_occasion: true,
+    }
+    expect((await bookItem(req(`/api/spend/items/${ID}/book`, 'POST', body), WITH_ID)).status).toBe(200)
+    expect(svc.bookSpendItem.mock.calls[0][1]).toEqual({ item_id: ID, ...body })
+    svc.bookSpendItem.mockResolvedValue({ ok: false, code: 'SPEND_ITEM_REPRESENTATION_MEAL_UNCONFIRMED', details: { reasons: [] } })
+    const unconfirmed = await parseJsonResponse<Envelope>(await bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { representation_participants: 3 }), WITH_ID))
+    expect(unconfirmed.status).toBe(400)
+    expect(unconfirmed.body.error?.code).toBe('SPEND_ITEM_REPRESENTATION_MEAL_UNCONFIRMED')
+    svc.bookSpendItem.mockResolvedValue({ ok: false, code: 'SPEND_ITEM_REPRESENTATION_VAT', details: { reasons: [] } })
+    expect((await bookItem(req(`/api/spend/items/${ID}/book`, 'POST', body), WITH_ID)).status).toBe(409)
+  })
+
+  it('answers what the representation booking still needs with 400, and what Kortköp does not book with 409, each by its code', async () => {
+    const cases = [
+      ['SPEND_ITEM_REPRESENTATION_PARTICIPANTS_REQUIRED', 400],
+      ['SPEND_ITEM_REPRESENTATION_NAMES_REQUIRED', 400],
+      ['SPEND_ITEM_REPRESENTATION_MEAL_UNCONFIRMED', 400],
+      ['SPEND_ITEM_REPRESENTATION_OCCASION_UNCONFIRMED', 400],
+      ['SPEND_ITEM_REPRESENTATION_NAMES_TOO_LONG', 409],
+      ['SPEND_ITEM_REPRESENTATION_VAT', 409],
+      ['SPEND_ITEM_REVERSE_CHARGE_NOT_REGISTERED', 409],
+      ['SPEND_ITEM_REVERSE_CHARGE_HELD', 409],
+    ] as const
+    for (const [code, status] of cases) {
+      svc.bookSpendItem.mockResolvedValue({ ok: false, code, details: { reasons: [] } })
+      const refused = await parseJsonResponse<Envelope>(await bookItem(req(`/api/spend/items/${ID}/book`, 'POST', { acknowledge_review: true }), WITH_ID))
+      expect(refused.status, code).toBe(status)
+      expect(refused.body.error?.code, code).toBe(code)
+    }
   })
 
   it('maps a refused booking to its status and code', async () => {
@@ -311,5 +401,38 @@ describe('/api/spend routes', () => {
     expect(body.data).toMatchObject({ booked: [{ item_id: ID }], failed: [{ item_id: ID_2, code: 'SPEND_ITEM_CHANGED' }] })
     // The pins reach the shared batch rules, which refuse a changed or unshown expense.
     expect(svc.bookSpendItems.mock.calls[0][1]).toEqual({ item_ids: [ID, ID_2], expected_raw_sha256: pins })
+  })
+
+  it('links an expense to a verifikat booked by hand, pinning what the person saw, and says what is left', async () => {
+    svc.linkSpendItemToVoucher.mockResolvedValue({
+      ok: true,
+      data: { item_id: ID, journal_entry_id: ENTRY, voucher_series: 'A', voucher_number: 43, entry_date: '2026-10-05', linked_documents: 1, copied_documents: 0, released_entry_id: null },
+      warnings: [{ code: 'SPEND_ITEM_RECEIPT_NOT_LINKED', message_sv: 'x', message_en: 'x' }],
+    })
+    const body = { journal_entry_id: ENTRY, expected_raw_sha256: SHA, expected_current_entry_id: ID_2, confirm_amount_difference: true }
+    const linked = await parseJsonResponse<Envelope>(await linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', body), WITH_ID))
+    expect(linked.status).toBe(200)
+    expect(linked.body).toMatchObject({ data: { journal_entry_id: ENTRY, voucher_number: 43 }, warnings: [{ code: 'SPEND_ITEM_RECEIPT_NOT_LINKED' }] })
+    const [ctx, input] = svc.linkSpendItemToVoucher.mock.calls[0] as [{ companyId: string; userId: string }, unknown]
+    expect(ctx).toMatchObject({ companyId: 'company-1', userId: 'user-1' })
+    expect(input).toEqual({ item_id: ID, ...body })
+
+    svc.linkSpendItemToVoucher.mockResolvedValue({ ok: false, code: 'SPEND_LINK_ENTRY_NOT_HAND_BOOKED', details: { verdict: 'entry_not_hand_booked' } })
+    const refused = await parseJsonResponse<Envelope>(await linkVoucher(req(`/api/spend/items/${ID}/link-voucher`, 'POST', { journal_entry_id: ENTRY }), WITH_ID))
+    expect(refused.status).toBe(409)
+    expect(refused.body.error?.code).toBe('SPEND_LINK_ENTRY_NOT_HAND_BOOKED')
+  })
+
+  it('lists the verifikat an expense may be linked to, or the one a number names', async () => {
+    svc.listSpendVoucherCandidates.mockResolvedValue({ ok: true, data: { candidates: [{ journal_entry_id: ENTRY, amount_matches: true }], linkable: true } })
+    const listed = await parseJsonResponse<Envelope>(await voucherCandidates(req(`/api/spend/items/${ID}/voucher-candidates?voucher=A43`, 'GET'), WITH_ID))
+    expect(listed.status).toBe(200)
+    expect(listed.body.data).toEqual({ candidates: [{ journal_entry_id: ENTRY, amount_matches: true }], linkable: true })
+    expect(svc.listSpendVoucherCandidates.mock.calls[0][1]).toEqual({ item_id: ID, voucher: { series: 'A', number: 43 } })
+    // Text that names no voucher number finds nothing; no text lists the suggestions.
+    await voucherCandidates(req(`/api/spend/items/${ID}/voucher-candidates?voucher=lunch`, 'GET'), WITH_ID)
+    expect(svc.listSpendVoucherCandidates.mock.calls[1][1]).toEqual({ item_id: ID, voucher: null })
+    await voucherCandidates(req(`/api/spend/items/${ID}/voucher-candidates`, 'GET'), WITH_ID)
+    expect(svc.listSpendVoucherCandidates.mock.calls[2][1]).toEqual({ item_id: ID })
   })
 })

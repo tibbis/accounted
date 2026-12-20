@@ -25,7 +25,9 @@
  * A rättelse is judged as the pair it posts: the storno takes the original's
  * lines out on the original's date, and the new lines go in on the rättelse's
  * date. A rättelse that leaves the moms as it was (another cost account, a
- * new text) nets to nothing and is not warned about.
+ * new text) nets to nothing and is not warned about. A storno on its own
+ * (`storno`) is read as the declaration reads one: a momsredovisning's storno
+ * is a momsredovisning too.
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { VatDeclarationRutor } from '@/types'
@@ -34,7 +36,12 @@ import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
 import { isSaneDateString } from '@/lib/invariants/iso-date'
 import { roundOre } from '@/lib/money'
 import { distinctFiledVatPeriods, filedVatPeriodsOfDates, type FiledVatPeriod } from './filed-period-for-date'
-import { previewVoucherVatDeclaration, type VoucherImpactLine } from './voucher-vat-impact'
+import {
+  plainVouchersRutorChanges,
+  previewVoucherVatDeclaration,
+  type KontoplanAfter,
+  type VoucherImpactLine,
+} from './voucher-vat-impact'
 
 type RutaKey = keyof VatDeclarationRutor
 type RutorChange = Partial<Record<RutaKey, number>>
@@ -72,17 +79,17 @@ export type FiledPeriodWarningSubject = 'voucher' | 'bank_row' | 'booking'
 export async function filedPeriodVoucherWarning(
   supabase: SupabaseClient,
   companyId: string,
-  input: VoucherBlockWarningInput,
+  input: VoucherBlockWarningInput & { storno?: boolean },
   subject: FiledPeriodWarningSubject = 'voucher',
   options: { filed?: ReadonlyMap<string, FiledVatPeriod> } = {},
 ): Promise<VoucherWarning | null> {
   // What the booking posts: its own lines in, and for a rättelse the
   // original's lines out. A date not known yet (a rättelse sent without its
   // own date and without its original) asks nothing.
-  const postings: Array<{ date: string; lines: readonly VoucherImpactLine[]; sign: 1 | -1 }> = []
-  if (isSaneDateString(input.entry_date)) postings.push({ date: input.entry_date, lines: input.lines, sign: 1 })
+  const postings: Array<{ date: string; lines: readonly VoucherImpactLine[]; sign: 1 | -1; storno: boolean }> = []
+  if (isSaneDateString(input.entry_date)) postings.push({ date: input.entry_date, lines: input.lines, sign: 1, storno: input.storno === true })
   if (input.replaces && isSaneDateString(input.replaces.entry_date)) {
-    postings.push({ date: input.replaces.entry_date, lines: input.replaces.lines, sign: -1 })
+    postings.push({ date: input.replaces.entry_date, lines: input.replaces.lines, sign: -1, storno: false })
   }
   if (postings.length === 0) return null
 
@@ -103,6 +110,7 @@ export async function filedPeriodVoucherWarning(
       // out and decides one inside the period only at posting: neither is a
       // change this can name, so both end as "not counted" below.
       isOpeningBalance: input.opening_balance === true,
+      ...(posting.storno ? { storno: true } : {}),
     })
     if (impact.status === 'unavailable') throw new Error('voucher VAT impact unavailable')
     if (impact.status !== 'ok' || impact.counted !== true) continue
@@ -113,6 +121,53 @@ export async function filedPeriodVoucherWarning(
     net.set(filed.tax_period, change)
   }
 
+  return filedPeriodWarning(changedPeriods(net, filedByDate), { rattelse: !!input.replaces, subject, entryDate: input.entry_date })
+}
+
+/**
+ * The warning for the many verifikat one approval posts (an SIE file's
+ * vouchers, the stornos of an import), each judged as
+ * filedPeriodVoucherWarning judges one, with the company's VAT setup read
+ * once for all of them (plainVouchersRutorChanges): a file of thousands of
+ * vouchers asks the database no more than one verifikat does. Plain
+ * verifikat only, never a rättelse or an ingående balans, neither of which
+ * moves a ruta this can name. `filed` is the filing record read for their
+ * dates; a verifikat dated in no filed period is not read at all.
+ * `options.kontoplanAfter` reads the accounts as the approval leaves the
+ * kontoplan (an SIE import's reviewed momskoder). Throws when a read fails.
+ */
+export async function filedPeriodVouchersWarning(
+  supabase: SupabaseClient,
+  companyId: string,
+  postings: ReadonlyArray<{ entry_date: string; lines: readonly VoucherImpactLine[]; storno?: boolean }>,
+  filed: ReadonlyMap<string, FiledVatPeriod>,
+  options: { kontoplanAfter?: KontoplanAfter } = {},
+): Promise<VoucherWarning | null> {
+  const inFiled = postings.filter((posting) => filed.has(posting.entry_date))
+  if (inFiled.length === 0) return null
+  const changes = await plainVouchersRutorChanges(
+    supabase,
+    companyId,
+    inFiled.map((posting) => ({ entryDate: posting.entry_date, lines: posting.lines, storno: posting.storno === true })),
+    options,
+  )
+  if (!changes) return null
+  const net = new Map<string, RutorChange>()
+  inFiled.forEach((posting, index) => {
+    const moved = changes[index]
+    if (!moved) return
+    const period = (filed.get(posting.entry_date) as FiledVatPeriod).tax_period
+    const change = net.get(period) ?? {}
+    for (const [box, amount] of Object.entries(moved) as Array<[RutaKey, number]>) {
+      change[box] = roundOre((change[box] ?? 0) + amount)
+    }
+    net.set(period, change)
+  })
+  return filedPeriodWarning(changedPeriods(net, filed), { rattelse: false, subject: 'booking', entryDate: inFiled[0].entry_date })
+}
+
+/** The filed periods whose rutor move, each with only the rutor that move. */
+function changedPeriods(net: ReadonlyMap<string, RutorChange>, filedByDate: ReadonlyMap<string, FiledVatPeriod>): FiledPeriodChange[] {
   const changed: FiledPeriodChange[] = []
   for (const period of distinctFiledVatPeriods(filedByDate)) {
     const moved: RutorChange = {}
@@ -121,9 +176,15 @@ export async function filedPeriodVoucherWarning(
     }
     if (Object.keys(moved).length > 0) changed.push({ ...period, rutor_change: moved })
   }
-  if (changed.length === 0) return null
+  return changed
+}
 
-  const rattelse = !!input.replaces
+/** The warning naming the filed periods that change, or null when none does. */
+function filedPeriodWarning(
+  changed: FiledPeriodChange[],
+  { rattelse, subject, entryDate }: { rattelse: boolean; subject: FiledPeriodWarningSubject; entryDate: string },
+): VoucherWarning | null {
+  if (changed.length === 0) return null
   const several = changed.length > 1
   const namedSv = describeFiledPeriods(changed, 'sv')
   const namedEn = describeFiledPeriods(changed, 'en')
@@ -154,7 +215,7 @@ export async function filedPeriodVoucherWarning(
           : `The voucher changes ${filedEn}: ${namedEn}. If it is booked here, ${mayEn}. ` +
             'If the business event belongs to a later period, pick a date there instead.',
     details: {
-      entry_date: input.entry_date,
+      entry_date: entryDate,
       filed_periods: changed,
     },
   }

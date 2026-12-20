@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { TAX_DEADLINE_CONFIGS, getAgiPaymentDueDate, getApplicableDeadlineConfigs, groupedBeskattningsarEndMonth } from '../deadline-config'
+import { TAX_DEADLINE_CONFIGS, answeredIncomeReturn, fSkattPaymentWindow, fyllnadsinbetalningDays, getAgiPaymentDueDate, getApplicableDeadlineConfigs, getKontrolluppgifterLastDay, getVatDeadlineForPeriod, groupedBeskattningsarEndMonth, helarsmomsDeadline, helarsmomsLaterDeadline } from '../deadline-config'
 import type { CompanySettingsForDeadlines, DeadlineInstance } from '../deadline-config'
 import { adjustDeadlineToNextBankingDay } from '../swedish-holidays'
 import { formatDateISO } from '@/lib/calendar/utils'
@@ -113,6 +113,136 @@ describe('VAT filing deadlines', () => {
       fiscal_year_start_month: 7,
       vat_filing_method: 'electronic',
     }))[0])
+  })
+})
+
+describe('helårsmoms of a förening that files no inkomstdeklaration (SFL 26 kap. 33 and 33 b §§)', () => {
+  // 33 b § dates only a juridisk person "som har beskattningsår som
+  // redovisningsperiod och ska lämna inkomstdeklaration"; without that duty
+  // 33 § applies: "senast den 26 i andra månaden efter
+  // redovisningsperiodens utgång, med undantag för december då deklarationen
+  // i stället ska ha kommit in senast den 27".
+  const config = getConfig('moms_yearly')
+  const forening = (startMonth: number, over: Partial<CompanySettingsForDeadlines> = {}) =>
+    makeSettings({ entity_type: 'ideell_forening', moms_period: 'yearly', fiscal_year_start_month: startMonth, ...over })
+  const due = (deadlineYear: number, settings: CompanySettingsForDeadlines) =>
+    config.generateDates(deadlineYear, settings).map((d) => ({
+      due: formatDateISO(adjustDeadlineToNextBankingDay(new Date(d.year, d.month, d.day))),
+      period: d.period,
+    }))
+
+  it.each([
+    // [räkenskapsår starts, deadline year, due date, period]
+    [1, 2027, '2027-02-26', '2026'], // ends December 2026
+    [10, 2026, '2026-11-26', '2025/2026'], // ends September 2026
+    [11, 2026, '2026-12-28', '2025/2026'], // ends October 2026: 26 December, moved past the holidays
+    [12, 2027, '2027-01-26', '2025/2026'], // ends November 2026
+    [7, 2026, '2026-08-26', '2025/2026'], // ends June 2026
+  ])('a räkenskapsår starting in month %i is due on the 26th of the second month (%s)', (startMonth, year, date, period) => {
+    expect(due(year, forening(startMonth, { income_return_required: false }))).toEqual([{ due: date, period }])
+  })
+
+  it('takes the 33 § date whatever the filing method', () => {
+    expect(due(2027, forening(1, { income_return_required: false, vat_filing_method: 'paper' }))).toEqual([
+      { due: '2027-02-26', period: '2026' },
+    ])
+  })
+
+  it('keeps the 33 b § table for a förening that files, or has not answered', () => {
+    for (const answer of [true, null, undefined]) {
+      expect(due(2027, forening(1, { income_return_required: answer })), String(answer)).toEqual([
+        { due: '2027-08-17', period: '2026' },
+      ])
+    }
+    expect(due(2027, forening(1, { income_return_required: null, vat_filing_method: 'paper' }))).toEqual([
+      { due: '2027-07-12', period: '2026' },
+    ])
+  })
+
+  it('reads the answer only for a form whose duty depends on its income', () => {
+    // An aktiebolag files whatever its income (30 kap. 4 § 1): a stray answer moves nothing.
+    expect(due(2027, makeSettings({ moms_period: 'yearly', income_return_required: false }))).toEqual([
+      { due: '2027-08-17', period: '2026' },
+    ])
+    expect(due(2027, makeSettings({ entity_type: 'enskild_firma', moms_period: 'yearly', income_return_required: false }))).toEqual([
+      { due: '2027-05-12', period: '2026' },
+    ])
+    expect(answeredIncomeReturn({ entity_type: 'aktiebolag', income_return_required: false })).toBeNull()
+    expect(answeredIncomeReturn({ entity_type: 'ideell_forening', income_return_required: false })).toBe(false)
+    expect(answeredIncomeReturn({ entity_type: 'ideell_forening', income_return_required: true })).toBe(true)
+    expect(answeredIncomeReturn({ entity_type: 'ideell_forening' })).toBeNull()
+  })
+
+  it('gives the same date through getVatDeadlineForPeriod, which the filing record and the close check read', () => {
+    const instance = getVatDeadlineForPeriod('yearly', 2026, 1, {
+      vat_taxable_base_over_40m: false,
+      entity_type: 'ideell_forening',
+      fiscal_year_start_month: 1,
+      vat_has_eu_trade: false,
+      vat_filing_method: 'electronic',
+      income_return_required: false,
+    })
+    expect(instance).toMatchObject({ day: 26, month: 1, year: 2027, period: '2026' })
+  })
+
+  it("dates the period's later date by the 33 b § table, whatever the answer", () => {
+    const fy = { endYear: 2026, endMonth: 12, start: '2026-01-01' }
+    const settings = forening(1, { income_return_required: false })
+    expect(helarsmomsDeadline(fy, settings, false)).toMatchObject({ day: 26, month: 1, year: 2027 })
+    expect(helarsmomsLaterDeadline(fy, settings)).toMatchObject({ day: 17, month: 7, year: 2027 })
+  })
+})
+
+describe("byråanstånd for an enskild firma's helårsmoms (SFL 36 kap. 6 §)", () => {
+  // "Anstånd enligt första stycket får beviljas längst till och med den 26
+  // juni." Skatteverket's byråanstånd page for 2027: "senast 28 juni 2027"
+  // (26 June is a Saturday) and "kostnadsränta ... beräknas från 13 maj 2027".
+  const config = getConfig('moms_yearly')
+  const ef = (over: Partial<CompanySettingsForDeadlines> = {}) =>
+    makeSettings({ entity_type: 'enskild_firma', moms_period: 'yearly', ...over })
+  const rows = (settings: CompanySettingsForDeadlines) =>
+    config.generateDates(2027, settings).map((d) => ({
+      due: formatDateISO(adjustDeadlineToNextBankingDay(new Date(d.year, d.month, d.day))),
+      title: config.titleTemplate.replace('{periodLabel}', d.periodLabel),
+      period: d.period,
+    }))
+
+  it('moves 12 May to 26 June, the next banking day, and says when the kostnadsränta starts', () => {
+    expect(rows(ef({ vat_byraanstand: true }))).toEqual([
+      { due: '2027-06-28', title: 'Momsdeklaration 2026 (byråanstånd, kostnadsränta från 13 maj)', period: '2026' },
+    ])
+  })
+
+  it('keeps 12 May without byråanstånd', () => {
+    for (const answer of [false, null, undefined]) {
+      expect(rows(ef({ vat_byraanstand: answer })), String(answer)).toEqual([
+        { due: '2027-05-12', title: 'Momsdeklaration 2026', period: '2026' },
+      ])
+    }
+  })
+
+  it('does not apply with EU trade: 26 February, as 33 a § then does not apply', () => {
+    expect(rows(ef({ vat_byraanstand: true, vat_has_eu_trade: true }))).toEqual([
+      { due: '2027-02-26', title: 'Momsdeklaration 2026', period: '2026' },
+    ])
+  })
+
+  it('moves nothing for a juridisk person', () => {
+    for (const entity of ['aktiebolag', 'ideell_forening'] as const) {
+      expect(rows(makeSettings({ entity_type: entity, moms_period: 'yearly', vat_byraanstand: true })), entity).toEqual([
+        { due: '2027-08-17', title: 'Momsdeklaration 2026', period: '2026' },
+      ])
+    }
+  })
+
+  it('gives the same date through getVatDeadlineForPeriod, which the filing record and the close check read', () => {
+    expect(getVatDeadlineForPeriod('yearly', 2026, 1, {
+      vat_taxable_base_over_40m: false,
+      entity_type: 'enskild_firma',
+      fiscal_year_start_month: 1,
+      vat_has_eu_trade: false,
+      vat_byraanstand: true,
+    })).toMatchObject({ day: 26, month: 5, year: 2027, period: '2026' })
   })
 })
 
@@ -330,6 +460,22 @@ describe('kontrolluppgifter: 31 January (SFL 24 kap. 1 §)', () => {
   })
 })
 
+describe('getKontrolluppgifterLastDay: the kontrolluppgifter row date on a banking day (lag 1930:173 2 §)', () => {
+  it('moves a Saturday or Sunday to the Monday and keeps a weekday', () => {
+    expect(getKontrolluppgifterLastDay(2026)).toBe('2027-02-01') // Sunday 31 January 2027
+    expect(getKontrolluppgifterLastDay(2025)).toBe('2026-02-02') // Saturday 31 January 2026
+    expect(getKontrolluppgifterLastDay(2023)).toBe('2024-01-31') // Wednesday
+  })
+
+  it('is the day the generator moves the kontrolluppgifter row to', () => {
+    for (const incomeYear of [2023, 2024, 2025, 2026, 2027, 2028]) {
+      const [row] = getConfig('kontrolluppgifter').generateDates(incomeYear + 1, makeSettings({ kontrolluppgifter_enabled: true }))
+      const moved = adjustDeadlineToNextBankingDay(new Date(row.year, row.month, row.day))
+      expect(getKontrolluppgifterLastDay(incomeYear), `${incomeYear}`).toBe(formatDateISO(moved))
+    }
+  })
+})
+
 describe('rot_rut_begaran: 31 January after the payment year (Lag 2009:194 8 §)', () => {
   const config = getConfig('rot_rut_begaran')
 
@@ -383,6 +529,80 @@ describe('long-tail opt-in deadlines', () => {
     }])
   })
 
+  describe('from the synced skattekonto (DEADLINES-02)', () => {
+    const kvarskatt = { kvarskatt: [{ dueDate: '2027-03-12', amount: 55130 }], fSkatt: [] }
+
+    it('gives a kvarskatt nobody typed its row, on Skatteverket\'s förfallodag with the amount', () => {
+      const config = getConfig('kvarskatt')
+      const settings = makeSettings({ skattekonto_charges: kvarskatt })
+      expect(config.condition(settings)).toBe(true)
+      const [instance] = config.generateDates(2027, settings)
+      expect(instance).toMatchObject({ day: 12, month: 2, year: 2027, period: 'skattekonto-2027-03-12' })
+      expect(instance.periodLabel).toMatch(/^enligt skattekontot: 55\s130\skr$/)
+      expect(instance.taxAssessmentNoticeId).toBeUndefined()
+      expect(config.generateDates(2026, settings)).toEqual([])
+    })
+
+    it('says no amount when the skattekonto does not settle one', () => {
+      const settings = makeSettings({ skattekonto_charges: { kvarskatt: [{ dueDate: '2027-03-12', amount: null }], fSkatt: [] } })
+      expect(getConfig('kvarskatt').generateDates(2027, settings)[0].periodLabel).toBe('enligt skattekontot')
+    })
+
+    it('makes one row of a notice and the skattekonto on the same day: the notice\'s, with the amount', () => {
+      const settings = makeSettings({
+        tax_assessment_notices: [{ id: 'notice-1', fiscalPeriodName: '2025', decisionType: 'final', paymentDueDate: '2027-03-12' }],
+        skattekonto_charges: kvarskatt,
+      })
+      const instances = getConfig('kvarskatt').generateDates(2027, settings)
+      expect(instances).toHaveLength(1)
+      expect(instances[0]).toMatchObject({ period: 'notice:notice-1', taxAssessmentNoticeId: 'notice-1' })
+      expect(instances[0].periodLabel).toMatch(/^slutskattebesked, 2025: 55\s130\skr$/)
+    })
+
+    it('keeps both when the notice and the skattekonto name different days', () => {
+      const settings = makeSettings({
+        tax_assessment_notices: [{ id: 'notice-1', fiscalPeriodName: '2025', decisionType: 'final', paymentDueDate: '2027-03-26' }],
+        skattekonto_charges: kvarskatt,
+      })
+      expect(getConfig('kvarskatt').generateDates(2027, settings).map((i) => i.period)).toEqual([
+        'notice:notice-1',
+        'skattekonto-2027-03-12',
+      ])
+    })
+
+    it('gives F-skatt rows to a company that typed no amount, only for the months Skatteverket debits', () => {
+      const config = getConfig('f_skatt')
+      const settings = makeSettings({
+        preliminary_tax_monthly: null,
+        skattekonto_charges: { kvarskatt: [], fSkatt: [{ dueDate: '2027-01-18', amount: 9627 }, { dueDate: '2027-02-12', amount: 9627 }] },
+      })
+      expect(config.condition(settings)).toBe(true)
+      const instances = config.generateDates(2027, settings)
+      expect(instances.map(({ day, month, period }) => ({ day, month, period }))).toEqual([
+        { day: 18, month: 0, period: '2027-01' },
+        { day: 12, month: 1, period: '2027-02' },
+      ])
+      expect(instances[0].periodLabel).toMatch(/^januari 2027: 9\s627\skr$/)
+    })
+
+    it('states Skatteverket\'s amount and förfallodag on the month it debits, and keeps the stated months', () => {
+      const settings = makeSettings({
+        preliminary_tax_monthly: 5000,
+        skattekonto_charges: { kvarskatt: [], fSkatt: [{ dueDate: '2027-02-12', amount: 9627 }] },
+      })
+      const instances = getConfig('f_skatt').generateDates(2027, settings)
+      expect(instances).toHaveLength(12)
+      expect(instances[1].periodLabel).toMatch(/^februari 2027: 9\s627\skr$/)
+      expect(instances[2]).toMatchObject({ day: 12, month: 2, period: '2027-03', periodLabel: 'mars 2027' })
+    })
+
+    it('still needs a debit for F-skatt rows: no stated amount and no skattekonto debit gives none', () => {
+      const settings = makeSettings({ preliminary_tax_monthly: null, skattekonto_charges: { kvarskatt: [], fSkatt: [] } })
+      expect(getConfig('f_skatt').condition(settings)).toBe(false)
+      expect(getConfig('kvarskatt').condition(settings)).toBe(false)
+    })
+  })
+
   it('OSS: quarterly, last day of the month after the quarter, opt-in, no banking-day shift', () => {
     const config = getConfig('oss_quarterly')
     expect(config.condition(makeSettings())).toBe(false)
@@ -398,6 +618,10 @@ describe('long-tail opt-in deadlines', () => {
       { day: 31, month: 9, year: 2030 },
       { day: 31, month: 0, year: 2031 },
     ])
+  })
+
+  it('OSS: the reminder says the VAT is paid in euro by the same day (ML 22 kap. 44 §)', () => {
+    expect(getConfig('oss_quarterly').description).toMatch(/betalning av momsen i euro senast samma dag/)
   })
 
   it('IOSS: opt-in alone controls the deadline (Art. 369s does not require Swedish VAT registration)', () => {
@@ -859,27 +1083,35 @@ describe('bostadsrättsförening: an ekonomisk förening (BRL 1 kap. 1 §) with 
   it('shares its type with the ekonomisk förening INK2 row, and no form gets both', () => {
     const counts = new Map<string, number>()
     for (const config of TAX_DEADLINE_CONFIGS) counts.set(config.type, (counts.get(config.type) ?? 0) + 1)
-    expect([...counts].filter(([, n]) => n > 1).map(([type]) => type)).toEqual(['inkomstdeklaration_ekonomisk_forening'])
+    // The ideell förening's INK3 row and its särskild uppgift row share a
+    // type too (deadline-config-ink3.test.ts).
+    expect([...counts].filter(([, n]) => n > 1).map(([type]) => type)).toEqual([
+      'inkomstdeklaration_ekonomisk_forening',
+      'inkomstdeklaration_ideell_forening',
+    ])
 
     for (const entity of ENTITY_TYPES) {
-      const types = typesFor(
-        makeSettings({
-          entity_type: entity,
-          moms_period: 'monthly',
-          pays_salaries: true,
-          employer_registered: true,
-          vat_has_eu_trade: true,
-          periodisk_sammanstallning_enabled: true,
-          kontrolluppgifter_enabled: true,
-          rot_rut_enabled: true,
-          oss_enabled: true,
-          ioss_enabled: true,
-          intrastat_enabled: true,
-          punktskatt_enabled: true,
-          fyllnadsinbetalning_enabled: true,
-        }),
-      )
-      expect(types.length, entity).toBe(new Set(types).size)
+      for (const answer of [null, true, false]) {
+        const types = typesFor(
+          makeSettings({
+            entity_type: entity,
+            moms_period: 'monthly',
+            pays_salaries: true,
+            employer_registered: true,
+            vat_has_eu_trade: true,
+            periodisk_sammanstallning_enabled: true,
+            kontrolluppgifter_enabled: true,
+            rot_rut_enabled: true,
+            oss_enabled: true,
+            ioss_enabled: true,
+            intrastat_enabled: true,
+            punktskatt_enabled: true,
+            fyllnadsinbetalning_enabled: true,
+            income_return_required: answer,
+          }),
+        )
+        expect(types.length, `${entity} ${answer}`).toBe(new Set(types).size)
+      }
     }
   })
 
@@ -919,5 +1151,30 @@ describe('getAgiPaymentDueDate (the tax payment panel and Betala via banken)', (
 
   it('has no answer for a month that does not exist', () => {
     expect(getAgiPaymentDueDate(2026, 13, SMALL)).toBeNull()
+  })
+})
+
+describe('fyllnadsinbetalningDays and fSkattPaymentWindow (SFL 3 kap. 5 §, 62 kap. 4 §, 65 kap. 4 och 6 §§)', () => {
+  const AB = { entity_type: 'aktiebolag' as const }
+
+  it('gives a calendar year 12 February and 3 May, and F-skatt paid February to January', () => {
+    expect(fyllnadsinbetalningDays(12, 2026, AB)).toEqual({
+      over30k: { day: 12, month: 1, year: 2027 },
+      rest: { day: 3, month: 4, year: 2027 },
+    })
+    expect(fSkattPaymentWindow(12, 2026, AB)).toEqual({ from: '2026-02-01', to: '2027-01-31' })
+  })
+
+  it('counts a räkenskapsår ending in October from the calendar year it is grouped into', () => {
+    expect(fyllnadsinbetalningDays(10, 2026, AB)).toEqual(fyllnadsinbetalningDays(12, 2026, AB))
+    expect(fSkattPaymentWindow(10, 2026, AB)).toEqual({ from: '2026-02-01', to: '2027-01-31' })
+  })
+
+  it('pays the F-skatt of a year ending in April from June to May', () => {
+    expect(fSkattPaymentWindow(4, 2027, AB)).toEqual({ from: '2026-06-01', to: '2027-05-31' })
+    expect(fyllnadsinbetalningDays(4, 2027, AB)).toEqual({
+      over30k: { day: 12, month: 5, year: 2027 },
+      rest: { day: 3, month: 8, year: 2027 },
+    })
   })
 })

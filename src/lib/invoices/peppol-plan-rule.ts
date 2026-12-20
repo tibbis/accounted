@@ -7,7 +7,8 @@
  * and either has Peppol as part of its plan (peppol_access.included_in_plan,
  * every company that had it switched on before the add-on existed) or has
  * the add-on open (a usage_consents row for peppol_addon at today's price,
- * written by an operator) gets Peppol: sending, capped at
+ * written when an owner or an admin of a company with a payer orders Peppol
+ * on the settings page, else by an operator) gets Peppol: sending, capped at
  * PEPPOL_MONTHLY_SENDS transmissions a calendar month, and receiving when it
  * chose to and can register (a legal person). Any other company keeps its
  * request, is told what it still needs (a paid plan, the add-on, or both),
@@ -20,10 +21,10 @@
  * and receiving choice it had. A row the operators set to `disabled` is never
  * touched.
  *
- * Applied in two places: right after a request (requestPeppolAccessForCompany)
- * and on every inbound cron run, every ten minutes, which catches a plan that
- * starts or ends, an agreement granted by hand, and requests made before the
- * rule existed.
+ * Applied in three places: right after a request (requestPeppolAccessForCompany),
+ * right after the add-on opens (lib/usage/requests.ts), and on every inbound
+ * cron run, every ten minutes, which catches a plan that starts or ends, an
+ * agreement granted by hand, and requests made before the rule existed.
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -33,7 +34,7 @@ import { isMissingColumnError } from '@/lib/pending-operations/agent-reason'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { consentCovers, readOpenConsentsByCompany } from '@/lib/usage/consent'
 import { USAGE_PRICES } from '@/lib/usage/kinds'
-import type { PeppolAccessRow } from './peppol-access'
+import { peppolIncludedInPlan, type PeppolAccessRow } from './peppol-access'
 import { describePeppolParticipantEligibility, describePeppolReceivingEligibility } from './peppol-registration'
 
 /** Transmissions a paying company may send per calendar month (Europe/Stockholm). */
@@ -127,9 +128,10 @@ async function readRuleRows(service: SupabaseClient, companyIds?: readonly strin
 }
 
 /**
- * Which of these companies have the Peppol add-on open: an operator's
- * usage_consents row for peppol_addon that covers today's price
- * (lib/usage/consent.ts). Only an operator writes it.
+ * Which of these companies have the Peppol add-on open: a usage_consents row
+ * for peppol_addon that covers today's price (lib/usage/consent.ts), written
+ * by the order of an owner or an admin of a company with a payer, or by an
+ * operator (lib/usage/requests.ts).
  */
 export async function peppolAddonOpenCompanyIds(
   service: SupabaseClient,
@@ -221,9 +223,9 @@ export async function applyPeppolPlanRule(args: {
   const paidRequests = rows.filter((row) => row.status === 'requested' && paid.has(row.company_id))
   const addonOpen = await peppolAddonOpenCompanyIds(
     service,
-    paidRequests.filter((row) => !row.included_in_plan).map((row) => row.company_id),
+    paidRequests.filter((row) => !peppolIncludedInPlan(row)).map((row) => row.company_id),
   )
-  const waiting = paidRequests.filter((row) => row.included_in_plan || addonOpen.has(row.company_id))
+  const waiting = paidRequests.filter((row) => peppolIncludedInPlan(row) || addonOpen.has(row.company_id))
   const lapsed = rows.filter((row) => row.status === 'enabled' && !paid.has(row.company_id))
   const participants = waiting.length > 0
     ? await participantCompanyIds(service, waiting.map((row) => row.company_id))

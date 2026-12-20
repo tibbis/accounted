@@ -17,6 +17,7 @@ import {
   removeExpenseClaim,
   toPublicClaim,
 } from '@/lib/expenses/expense-claim-actions'
+import { friskvardSentences, type FriskvardAllowanceAfter } from '@/lib/expenses/friskvard-allowance'
 import { defineOperation } from './types'
 import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
@@ -36,7 +37,7 @@ const ExpenseClaimOut = z.object({
   expense_account: z.string().describe('BAS cost account (class 4-8), as a string.'),
   liability_account: z
     .string()
-    .describe('Who is owed: 2893 AB owner, 2018 EF owner (egen insättning), 2890 förening member, 2820 employee.'),
+    .describe('Who is owed: 2893 AB owner, 2018 EF owner (egen insättning), 2890 förening member, 2820 employee. Follows the verifikat: when a correction moves the whole debt to another 28xx account, the claim names that account and the payout debits it.'),
   document_id: z.string().uuid().nullable(),
   status: z.enum(['registered', 'paid']),
   journal_entry_id: z.string().uuid().nullable().describe('The verifikat that booked the claim.'),
@@ -47,6 +48,13 @@ const ExpenseClaimOut = z.object({
     .nullable()
     .describe(
       'The salary run whose payslip repays the claim, while its status is registered: it is paid with that salary, and a separate payout is refused. null: a registered claim still waits for a payout.',
+    ),
+  payment_order_id: z
+    .string()
+    .uuid()
+    .nullable()
+    .describe(
+      'The bank payment (Betalningar) that pays the claim, while its status is registered: the claim is booked paid against that payment\'s debit, and a separate payout is refused. null: in no bank payment.',
     ),
   created_at: z.string(),
 })
@@ -71,6 +79,7 @@ const EXAMPLE_CLAIM = {
   journal_entry_id: '9c1e…',
   payout_batch_id: null,
   salary_run_id: null,
+  payment_order_id: null,
   created_at: '2026-09-01T09:12:00Z',
 }
 
@@ -89,7 +98,7 @@ export const expenseClaimsList = defineOperation({
     doNotUseFor:
       'Supplier invoices (GET /supplier-invoices) or salary (the payroll endpoints).',
     pitfalls: [
-      'A registered claim waits for a payout only while salary_run_id is null. One put on a payslip stays registered until the salary run is booked, with salary_run_id naming the run: it is paid with that salary, so never pay it out or match a bank transfer to it (409 EXPENSE_PAYOUT_ON_PAYSLIP).',
+      'A registered claim waits for a payout only while salary_run_id and payment_order_id are both null. One put on a payslip stays registered until the salary run is booked, with salary_run_id naming the run: it is paid with that salary, so never pay it out or match a bank transfer to it (409 EXPENSE_PAYOUT_ON_PAYSLIP). One in a bank payment (payment_order_id) is booked paid against that payment\'s debit with the payment\'s other claims; any other payout is refused (409 EXPENSE_PAYOUT_IN_BANK_PAYMENT).',
       'amount_sek is gross incl. VAT: the amount owed, not the cost.',
       'A claim on 2018 (enskild firma owner) is an egen insättning, not a debt; it is listed but is not normally paid back.',
       'The page is in data.expense_claims with data.next_cursor; a cursor that no longer decodes starts from the first page.',
@@ -174,6 +183,7 @@ export const expenseClaimsCreate = defineOperation({
       'A date in a locked period or behind the company lock date returns 400 PERIOD_LOCKED; no open fiscal year returns EXPENSE_CLAIM_NO_FISCAL_PERIOD.',
       'expense_account is a STRING in class 4-8 ("5410"), never a number.',
       'A dry run answers the would-be verifikat in preview.verifikat.lines (account_number, debit_amount, credit_amount) and refuses what the commit refuses: a line account that is deactivated or not in BAS 2026 returns 400 ACCOUNTS_NOT_IN_CHART. A BAS account merely missing from the chart passes; the commit adds it.',
+      'On 7699 with employee_id, the preview\'s friskvard_allowance says what the employee\'s claims on 7699 with a receipt date in the year use of the tax-free friskvårdsbidrag (limit_sek, used_before_sek, used_after_sek, over_limit). Over the limit the preview and the answer carry the warning FRISKVARD_LIMIT_EXCEEDED: the claim is booked all the same, but if it is paid out as friskvårdsbidrag the whole amount for the year is taxable, not only the part above. Say the figures to the person. Not counted: purchases on the company\'s own card, and other proposals still waiting for approval, so add those when you stage several. The figures are left out when the year\'s limit is not loaded or they cannot be read, and they are part of what a preview token pins: another claim on 7699 registered in between answers PREVIEW_STALE with the new figures.',
     ],
     example: {
       request: {
@@ -198,6 +208,8 @@ export const expenseClaimsCreate = defineOperation({
     'EXPENSE_CLAIM_INVALID_LINES',
     'EXPENSE_CLAIM_RATE_UNAVAILABLE',
     'EXPENSE_CLAIM_NO_FISCAL_PERIOD',
+    'VOUCHER_POSTED_NOT_LINKED',
+    'EXPENSE_CLAIM_KEPT_UNREAD',
     'EXPENSE_CLAIM_DOCUMENT_NOT_FOUND',
     'EXPENSE_CLAIM_INBOX_ITEM_NOT_FOUND',
     'INBOX_ITEM_ALREADY_BOOKED',
@@ -208,11 +220,21 @@ export const expenseClaimsCreate = defineOperation({
     name: 'gnubok_create_expense_claim',
     title: 'Create Expense Claim',
     description:
-      'Stage an utlägg: a cost the owner or an employee paid privately. Approval posts the verifikat (cost + 2641 against 2893/2018/2890 owner or 2820 employee). Pass document_id to attach the receipt. reverse_charge: a SaaS-like service from abroad without VAT, never travel or meals.',
-    keywords: ['utlägg', 'registrera utlägg', 'privat betalt', 'betalade privat', 'eget kort', 'kvitto privat', 'vem betalade'],
+      'Stage an utlägg: a cost the owner or an employee paid privately. Approval posts it (cost + 2641 against 2893/2018/2890 owner or 2820 employee). document_id: the receipt. Assets (12xx) go in lines. reverse_charge: a SaaS-like service from abroad without VAT, not travel or meals.',
+    keywords: ['utlägg', 'registrera utlägg', 'privat utlägg', 'privat betalt', 'betalade privat', 'eget kort', 'kvitto privat', 'vem betalade'],
     stage: {
       pendingType: 'create_expense_claim',
       title: (input) => stagedTitle('create_expense_claim')`Utlägg: ${String(input.description)}`,
+      // An employee's friskvård (7699): what they have used of the year is a
+      // fact on the card (preview.friskvard_allowance); over the limit it is
+      // a warning.
+      extras: (_input, preview) => {
+        const allowance = preview.friskvard_allowance as FriskvardAllowanceAfter | undefined
+        if (!allowance?.over_limit) return {}
+        return {
+          complianceNote: friskvardSentences(allowance, String(preview.claimant_name), String(preview.expense_date)).sv,
+        }
+      },
     },
   },
   run: async (ctx, input, { dryRun }) => {
@@ -262,7 +284,7 @@ export const expenseClaimsDelete = defineOperation({
     expense_claim_id: z.string().uuid(),
     reversal_entry_id: z.string().uuid().nullable().describe('The storno verifikat, or null when no verifikat remained.'),
   }),
-  errorCodes: ['EXPENSE_CLAIM_NOT_FOUND', 'EXPENSE_CLAIM_ALREADY_PAID', 'EXPENSE_CLAIM_ON_PAYSLIP'],
+  errorCodes: ['EXPENSE_CLAIM_NOT_FOUND', 'EXPENSE_CLAIM_ALREADY_PAID', 'EXPENSE_CLAIM_ON_PAYSLIP', 'EXPENSE_CLAIM_IN_BANK_PAYMENT'],
   http: {
     method: 'DELETE',
     path: '/api/v1/companies/:companyId/expense-claims/:id',
@@ -302,7 +324,7 @@ export const expenseClaimsRecordPayout = defineOperation({
     doNotUseFor:
       'A repayment that is a bank transaction in Accounted: match it (POST /transactions/{id}/match-expense-payout), or the row gets booked twice. Repayment through salary is the payroll flow.',
     pitfalls: [
-      'All claims must belong to one person and one liability account (400 EXPENSE_PAYOUT_MIXED_CLAIMANTS / MIXED_LIABILITY).',
+      'All claims must belong to one person (400 EXPENSE_PAYOUT_MIXED_CLAIMANTS). Claims on different liability accounts are fine: each account is debited with what is owed there.',
       'A paid claim returns 409 EXPENSE_PAYOUT_ALREADY_PAID; one on a payslip returns 409 EXPENSE_PAYOUT_ON_PAYSLIP.',
       'cash_account is a STRING 19xx ("1930") that must be active in the chart.',
       'Partial payouts are not supported: pay whole claims.',
@@ -321,8 +343,8 @@ export const expenseClaimsRecordPayout = defineOperation({
     'EXPENSE_PAYOUT_CLAIMS_NOT_FOUND',
     'EXPENSE_PAYOUT_ALREADY_PAID',
     'EXPENSE_PAYOUT_MIXED_CLAIMANTS',
-    'EXPENSE_PAYOUT_MIXED_LIABILITY',
     'EXPENSE_PAYOUT_ON_PAYSLIP',
+    'EXPENSE_PAYOUT_IN_BANK_PAYMENT',
     'EXPENSE_PAYOUT_NO_FISCAL_PERIOD',
     'EXPENSE_PAYOUT_ACCOUNT_NOT_IN_CHART',
     'PERIOD_LOCKED',
@@ -359,7 +381,7 @@ export const transactionsMatchExpensePayout = defineOperation({
     pitfalls: [
       'The sum of the picked claims must equal |amount| exactly: 400 EXPENSE_PAYOUT_MATCH_AMOUNT otherwise.',
       'Only unbooked outgoing SEK rows: incoming returns EXPENSE_PAYOUT_MATCH_NOT_EXPENSE, another currency EXPENSE_PAYOUT_MATCH_CURRENCY, an already booked row EXPENSE_PAYOUT_MATCH_TX_ALREADY_LINKED.',
-      'All claims must belong to one person and one liability account.',
+      'All claims must belong to one person.',
     ],
     example: {
       request: { claim_ids: ['5a0a…', '7b1c…'] },
@@ -391,6 +413,7 @@ export const transactionsMatchExpensePayout = defineOperation({
     'EXPENSE_PAYOUT_ALREADY_PAID',
     'EXPENSE_PAYOUT_MIXED_CLAIMANTS',
     'EXPENSE_PAYOUT_ON_PAYSLIP',
+    'EXPENSE_PAYOUT_IN_BANK_PAYMENT',
     'PERIOD_LOCKED',
   ],
   http: {

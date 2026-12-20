@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { createTranslator } from 'next-intl'
 import sv from '@/messages/sv.json'
 import en from '@/messages/en.json'
-import { filingGapList, filingGaps, KU20_GAP_KEYS, KU31_GAP_KEYS, type FilingIssue } from '../filing-gaps'
+import { filingGapList, filingGaps, KU20_GAP_KEYS, KU20_PARTICULARS_CODES, KU31_GAP_KEYS, type FilingIssue } from '../filing-gaps'
 
 const issue = (code: string, message_sv = `${code} text.`, party_id?: string): FilingIssue => ({ code, message_sv, ...(party_id ? { party_id } : {}) })
 
@@ -58,6 +58,26 @@ describe('the KU31 and KU20 attention sentence', () => {
     expect(sentence('sv', 'bolaget_owner_tax', 'ku20_blocked', [issue('KU20_CONTACT_MISSING')], KU20_GAP_KEYS)).toBe('KU20 kan inte skapas än: kontaktperson saknas.')
   })
 
+  it('names what the KU31 file leaves out when nothing blocks it: a minskning för återbetalning registered in the year', () => {
+    const issues = [issue('KU31_REPAYMENT_NOT_INCLUDED')]
+    expect(sentence('sv', 'bolaget_capital', 'ku31_check', issues, KU31_GAP_KEYS)).toBe(
+      'Kontrollera innan KU31 lämnas: en minskning av aktiekapitalet för återbetalning registrerad 2026 finns inte med (KU31 eller KU32 för den lämnar du själv).',
+    )
+    expect(sentence('en', 'bolaget_capital', 'ku31_check', issues, KU31_GAP_KEYS)).toBe(
+      'Check before KU31 is filed: a reduction of share capital for repayment registered in 2026 is not included (you file KU31 or KU32 for it yourself).',
+    )
+  })
+
+  it('names the verifikat and the amount of a dividend only the ledger has, unpaid when the year ended', () => {
+    const unpaid = { ...issue('KU31_UNPAID_DIVIDEND'), vouchers: 'A31 (2026-12-10)', amount: 60_000 }
+    expect(sentence('sv', 'bolaget_capital', 'ku31_check', [unpaid], KU31_GAP_KEYS).replace(/\s/g, ' ')).toBe(
+      'Kontrollera innan KU31 lämnas: 60 000 kr av utdelning bokförd som beslutad i verifikat A31 (2026-12-10) var inte utbetalt när 2026 tog slut och hör inte till någon utdelning som registret har för 2026 (kunde pengarna tas ut 2026, ange vem som fick dem på utbetalningen, med dagen utdelningen beslutades och en betalningsdag 2026, eller räkna med dem för hand om de inte är utbetalda än).',
+    )
+    expect(sentence('en', 'bolaget_capital', 'ku31_check', [unpaid], KU31_GAP_KEYS)).toBe(
+      'Check before KU31 is filed: SEK 60,000 of the dividend booked as decided in voucher A31 (2026-12-10) was unpaid when 2026 ended and belongs to no dividend the register has for 2026 (if the money could be drawn in 2026, give who received it on the payout, with the day it was decided and a payment day in 2026, or include it by hand if it is not paid yet).',
+    )
+  })
+
   it.each([
     ['sv', 'bolaget_capital', KU31_GAP_KEYS],
     ['en', 'bolaget_capital', KU31_GAP_KEYS],
@@ -69,8 +89,19 @@ describe('the KU31 and KU20 attention sentence', () => {
       expect(typeof messages[namespace][key], key).toBe('string')
       expect(messages[namespace][key] as string, key).not.toMatch(/\.$/)
     }
-    for (const lead of namespace === 'bolaget_capital' ? ['ku31_blocked'] : ['ku20_blocked', 'ku20_check']) {
+    for (const lead of namespace === 'bolaget_capital' ? ['ku31_blocked', 'ku31_check'] : ['ku20_blocked', 'ku20_check']) {
       expect(messages[namespace][lead], lead).toMatch(/\{list\}\.$/)
+    }
+  })
+})
+
+describe('KU20_PARTICULARS_CODES', () => {
+  it("holds the codes about one recipient's own particulars, which the recipient's row completes, and no figure", () => {
+    for (const code of ['KU20_PERSONNUMMER_MISSING', 'KU20_NAME_ABROAD_MISSING', 'KU20_ADDRESS_ABROAD_MISSING', 'KU20_COUNTRY_INVALID', 'KU20_TIN_MISSING', 'KU20_TIN_COUNTRY_MISSING', 'KU20_PERSON_DETAILS_MISSING']) {
+      expect(KU20_PARTICULARS_CODES.has(code)).toBe(true)
+    }
+    for (const code of ['KU20_WITHHOLDING_EXPECTED', 'KU20_CONTACT_MISSING', 'KU20_FAMANS_UNKNOWN', 'KU20_NO_RECIPIENTS']) {
+      expect(KU20_PARTICULARS_CODES.has(code)).toBe(false)
     }
   })
 })

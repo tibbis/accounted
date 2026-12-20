@@ -50,7 +50,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import { isSaneDateString } from '@/lib/invariants'
 import { splitCsvRecords } from '@/lib/csv-records'
 import type { WebshopVatBreakdownLine } from '@/types'
-import type { WebshopPayoutRecord } from './payout-store'
+import { webshopPayoutExternalId, type WebshopPayoutRecord } from './payout-store'
 import { payoutLines } from './payouts'
 import type { WebshopOrderUpsert } from './types'
 
@@ -294,11 +294,11 @@ function finalRow(parsed: KustomEntry, hold: KustomHoldReason | null): WebshopOr
 }
 
 /**
- * The rows to import from a read report. A row whose order number the shop's
- * own feed (WooCommerce, Shopify) already has on the Orders page is held as
- * 'elsewhere': a shop selling through Kustom Checkout gets the same sale from
- * its store and from the settlement report, and booking both doubles the
- * revenue and the VAT.
+ * The rows to import from a read report. A row whose order the shop's own
+ * feed (WooCommerce, Shopify, the API) books instead (`knownElsewhere`, from
+ * readSameOrderRefusals in ./same-order.ts) is held as 'elsewhere': a shop
+ * selling through Kustom Checkout gets the same sale from its store and from
+ * the settlement report, and booking both doubles the revenue and the VAT.
  *
  * Booked elsewhere (the till, the shop feed) comes before every other
  * reason, so a return whose sale is booked there is left out also when it
@@ -626,11 +626,12 @@ export type KustomPayoutRecord = WebshopPayoutRecord & { platform: 'kustom' }
 
 /**
  * ⚠️ STORED-KEY FORMAT, as kustomCaptureExternalId: the payout's identity,
- * Kustom's payment reference, else the payout day and amount.
+ * Kustom's payment reference, else the payout day and amount. The template
+ * is the payout store's (webshopPayoutExternalId).
  */
 export function kustomPayoutExternalId(payout: Pick<KustomPayout, 'merchantId' | 'reference' | 'payoutDate' | 'settlement'>): string {
   const key = payout.reference ?? `${payout.payoutDate}_${roundOre(payout.settlement)}`
-  return `kustom_${payout.merchantId}_payout_${key}`
+  return webshopPayoutExternalId('kustom', payout.merchantId, key)
 }
 
 /**

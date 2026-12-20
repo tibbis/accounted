@@ -279,7 +279,7 @@ describe('GET /status: unfinished connect', () => {
         attempt({ id: 'foreign', company_id: 'company-2', provider: 'visma', created_at: minutesAgo(40) }),
       ],
       // A completed import BEFORE the attempt does not mean the customer moved on.
-      sie_imports: [{ id: 'sie-old', company_id: 'company-1', status: 'completed', created_at: minutesAgo(600) }],
+      sie_imports: [{ id: 'sie-old', company_id: 'company-1', status: 'completed', mailed_file: false, created_at: minutesAgo(600) }],
     })
     const { body } = await parseJsonResponse<StatusBody>(res)
 
@@ -301,7 +301,7 @@ describe('GET /status: unfinished connect', () => {
   it('answers null when a completed SIE import was created after the attempt', async () => {
     const { res } = await statusWith({
       provider_consents: [attempt()],
-      sie_imports: [{ id: 'sie-new', company_id: 'company-1', status: 'completed', created_at: minutesAgo(60) }],
+      sie_imports: [{ id: 'sie-new', company_id: 'company-1', status: 'completed', mailed_file: false, created_at: minutesAgo(60) }],
     })
     const { body } = await parseJsonResponse<StatusBody>(res)
 
@@ -309,12 +309,27 @@ describe('GET /status: unfinished connect', () => {
     expect(body.unfinishedConnect).toBeNull()
   })
 
+  it('still reports the attempt when the only later import is a mailed SIE file: no move of the books', async () => {
+    // A register's daily file (lib/import/sie-mail-proposal.ts) is no migration.
+    const { res } = await statusWith({
+      provider_consents: [attempt()],
+      sie_imports: [{
+        id: 'sie-mailed', company_id: 'company-1', status: 'completed', job_state: 'completed', job_kind: 'import',
+        mailed_file: true, created_at: minutesAgo(60),
+      }],
+    })
+    const { body } = await parseJsonResponse<StatusBody>(res)
+
+    expect(res.status).toBe(200)
+    expect(body.unfinishedConnect).toMatchObject({ provider: 'fortnox' })
+  })
+
   it('still reports the attempt when the SIE import after it is being undone', async () => {
     // request_sie_import_undo leaves status 'completed': the job is the state.
     const { res } = await statusWith({
       provider_consents: [attempt()],
       sie_imports: [{
-        id: 'sie-new', company_id: 'company-1', status: 'completed', job_state: 'undoing', job_kind: 'import', created_at: minutesAgo(60),
+        id: 'sie-new', company_id: 'company-1', status: 'completed', job_state: 'undoing', job_kind: 'import', mailed_file: false, created_at: minutesAgo(60),
       }],
     })
     const { body } = await parseJsonResponse<StatusBody>(res)
@@ -426,6 +441,16 @@ describe('GET /status: latest underlag run (crm#1410)', () => {
 
     expect(get).toHaveBeenCalledWith('document_import_run')
     expect(body.latestDocumentImport).toEqual({ ...STORED_RUN, stalled: false, continuesOnServer: false })
+  })
+
+  it('says a finished run without the files on the verifikat needs the reconnect, and a missing licence does not', async () => {
+    const held = (reason: string) => ({ ...STORED_RUN, unreachableSources: [
+      { source: 'voucher_files', scope: 'connectfile', reason, providerMessage: null },
+    ] })
+    expect((await latestDocumentImport(held('permission'))).body.latestDocumentImport)
+      .toMatchObject({ complete: true, voucherFilesNeedReconnect: true })
+    expect((await latestDocumentImport(held('license'))).body.latestDocumentImport)
+      .not.toHaveProperty('voucherFilesNeedReconnect')
   })
 
   it('answers null before any run, and for a value that is not a run', async () => {

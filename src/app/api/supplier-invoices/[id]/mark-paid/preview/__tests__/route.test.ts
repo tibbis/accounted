@@ -154,6 +154,13 @@ describe('GET /api/supplier-invoices/[id]/mark-paid/preview', () => {
     expect((await parseJsonResponse<{ error: { code: string } }>(ahead)).body.error.code).toBe('PAYMENT_DATE_IN_FUTURE')
   })
 
+  it('refuses a resultatkonto as the payment account, as the POST refuses it', async () => {
+    enqueue({ data: roundedInvoice() })
+    const res = await GET(makeReq('amount=1234.56&payment_account=3740'), createMockRouteParams({ id: 'si-1' }))
+    expect(res.status).toBe(400)
+    expect((await parseJsonResponse<{ error: { code: string } }>(res)).body.error.code).toBe('SI_PAID_ACCOUNT_NOT_ALLOWED')
+  })
+
   it('shows the rows beside a bank row that may be this payment: the duplicate warning is the POST\'s', async () => {
     enqueue({ data: roundedInvoice({ registration_journal_entry_id: 'je-reg' }) })
     enqueue({ data: { accounting_method: 'accrual' } })
@@ -254,6 +261,19 @@ describe('GET /api/supplier-invoices/[id]/mark-paid/preview', () => {
     const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
     expect(status).toBe(400)
     expect(body.error.code).toBe('SI_CASH_PARTIAL_UNSUPPORTED')
+  })
+
+  it('kontantmetod: an invoice without rows is refused, as the POST refuses it', async () => {
+    enqueue({
+      data: { ...roundedInvoice(), supplier: { supplier_type: 'swedish_business' }, items: [] },
+      error: null,
+    })
+    enqueue({ data: { accounting_method: 'cash' }, error: null })
+
+    const res = await GET(makeReq('amount=1234.56&payment_account=1930'), createMockRouteParams({ id: 'si-1' }))
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('SI_CASH_NO_ROWS')
   })
 
   it('faktureringsmetod: the 2440 clearing preview is unchanged (rounding timing there is not this fix)', async () => {

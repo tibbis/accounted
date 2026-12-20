@@ -1,11 +1,16 @@
 import { chunk } from '@/lib/utils'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { fetchEntryLines, type EntryLinesQuery } from '@/lib/bookkeeping/entry-lines'
+import {
+  compareById,
+  fetchEntriesWithAccountLines,
+  fetchEntryLines,
+  type EntryLinesQuery,
+} from '@/lib/bookkeeping/entry-lines'
 import { resolveSkattekontoAccount, type SkattekontoLedgerAccount } from '@/lib/skatteverket/skattekonto-account'
 import { readSkatteverketConnection, type SkatteverketConnectionState } from '@/lib/skatteverket/connection-state'
 import { loadImportedStornoPairs } from '@/lib/skatteverket/skattekonto-cancelled-entries'
-import { isSkattekontoRowBeforeHistory } from '@/lib/skatteverket/skattekonto-open-rows'
+import { isSkattekontoRowBeforeHistory, whereSkatteverketRow } from '@/lib/skatteverket/skattekonto-open-rows'
 import { readSkattekontoInBooksOrDefault } from '@/lib/company/skattekonto-in-books'
 import { createLogger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
@@ -20,8 +25,8 @@ import {
 import { resolveLedgerSettlements, type LedgerSettlementMember } from './ledger-settlement-store'
 import {
   AWAITING_EXTERNAL_DAYS,
+  isOutsideTruthStale,
   SKATTEKONTO_ACCOUNT_KEY,
-  STALE_AFTER_DAYS,
   type BridgeLine,
   type ReconciliationItem,
   type ReconciliationProposal,
@@ -199,6 +204,11 @@ export interface SkattekontoPlannedHold {
   /** The earliest and latest date among the rows and the verifikat. */
   from_date: string
   to_date: string
+  /**
+   * Other open verifikat of the same amount, in date order, that the rows
+   * could belong to just as well: the link is not proposed, a person picks.
+   */
+  rivals?: SkattekontoCoveringEntry[]
 }
 
 /**
@@ -307,15 +317,18 @@ async function readSnapshot(
   return { saldo: roundOre(saldo), fetchedAt }
 }
 
+/** The company's rows on Skatteverket's side: a Kronofogden-only row moves no saldo here (whereSkatteverketRow). */
 async function fetchRows(supabase: SupabaseClient, companyId: string): Promise<SkattekontoRow[]> {
   return fetchAllRows<SkattekontoRow>(
     ({ from, to }) =>
-      supabase
-        .from('skattekonto_transactions')
-        .select(
-          'id, transaktionsdatum, forfallodatum, transaktionstext, belopp_skatteverket, status, journal_entry_id, suggested_journal_entry_id, is_ignored',
-        )
-        .eq('company_id', companyId)
+      whereSkatteverketRow(
+        supabase
+          .from('skattekonto_transactions')
+          .select(
+            'id, transaktionsdatum, forfallodatum, transaktionstext, belopp_skatteverket, status, journal_entry_id, suggested_journal_entry_id, is_ignored',
+          )
+          .eq('company_id', companyId),
+      )
         .order('transaktionsdatum', { ascending: true })
         .order('id', { ascending: true })
         .range(from, to),
@@ -345,6 +358,13 @@ async function fetchEntryHeads(
  * All 1630 movement per journal entry in [fromDate, cutoffDate], over posted
  * + reversed entries (the ledger-balance predicate). One item per entry: an
  * entry with several 1630 lines nets them, which is also what a link settles.
+ *
+ * With a fromDate the verifikat on the account come from one
+ * get_entries_with_account_lines call (fetchEntriesWithAccountLines), which
+ * reads only the days the account moved, and their heads from one read per
+ * 100 of them. Without one, or when that call does not answer, every
+ * verifikat in the window is paged and then its lines on the account
+ * (readLedgerLinesPaged). Both give the same lines, so the same map.
  */
 async function fetchLedgerEntries(
   supabase: SupabaseClient,
@@ -353,7 +373,73 @@ async function fetchLedgerEntries(
   cutoffDate: string,
   account: SkattekontoLedgerAccount,
 ): Promise<Map<string, { head: EntryHead; amount: number }>> {
-  const lines = await fetchEntryLines<LedgerLineRow>({
+  const lines =
+    (fromDate ? await readLedgerLinesInOneCall(supabase, companyId, fromDate, cutoffDate, account) : null) ??
+    (await readLedgerLinesPaged(supabase, companyId, fromDate, cutoffDate, account))
+  const byEntry = new Map<string, { head: EntryHead; amount: number }>()
+  for (const line of lines) {
+    const head = line.journal_entries
+    if (!head) continue
+    const amount = Number(line.debit_amount || 0) - Number(line.credit_amount || 0)
+    const existing = byEntry.get(head.id)
+    if (existing) existing.amount = roundOre(existing.amount + amount)
+    else byEntry.set(head.id, { head, amount: roundOre(amount) })
+  }
+  return byEntry
+}
+
+/**
+ * The account's lines in [fromDate, cutoffDate] as readLedgerLinesPaged
+ * returns them (each with its verifikat's head, ordered by line id, so the
+ * map above is built in the same order), from one
+ * get_entries_with_account_lines call and the heads of the verifikat it
+ * names: the call does not answer reversed_by_id. Null when the call or the
+ * head read does not answer: the caller then pages, as before.
+ */
+async function readLedgerLinesInOneCall(
+  supabase: SupabaseClient,
+  companyId: string,
+  fromDate: string,
+  cutoffDate: string,
+  account: SkattekontoLedgerAccount,
+): Promise<LedgerLineRow[] | null> {
+  try {
+    const entries = await fetchEntriesWithAccountLines(supabase, companyId, {
+      start: fromDate,
+      end: cutoffDate,
+      accounts: [account],
+      statuses: LEDGER_BALANCE_STATUSES,
+      allLines: false,
+    })
+    if (!entries) return null
+    const heads = await fetchEntryHeads(supabase, companyId, entries.map((e) => e.id))
+    const lines: Array<LedgerLineRow & { id: string }> = []
+    for (const entry of entries) {
+      const head = heads.get(entry.id)
+      if (!head) continue
+      for (const line of entry.lines) {
+        lines.push({ id: line.id, debit_amount: line.debit_amount, credit_amount: line.credit_amount, journal_entries: head })
+      }
+    }
+    return lines.sort(compareById)
+  } catch (err) {
+    log.warn('skattekonto ledger not answered in one call, paging it', {
+      companyId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return null
+  }
+}
+
+/** Every posted or reversed verifikat in the window, paged, then its lines on the account. */
+async function readLedgerLinesPaged(
+  supabase: SupabaseClient,
+  companyId: string,
+  fromDate: string | null,
+  cutoffDate: string,
+  account: SkattekontoLedgerAccount,
+): Promise<LedgerLineRow[]> {
+  return fetchEntryLines<LedgerLineRow>({
     supabase,
     entryColumns: 'id, status, voucher_number, voucher_series, entry_date, description, source_type, reverses_id, reversed_by_id',
     lineColumns: 'debit_amount, credit_amount',
@@ -367,16 +453,6 @@ async function fetchLedgerEntries(
     },
     filterLines: (q: EntryLinesQuery) => q.eq('account_number', account),
   })
-  const byEntry = new Map<string, { head: EntryHead; amount: number }>()
-  for (const line of lines) {
-    const head = line.journal_entries
-    if (!head) continue
-    const amount = Number(line.debit_amount || 0) - Number(line.credit_amount || 0)
-    const existing = byEntry.get(head.id)
-    if (existing) existing.amount = roundOre(existing.amount + amount)
-    else byEntry.set(head.id, { head, amount: roundOre(amount) })
-  }
-  return byEntry
 }
 
 /**
@@ -480,7 +556,8 @@ function proposalFrom(
  * holds it and, for a group, every row of it (external_ids), so linking the
  * proposal links the group as one exact N:1 pair. The counts move with the
  * rows whether they are in the window or not; the bridge counts both buckets
- * on one line and no total changes.
+ * on one line and no total changes. A link with rivals is not passed in: its
+ * rows stay in unmatched_external, marked covered_by_ledger.
  */
 function proposeLedgerPlan(input: {
   planned: PlannedLedgerLink[]
@@ -524,6 +601,19 @@ function proposeLedgerPlan(input: {
   items.proposed = [...items.proposed, ...moved]
     .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
     .slice(0, MAX_ITEMS_PER_BUCKET)
+}
+
+/** An open verifikat as the cover and the plan list it. */
+function toCoveringEntry({ head, amount }: { head: EntryHead; amount: number }): SkattekontoCoveringEntry {
+  return {
+    journal_entry_id: head.id,
+    voucher_number: head.voucher_number,
+    voucher_series: head.voucher_series,
+    entry_date: head.entry_date,
+    description: head.description ?? '',
+    status: head.status,
+    open_amount: amount,
+  }
 }
 
 /** Holder ids listed per verifikat (held_by_uncounted_rows); the count and amount cover all of them. */
@@ -642,7 +732,7 @@ export async function getSkattekontoReconciliationStatus(
 
   const cutoffDate = snapshot ? toIsoDate(snapshot.fetchedAt) : today
   const asOf = snapshot ? snapshot.fetchedAt.toISOString() : new Date(today + 'T00:00:00Z').toISOString()
-  const stale = !snapshot || daysBetweenIso(cutoffDate, today) > STALE_AFTER_DAYS
+  const stale = isOutsideTruthStale(snapshot ? asOf : null, today)
 
   // The IB floor (see the function doc). When it cannot be read the balances
   // are not computed at all: an unfloored sum may count prior years twice.
@@ -1191,29 +1281,30 @@ export async function getSkattekontoReconciliationStatus(
     })
     const openById = new Map(openEntries.map((e) => [e.head.id, e]))
     proposeLedgerPlan({
-      planned,
+      planned: planned.filter((link) => !link.rival_entry_ids),
       heads: new Map(openEntries.map((e) => [e.head.id, e.head])),
       items,
       counts,
       account,
     })
+    const unproposedIds = new Set(planned.flatMap((link) => (link.rival_entry_ids ? link.event_ids : [])))
+    for (const item of items.unmatched_external) {
+      if (unproposedIds.has(item.item_id)) item.covered_by_ledger = true
+    }
     for (const link of planned) {
       const open = openById.get(link.journal_entry_id)
       if (!open) continue
+      const rivals = (link.rival_entry_ids ?? []).flatMap((id) => {
+        const rival = openById.get(id)
+        return rival ? [toCoveringEntry(rival)] : []
+      })
       const hold: SkattekontoPlannedHold = {
-        entry: {
-          journal_entry_id: open.head.id,
-          voucher_number: open.head.voucher_number,
-          voucher_series: open.head.voucher_series,
-          entry_date: open.head.entry_date,
-          description: open.head.description ?? '',
-          status: open.head.status,
-          open_amount: open.amount,
-        },
+        entry: toCoveringEntry(open),
         event_ids: link.event_ids,
         total: link.total,
         from_date: link.from_date,
         to_date: link.to_date,
+        ...(rivals.length > 0 ? { rivals } : {}),
       }
       for (const id of link.event_ids) plannedHolds.set(id, hold)
     }
@@ -1243,15 +1334,7 @@ export async function getSkattekontoReconciliationStatus(
       event_ids: coveredEvents.map((e) => e.id),
       event_count: coveredEvents.length,
       event_total: coveredEvents.reduce((sum, e) => roundOre(sum + e.amount), 0),
-      entries: coveringEntries.map(({ head, amount }) => ({
-        journal_entry_id: head.id,
-        voucher_number: head.voucher_number,
-        voucher_series: head.voucher_series,
-        entry_date: head.entry_date,
-        description: head.description ?? '',
-        status: head.status,
-        open_amount: amount,
-      })),
+      entries: coveringEntries.map(toCoveringEntry),
       entry_total: coveringEntries.reduce((sum, e) => roundOre(sum + e.amount), 0),
     }
     const coveredIds = new Set(cover.event_ids)

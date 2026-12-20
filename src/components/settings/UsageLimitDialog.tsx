@@ -2,88 +2,142 @@
 
 import { useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
+import { AttnLine } from '@/components/ui/attn-line'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { Textarea } from '@/components/ui/textarea'
-import { useToast } from '@/components/ui/use-toast'
+import { useDecidesUsageCharge } from '@/components/settings/use-decides-usage-charge'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
-import type { UsageKind } from '@/lib/usage/kinds'
+import { USAGE_GAUGE_KINDS, USAGE_PRICES, type UsageKind } from '@/lib/usage/kinds'
 import { formatCurrency } from '@/lib/utils'
 
-const MESSAGE_MAX = 2000
-
 /**
- * Where a paid service reaches what the month includes: the person asks for
- * more (POST /api/billing/usage/requests), support gets the request with the
- * company's numbers, and an operator opens the charge for the company. Bank
- * payments ask through their own dialog (RequestMorePaymentsDialog).
- * `waiting` is the refusal's details.waiting: documents out for signature
- * that hold places in what is included.
+ * Where a paid service stops at what is included
+ * (POST /api/billing/usage/requests). Somebody who decides about the charge
+ * (useDecidesUsageCharge) sees the price, and the press turns it on at that
+ * price: the price goes with the press, and when it has changed since the
+ * screen read it the dialog states the new one and waits for another press.
+ * Anyone else sends the question to those who decide. The server decides
+ * either way (role, payer, price).
+ *
+ * Once on, the dialog closes: `onOpened` hears it, and `onContinue` runs
+ * what the person was doing when the service stopped (a send). The dialog
+ * closes first, so a send that is stopped again opens a fresh one. Bank
+ * payments have their own dialog (RequestMorePaymentsDialog). `waiting` and
+ * `byraName` are the refusal's details: documents out for signature that
+ * hold places in what is included, and the byrå that pays. `reached` false
+ * is the usage tab, where the charge can be turned on before what is
+ * included is used up.
  */
 export function UsageLimitDialog({
   kind,
   included,
   unitPriceOre,
   waiting = 0,
+  byraName = null,
+  reached = true,
   open,
   onOpenChange,
+  onOpened,
+  onContinue,
 }: {
   kind: UsageKind
   included: number
   unitPriceOre: number
   waiting?: number
+  byraName?: string | null
+  reached?: boolean
   open: boolean
   onOpenChange: (open: boolean) => void
+  onOpened?: () => void
+  onContinue?: () => void
 }) {
   const t = useTranslations('usage_limit')
-  const tKind = useTranslations('settings_billing')
-  const locale = useLocale()
-  const { toast } = useToast()
-  const [message, setMessage] = useState('')
-  const [sending, setSending] = useState(false)
-  const numbers = { service: tKind(`usage_kind_${kind}`), included, price: formatCurrency(unitPriceOre / 100) }
+  const locale = useLocale() as ErrorLocale
+  const { decides } = useDecidesUsageCharge(byraName)
+  // The price the dialog states: the caller's, until the server answers that it has changed.
+  const [priceOre, setPriceOre] = useState(unitPriceOre)
+  const [priceChanged, setPriceChanged] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [asked, setAsked] = useState<'deciders' | 'support' | null>(null)
+  // A kind counted as a state (a live bank account) costs its price every month, for as long as it is there.
+  const gauge = USAGE_GAUGE_KINDS.has(kind)
+  const numbers = {
+    included,
+    price: formatCurrency(priceOre / 100),
+    gauge: gauge ? 'yes' : 'no',
+    monthly: !gauge && USAGE_PRICES[kind].includedOnce === undefined ? 'yes' : 'no',
+  }
 
-  async function send() {
-    setSending(true)
+  async function submit() {
+    setBusy(true)
+    setError(null)
     try {
       const res = await fetch('/api/billing/usage/requests', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ kind, message: message.trim() || null }),
+        // The press that turns it on states its price; a question needs none.
+        body: JSON.stringify(decides ? { kind, unit_price_ore: priceOre } : { kind }),
       })
+      const body = (await res.json().catch(() => null)) as {
+        data?: { opened?: boolean; asked?: 'deciders' | 'support' }
+        error?: { details?: { reason?: string; unit_price_ore?: number } }
+      } | null
       if (!res.ok) {
-        const body = await res.json().catch(() => null)
-        toast({ title: t('failed'), description: getErrorMessage(body, { locale: locale as ErrorLocale }), variant: 'destructive' })
+        const details = body?.error?.details
+        if (details?.reason === 'price_changed' && typeof details.unit_price_ore === 'number') {
+          // Nothing is on: state today's price and let the person accept it or not.
+          setPriceOre(details.unit_price_ore)
+          setPriceChanged(true)
+          return
+        }
+        setError(getErrorMessage(body, { locale, fallback: t(decides ? 'failed' : 'ask_failed') }))
         return
       }
-      toast({ title: t('sent', numbers) })
-      onOpenChange(false)
+      if (body?.data?.opened === true) {
+        onOpenChange(false)
+        onOpened?.()
+        onContinue?.()
+      } else {
+        setAsked(body?.data?.asked ?? 'support')
+      }
+    } catch {
+      setError(t(decides ? 'failed' : 'ask_failed'))
     } finally {
-      setSending(false)
+      setBusy(false)
     }
   }
 
+  const lines = [
+    included > 0 ? t(reached ? 'lead_used' : 'lead_included', numbers) : null,
+    waiting > 0 ? t('waiting', { waiting }) : null,
+    t(included > 0 ? 'price_more' : 'price', numbers),
+    decides ? (gauge ? null : t('off_anytime')) : byraName ? t('byra_decides', { byra: byraName }) : t('admin_decides'),
+  ]
+  const askedText = asked === 'support' ? t('asked_support') : byraName ? t('asked_byra', { byra: byraName }) : t('asked_admins')
+
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent size="confirm">
         <DialogHeader>
-          <DialogTitle>{t('title', numbers)}</DialogTitle>
-          <DialogDescription>
-            {waiting > 0 && `${t('waiting', { waiting })} `}
-            {t('body', numbers)}
-          </DialogDescription>
+          <DialogTitle>{t(`title_${kind}`)}</DialogTitle>
+          <DialogDescription>{asked ? askedText : lines.filter(Boolean).join(' ')}</DialogDescription>
         </DialogHeader>
-        <label className="grid gap-1.5 text-[13px]">
-          <span className="text-muted-foreground">{t('message_label')}</span>
-          <Textarea value={message} maxLength={MESSAGE_MAX} rows={3} onChange={(e) => setMessage(e.target.value)} placeholder={t('message_placeholder')} />
-        </label>
+        {priceChanged && !error && !asked && <AttnLine>{t('price_changed', numbers)}</AttnLine>}
+        {error && <AttnLine>{error}</AttnLine>}
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
-            {t('cancel')}
-          </Button>
-          <Button onClick={() => void send()} disabled={sending}>
-            {t('send')}
-          </Button>
+          {asked ? (
+            <Button onClick={() => onOpenChange(false)}>{t('close')}</Button>
+          ) : (
+            <>
+              <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+                {t('cancel')}
+              </Button>
+              <Button onClick={() => void submit()} loading={busy} disabled={busy}>
+                {decides ? t(onContinue ? 'turn_on_and_send' : 'turn_on') : t('ask')}
+              </Button>
+            </>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

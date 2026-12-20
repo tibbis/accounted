@@ -27,13 +27,13 @@ import { linkDocuments, formatFailedDocumentNames } from '@/lib/documents/link-d
 import { ChevronDownIcon } from '@/components/icons'
 import { resolveTemplateAccountsForEntity } from '@/lib/bookkeeping/proposal-lines'
 import type { ProposalLine } from '@/lib/bookkeeping/proposal-lines'
-import { accountProposal, withUnknownVat, booksSwedishInputVat, businessAccount, carriedCategory, categorizeBodyFor, inReverseChargeBox, PROPOSAL_REVERSE_CHARGE_KINDS, reverseChargeBoxDispute, reverseChargeBoxesOf, reverseChargeBoxNumber, reverseChargeKindOf, templateBehind, withAccount, withReverseChargeKind, type BookingProposal, type DisputedVat } from '@/lib/bookkeeping/proposal'
+import { accountProposal, keepingStatedVat, statedAtShare, withUnknownVat, booksSwedishInputVat, businessAccount, carriedCategory, categorizeBodyFor, inReverseChargeBox, PROPOSAL_REVERSE_CHARGE_KINDS, reverseChargeBoxDispute, reverseChargeBoxesOf, reverseChargeBoxNumber, reverseChargeKindOf, templateBehind, withAccount, withReverseChargeKind, type BookingProposal, type DisputedVat } from '@/lib/bookkeeping/proposal'
 import { booksReverseChargePurchase } from '@/lib/bookkeeping/category-mapping'
 import { DEFAULT_REVERSE_CHARGE_KIND, type ReverseChargeKind } from '@/lib/bookkeeping/vat-entries'
 import { vatCodeRuleForAccount } from '@/lib/bookkeeping/voucher-line-vat-code'
 import { useProposalPreview } from '@/lib/hooks/use-proposal-preview'
 import { useProposalWhy } from './proposal-why'
-import { resolveSekAmount } from '@/lib/bookkeeping/currency-utils'
+import { resolveSekAmount, resolveSekAmountOrNull } from '@/lib/bookkeeping/currency-utils'
 import { vatWithinGrossCeiling } from '@/lib/bookkeeping/gross-split'
 import { PINNED_JURISDICTION, resolveAccountRole } from '@/lib/bookkeeping/account-roles'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
@@ -49,7 +49,7 @@ import { useTransactionUnderlag } from './use-transaction-underlag'
 import UnderlagFileRow from './UnderlagFileRow'
 import VatTreatmentSelect from './VatTreatmentSelect'
 import ReverseChargeBoxSelect from './ReverseChargeBoxSelect'
-import AiCategorizeProposal, { AiStatusLine, pickFromRead, proposalMetaFromRead, type AiProposalMeta, type AssistantPick } from './AiCategorizeProposal'
+import AiCategorizeProposal, { AiStatusLine, pickFromRead, picksRevenue, proposalMetaFromRead, type AiProposalMeta, type AssistantPick } from './AiCategorizeProposal'
 import { readIsFresh, type AssistantRead } from '@/lib/agent/categorize/read-shape'
 import { isPersonChoice, type ReviewChoice } from '@/lib/transactions/review-choice'
 import { getAccountName } from '@/lib/bookkeeping/client-account-names'
@@ -129,6 +129,12 @@ interface QuickReviewDialogProps {
    * still does. Read when the review opens.
    */
   activateOnBooking?: string | null
+  /**
+   * The row carries a clearing proposal (a payout whose sales are already
+   * booked on the clearing account), whichever booking this review opened
+   * on: the assistant's read is never offered or taken as revenue here.
+   */
+  paidOutSales?: boolean
 }
 
 export default function QuickReviewDialog({
@@ -146,6 +152,7 @@ export default function QuickReviewDialog({
   onUnderlagChange,
   onProposalChange,
   activateOnBooking = null,
+  paidOutSales = false,
 }: QuickReviewDialogProps) {
   const t = useTranslations('tx_quick_review')
   const tCommon = useTranslations('common')
@@ -174,6 +181,8 @@ export default function QuickReviewDialog({
     return box ? inReverseChargeBox(initialProposal, box, transaction?.amount ?? 0, entityType) : null
   })
   const openedProposal = inReadBox ?? inOwnBox ?? initialProposal
+  // Money already booked as sales (paidOutSales): the review never books it as revenue again.
+  const salesBooked = paidOutSales || initialProposal.source === 'clearing'
   // The one thing this dialog edits. An account or VAT the person changes
   // turns it into an account booking; everything below (header, preview,
   // confirm) reads this and nothing else.
@@ -369,8 +378,10 @@ export default function QuickReviewDialog({
         amount: amountForLegs,
         has_underlag: opts.fromDocument || !!transaction?.document_id,
       })
-      // A pick whose moms is unknown stays the review of the underlag's moms.
-      return pick.vatUnknown ? withUnknownVat(taken) : taken
+      // A pick whose moms is unknown stays the review of the underlag's moms;
+      // on the account the proposal names, it keeps the moms the proposal
+      // states (a refund of a personbil hire takes back the share).
+      return pick.vatUnknown ? keepingStatedVat(p, withUnknownVat(taken)) : taken
     })
   }, [amountForLegs, transaction?.id, transaction?.document_id])
 
@@ -397,8 +408,9 @@ export default function QuickReviewDialog({
         const read = body?.data
         const pick = read ? pickFromRead(read) : null
         // A low guess off the document is no better than the row's: the
-        // proposal already shown stands.
-        if (read && pick && read.confidence >= 0.5) {
+        // proposal already shown stands, and so does a payout's booking
+        // against a read that books its sales again.
+        if (read && pick && read.confidence >= 0.5 && !(salesBooked && picksRevenue(pick))) {
           // Kept in the same update that takes the pick: the assistant's
           // line is off while the review is its pick, so the read it opens
           // with never changes under it.
@@ -415,7 +427,7 @@ export default function QuickReviewDialog({
     return () => {
       alive = false
     }
-  }, [open, readDocId, transaction?.id, takeAssistantPick, carriedDocIds, canAskAssistant])
+  }, [open, readDocId, transaction?.id, takeAssistantPick, carriedDocIds, canAskAssistant, salesBooked])
   // The person's own VAT choice. It also settles the underlag question: a
   // rate picked by hand is what gets booked, and the moms line below offers
   // the document's figure as the way back. Without this the document's moms
@@ -491,6 +503,11 @@ export default function QuickReviewDialog({
             potential_supplier_invoice: transaction.potential_supplier_invoice,
             potential_rot_rut_payout: transaction.potential_rot_rut_payout,
           } })
+          // A refund that takes back a share of its moms states it on the SEK
+          // gross the rate gives (statedAtShare), as the template books a hire.
+          const sek = resolveSekAmountOrNull(json.data.amount, json.data.amount_sek, json.data.currency, json.data.exchange_rate)
+          setProposal((p) => statedAtShare(p, json.data.amount, sek))
+          setPrevious((p) => (p ? statedAtShare(p, json.data.amount, sek) : p))
         }
       } catch {
         if (!cancelled) setRateError(t('exchange_rate_fetch_failed'))
@@ -530,13 +547,17 @@ export default function QuickReviewDialog({
     !!previewTx?.currency && previewTx.currency !== 'SEK' && (previewTx.amount_sek == null || previewTx.exchange_rate == null)
   const currentTreatment = proposal.booking.kind === 'account' ? proposal.booking.vat_treatment : (catalogTemplate?.vat_treatment ?? proposal.vat_treatment ?? null)
   const rateBased = currentTreatment === 'standard_25' || currentTreatment === 'reduced_12' || currentTreatment === 'reduced_6'
+  // A template that deducts part of a purchase's moms (Billeasing, Hyrbil:
+  // half) books that part on 264x: the proposal's moms, compared with the
+  // document's whole moms, is the line read back to the whole.
+  const proposedVatShare = (previewTx?.amount ?? 0) < 0 ? (catalogTemplate?.input_vat_share || 1) : 1
   const proposedVatSek = basePreview.lines
     .filter((l) =>
       (previewTx?.amount ?? 0) < 0
         ? l.side === 'debet' && l.account.startsWith('264') && l.account !== FOREIGN_REVERSE_CHARGE_INPUT_VAT
         : l.side === 'kredit' && /^26[123]/.test(l.account),
     )
-    .reduce((sum, l) => sum + l.amount, 0)
+    .reduce((sum, l) => sum + l.amount, 0) / proposedVatShare
   const docVat = docFacts?.vat_amount ?? null
   const docVatUsable =
     !!previewTx &&
@@ -775,7 +796,7 @@ export default function QuickReviewDialog({
             proposed_account: aiProposal.account,
             booked_account: businessAccount(proposal),
           }),
-        }).catch(() => {})
+        }).catch(() => {}) // telemetry only: the booking already landed
       }
 
       // Attach the underlag attached here to the verifikat the booking just
@@ -1072,13 +1093,16 @@ export default function QuickReviewDialog({
               // went back to after the document's read was taken once: the
               // line offers the pick instead of taking it over theirs. A
               // proposal opened in the read's box is not one nobody chose,
-              // and neither is a clearing: the till's record says the money
-              // is already booked, so a read that books it as revenue only
-              // offers its pick. Nor is a learned pair opened in its own box,
+              // and neither is a clearing: the till's or the shop's record
+              // says the money is already booked. On any review of such a
+              // row (salesBooked) a read that books it as revenue is neither
+              // offered nor taken. Nor is a transfer between own accounts,
+              // which the other account's row states. Nor is a learned pair opened in its own box,
               // which was a learned booking before it opened, nor a learned
               // counterpart whose moms is unknown: its review states the
               // underlag's moms, which a pick on its own would replace.
-              autoApply={!isTemplateBooking && !isPersonChoice(proposal) && !docRead && !boxDispute && !inOwnBox && proposal.source !== 'clearing' && !proposal.vat_unknown}
+              autoApply={!isTemplateBooking && !isPersonChoice(proposal) && !docRead && !boxDispute && !inOwnBox && proposal.source !== 'clearing' && proposal.source !== 'transfer' && !proposal.vat_unknown}
+              hideRevenuePick={salesBooked}
               onProposal={setAiProposal}
               onTake={takeAssistantPick}
             />

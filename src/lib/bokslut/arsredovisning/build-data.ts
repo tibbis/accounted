@@ -4,6 +4,7 @@ import { generateKassaflodesanalysWithStatement } from '@/lib/reports/kassaflode
 import { cashFlowKronor } from '@/lib/bokslut/ixbrl/k3-cash-flow-kronor'
 import { CashFlowTaxAllocationError } from '@/lib/reports/cash-flow-tax'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { dbError } from '@/lib/errors/db-error'
 import { listAssets } from '@/lib/bokslut/assets/asset-service'
 import { registerWriteDownsByAccount, writeDownMovement } from '@/lib/bokslut/assets/value-adjustments'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
@@ -25,8 +26,11 @@ import {
   k3AssetPostLabel,
   statementConcepts,
 } from '@/lib/bokslut/ixbrl/document/statements'
+import { roundWhole } from '@/lib/bokslut/ixbrl/whole-kronor'
 import { buildBrRows, buildRrRows } from './statement-rows'
+import { printedLongTermDebtPosts } from './note-references'
 import { holdsOnlyOpeningBalances, loadBalanceFileYears } from './balance-file-year'
+import { loadResultBeforeDisposition, type ComparisonPair, type ResultBeforeDisposition } from './result-before-disposition'
 import { normalizePreviousYearEquityMovements } from './balance-file-equity'
 import { getNarrative, listFixedAssetNoteRows, type NarrativeRow } from './narrative-service'
 import { formatPdfKronor } from './pdf-format'
@@ -38,13 +42,29 @@ import {
   type RegisterDisclosureTexts,
 } from './register-disclosures'
 import { applyNoteOverrides, normalizeNoteOverrides } from './note-overrides'
-import { orderK3Notes } from './k3-note-order'
+import {
+  comparisonFiguresState,
+  normalizeComparisonFigures,
+  statedPreviousAmounts,
+  type ComparisonFiguresState,
+} from './comparison-figures'
+import { orderK2Notes, orderK3Notes } from './k3-note-order'
+import { contractRevenueNotes } from './k3-contract-revenue-notes'
+import { financeLeaseFact } from './disclosures/k3-leasing'
+import { capitalisedFinanceLeasesOfYear } from '@/lib/bokslut/leasing/register'
+import { contractRevenueOfYear, type ContractRevenueYearFigures } from '@/lib/bokslut/pagaende-arbeten/register'
+import { contractRevenueDisclosures } from '@/lib/bokslut/pagaende-arbeten/disclosures'
 import {
   buildK3RedovisningsPrinciper,
   depreciatesPerComponent,
   depreciationPrincipleAssets,
+  financialInstrumentHoldings,
 } from './k3-noter-builder'
 import { loadK3DeferredTaxState, type K3DeferredTaxState } from './k3-deferred-tax'
+import { readDevelopmentModel } from '@/lib/bokslut/assets/development-model'
+import { developmentAssetsOfYear } from '@/lib/bokslut/development-fund'
+import { isReceivedDividendAccount } from '@/lib/reports/kassaflodesanalys-statement'
+import { PUBLIC_GRANT_ACCOUNT_RANGE } from '@/lib/bookkeeping/bas-data/forening-gift-and-grant-accounts'
 import {
   buildRollforward,
   depreciationPrincipleLines,
@@ -101,6 +121,8 @@ import {
   normalizeDisclosureAnswers,
   type DisclosureAnswers,
   type DisclosureFacts,
+  type FinanceLeaseFact,
+  type LeasedAssetsFact,
 } from './disclosures'
 import {
   buildFinancialFixedAssetsNote,
@@ -108,6 +130,8 @@ import {
   grossMovementsByPost,
   grossOpeningsByPost,
   hasBothWriteDownMovements,
+  holdsFixedAssetImpairments,
+  holdsShareImpairments,
   tangibleImpairmentBalance,
   withoutInternalMovements,
   writeDownsOutsideRegisterByPost,
@@ -125,13 +149,21 @@ import type {
 } from './types'
 import type { Asset, TrialBalanceRow } from '@/types'
 
-import { isEntityType, preparesArsredovisning } from '@/lib/company/entity-type'
+import {
+  hasK3ArsredovisningDocument,
+  isEntityType,
+  keepsShareRegister,
+  preparesArsredovisning,
+  supportsAccountingFramework,
+  writesArsredovisningUnderEfl,
+} from '@/lib/company/entity-type'
 import {
   getFiscalPeriodFramework,
   previousYearFrameworkOf,
   type AccountingFrameworkSource,
   type PreviousYearFramework,
 } from '@/lib/company/accounting-framework'
+import { requireFiscalPeriod } from '@/lib/bookkeeping/fiscal-period-row'
 
 /** Warning when the K3 kassaflödesanalys cannot be generated. Exported so
  *  buildCanonicalAnnualReport can drop it when the statement is omitted by
@@ -215,6 +247,13 @@ export interface ArsredovisningBuild {
   /** Where the year's framework comes from (accounting-framework.ts): a
    *  company default or fallback is not a confirmed choice for the year. */
   frameworkSource?: AccountingFrameworkSource
+  /**
+   * K2: the comparison column post by post, the books' figure and the one
+   * the person stated (comparison-figures.ts), for the editor. Null when the
+   * report has no comparison column that can be stated. Not part of the
+   * data: the data carries only what is stated.
+   */
+  comparisonFigures?: ComparisonFiguresState | null
 }
 
 /**
@@ -282,7 +321,7 @@ export async function buildArsredovisningReport(
     fetchAllRows(({ from, to }) =>
       supabase
         .from('fiscal_periods')
-        .select('id, name, period_start, period_end')
+        .select('id, name, period_start, period_end, is_closed')
         .eq('company_id', companyId)
         .order('period_start', { ascending: false })
         .range(from, to),
@@ -302,10 +341,10 @@ export async function buildArsredovisningReport(
     getFiscalPeriodFramework(supabase, companyId, fiscalPeriodId),
   ])
 
-  if (periodResult.error || !periodResult.data) {
-    throw new Error('Fiscal period not found')
-  }
-  const period = periodResult.data
+  const period = requireFiscalPeriod(periodResult)
+  // Without them the document would carry no company name, organisationsnummer or legal form.
+  if (settingsResult.error) throw dbError(settingsResult.error)
+  if (companyResult.error) throw dbError(companyResult.error)
   const accountingFramework = yearFramework.framework
   const settings = settingsResult.data
   // Avtal och åtaganden (Bolaget rollout): the registers write the
@@ -347,6 +386,15 @@ export async function buildArsredovisningReport(
   // The year ending the day before this one starts (pickPreviousFiscalPeriod):
   // the link when it is adjacent, the date otherwise, never across a gap.
   const prevPeriodRow = pickPreviousFiscalPeriod(period, (periodList ?? []) as PeriodRow[])
+  // One equity table for every year the document presents (ÅRL 3 kap.
+  // 10 a-10 b §§): the flerårsöversikt maps its earlier years with it too.
+  const legalForm = k2LegalFormOf(entityType)
+  // K2: the comparison figures the person stated in place of the books'
+  // (comparison-figures.ts). The column then prints them, and what the books
+  // say about the comparison year is not said of it.
+  const statedFigures =
+    accountingFramework === 'k2' && prevPeriodRow ? normalizeComparisonFigures(narrative?.comparison_figures, legalForm) : {}
+  const statesComparison = Object.keys(statedFigures).length > 0
 
   // Flerårsöversikt window: the current period + up to 3 prior (oldest
   // first). Resolved here so the prior-period trial balances it needs can
@@ -423,14 +471,40 @@ export async function buildArsredovisningReport(
     }
   }
 
+  // A comparison year whose books moved its result on to balanserat resultat
+  // on the closing day is read as it stood before the stämma decided
+  // (result-before-disposition.ts), and the report says so.
+  let previousResult: ResultBeforeDisposition | null = null
+  const bookedPreviousTb = prevPeriodRow ? tbPairs.get(prevPeriodRow.id) ?? null : null
+  if (prevPeriodRow && bookedPreviousTb && balanceFileYears.get(prevPeriodRow.id)?.kind !== 'read') {
+    previousResult = await loadResultBeforeDisposition(
+      supabase, companyId, prevPeriodRow, bookedPreviousTb as ComparisonPair, legalForm,
+    )
+    if (previousResult) {
+      tbPairs.set(prevPeriodRow.id, previousResult.pair)
+      statementWarnings.push(
+        `${formatPdfKronor(roundWhole(previousResult.moved))} kr av jämförelseårets resultat fördes om till balanserat resultat redan på årets sista dag i bokföringen (verifikat ${previousResult.vouchers.join(', ')}). Jämförelsetalen visar beloppet som Årets resultat, eftersom stämman beslutar om resultatet först efter årets slut. Stäm av jämförelsetalen mot föregående års fastställda årsredovisning.`,
+      )
+    }
+  }
+
   // Previous fiscal year comparison (jämförelsesiffror): a TB failure
   // downgrades to "no comparison year" with a warning instead of blocking.
   const previousTb = prevPeriodRow ? tbPairs.get(prevPeriodRow.id) ?? null : null
   if (prevPeriodRow && !previousTb) {
     previousYearGap = 'unreadable'
-    statementWarnings.push(
-      'Jämförelsesiffror kunde inte hämtas för föregående räkenskapsår, balans- och resultaträkningen visas utan jämförelseår. Kontrollera det föregående årets bokföring.',
-    )
+    // Stated figures need that year's books for the posts left unstated:
+    // without them the column the person stated would not print, so the
+    // report is blocked instead of locked without it.
+    if (statesComparison) {
+      statementErrors.push(
+        `Bokföringen för räkenskapsåret ${prevPeriodRow.name} kunde inte hämtas, så jämförelsetalen som angetts för det kan inte skrivas ut. Försök igen, och kontakta supporten om felet kvarstår.`,
+      )
+    } else {
+      statementWarnings.push(
+        'Jämförelsesiffror kunde inte hämtas för föregående räkenskapsår, balans- och resultaträkningen visas utan jämförelseår. Kontrollera det föregående årets bokföring.',
+      )
+    }
   }
   // A previous year that exists but holds no bookkeeping in Accounted (the
   // year was done in another system and klarmarkerad here) yields an all-zero
@@ -449,21 +523,44 @@ export async function buildArsredovisningReport(
       `Föregående räkenskapsår (${prevPeriodRow.name}) saknar bokföring i Accounted, så jämförelsesiffrorna visar 0 kr. ÅRL 3 kap. 5 § kräver föregående års belopp för varje post. Bokför eller SIE-importera året innan årsredovisningen lämnas in; ett klarmarkerat år öppnas igen under Inställningar > Bokföring > Räkenskapsår.`,
     )
   }
-  const isForening = entityType === 'ekonomisk_forening'
-  // One equity table for every year the document presents (ÅRL 3 kap.
-  // 10 a-10 b §§): the flerårsöversikt maps its earlier years with it too.
-  const legalForm = k2LegalFormOf(entityType)
+  const isForening = writesArsredovisningUnderEfl(entityType)
   // A year with no closing entry yet still has its result on the result
   // accounts: it is previewed with Årets resultat from the income statement
   // as the books stand (mapping.currentYearDerived). Completeness
   // keeps such a report from being locked until the close is booked
   // (AR-YEAR-NOT-CLOSED). A closed year is read as booked, as before.
   const currentYearOpen = period.is_closed !== true && !period.closing_entry_id
-  const mapping = mapTrialBalancesToK2(
-    { full: tbFull.rows, preClosing: tbPreClosing.rows },
-    previousTb,
-    { legalForm, currentYearOpen },
-  )
+  const currentPair: TrialBalancePair = { full: tbFull.rows, preClosing: tbPreClosing.rows }
+  const mapping = mapTrialBalancesToK2(currentPair, previousTb, {
+    legalForm,
+    currentYearOpen,
+    ...(statesComparison && previousTb ? { statedPrevious: statedPreviousAmounts(statedFigures, legalForm) } : {}),
+  })
+  // The comparison column as the books give it: the mapping itself unless
+  // figures are stated.
+  const booksMapping =
+    mapping.previousStated && previousTb ? mapTrialBalancesToK2(currentPair, previousTb, { legalForm, currentYearOpen }) : mapping
+  // The editor's view of the column: each post as the books give it and as
+  // stated. Only a K2 report with a comparison year read from its books has
+  // one; the stated figures replace that reading.
+  const comparisonFigures: ComparisonFiguresState | null =
+    accountingFramework === 'k2' && prevPeriodRow && previousTb
+      ? comparisonFiguresState({
+          year: prevPeriodRow.name,
+          closed: prevPeriodRow.is_closed === true,
+          legalForm,
+          books: booksMapping,
+          stated: mapping.previousStated ? statedFigures : {},
+        })
+      : null
+  // Figures were stated while the comparison year was closed and it has been
+  // opened since: they still print in place of the books, which may now be
+  // corrected. Said, never dropped on a guess.
+  if (mapping.previousStated && prevPeriodRow && prevPeriodRow.is_closed !== true) {
+    statementWarnings.push(
+      `Räkenskapsåret ${prevPeriodRow.name} är inte längre avslutat, men jämförelsetalen som angetts för det skrivs fortfarande ut i stället för bokföringen. Ta bort de angivna beloppen om bokföringen för ${prevPeriodRow.name} ska gälla.`,
+    )
+  }
   const previousPeriod =
     prevPeriodRow && previousTb
       ? {
@@ -491,6 +588,8 @@ export async function buildArsredovisningReport(
       ? toK3Presentation(mapping, { full: tbFull.rows, preClosing: tbPreClosing.rows }, previousTb)
       : null
   const balanceSheetMapping = k3Presentation ?? mapping
+  // The balansräkning prints the rubrik Långfristiga skulder: its note is about those posts.
+  const longTermDebtPrinted = printedLongTermDebtPosts(balanceSheetMapping).length > 0
 
   const egen_kapital_changes = buildEquityChanges(mapping)
   // K3: a comparison year read from an SIE balance file has no verifikat;
@@ -512,11 +611,17 @@ export async function buildArsredovisningReport(
   // and K3 (equity-specification.ts); the K2 iXBRL equity table reads it too.
   const equity_specification = await loadEquitySpecification(supabase, companyId, {
     posts: k3Presentation ? k3EquityPosts(legalForm) : k2EquityPosts(legalForm),
-    current: { period, tbRows: tbFull.rows },
-    previous: prevPeriodRow && previousTb
+    current: previousResult?.nextYear({ period, tbRows: tbFull.rows }) ?? { period, tbRows: tbFull.rows },
+    // A stated comparison column has no books year behind it: this year
+    // opens on it, and its own changes are not read (a K2 report prints this
+    // year's alone). The books' column tells the stated part of the opening
+    // apart from what the books themselves moved.
+    ...(mapping.previousStated ? { comparisonStated: { books: booksMapping.br } } : {}),
+    previous: prevPeriodRow && previousTb && !mapping.previousStated
       ? {
           period: prevPeriodRow,
           tbRows: previousTb.full as TrialBalanceRow[],
+          ...(previousResult ? { readEntries: previousResult.readEntries } : {}),
           ...(previousFileYear?.kind === 'read'
             ? { balanceFile: { result: previousFileYear.results.current, previousResult: previousFileYear.results.previous } }
             : {}),
@@ -568,6 +673,8 @@ export async function buildArsredovisningReport(
         ...flerarsoversikt[lastIdx - 1],
         net_revenue: mapping.rr['Nettoomsattning']?.previous ?? 0,
         result_after_financial: mapping.totals.resultatEfterFinansiellaPoster.previous ?? 0,
+        // A stated column is not the books: its soliditet is the column's.
+        ...(mapping.previousStated ? { soliditet_pct: calculateSoliditet(mapping, 'previous') } : {}),
       }
     }
   }
@@ -589,6 +696,9 @@ export async function buildArsredovisningReport(
   let shareCapital: ShareCapital | null = null
   let k3Assets: Asset[] = []
   let k3FixedAssetNoteFromRegister = false
+  let k3FinanceLeases: FinanceLeaseFact | null = null
+  let k3LeasedAssets: LeasedAssetsFact | undefined
+  let k3ContractRevenueYear: ContractRevenueYearFigures | null = null
   let kassaflodesanalys: ArsredovisningKassaflodesanalys | undefined
   if (accountingFramework === 'k3') {
     const [noterResult, cashFlowSettled] = await Promise.all([
@@ -604,6 +714,7 @@ export async function buildArsredovisningReport(
         (periodList ?? []) as PeriodRow[],
         registerTexts,
         k3Presentation?.br ?? null,
+        longTermDebtPrinted,
       ),
       // K3 kapitel 7, with the previous year beside it when there is one.
       generateKassaflodesanalysWithStatement(supabase, companyId, fiscalPeriodId, { includePreviousYear: true }).then(
@@ -620,6 +731,9 @@ export async function buildArsredovisningReport(
     shareCapital = noterResult.shareCapital
     k3Assets = noterResult.assets
     k3FixedAssetNoteFromRegister = noterResult.fixedAssetNoteFromRegister
+    k3FinanceLeases = noterResult.financeLeases
+    k3LeasedAssets = noterResult.leasedAssets
+    k3ContractRevenueYear = noterResult.contractRevenueYear
     if (cashFlowSettled.ok) {
       const { cashFlow } = cashFlowSettled
       // A comparison year only beside the report's jämförelseår: when that
@@ -660,8 +774,10 @@ export async function buildArsredovisningReport(
       yearFramework.change_reason,
       registerTexts,
       mapping.br,
+      longTermDebtPrinted,
     )
-    noter = k2Noter.notes
+    // In the order of the posts they are about (k3-note-order.ts, ÅRL 5 kap. 3 §).
+    noter = orderK2Notes(k2Noter.notes, mapping)
     noterWarnings = k2Noter.warnings
     noterErrors = k2Noter.errors
     shareCapital = k2Noter.shareCapital
@@ -676,20 +792,44 @@ export async function buildArsredovisningReport(
   if (accountingFramework === 'k3') {
     const shareCapitalRow = brRows.equityLiabilities.find((row) => row.semantic_key === 'balance_sheet_share_capital')?.current ?? null
     const equityRow = brRows.equityLiabilities.find((row) => row.semantic_key === 'balance_sheet_equity_total')?.current ?? null
+    // The principles' facts read beside the books: the company's recorded
+    // model for own development (K3 18.7), the register's own development
+    // in the year as the fond för utvecklingsutgifter reads it, and the
+    // pågående arbeten register's year as its notes read it (K3 23.29).
+    const [previousYear, deferredTax, developmentExpenditureModel] = await Promise.all([
+      previousYearFrameworkOf(supabase, companyId, prevPeriodRow?.id ?? null),
+      loadK3DeferredTaxState(supabase, companyId, period, tbFull.rows, k3Assets),
+      readDevelopmentModel(supabase, companyId),
+    ])
     const { publicCompany: _publicCompany, ...facts } = collectDisclosureFacts({
       tbFullRows: tbFull.rows,
+      tbPreClosingRows: tbPreClosing.rows,
       assets: k3Assets,
       equitySpecification: equity_specification,
       fixedAssetNoteFromRegister: k3FixedAssetNoteFromRegister,
+      financeLeases: k3FinanceLeases,
+      leasedAssets: k3LeasedAssets,
+      contractRevenueUppdrag: k3ContractRevenueYear?.contracts.length ?? 0,
       equityBelowHalfShareCapital:
         shareCapitalRow !== null && equityRow !== null && shareCapitalRow > 0 && equityRow * 2 < shareCapitalRow,
       publicCompany: null,
       transition: k3Transition,
+      developmentExpenditureModel,
+      ownDevelopment: developmentAssetsOfYear(k3Assets, period).own.length > 0,
+      impairments: holdsFixedAssetImpairments(tbFull.rows),
+      shareImpairments: holdsShareImpairments(tbFull.rows),
+      publicGrantAccounts: [PUBLIC_GRANT_ACCOUNT_RANGE],
+      isDividendAccount: isReceivedDividendAccount,
+      // One reading of the register's year: the one the notes on 1620 and
+      // 2450 give (contractRevenueNotes), so the principle and the notes
+      // name the same uppdrag and method.
+      contractRegister: k3ContractRevenueYear
+        ? {
+            contracts: k3ContractRevenueYear.contracts,
+            disclosures: contractRevenueDisclosures(k3ContractRevenueYear, k3ContractRevenueYear.contracts),
+          }
+        : null,
     })
-    const [previousYear, deferredTax] = await Promise.all([
-      previousYearFrameworkOf(supabase, companyId, prevPeriodRow?.id ?? null),
-      loadK3DeferredTaxState(supabase, companyId, period, tbFull.rows, k3Assets),
-    ])
     k3 = { facts, answers: k3DisclosureAnswers(narrative), previousYear, previousYearGap, deferredTax }
   }
   const balansrakning = {
@@ -712,7 +852,9 @@ export async function buildArsredovisningReport(
     ...equity_specification.warnings,
     ...registerOverrideWarnings(narrative, registerTexts),
   ]
-  if (entityType !== 'aktiebolag' && entityType !== 'ekonomisk_forening' && entityType !== 'unknown') {
+  // A form K2 is not offered for (enskild firma, ideell förening, the K3-only
+  // bostadsrättsförening) is still built from the K2 template here.
+  if (isEntityType(entityType) && !supportsAccountingFramework(entityType, 'K2')) {
     warnings.push(
       'Den här årsredovisningen genereras med K2-mallen (BFNAR 2016:10) som standard. För K3- eller annan företagsform kan strukturen behöva justeras manuellt innan inlämning.',
     )
@@ -722,7 +864,7 @@ export async function buildArsredovisningReport(
       'K3-dokumentet för ekonomisk förening använder aktiebolagets uppställning för förändringar i eget kapital: granska insatsposterna manuellt innan inlämning.',
     )
   }
-  if (entityType === 'aktiebolag' && accountingFramework === 'k3') {
+  if (isEntityType(entityType) && hasK3ArsredovisningDocument(entityType) && accountingFramework === 'k3') {
     // Soliditet now reflects the K3 split (79,4 % equity portion of 21xx is
     // folded into eget kapital). 18e/f provides the K3 noter, kassaflöde
     // and separate equity-changes statement so the PDF is now substantively
@@ -875,6 +1017,8 @@ export async function buildArsredovisningReport(
             ...(Object.keys(previousYearMovements).length > 0 ? { previous_year_equity_movements: previousYearMovements } : {}),
           }
         : {}),
+      // Only when the column prints them, so the content hash of every other report is unchanged.
+      ...(mapping.previousStated ? { comparison_figures: statedFigures } : {}),
       confirmations: {
         long_term_debt_over_five_years:
           narrative?.long_term_debt_over_five_years_confirmed ?? false,
@@ -901,6 +1045,7 @@ export async function buildArsredovisningReport(
     shareCapital,
     k3,
     frameworkSource: yearFramework.source,
+    comparisonFigures,
   }
 }
 
@@ -937,6 +1082,7 @@ interface PeriodRow {
   name: string
   period_start: string
   period_end: string
+  is_closed?: boolean | null
 }
 
 /**
@@ -985,12 +1131,12 @@ export function resolveMedelantalNote(args: {
   }
 }
 
-export function calculateSoliditet(mapping: K2MappingResult): number | null {
-  const totalAssets = mapping.totals.tillgangar.current
-  if (totalAssets <= 0) return null
+export function calculateSoliditet(mapping: K2MappingResult, field: 'current' | 'previous' = 'current'): number | null {
+  const totalAssets = mapping.totals.tillgangar[field]
+  if (totalAssets === null || totalAssets <= 0) return null
   const adjustedEquity =
-    mapping.totals.egetKapital.current +
-    mapping.totals.obeskattadeReserver.current * (1 - LATENT_TAX_DEFAULT_RATE)
+    (mapping.totals.egetKapital[field] ?? 0) +
+    (mapping.totals.obeskattadeReserver[field] ?? 0) * (1 - LATENT_TAX_DEFAULT_RATE)
   return Math.round((adjustedEquity / totalAssets) * 1000) / 10
 }
 
@@ -1615,6 +1761,8 @@ async function buildK2Noter(
   registerTexts: RegisterDisclosureTexts | null = null,
   /** The balance sheet posts as the document prints them (the mapping's br): the notes repeat them. */
   balanceSheet: K2MappingResult['br'] | null = null,
+  /** The balansräkning prints posts under the rubrik Långfristiga skulder (longTermDebtNote). */
+  longTermDebtPrinted = true,
 ): Promise<{ notes: NoteEntry[]; warnings: string[]; errors: string[]; shareCapital: ShareCapital | null }> {
   const notes: NoteEntry[] = []
   const warnings: string[] = []
@@ -1627,7 +1775,7 @@ async function buildK2Noter(
   // förening) is on K2 in this builder; an unknown or other form gets the
   // generic wording so the note never asserts a framework it is not on.
   const preparesAnnualReport = isEntityType(entityType) && preparesArsredovisning(entityType)
-  const isAbK2 = entityType === 'aktiebolag'
+  const isAbK2 = isEntityType(entityType) && keepsShareRegister(entityType)
   const principles = preparesAnnualReport
     ? 'Årsredovisningen är upprättad i enlighet med Årsredovisningslagen och Bokföringsnämndens allmänna råd BFNAR 2016:10 Årsredovisning i mindre företag (K2).'
     : 'Årsredovisningen är upprättad i enlighet med Årsredovisningslagen och Bokföringsnämndens allmänna råd.'
@@ -1663,13 +1811,17 @@ async function buildK2Noter(
           .select('aktiekapital, antal_aktier')
           .eq('company_id', companyId)
           .maybeSingle()
-      : Promise.resolve({ data: null }),
+      : Promise.resolve({ data: null, error: null }),
     listAssets(supabase, companyId),
     supabase
       .from('employees')
       .select('employment_start, employment_end, employment_degree')
       .eq('company_id', companyId),
   ])
+
+  // A failed read is neither "no share capital on file" nor "nobody employed".
+  if (settingsResult.error) throw dbError(settingsResult.error)
+  if (employeesResult.error) throw dbError(employeesResult.error)
 
   if (maybeAb) {
     type AktiekapitalShape = { aktiekapital?: number | null; antal_aktier?: number | null }
@@ -1749,6 +1901,7 @@ async function buildK2Noter(
     fixedAssetNote.ledgerNoteRows,
     notes.length + 1,
     fixedAssetNote.registeredWriteDowns,
+    (account) => k2BrPostForAccount(account, legalForm),
   )
   if (impairmentNote) notes.push(impairmentNote)
 
@@ -1773,7 +1926,7 @@ async function buildK2Noter(
   )
   if (medelantal > 0 || (isEntityType(entityType) && preparesArsredovisning(entityType))) {
     const medelantalNote = resolveMedelantalNote({
-      subject: entityType === 'ekonomisk_forening' ? 'Föreningen' : 'Bolaget',
+      subject: writesArsredovisningUnderEfl(entityType) ? 'Föreningen' : 'Bolaget',
       medelantal,
       hasOverride: hasMedelantalOverride(narrative?.medelantal_anstallda_override),
       tbFullRows,
@@ -1789,16 +1942,8 @@ async function buildK2Noter(
   // Långfristiga skulder förfallande efter mer än fem år (ÅRL 5:13 §).
   // Disclosed amount lives on arsredovisning_narratives as a manual entry;
   // loan-maturity data isn't tagged in journal lines so we can't derive it.
-  // A null/zero value defaults to "Inga." per Swedish ÅR convention.
-  const longTermDebtAmount = narrative?.long_term_debt_over_five_years ?? null
-  notes.push({
-    number: notes.length + 1,
-    title: 'Långfristiga skulder',
-    body:
-      longTermDebtAmount && longTermDebtAmount > 0
-        ? `Av långfristiga skulder förfaller ${longTermDebtAmount.toLocaleString('sv-SE')} kr till betalning senare än fem år efter balansdagen.`
-        : 'Inga skulder förfaller till betalning senare än fem år efter balansdagen.',
-  })
+  const longTermDebt = longTermDebtNote(narrative?.long_term_debt_over_five_years ?? null, longTermDebtPrinted)
+  if (longTermDebt) notes.push({ number: notes.length + 1, ...longTermDebt })
 
   // Ställda säkerheter (ÅRL 5:14 §): separate disclosure from
   // eventualförpliktelser. The register in Avtal och åtaganden writes it;
@@ -1845,6 +1990,29 @@ async function buildK2Noter(
   return { notes, warnings, errors, shareCapital }
 }
 
+/**
+ * The note on långfristiga skulder (ÅRL 5 kap. 13 §): how much of the posts
+ * under the rubrik Långfristiga skulder falls due for payment later than
+ * five years after the balansdag, K2 and K3 alike. The disclosure is about
+ * those posts, so a balansräkning that prints none (no amount in either
+ * year, printedLongTermDebtPosts) has no such note, unless an amount is
+ * stated. The amount is the company's own (arsredovisning_narratives): the
+ * books do not hold loan maturities.
+ */
+export function longTermDebtNote(
+  amountOverFiveYears: number | null,
+  postsPrinted: boolean,
+): Pick<NoteEntry, 'title' | 'body'> | null {
+  const stated = amountOverFiveYears !== null && amountOverFiveYears > 0
+  if (!stated && !postsPrinted) return null
+  return {
+    title: 'Långfristiga skulder',
+    body: stated
+      ? `Av långfristiga skulder förfaller ${amountOverFiveYears.toLocaleString('sv-SE')} kr till betalning senare än fem år efter balansdagen.`
+      : 'Inga skulder förfaller till betalning senare än fem år efter balansdagen.',
+  }
+}
+
 const MANAGEMENT_LOANS_REQUIREMENT = 'not.lan_ledande'
 
 /**
@@ -1869,47 +2037,6 @@ function managementLoansNote(
     }
   }
   return { note: { title: requirement.title, body }, error: null }
-}
-
-/**
- * True when the balansräkning carries an anläggningstillgång that the
- * company's OWN chart of accounts names as leased.
- *
- * The previous rule tested for account 1260 or 1269, which was wrong in both
- * directions. It missed every other account a finance-leased asset can land
- * on (the K2 mapper folds 1220-1279 into one BR post, and the shipped BAS
- * chart carries 1217 Finansiellt leasade maskiner and 1227 Finansiellt
- * leasade inventarier), and on that same chart 1260 is "(Fritt konto för
- * Inventarier, verktyg och installationer)" and 1269 is "Ack. avskrivningar
- * på datorer": an owned laptop would have been reported as a leased asset.
- *
- * Numbers cannot separate an owned 1220 inventarie from a leased one, so ask
- * the names instead. A kontogrupp-12 account (BAS keeps capitalized leases
- * there: .claude/skills/swedish-asset-accounting/references/
- * leasing-and-disposal.md:28) whose name contains "leas" is a leased asset or
- * its accumulated depreciation; "Inventarier, verktyg och installationer"
- * never matches. Names are the right source because they travel with the
- * balance: the asset register cannot even reach 1260-1279 (its per-category
- * ranges stop at 1259 and resume at 1280), so such a balance always arrives
- * by SIE import or a manual voucher, carrying the originating chart's name.
- *
- * The scan stops at 1299 on purpose: 1720 Förutbetalda leasingavgifter is
- * part of the OPERATIONAL treatment (leasing-and-disposal.md:14) and must not
- * flip the paragraph.
- */
-function hasCapitalizedLeaseAsset(tbFullRows: TrialBalanceRow[]): boolean {
-  return tbFullRows.some(
-    (r) =>
-      r.account_number >= '1200' &&
-      r.account_number < '1300' &&
-      /leas/i.test(r.account_name ?? '') &&
-      // closing_debit/closing_credit are cumulative per-side totals, not a
-      // net balance, so a leased asset acquired earlier and disposed this
-      // year has both sides non-zero while the balansrakning carries
-      // nothing. Compare the NET balance so a disposed lease stops
-      // triggering the paragraph.
-      Math.abs((r.closing_debit || 0) - (r.closing_credit || 0)) > 0.005,
-  )
 }
 
 /**
@@ -1941,6 +2068,8 @@ async function buildK3Noter(
   registerTexts: RegisterDisclosureTexts | null = null,
   /** The K3 balance sheet posts as the document prints them (the K3 presentation's br): the notes repeat them. */
   balanceSheet: K2MappingResult['br'] | null = null,
+  /** The balansräkning prints posts under the rubrik Långfristiga skulder (longTermDebtNote). */
+  longTermDebtPrinted = true,
 ): Promise<{
   notes: NoteEntry[]
   warnings: string[]
@@ -1948,20 +2077,27 @@ async function buildK3Noter(
   assets: Asset[]
   fixedAssetNoteFromRegister: boolean
   shareCapital: ShareCapital | null
+  /** The register's capitalised finansiella leasingavtal per post, for the disclosure matrix; null when it holds none. */
+  financeLeases: FinanceLeaseFact | null
+  /** The leased assets in the books and the register, for the matrix's principle on leasing. */
+  leasedAssets: LeasedAssetsFact
+  /** The pågående arbeten register's year the notes give (contractRevenueNotes); null when none, for the matrix's principle on them. */
+  contractRevenueYear: ContractRevenueYearFigures | null
 }> {
   const notes: NoteEntry[] = []
   const warnings: string[] = []
   const errors: string[] = []
   let shareCapital: ShareCapital | null = null
 
-  const isAb = entityType === 'aktiebolag'
+  const isAb = isEntityType(entityType) && keepsShareRegister(entityType)
   const maybeAb = isAb || entityType === 'unknown'
 
-  // The three reads feeding the notes below (asset register, aktiekapital
-  // settings, employee windows) are independent, so they share one parallel
-  // round trip instead of three sequential ones. Note bodies, push order,
-  // and numbering (notes.length + 1) are unchanged.
-  const [assetsResult, settingsResult, employeesResult] = await Promise.all([
+  // The reads feeding the notes below (asset register, aktiekapital
+  // settings, employee windows, the registers of finansiella leasingavtal and
+  // of pågående arbeten) are independent, so they share one parallel round
+  // trip. Note bodies, push order, and numbering (notes.length + 1) are
+  // unchanged.
+  const [assetsResult, settingsResult, employeesResult, financeLeases, contractRevenue] = await Promise.all([
     listAssets(supabase, companyId),
     maybeAb
       ? supabase
@@ -1969,27 +2105,39 @@ async function buildK3Noter(
           .select('aktiekapital, antal_aktier')
           .eq('company_id', companyId)
           .maybeSingle()
-      : Promise.resolve({ data: null }),
+      : Promise.resolve({ data: null, error: null }),
     supabase
       .from('employees')
       .select('employment_start, employment_end, employment_degree')
       .eq('company_id', companyId),
+    capitalisedFinanceLeasesOfYear(supabase, companyId, { id: fiscalPeriodId, start: periodStartIso, end: periodEndIso }, tbFullRows),
+    contractRevenueOfYear(supabase, companyId, { id: fiscalPeriodId, end: periodEndIso }),
   ])
+
+  // A failed read is neither "no share capital on file" nor "nobody employed".
+  if (settingsResult.error) throw dbError(settingsResult.error)
+  if (employeesResult.error) throw dbError(employeesResult.error)
 
   // 1. Redovisningsprinciper. The paragraph on komponentavskrivning is there
   // only when an asset is depreciated per component (K3 17.4) in the year,
   // read as the Avskrivningar note below reads the register.
   const assets = assetsResult as Asset[]
   const hasComponents = depreciatesPerComponent(assets, periodStartIso, periodEndIso)
-  // Leased assets on the balance sheet contradict the blanket "all leases are
-  // operational" simplification, so the trial balance decides the leasing
-  // wording.
-  const hasCapitalizedLease = hasCapitalizedLeaseAsset(tbFullRows)
+  // The principle on leasing is the disclosure matrix's
+  // (disclosures/k3-leasing.ts): the leased assets in the books and the
+  // register's capitalised leases decide it, or the company's answer.
+  // The K3 balance sheet post an account is presented in: the principles'
+  // finansiella instrument and the Avskrivningar note below read the same.
+  const legalForm = k2LegalFormOf(entityType)
+  const postOfAccount = (account: string) => k3BrPostForAccount(account, legalForm)
   notes.push(
     buildK3RedovisningsPrinciper({
       hasComponents,
-      hasCapitalizedLease,
       holdsLand: assets.some((a) => !a.disposed_at && a.category === 'land'),
+      financialInstruments: financialInstrumentHoldings(tbFullRows, {
+        postOfAccount,
+        post: (concept) => balanceSheet?.[concept],
+      }),
     }),
   )
 
@@ -2031,8 +2179,6 @@ async function buildK3Noter(
   // immateriella included: each row a tuple of its post's table of
   // avskrivningsprinciper in the iXBRL document (depreciation-principles.ts).
   // A component asset gives its components' useful lives (K3 17.4, 17.13).
-  const legalForm = k2LegalFormOf(entityType)
-  const postOfAccount = (account: string) => k3BrPostForAccount(account, legalForm)
   const labelOfPost = (post: string) => k3AssetPostLabel(post) ?? k2AssetPostLabel(post) ?? post
   // A life that is not whole years prints in months: a component can be
   // depreciated over a few months (k3-components.ts).
@@ -2087,10 +2233,26 @@ async function buildK3Noter(
     fixedAssetNote.ledgerNoteRows,
     notes.length + 1,
     fixedAssetNote.registeredWriteDowns,
+    postOfAccount,
   )
   if (impairmentNote) notes.push(impairmentNote)
   const financialNote = buildFinancialFixedAssetsNote(tbFullRows, notes.length + 1)
   if (financialNote) notes.push(financialNote)
+
+  // 3c. Pågående arbeten under successiv vinstavräkning: the gross amounts
+  // netted per uppdrag on 1620 and 2450 (ÅRL 5 kap. 5 §, K3 23.27), from the
+  // register's year, tied to the posts' books (k3-contract-revenue-notes.ts).
+  const contractNotes = contractRevenueNotes({
+    booked: contractRevenue.booked,
+    current: contractRevenue.current,
+    onBooks: (post) =>
+      tbFullRows
+        .filter((row) => postOfAccount(row.account_number) === post)
+        .reduce((sum, row) => sum + (row.closing_debit || 0) - (row.closing_credit || 0), 0),
+    printed: (post) => balanceSheet?.[post]?.current,
+  })
+  notes.push(...contractNotes.notes)
+  errors.push(...contractNotes.errors)
 
   // 4. Uppskjuten skatt has no note: the amounts, their changes and the
   // differences behind them are disclosures of a större företag only (ÅRL
@@ -2113,7 +2275,7 @@ async function buildK3Noter(
   )
   if (medelantal > 0 || (isEntityType(entityType) && preparesArsredovisning(entityType))) {
     const medelantalNote = resolveMedelantalNote({
-      subject: entityType === 'ekonomisk_forening' ? 'Föreningen' : 'Bolaget',
+      subject: writesArsredovisningUnderEfl(entityType) ? 'Föreningen' : 'Bolaget',
       medelantal,
       hasOverride: hasMedelantalOverride(narrative?.medelantal_anstallda_override),
       tbFullRows,
@@ -2127,15 +2289,8 @@ async function buildK3Noter(
   }
 
   // 6. Långfristiga skulder förfallande efter mer än fem år (ÅRL 5:13 §).
-  const longTermDebtAmount = narrative?.long_term_debt_over_five_years ?? null
-  notes.push({
-    number: notes.length + 1,
-    title: 'Långfristiga skulder',
-    body:
-      longTermDebtAmount && longTermDebtAmount > 0
-        ? `Av långfristiga skulder förfaller ${longTermDebtAmount.toLocaleString('sv-SE')} kr till betalning senare än fem år efter balansdagen.`
-        : 'Inga skulder förfaller till betalning senare än fem år efter balansdagen.',
-  })
+  const longTermDebt = longTermDebtNote(narrative?.long_term_debt_over_five_years ?? null, longTermDebtPrinted)
+  if (longTermDebt) notes.push({ number: notes.length + 1, ...longTermDebt })
 
   // 7. Eventualförpliktelser (K3 punkt 21: separate disclosure). The
   // register writes it, the manual text overrides (register-disclosures.ts).
@@ -2173,6 +2328,29 @@ async function buildK3Noter(
   // disclosure the user answers: the disclosure matrix prints it
   // (disclosures/k3-mindre.ts, applied in model.ts), never a default "Inga".
 
-  return { notes, warnings, errors, assets, fixedAssetNoteFromRegister: fixedAssetNote.fromRegister, shareCapital }
+  // The register's capitalised finansiella leasingavtal per post: the
+  // disclosure matrix's note on them (disclosures/k3-leasing.ts) reads it.
+  const financeLeaseNote = financeLeaseFact(financeLeases.leases, financeLeases.yearsBooked, {
+    of: postOfAccount,
+    label: labelOfPost,
+    order: statementConcepts(K3_BALANSRAKNING_TILLGANGAR),
+  })
+
+  return {
+    notes,
+    warnings,
+    errors,
+    assets,
+    fixedAssetNoteFromRegister: fixedAssetNote.fromRegister,
+    shareCapital,
+    financeLeases: financeLeaseNote,
+    leasedAssets: {
+      capitalised: financeLeases.inYear || financeLeases.outsideRegister.length > 0,
+      onBalansdag: financeLeases.leases.length > 0 || financeLeases.outsideRegister.length > 0,
+      outsideRegister: financeLeases.outsideRegister,
+      capitalisationChosen: financeLeases.capitalisationChosen,
+    },
+    contractRevenueYear: contractNotes.year,
+  }
 }
 

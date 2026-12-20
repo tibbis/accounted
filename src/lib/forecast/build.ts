@@ -56,6 +56,8 @@ export type ForecastSourceName =
   | 'payables'
   | 'salary'
   | 'tax'
+  | 'vat'
+  | 'agi'
   | 'recurring_invoices'
   | 'forecast_rows'
 
@@ -65,6 +67,8 @@ const SOURCE_NAMES_SV: Record<ForecastSourceName, string> = {
   payables: 'leverantörsfakturorna',
   salary: 'lönerna',
   tax: 'skatterna',
+  vat: 'momsen',
+  agi: 'arbetsgivardeklarationerna',
   recurring_invoices: 'de återkommande fakturorna',
   forecast_rows: 'prognosraderna',
 }
@@ -75,6 +79,8 @@ const SOURCE_NAMES_EN: Record<ForecastSourceName, string> = {
   payables: 'supplier invoices',
   salary: 'salaries',
   tax: 'taxes',
+  vat: 'VAT declarations',
+  agi: 'employer declarations',
   recurring_invoices: 'recurring invoices',
   forecast_rows: 'forecast rows',
 }
@@ -188,7 +194,7 @@ export async function collectForecastFlows(
     all ? read('receivables', () => loadReceivablesReport(supabase, companyId)) : null,
     read('payables', () => loadPayablesReport(supabase, companyId)),
     read('salary', () => loadSalaryInputs(supabase, companyId, window)),
-    read('tax', () => loadTaxInputs(supabase, companyId, window, { endedVatOnly: !all })),
+    read('tax', () => loadTaxInputs(supabase, companyId, window, read, { endedVatOnly: !all })),
     all ? read('recurring_invoices', () => loadRecurringSchedules(supabase, companyId)) : null,
     all ? read('forecast_rows', () => loadOpenForecastRows(supabase, companyId, window)) : null,
   ])
@@ -226,7 +232,7 @@ export async function collectForecastFlows(
   if (taxInputs) {
     caveats.push(...taxInputs.caveats)
     const charges = taxCharges({ ...taxInputs, salaryBasis, window })
-    const available = roundOre(taxInputs.saldo + skattekontoPaymentsInFlight(queue.skattekontoOrders, taxInputs.snapshotFetchedAtMs))
+    const available = roundOre(taxInputs.saldo + skattekontoPaymentsInFlight(queue.skattekontoOrders, taxInputs.snapshotFetchedAtMs, Date.now(), taxInputs.skattekontoCredits ?? null))
     // A skattekonto in debt asks for the money now, before any new charge.
     const debt: TaxCharge[] =
       available < 0

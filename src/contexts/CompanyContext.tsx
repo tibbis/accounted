@@ -4,6 +4,8 @@ import { createContext, useContext } from 'react'
 import type { Company, CompanyRole, Team } from '@/types'
 import { CAPABILITY, type CapabilityKey } from '@/lib/entitlements/keys'
 import type { EntitlementState } from '@/lib/entitlements/has-capability'
+import type { OfferedCompany } from '@/lib/company-lookup/engagements'
+import { inboxHref } from '@/lib/inkorg/flag'
 
 /** The user's byrå team membership (teams.kind = 'byra'), when any (WL-08). */
 export interface ByraTeamRef {
@@ -109,6 +111,13 @@ interface CompanyContextValue {
    */
   addCompanyHref?: string
   /**
+   * The person's other companies from their BankID (CompanyRoles) that are
+   * not in Accounted yet, by the picker's rules (addableEngagements over
+   * ownEngagementRoles), without registration numbers: the company switcher
+   * and the getting-started block on Hem name them. Optional; absent = none.
+   */
+  offeredCompanies?: OfferedCompany[]
+  /**
    * Whether the support dialog offers the AI assistant for this company and
    * user (lib/agent/support/rollout.ts: SUPPORT_ASSISTANT_COMPANY_IDS, an AI
    * backend configured, never the invoicing-only role or the sandbox), as the
@@ -123,11 +132,18 @@ interface CompanyContextValue {
    */
   bookingScreen?: boolean
   /**
-   * Whether this user sees the send order on Utskick without a saved order,
-   * as the layout read INVOICE_SEND_ORDER_USER_IDS
-   * (lib/invoices/send-order-rollout.ts). Absent reads as no.
+   * Whether the active company's inbox is the new Inkorg page, as the layout
+   * read the rollout for the menu (isInkorgV2Enabled, lib/inkorg/flag.ts).
+   * Absent reads as no: links lead to the workspace, whose route sends a
+   * company on the new page on to it.
    */
-  sendOrderSetup?: boolean
+  inkorgV2?: boolean
+  /**
+   * Whether the active company's menu shows the employees page, by the menu's
+   * own gate (passesNavGates): the members page then points to the employee's
+   * own login there. Absent reads as no.
+   */
+  showsEmployees?: boolean
 }
 
 const CompanyContext = createContext<CompanyContextValue | null>(null)
@@ -140,9 +156,14 @@ export function useBookingScreenEnabled(): boolean {
   return useContext(CompanyContext)?.bookingScreen === true
 }
 
-/** Whether the send order on Utskick is switched on for this user. Off outside a CompanyProvider. */
-export function useSendOrderSetupEnabled(): boolean {
-  return useContext(CompanyContext)?.sendOrderSetup === true
+/**
+ * Where the active company's inbox lives (inboxHref): the address the menu's
+ * Inkommande row leads to, so a link elsewhere opens the inbox without the
+ * redirect between its two addresses. The workspace outside a
+ * CompanyProvider and while the layout did not say.
+ */
+export function useInboxHref(): string {
+  return inboxHref(useContext(CompanyContext)?.inkorgV2 === true)
 }
 
 export function CompanyProvider({

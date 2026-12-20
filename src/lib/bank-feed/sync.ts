@@ -21,7 +21,9 @@
  *   enrich   the sync response's enrichment (the account's last enrichment
  *            time and whether the window carries it) is handed back for the
  *            connection row and the sync log;
- *   balance  refreshed when the stored one is older than BALANCE_MAX_AGE_MS.
+ *   balance  refreshed when a person asked or the stored one has gone stale
+ *            (balanceReadDue), with the bank's own day for it
+ *            (balance_reference).
  *
  * The Enable Banking sync (extensions/general/enable-banking/lib/sync.ts)
  * delegates here when the route names the Open Payments aggregator; the
@@ -35,7 +37,9 @@ import { uploadDocument } from '@/lib/core/documents/document-service'
 import { ingestTransactions as defaultIngest } from '@/lib/transactions/ingest'
 import { bankFeedRowTitle, buildStableExternalIds, dropRepeatedBankRows, FALLBACK_DESCRIPTION, isBankText, normalizeImportedDescription } from '@/lib/transactions/external-id'
 import { OPEN_PAYMENTS_AGGREGATOR } from '@/lib/bank-sync/aggregator'
+import { balanceReadDue } from '@/lib/bank-sync/balance-due'
 import { isNordeaCardHold } from '@/lib/bank-sync/card-hold'
+import type { BankBalanceReference } from '@/lib/bank-sync/persist-sync-result'
 import { normalizeIban } from '@/lib/cash-accounts/ledger-slots'
 import type { BankIngestRoute, IngestOptions, IngestResult, RawTransaction } from '@/types'
 import { ConsentOverError, getBankFeedConnect, type BankFeedConnect } from './connect'
@@ -44,9 +48,6 @@ import { accountDedupScope } from './account-scope'
 import { createLogger } from '@/lib/logger'
 
 const archiveLog = createLogger('bank-feed/sync')
-
-/** Two balance reads a day at most: the consent's unattended budget is small. */
-export const BALANCE_MAX_AGE_MS = 12 * 60 * 60 * 1000
 
 export type BankFeedIngestFn = (
   supabase: SupabaseClient,
@@ -69,6 +70,8 @@ export interface BankFeedAccount {
   balance?: number | null
   available_balance?: number | null
   balance_updated_at?: string | null
+  /** The bank's own day and type for `balance`; null when it named no day. Set only by a balance read. */
+  balance_reference?: BankBalanceReference | null
   /** ORGA (the company's) or PRIV (the signer's own), as the bank reports it. */
   usage?: string | null
 }
@@ -121,7 +124,7 @@ export interface BankFeedAccountSyncResult {
   requestedFromDate: string
   effectiveFromDate?: string
   historyNarrowed: boolean
-  /** The service hit its page cap before the bank ran out of pages: the window is incomplete. */
+  /** The service stopped before the bank was done (its page cap, or a paging loop on rows already read): the window is incomplete. */
   truncated: boolean
   /** What the account details said about the bank's enrichment; null when the bank or an older service reports nothing. */
   enrichment: { lastEnrichedAt: string | null; windowEnriched: boolean } | null
@@ -342,15 +345,16 @@ export async function syncOpenPaymentsAccount(supabase: SupabaseClient, input: B
     })
   }
 
-  // The balance only when the stored one has gone stale: every skipped call
-  // preserves the consent's scarce unattended budget. A consent that is over
-  // fails the sync; any other balance failure keeps the previous figure.
+  // The balance when a person asked or the stored one has gone stale: every
+  // skipped call preserves the consent's scarce unattended budget, which a
+  // read carrying the person's IP address is not counted against. A consent
+  // that is over fails the sync; any other balance failure keeps the previous
+  // figure.
   // A bank that reports only an available balance, no booked one, has the
   // available balance taken, as Enable Banking takes the first balance
   // reported (getAccountBalance): otherwise the balance never moves and
   // every sync spends a read on asking again.
-  const balanceAgeMs = account.balance_updated_at ? now - new Date(account.balance_updated_at).getTime() : Number.POSITIVE_INFINITY
-  if (!(balanceAgeMs >= 0 && balanceAgeMs < BALANCE_MAX_AGE_MS)) {
+  if (balanceReadDue({ balanceUpdatedAt: account.balance_updated_at, personPresent: Boolean(input.party.psuIpAddress?.trim()), now })) {
     try {
       const balances = await connect.balances(companyId, { party: input.party, consentId: bankRoute.sessionId, accountUid: account.uid })
       const balance = balances.booked ?? balances.available
@@ -358,6 +362,9 @@ export async function syncOpenPaymentsAccount(supabase: SupabaseClient, input: B
         account.balance = balance
         account.available_balance = balances.available ?? undefined
         account.balance_updated_at = new Date(now).toISOString()
+        // Replaced with the balance, never kept: an old day next to a new
+        // balance would date it wrong. The day is the booked balance's.
+        account.balance_reference = balances.booked !== null && balances.bookedReference ? balances.bookedReference : null
       }
     } catch (balanceError) {
       if (balanceError instanceof ConsentOverError) throw balanceError

@@ -4,7 +4,8 @@
  * one of the company's own accounts.
  *
  * What it pays by default is what Hem asks for (listSkattekontoPaymentDue):
- * the next charge the synced saldo does not cover, less the bank payments
+ * a debt standing on the skattekonto, else the next charge the synced saldo
+ * does not cover, less the bank payments
  * already on their way. Named from a declaration (source: a momsdeklaration
  * or an AGI, skattekonto-sources.ts), it pays what that declaration asks
  * for, by its due date, and the synced saldo is shown, never netted. Named
@@ -34,13 +35,15 @@ import { parseEntityType } from '@/lib/company/entity-type'
 import { readCompanyOrgNumber } from '@/lib/company/org-number'
 import { roundOre } from '@/lib/money'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
-import { earliestExecutionDateIso, executionDateFor } from '@/lib/payments/bank-days'
+import { earliestExecutionDateIso, executionDateFor, executionDateTooFarAhead } from '@/lib/payments/bank-days'
+import { needsPlusgiroAccount } from '@/lib/payments/nordea-giro'
 import { formatPayeeLabel } from '@/lib/payments/supplier-payee'
 import { isSandboxCompany } from '@/lib/sandbox/guard'
-import { readReportedSkattekontoSaldo, resolveSkattekontoOcr, SKATTEKONTO_BANKGIRO } from '@/lib/skatteverket/skattekonto-ocr'
+import { readReportedSkattekontoSaldo, ReportedOcrUnreadError, resolveSkattekontoOcr, SKATTEKONTO_BANKGIRO } from '@/lib/skatteverket/skattekonto-ocr'
 import { createServiceClient } from '@/lib/supabase/server'
 import { listSkattekontoPaymentDue } from '@/lib/worklist/categories'
 import { loadDebtor } from './debtor'
+import { plusgiroAccountRequired } from './payment-accounts'
 import {
   resolveSkattekontoDueDate,
   resolveSkattekontoSource,
@@ -68,9 +71,9 @@ export const SKATTEKONTO_PAYEE_NAME = 'Skatteverket'
 
 export interface PrepareSkattekontoPaymentInput {
   cashAccountId: string
-  /** What to pay in, in kronor and öre. Defaults to what the skattekonto lacks for the next charge. */
+  /** What to pay in, in kronor and öre. Defaults to what Hem asks for (listSkattekontoPaymentDue). */
   amount?: number | null
-  /** YYYY-MM-DD. Defaults to the last banking day before Skatteverket draws the next charge. */
+  /** YYYY-MM-DD. Defaults to the last banking day before Skatteverket draws the charge, or the earliest day for a debt. */
   executionDate?: string | null
   /** YYYY-MM-DD in Stockholm; injected so tests and the preview agree. */
   today: string
@@ -223,6 +226,8 @@ async function skattekontoOcr(supabase: SupabaseClient, companyId: string, log: 
     // (toRedovisare12); an unknown one throws, never defaults.
     return await resolveSkattekontoOcr(supabase, companyId, orgNumber ?? '', parseEntityType(company?.entity_type))
   } catch (err) {
+    // The reported OCR could not be read: tried again, never paid on the derived one.
+    if (err instanceof ReportedOcrUnreadError) throw err
     log.warn('skattekonto payment: no OCR number', { companyId, reason: (err as { message?: string })?.message })
     return null
   }
@@ -251,9 +256,9 @@ export async function prepareSkattekontoPaymentOrder(
   if (!debtor.ok) return { ok: false, code: 'PAYMENT_ORDERS_ACCOUNT_NOT_PAYABLE', details: { reason: debtor.reason } }
 
   // A declaration names its own amount and due date; a day names every
-  // declaration due on it, summed. Without either, what Hem asks for: the
-  // next charge, the shortfall against the saldo, and the bank payments
-  // already covering part of it.
+  // declaration due on it, summed. Without either, what Hem asks for: a debt
+  // standing on the skattekonto, or what it lacks for the next charge, less
+  // the bank payments already on their way.
   let source: SkattekontoSourceDue | null = null
   let combined: SkattekontoDueDateDue | null = null
   /** The declarations the payment pays, for the filing and duplicate warnings. */
@@ -279,7 +284,7 @@ export async function prepareSkattekontoPaymentOrder(
     source = resolved.due
     declarations = [source]
   }
-  const due = input.source ? null : await listSkattekontoPaymentDue(supabase, companyId, input.today)
+  const due = input.source ? null : await listSkattekontoPaymentDue(supabase, companyId, input.today, { failClosed: true })
   const amount =
     chosenAmount ?? (combined ? (combined.total > 0 ? combined.total : null) : source ? source.payable : (due?.amount ?? null))
   if (amount === null) {
@@ -305,7 +310,8 @@ export async function prepareSkattekontoPaymentOrder(
     }
     return { ok: false, code: 'SKATTEKONTO_PAYMENT_NOTHING_DUE' }
   }
-  const dueDate = combined ? combined.due_date : source ? source.due_date : (due?.due ?? null)
+  // A debt already standing has no draw to be in time for: the earliest day, never "late".
+  const dueDate = combined ? combined.due_date : source ? source.due_date : due?.kind === 'charge' ? due.due : null
 
   const ocr = due?.ocr ?? (await skattekontoOcr(supabase, companyId, log))
   if (!ocr) return { ok: false, code: 'SKATTEKONTO_PAYMENT_OCR_MISSING' }
@@ -320,6 +326,8 @@ export async function prepareSkattekontoPaymentOrder(
       : dueDate
         ? skattekontoPaymentDayFor(dueDate, input.today)
         : executionDateFor(earliestExecutionDateIso(input.today), input.today)
+  const tooFarAhead = executionDateTooFarAhead(executionDate, input.today)
+  if (tooFarAhead) return tooFarAhead
   const warnings: SkattekontoPaymentWarning[] = []
   if (input.executionDate && executionDate !== input.executionDate) {
     warnings.push({ code: 'date_moved', from: input.executionDate, to: executionDate })
@@ -388,29 +396,26 @@ export async function prepareSkattekontoPaymentOrder(
   }
 
   const bankgiro = SKATTEKONTO_BANKGIRO.replace(/\D/g, '')
-  if (input.dryRun) {
-    return {
-      ok: true,
-      dryRun: true,
-      preview: {
-        cash_account_id: input.cashAccountId,
-        debtor: { bank_name: debtor.debtor.bank_name, bic: debtor.debtor.bic },
-        amount,
-        currency: debtor.debtor.currency,
-        requested_execution_date: executionDate,
-        date_moved_from: input.executionDate && executionDate !== input.executionDate ? input.executionDate : null,
-        due: due ? { date: due.due, charge: due.charge, balance: due.balance, amount: due.amount } : null,
-        source,
-        ...(combined ? { combined } : {}),
-        balance,
-        payee: { type: 'bankgiro', label: formatPayeeLabel({ type: 'bankgiro', bankgiro }), name: SKATTEKONTO_PAYEE_NAME },
-        reference: { type: 'ocr', value: ocr },
-        warnings,
-        replaces_drafts: 0,
-        ...(mergesInto ? { merges_into: mergesInto } : {}),
-      },
-    }
+  const preview = {
+    cash_account_id: input.cashAccountId,
+    debtor: { bank_name: debtor.debtor.bank_name, bic: debtor.debtor.bic },
+    amount,
+    currency: debtor.debtor.currency,
+    requested_execution_date: executionDate,
+    date_moved_from: input.executionDate && executionDate !== input.executionDate ? input.executionDate : null,
+    due: due ? { kind: due.kind, date: due.due, charge: due.charge, balance: due.balance, amount: due.amount } : null,
+    source,
+    ...(combined ? { combined } : {}),
+    balance,
+    payee: { type: 'bankgiro', label: formatPayeeLabel({ type: 'bankgiro', bankgiro }), name: SKATTEKONTO_PAYEE_NAME },
+    reference: { type: 'ocr', value: ocr },
+    warnings,
+    replaces_drafts: 0,
+    ...(mergesInto ? { merges_into: mergesInto } : {}),
   }
+  // Refused with the payment worked out: its OCR number, amount and day are what it takes to pay it in the bank's own app.
+  if (needsPlusgiroAccount(preview.payee.type, debtor.debtor)) return plusgiroAccountRequired(supabase, companyId, { payment: preview })
+  if (input.dryRun) return { ok: true, dryRun: true, preview }
 
   const writer = createServiceClient()
   const { data: rpc, error: rpcError } = await writer.rpc('create_skattekonto_payment_order', {

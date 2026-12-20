@@ -4,6 +4,9 @@ import type { BulkSendCompanyFacts } from '@/lib/invoices/bulk-send-plan'
 import type { Logger } from '@/lib/logger'
 import type { Customer, Invoice } from '@/types'
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({ unlinkedVerifikatRefusal: vi.fn(async () => null) }))
+
 const mockLoadFacts = vi.fn()
 vi.mock('@/lib/invoices/bulk-send-facts', () => ({
   loadBulkSendCompanyFacts: (...args: unknown[]) => mockLoadFacts(...args),
@@ -164,7 +167,7 @@ describe('sendRecurringInvoiceByWay: a refused verifikat', () => {
   // draft untouched, as the e-post send says it.
   it('says the issue step\'s sentence when no fiscal year covers the invoice date', async () => {
     const dated =
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet.'
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
     mockSendToMailbox.mockResolvedValue({
       ok: false,
       code: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
@@ -218,6 +221,14 @@ describe('sendRecurringInvoiceByWay: e-faktura', () => {
     await expect(sendRecurringInvoiceByWay(ctx, 'inv-1', 'peppol')).resolves.toEqual({
       kind: 'refused',
       reason: 'Kunden tar inte emot e-fakturor via Peppol.',
+    })
+  })
+
+  it('an invoice issued with its books unread is left for Bokför, not sent by e-post as well', async () => {
+    mockSendViaPeppol.mockResolvedValue({ ok: false, code: 'INVOICE_MARK_SENT_BOOKING_UNREAD' })
+    await expect(sendRecurringInvoiceByWay(ctx, 'inv-1', 'peppol')).resolves.toEqual({
+      kind: 'failed',
+      warning: expect.stringContaining('Öppna fakturan och välj Bokför, eller registrera betalningen'),
     })
   })
 

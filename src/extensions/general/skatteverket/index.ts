@@ -3,7 +3,7 @@ import type { StoredSkattekontoTransaction } from '@/types/skatteverket'
 import { z } from 'zod'
 import { requestCspNonce } from '@/lib/security/csp'
 import { renderPopupOutcomePage } from '@/lib/branding/popup-outcome-page'
-import { parseEntityType } from '@/lib/company/entity-type'
+import { filesIncomeReturn, parseEntityType, resolveCompanyEntityType } from '@/lib/company/entity-type'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Extension, ExtensionContext } from '@/lib/extensions/types'
 import { NextResponse, after } from 'next/server'
@@ -14,7 +14,7 @@ import { isMembershipActive } from '@/lib/entitlements/multi-user'
 import { isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { isUuid } from '@/lib/invariants/uuid'
 import { buildAuthorizeUrl, exchangeCodeForTokens, generatePkcePair } from './lib/oauth'
-import { ConnectorAuthorizationRefusedError, skatteverketConnectorMode, startConnectorAuthorization } from './lib/connector-mode'
+import { actionableAuthorizationRefusal, skatteverketConnectorMode, startConnectorAuthorization } from './lib/connector-mode'
 import { isConnectorState, verifyConnectorState } from '@/lib/connect/hosted/state'
 import {
   requireFlowInitiator,
@@ -45,11 +45,18 @@ import {
   resolveRedovisare,
   type VatDeclarationPrep,
 } from './lib/declaration-prep'
-import { readVatDeclarationForFiling, submitVatDeclarationChain, vatDeclarationIncompleteFailure } from './lib/vat-submit'
+import {
+  lockVatDraft,
+  readVatDeclarationForFiling,
+  submitVatDeclarationChain,
+  VAT_LOCKED_UNANSWERED_SV,
+  vatDeclarationIncompleteFailure,
+} from './lib/vat-submit'
 import { readVatRefusal, SKV_SERVICE_FAILING_SV, type VatRefusal, type VatRefusalStep } from './lib/vat-refusal'
-import { awaitingSignatureOf } from './lib/submission-state'
+import { awaitingSignatureOf, expiredLockOf } from './lib/submission-state'
 import { lockedSubmissionState } from './lib/vat-lock-state'
 import { vatLockOf } from '@/lib/skatteverket/inlamnat'
+import { readKontrollResultat } from '@/lib/skatteverket/kontroll'
 import {
   agiRunTarget,
   createAgiSigningLink,
@@ -67,19 +74,22 @@ import {
   markConnectionRevoked,
   recordProbeResult,
 } from './lib/connection-store'
-import { errorResponseFromCode, extractBookkeepingDetails } from '@/lib/errors/get-structured-error'
+import { errorResponseFromCode, extractBookkeepingDetails, isTransientFailure } from '@/lib/errors/get-structured-error'
 import { toError } from '@/lib/errors/to-error'
+import { dbError } from '@/lib/errors/db-error'
 import { userFacingFailure } from '@/lib/errors/get-error-message'
 import { isBookkeepingError } from '@/lib/bookkeeping/errors'
-import { currentSkvEnvironment, hasOmbudReadAccess, isSystemReadActive, resolveReadAuth } from './lib/resolve-auth'
+import { currentSkvEnvironment, hasOmbudReadAccess, resolveReadAuth, resolveUserReadAuth } from './lib/resolve-auth'
 import { probeCompanyGrants } from './lib/grant-probe'
 import { formatRedovisare } from '@/lib/skatteverket/format'
-import { FilingIdentityError, sameOrgNumber } from '@/lib/invariants/org-number'
+import { FilingIdentityError, orgNumberKey, sameOrgNumber } from '@/lib/invariants/org-number'
+import { readCompanyOrgNumber } from '@/lib/company/org-number'
 import { isSkvSessionRefreshable } from '@/lib/skatteverket/session-lifetime'
 import { ombudAppointment } from '@/lib/skatteverket/ombud-appointment'
 import { ombudVerifyRetryAfterSeconds } from '@/lib/skatteverket/ombud-verify-retry'
 import { resolveSkattekontoAccount, type SkattekontoLedgerAccount } from '@/lib/skatteverket/skattekonto-account'
-import { readSkattekontoOpeningDate } from '@/lib/skatteverket/skattekonto-open-rows'
+import { listSkattekontoPaymentDue } from '@/lib/worklist/categories'
+import { readSkattekontoOpeningDate, whereSkatteverketRow } from '@/lib/skatteverket/skattekonto-open-rows'
 import { isSkattekontoNotInBooksRefusal, readSkattekontoInBooksOrDefault } from '@/lib/company/skattekonto-in-books'
 import { getErrorEntry, type StructuredErrorEntry } from '@/lib/errors/structured-errors'
 import { createUtseOmbudDeepLink, OMBUD_COMPANY_GUIDE_URL, OMBUD_ROLE_KEYS, OmbudApiError } from './lib/ombud-client'
@@ -99,6 +109,7 @@ import {
   validateAgiUppgift,
 } from './lib/core-actions'
 import type { SkvActionFailure } from '@/lib/skatteverket/extension-actions'
+import type { OmbudLinkRefusalCode, OmbudLinkServices } from '@/lib/skatteverket/ombud-link'
 import {
   SKATTEKONTO_BALANCE_SNAPSHOT_KEY,
   SKATTEKONTO_LAST_SYNCED_AT_KEY,
@@ -115,6 +126,7 @@ import {
   attachBookingSuggestions,
   bokforSkattekontoTransaction,
   bokforSkattekontoTransactionsBatch,
+  failedBeforeAnyBooking,
   DUPLICATE_REASON_MAX_LENGTH,
   findSkattekontoLedgerHolding,
   ledgerHoldOfRows,
@@ -136,6 +148,34 @@ import { createLogger } from '@/lib/logger'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { setSkattekontoRowIgnored, SkattekontoLinkError } from '@/lib/skatteverket/skattekonto-link'
 import { isSkatteverketEnabled } from '@/lib/skatteverket/enabled'
+import { incomeTaxApiAvailable } from '@/lib/skatteverket/income-tax-api'
+import { getIncomeTaxStatuses, isIncomeTaxIdentity, statusForYear } from './lib/income-tax-client'
+import {
+  FILED_QUESTIONS,
+  filedQuestion,
+  openSendQuestions,
+  resultNotCarriedSv,
+  yearNotEndedSv,
+  type FiledQuestion,
+  type IncomeTaxSendQuestions,
+} from './lib/income-tax-send-check'
+import {
+  keptIncomeTaxStatus,
+  recordIncomeTaxStatus,
+  savedUnderlagState,
+  statusBeforeUpload,
+  type StoredIncomeTaxStatus,
+} from './lib/income-tax-status'
+import {
+  latestIncomeTaxSubmissions,
+  MAY_BE_SAVED,
+  type IncomeTaxAttempt,
+  type IncomeTaxAttempts,
+  type IncomeTaxUploadResult,
+} from './lib/income-tax-submissions'
+import { buildIncomeTaxUnderlag, uploadIncomeTaxReturn, xbrlSha256, type IncomeTaxYear } from './lib/income-tax-upload'
+import { IncomeTaxXbrlPeriodNotSupportedError, IncomeTaxXbrlRefusedError } from '@/lib/reports/income-tax-xbrl'
+import { isSandboxCompany, sandboxBlockedResponse } from '@/lib/sandbox/guard'
 
 const log = createLogger('skatteverket')
 
@@ -222,7 +262,11 @@ async function coverForRows(
 ): Promise<SkattekontoLedgerCoverInfo | null> {
   try {
     return ledgerHoldOfRows(await findSkattekontoLedgerHolding(supabase, companyId), ids)
-  } catch {
+  } catch (err) {
+    log.warn('skattekonto candidates: ledger cover could not be read; no link is pointed at', {
+      companyId,
+      error: err instanceof Error ? err.message : String(err),
+    })
     return null
   }
 }
@@ -279,6 +323,9 @@ const SkattekontoGroupMatchSchema = z.object({
  * - SKATTEVERKET_AGD_INLAMNING_API_BASE_URL     : AGI inlämning; defaults to test
  * - SKATTEVERKET_AGD_PERIOD_API_BASE_URL        : AGI period mgmt; defaults to test
  * - SKATTEVERKET_SKATTEKONTO_API_BASE_URL       : Skattekonto; defaults to test
+ * - SKATTEVERKET_INKOMSTDEKLARATION_API_BASE_URL: Inkomstdeklaration 2-4; no
+ *                                                 default: unset hides the
+ *                                                 INK2/INK3 send path
  * - SKATTEVERKET_DISABLED=true                  : emergency kill switch
  *
  * ─── Production cutover checklist ─────────────────────────────────────────
@@ -524,6 +571,127 @@ function verifyRateLimited(
   return !linkMintedSince
 }
 
+/** What minting the deep link came to: appointed already, a link, a contested org number, or a link that could not be recorded. */
+type OmbudDeepLinkMint =
+  | { kind: 'appointed'; connection: NonNullable<Awaited<ReturnType<typeof alreadyAppointed>>> }
+  | { kind: 'link'; link: Awaited<ReturnType<typeof createUtseOmbudDeepLink>> }
+  | { kind: 'refused'; code: 'ORG_NUMBER_PROVEN_TWICE' | 'ORG_NUMBER_CONTESTED' }
+  | { kind: 'opt_in_failed' }
+
+/**
+ * The deep link into Skatteverket's e-service with the app pre-filled as
+ * ombud, for a caller that has passed the company's gates (the deeplink
+ * route, or the client connect link acting as the person who sent it). Asks
+ * the register first: a company that already appointed the app with every
+ * behörighet gets no link. Minting records the company's opt-in (a pending
+ * row), so the hourly ombud sync picks the signed grant up. Ombudshantering
+ * errors are thrown, as the route's catch reads them.
+ */
+async function mintOmbudDeepLink(companyId: string, userId: string, orgNumber: string): Promise<OmbudDeepLinkMint> {
+  const standing = await getOmbudClaimStanding(companyId, orgNumber)
+  if (standing !== 'clear') return { kind: 'refused', code: standing === 'proven_twice' ? 'ORG_NUMBER_PROVEN_TWICE' : 'ORG_NUMBER_CONTESTED' }
+
+  // Already appointed with every behörighet: nothing to sign, so no link. A
+  // partial or missing grant gets the link for both roles.
+  const appointed = await alreadyAppointed(companyId, orgNumber, userId)
+  if (appointed) return { kind: 'appointed', connection: appointed }
+
+  const link = await createUtseOmbudDeepLink(orgNumber, { companyId, userId }, OMBUD_ROLE_KEYS)
+  // Minting the link is the tenant's opt-in, also after a Koppla från: record
+  // a pending row (no grant state yet) so the hourly ombud sync, which only
+  // ever touches existing rows, picks the signed grant up on its own. A grant
+  // Skatteverket withdrew is awaited again from here on.
+  const optIn = await recordProbeResult({
+    companyId,
+    environment: currentSkvEnvironment(),
+    orgNumber,
+    createdBy: userId,
+    error: null,
+    reopened: true,
+    optIn: true,
+  })
+  if (!optIn) {
+    // Handing out the link without the row would let the company sign at
+    // Skatteverket and never be picked up by the sync.
+    log.error('deep link minted but opt-in row could not be stored', { companyId })
+    return { kind: 'opt_in_failed' }
+  }
+  return { kind: 'link', link }
+}
+
+/**
+ * The gates the deeplink and verify routes put on a session, asked for a
+ * company and a person without one (the client connect link): the
+ * Skatteverket capability, a write role of the person in the company, system
+ * auth on, and the org number. Answers the formatted org number or a refusal.
+ */
+async function ombudGatesFor(
+  service: SupabaseClient,
+  companyId: string,
+  userId: string,
+): Promise<{ ok: true; orgNumber: string } | { ok: false; code: OmbudLinkRefusalCode }> {
+  const blocked = await requireCapability(service, companyId, CAPABILITY.skatteverket)
+  if (blocked) return { ok: false, code: 'NOT_AVAILABLE' }
+  const { data: member, error: memberError } = await service
+    .from('company_members')
+    .select('role')
+    .eq('company_id', companyId)
+    .eq('user_id', userId)
+    .maybeSingle()
+  // An unread membership is no refusal of the person: both callers answer it as unavailable.
+  if (memberError) throw dbError(memberError, 'company_members read failed')
+  const role = (member as { role?: string } | null)?.role
+  if (!role || !SKV_WRITE_ROLES.has(role)) return { ok: false, code: 'NOT_AVAILABLE' }
+  if (getSystemAuthMode() === 'off' || !isSystemAuthConfigured()) return { ok: false, code: 'NOT_AVAILABLE' }
+  const { data: settings, error: settingsError } = await service
+    .from('company_settings')
+    .select('org_number, entity_type')
+    .eq('company_id', companyId)
+    .maybeSingle()
+  // An unread row is not a missing org number.
+  if (settingsError) throw dbError(settingsError, 'company_settings read failed')
+  const row = settings as { org_number?: string | null; entity_type?: string | null } | null
+  if (!row?.org_number) return { ok: false, code: 'SKV_ORG_NUMBER_MISSING' }
+  return { ok: true, orgNumber: formatRedovisare(row.org_number, parseEntityType(row.entity_type ?? null)) }
+}
+
+/** The client connect link's door to the deep link (contract: lib/skatteverket/ombud-link.ts). */
+const ombudLinkForCompany: OmbudLinkServices['ombudLinkForCompany'] = async ({ service, companyId, userId }) => {
+  try {
+    const gates = await ombudGatesFor(service, companyId, userId)
+    if (!gates.ok) return { ok: false, code: gates.code }
+    const minted = await mintOmbudDeepLink(companyId, userId, gates.orgNumber)
+    if (minted.kind === 'refused') return { ok: false, code: minted.code }
+    if (minted.kind === 'opt_in_failed') return { ok: false, code: 'SKATTEVERKET_OMBUD_UNAVAILABLE' }
+    if (minted.kind === 'appointed') return { ok: true, data: { alreadyAppointed: true } }
+    return { ok: true, data: { alreadyAppointed: false, url: minted.link.djuplank, expiresOn: minted.link.expiresOn ?? null } }
+  } catch (err) {
+    log.warn('ombud deep link for the client link failed', { companyId, error: err instanceof Error ? err.message : String(err) })
+    return { ok: false, code: 'SKATTEVERKET_OMBUD_UNAVAILABLE' }
+  }
+}
+
+/**
+ * The client connect link's check on return from Skatteverket: the same
+ * register probe as the verify route, at most once a minute per company
+ * (verifyRateLimited); inside that minute the stored state answers.
+ */
+const checkOmbudForCompany: OmbudLinkServices['checkOmbudForCompany'] = async ({ service, companyId, userId }) => {
+  try {
+    const gates = await ombudGatesFor(service, companyId, userId)
+    if (!gates.ok) return { ok: false, code: gates.code }
+    const existing = await getConnection(companyId, currentSkvEnvironment())
+    if (verifyRateLimited(existing)) return { ok: true, data: ombudAppointment(existing) }
+    const standing = await getOmbudClaimStanding(companyId, gates.orgNumber)
+    if (standing !== 'clear') return { ok: false, code: standing === 'proven_twice' ? 'ORG_NUMBER_PROVEN_TWICE' : 'ORG_NUMBER_CONTESTED' }
+    const result = await probeCompanyGrants(companyId, gates.orgNumber, userId)
+    return { ok: true, data: ombudAppointment(result.connection) }
+  } catch (err) {
+    log.warn('ombud check for the client link failed', { companyId, error: err instanceof Error ? err.message : String(err) })
+    return { ok: false, code: 'SKATTEVERKET_OMBUD_UNAVAILABLE' }
+  }
+}
+
 /**
  * The connection row when the company has already appointed the app with
  * every behörighet, so the appoint button can say Klart instead of sending
@@ -586,6 +754,257 @@ function readAuthFailureResponse(reason: 'no_token' | 'needs_reconsent'): NextRe
     { error: 'Inte ansluten till Skatteverket.', code: 'NOT_CONNECTED' },
     { status: 401 },
   )
+}
+
+/**
+ * What every income tax route answers while the Inkomstdeklaration 2-4 API is
+ * off for the company (incomeTaxApiAvailable): nothing to find, as if the
+ * route did not exist, so the path stays hidden until it is switched on.
+ */
+function incomeTaxApiOffResponse(): NextResponse {
+  return NextResponse.json(
+    { error: 'Inkomstdeklaration via Skatteverkets API är inte påslagen här.', code: 'INCOME_TAX_API_OFF' },
+    { status: 404 },
+  )
+}
+
+const INCOME_TAX_FORM_NOT_TAKEN_SV =
+  'Skatteverkets API för Inkomstdeklaration 2-4 tar emot aktiebolags och föreningars deklarationer (INK2 och ' +
+  'INK3). Företagets inkomstdeklaration lämnas på annat sätt.'
+
+/**
+ * The räkenskapsår an income tax route is about, as the API names it: its last
+ * day (raTom, "den sista dagen för det aktuella räkenskapsåret",
+ * Tjänstebeskrivning Inkomstdeklaration 2-4 v1.04 avsnitt 4.1), the return
+ * the company's legal form files and the company's 16NNNNNNNNNN identity.
+ * Answers, as the route's refusal, a year the company does not have (404) and
+ * a form whose return the API does not take (422: an enskild firma's NE goes
+ * with Inkomstdeklaration 1). A company without an organisationsnummer throws
+ * SKV_ORG_NUMBER_MISSING (resolveRedovisare), which handleSkvError answers.
+ */
+async function readIncomeTaxYear(
+  ctx: ExtensionContext,
+  fiscalPeriodId: string,
+): Promise<
+  | { ok: true; raTom: string; form: 'INK2' | 'INK3'; idPers: string }
+  | { ok: false; response: NextResponse }
+> {
+  const { data, error } = await ctx.supabase
+    .from('fiscal_periods')
+    .select('period_end')
+    .eq('id', fiscalPeriodId)
+    .eq('company_id', ctx.companyId)
+    .maybeSingle()
+  if (error) throw new Error(`fiscal period read failed: ${error.message}`)
+  const periodEnd = (data as { period_end?: unknown } | null)?.period_end
+  if (typeof periodEnd !== 'string') {
+    const entry = getErrorEntry('FISCAL_PERIOD_NOT_FOUND')!
+    return {
+      ok: false,
+      response: NextResponse.json({ error: entry.message_sv, code: 'FISCAL_PERIOD_NOT_FOUND' }, { status: entry.httpStatus }),
+    }
+  }
+
+  const form = filesIncomeReturn(await resolveCompanyEntityType(ctx.supabase, ctx.companyId))
+  const idPers = form === 'INK2' || form === 'INK3' ? await resolveRedovisare(ctx.supabase, ctx.companyId) : null
+  if ((form !== 'INK2' && form !== 'INK3') || idPers === null || !isIncomeTaxIdentity(idPers)) {
+    return {
+      ok: false,
+      response: NextResponse.json(
+        { error: INCOME_TAX_FORM_NOT_TAKEN_SV, code: 'INCOME_TAX_FORM_NOT_SUPPORTED' },
+        { status: 422 },
+      ),
+    }
+  }
+  return { ok: true, raTom: periodEnd.slice(0, 10), form, idPers }
+}
+
+const IncomeTaxUploadSchema = z.object({
+  fiscal_period_id: z.string().uuid(),
+  /** What the person has confirmed: the 409's `confirm`, sent back as it was asked. */
+  confirmed: z
+    .object({
+      filed: z.enum(FILED_QUESTIONS).nullable(),
+      warnings: z.array(z.string()),
+    })
+    .optional(),
+})
+
+const INCOME_TAX_FILED_SV: Record<FiledQuestion, string> = {
+  // "Finns det flera underskrivna deklarationer gäller den sist inkomna"
+  // (Skatteverket, Teknisk information om filöverföring).
+  filed:
+    'Skatteverket har redan tagit emot en underskriven deklaration för räkenskapsåret. Skrivs ett nytt underlag ' +
+    'under gäller den deklaration som kom in sist.',
+  // "En deklaration som kommer in till Skatteverket efter att
+  // slutskattebeskedsuttag har skett ses som en begäran om omprövning"
+  // (Tjänstebeskrivning Inkomstdeklaration 2-4 v1.04, 2.3).
+  final_tax:
+    'Skatteverket har redan fastställt slutlig skatt för räkenskapsåret. En deklaration som kommer in nu ses som ' +
+    'en begäran om omprövning.',
+  unread:
+    'Statusen kunde inte hämtas från Skatteverket, så det är oklart om en deklaration redan är inlämnad för ' +
+    'räkenskapsåret. Är den det, och ett nytt underlag skrivs under, gäller den deklaration som kom in sist.',
+}
+
+/**
+ * The 409 that asks before the return is sent. `confirm` is what the person
+ * answers to, and what the next request sends back as `confirmed`; `error`
+ * says the same in one text.
+ */
+function incomeTaxQuestionsResponse(confirm: IncomeTaxSendQuestions): NextResponse {
+  return NextResponse.json(
+    {
+      error: [
+        ...(confirm.filed ? [INCOME_TAX_FILED_SV[confirm.filed]] : []),
+        ...(confirm.warnings.length > 0 ? ['Deklarationen har varningar:', ...confirm.warnings] : []),
+        'Bekräfta att du vill skicka den.',
+      ].join(' '),
+      code: 'INCOME_TAX_CONFIRMATION_NEEDED',
+      confirm,
+    },
+    { status: 409 },
+  )
+}
+
+/** A return that is not ready to send: nothing the person can confirm away. */
+function incomeTaxNotReadyResponse(reason: string): NextResponse {
+  return NextResponse.json({ error: reason, code: 'INCOME_TAX_NOT_READY' }, { status: 422 })
+}
+
+const INCOME_TAX_CONTACT_MISSING_SV =
+  'Skatteverket behöver namnet och e-postadressen på den som lämnar in underlaget. Fyll i ditt namn under ' +
+  'Inställningar → Ditt konto och försök igen.'
+
+/**
+ * The contact person the upload names: the person sending it, "För och
+ * efternamn på den som lämnar in deklarationen" and "E-post till den som
+ * lämnat in deklarationen" (Tjänstebeskrivning Inkomstdeklaration 2-4 v1.04,
+ * 4.1). Null when the profile lacks either, or the name is longer than the
+ * 250 characters the field takes.
+ */
+async function readFilerContact(ctx: ExtensionContext): Promise<{ name: string; email: string } | null> {
+  const { data, error } = await ctx.supabase.from('profiles').select('full_name, email').eq('id', ctx.userId).maybeSingle()
+  if (error) throw new Error(`profile read failed: ${error.message}`)
+  const profile = data as { full_name?: string | null; email?: string | null } | null
+  const name = profile?.full_name?.trim()
+  const email = profile?.email?.trim()
+  return name && email && name.length <= 250 ? { name, email } : null
+}
+
+/** The year as the upload service takes it, from readIncomeTaxYear's answer. */
+function incomeTaxYearOf(
+  year: { raTom: string; form: 'INK2' | 'INK3'; idPers: string },
+  fiscalPeriodId: string,
+): IncomeTaxYear {
+  return { fiscalPeriodId, raTom: year.raTom, form: year.form, idPers: year.idPers }
+}
+
+/** An upload attempt as the declaration page shows it, with what Skatteverket has received since. */
+function incomeTaxAttemptView({ submission: row, earlierAt }: IncomeTaxAttempt, stored: StoredIncomeTaxStatus | null) {
+  const saved = row.outcome === 'saved'
+  return {
+    outcome: row.outcome,
+    /** Skatteverket's answer does not say whether it was saved. */
+    unclear: !saved && MAY_BE_SAVED.includes(row.outcome),
+    createdAt: row.created_at,
+    signingUrl: row.signing_url,
+    errors: row.skv_errors,
+    opensOn: row.opens_on,
+    state: savedUnderlagState({ sentAt: row.created_at, saved, earlierAt }, stored),
+  }
+}
+
+type IncomeTaxAttemptView = ReturnType<typeof incomeTaxAttemptView>
+
+/**
+ * The year's uploads for the page (IncomeTaxAttempts), for each whether
+ * Skatteverket has received the year's return since, as far as its last status
+ * tells, and whether the figures have changed since the saved one was built
+ * (its XBRL's sha256 against today's). `stale` is null when nothing is saved
+ * or today's underlag cannot be built, since then nothing tells. `refused`
+ * holds the reasons when today's figures are refused: that alone does not say
+ * they changed, as the rules that refuse them may be what changed. Figures
+ * that cannot be read (an unfinished SIE import) leave both null, and the page
+ * says nothing about it.
+ */
+async function incomeTaxUploadOverview(
+  ctx: ExtensionContext,
+  year: IncomeTaxYear,
+  stored: StoredIncomeTaxStatus | null,
+): Promise<Record<keyof IncomeTaxAttempts, IncomeTaxAttemptView | null> & { stale: boolean | null; refused: string[] | null }> {
+  const { latest, latestSaved, latestUnclear } = await latestIncomeTaxSubmissions(ctx.supabase, ctx.companyId, year)
+  let stale: boolean | null = null
+  let refused: string[] | null = null
+  if (latestSaved) {
+    try {
+      stale = xbrlSha256((await buildIncomeTaxUnderlag(ctx, year)).xbrl) !== latestSaved.submission.xbrl_sha256
+    } catch (err) {
+      if (err instanceof IncomeTaxXbrlRefusedError) refused = err.reasons
+      else {
+        log.info('income tax underlag not built for the stale check', {
+          companyId: ctx.companyId,
+          error: err instanceof Error ? err.message : String(err),
+        })
+      }
+    }
+  }
+  const view = (attempt: IncomeTaxAttempt | null) => (attempt ? incomeTaxAttemptView(attempt, stored) : null)
+  return { latest: view(latest), latestSaved: view(latestSaved), latestUnclear: view(latestUnclear), stale, refused }
+}
+
+/**
+ * The route's answer to an upload: 200 with the deep link when the underlag
+ * was saved, otherwise Skatteverket's answer worded (whether anything was
+ * saved, and why) with the status that fits it.
+ */
+function incomeTaxUploadResponse(result: IncomeTaxUploadResult): NextResponse {
+  switch (result.kind) {
+    case 'saved':
+      return NextResponse.json({
+        data: { outcome: 'saved', signingUrl: result.signingUrl, mottaget: result.mottaget, savedAt: new Date().toISOString() },
+      })
+    case 'refused':
+      return NextResponse.json(
+        { error: result.messageSv, code: 'INCOME_TAX_UNDERLAG_REFUSED', outcome: result.kind, errors: result.errors },
+        { status: 422 },
+      )
+    case 'not_found':
+      return NextResponse.json(
+        { error: result.messageSv, code: 'INCOME_TAX_YEAR_UNKNOWN_AT_SKATTEVERKET', outcome: result.kind },
+        { status: 422 },
+      )
+    case 'not_open':
+      return NextResponse.json(
+        { error: result.messageSv, code: 'INCOME_TAX_PERIOD_NOT_OPEN', outcome: result.kind, opensOn: result.opensOn },
+        { status: 409 },
+      )
+    case 'request_refused':
+    case 'skv_failing':
+      return NextResponse.json(
+        { error: result.messageSv, code: 'SKATTEVERKET_API_ERROR', outcome: result.kind },
+        { status: 502 },
+      )
+    case 'unknown': {
+      // No answer at all: the registry's code, status and retryable flag.
+      const answer = skvUnavailableAnswer()
+      return NextResponse.json({ error: result.messageSv, code: answer.code, outcome: result.kind }, { status: answer.httpStatus })
+    }
+  }
+}
+
+/** Track H1's refusals of the figures, as the route's 422; null for anything else. */
+function incomeTaxXbrlRefusal(err: unknown): NextResponse | null {
+  if (err instanceof IncomeTaxXbrlRefusedError) {
+    return NextResponse.json(
+      { error: `Underlaget till Skatteverket kan inte skapas. ${err.reasons.join(' ')}`, code: err.code, reasons: err.reasons },
+      { status: 422 },
+    )
+  }
+  if (err instanceof IncomeTaxXbrlPeriodNotSupportedError) {
+    return NextResponse.json({ error: err.message, code: err.code }, { status: 422 })
+  }
+  return null
 }
 
 /**
@@ -709,9 +1128,17 @@ export const skatteverketExtension: Extension = {
         let authorizeUrl: string
         let connectorState: string | null = null
         if (connector) {
+          // The company the login is for, as its ten-digit key: a key held to
+          // a company list gets a login for that company only. A company
+          // with no number sends none, and the service says so
+          // (CONNECTOR_ORG_NUMBER_REQUIRED). Read outside the try below: a
+          // failed read is a fault of its own, never "the company has no
+          // number" and never a connector fault.
+          const orgNumber = orgNumberKey(await readCompanyOrgNumber(ctx.supabase, companyId))
           try {
             const started = await startConnectorAuthorization(connector, {
               companyRef: companyId,
+              orgNumber,
               returnUrl: redirectUri,
               state,
               codeChallenge: pkce.challenge,
@@ -720,18 +1147,21 @@ export const skatteverketExtension: Extension = {
             connectorState = started.connectorState
             authorizeUrl = started.authorizeUrl
           } catch (err) {
-            // The connector key covers no more companies: a reason the person
-            // can act on, not a fault here, so it is said where they came from.
-            // The connect panels open this route in a new tab and wait for the
-            // tab's message, which the callback's error page also sends; a
-            // page that navigated here itself gets the reason as skv_error.
-            if (err instanceof ConnectorAuthorizationRefusedError && err.code === 'CONNECTOR_COMPANY_LIMIT') {
-              const message = getErrorEntry('CONNECTOR_COMPANY_LIMIT')?.message_sv
+            // The key does not cover the company (it covers no more, or the
+            // company is not on its list), or the company's day or the key's
+            // period is over: a reason the person can act on, not a fault
+            // here, so it is said where they came from. The connect panels
+            // open this route in a new tab and wait for the tab's message,
+            // which the callback's error page also sends; a page that
+            // navigated here itself gets the reason as skv_error.
+            const refusal = actionableAuthorizationRefusal(err)
+            if (refusal) {
+              const message = getErrorEntry(refusal)?.message_sv
               if (returnTo && message) {
-                log.warn('connector key covers no more companies', { companyId })
+                log.warn('connector refused the Skatteverket login', { companyId, code: refusal })
                 return oauthErrorPage(request, message, origin, `${origin}${withQueryParam(returnTo, 'skv_error', message)}`)
               }
-              return errorResponseFromCode('CONNECTOR_COMPANY_LIMIT', log)
+              return errorResponseFromCode(refusal, log)
             }
             log.error('connector authorize-url failed', err as Error, { companyId })
             return NextResponse.json(
@@ -908,12 +1338,18 @@ export const skatteverketExtension: Extension = {
         // a revoked initiator must not burn the one-shot provider code on
         // the way to being refused.
         const isCompanyMember = async (companyId: string, userId: string) => {
-          const { data: membership } = await db
+          const { data: membership, error: membershipError } = await db
             .from('company_members')
             .select('user_id')
             .eq('company_id', companyId)
             .eq('user_id', userId)
             .maybeSingle()
+          // An unread membership refuses, before the one-shot row is spent, so
+          // the initiator can try again; logged so it is not read as a revoked member.
+          if (membershipError) {
+            log.warn('company membership unreadable in the skatteverket callback', { message: membershipError.message, code: membershipError.code })
+            return false
+          }
           return Boolean(membership)
         }
         const bindInitiator = async (identity: { userId: string; companyId: string; origin: string }) => {
@@ -1209,7 +1645,7 @@ export const skatteverketExtension: Extension = {
         // only matters for signing, so the reconnect prompts stand down
         // (skvStatusNeedsReconnect). `connected` keeps meaning "this user
         // has a BankID connection", which the submit panels still need.
-        const ombud = await hasOmbudReadAccess(ctx.companyId).catch(() => false)
+        const ombud = await hasOmbudReadAccess(ctx.companyId).catch(() => false) // unknown shows the BankID prompts, as before ombud existed
 
         if (!tokens) {
           return NextResponse.json({ connected: false, ombud, environment, disabled })
@@ -1364,11 +1800,13 @@ export const skatteverketExtension: Extension = {
           )
         }
 
-        const { data: settings } = await ctx.supabase
+        const { data: settings, error: settingsError } = await ctx.supabase
           .from('company_settings')
           .select('org_number, entity_type')
           .eq('company_id', ctx.companyId)
-          .single()
+          .maybeSingle()
+        // An unread row is not a missing number.
+        if (settingsError) return handleSkvError(dbError(settingsError, 'company_settings read failed'))
         // No number: the refusal every Skatteverket door gives for it, with
         // where it is filled in (SKV_ORG_NUMBER_MISSING).
         if (!settings?.org_number) return handleSkvError(orgNumberMissingRefusal())
@@ -1421,11 +1859,13 @@ export const skatteverketExtension: Extension = {
           )
         }
 
-        const { data: settings } = await ctx.supabase
+        const { data: settings, error: settingsError } = await ctx.supabase
           .from('company_settings')
           .select('org_number, entity_type')
           .eq('company_id', ctx.companyId)
-          .single()
+          .maybeSingle()
+        // An unread row is not a missing number.
+        if (settingsError) return handleSkvError(dbError(settingsError, 'company_settings read failed'))
         // No number: the refusal every Skatteverket door gives for it, with
         // where it is filled in (SKV_ORG_NUMBER_MISSING).
         if (!settings?.org_number) return handleSkvError(orgNumberMissingRefusal())
@@ -1435,39 +1875,12 @@ export const skatteverketExtension: Extension = {
             parseEntityType(settings.entity_type)
           )
 
-          const refusedForLink = await ombudClaimRefusal(ctx.companyId, orgNumber)
-          if (refusedForLink) return refusedForLink
-
-          // Already appointed with every behörighet: nothing to sign, so no
-          // link. A partial or missing grant gets the link for both roles.
-          const appointed = await alreadyAppointed(ctx.companyId, orgNumber, ctx.userId)
-          if (appointed) {
-            return NextResponse.json({ data: { already_appointed: true, connection: appointed } })
+          const minted = await mintOmbudDeepLink(ctx.companyId, ctx.userId, orgNumber)
+          if (minted.kind === 'refused') return errorResponseFromCode(minted.code, log)
+          if (minted.kind === 'appointed') {
+            return NextResponse.json({ data: { already_appointed: true, connection: minted.connection } })
           }
-
-          const link = await createUtseOmbudDeepLink(
-            orgNumber,
-            { companyId: ctx.companyId, userId: ctx.userId },
-            OMBUD_ROLE_KEYS
-          )
-          // Minting the link is the tenant's opt-in, also after a Koppla
-          // från: record a pending row (no grant state yet) so the hourly
-          // ombud sync, which only ever touches existing rows, picks the
-          // signed grant up on its own. A grant Skatteverket withdrew is
-          // awaited again from here on.
-          const optIn = await recordProbeResult({
-            companyId: ctx.companyId,
-            environment: currentSkvEnvironment(),
-            orgNumber,
-            createdBy: ctx.userId,
-            error: null,
-            reopened: true,
-            optIn: true,
-          })
-          if (!optIn) {
-            // Handing out the link without the row would let the company
-            // sign at Skatteverket and never be picked up by the sync.
-            log.error('deep link minted but opt-in row could not be stored', { companyId: ctx.companyId })
+          if (minted.kind === 'opt_in_failed') {
             return NextResponse.json(
               { error: 'Anslutningen kunde inte sparas. Försök igen.' },
               { status: 500 }
@@ -1475,9 +1888,9 @@ export const skatteverketExtension: Extension = {
           }
           return NextResponse.json({
             data: {
-              djuplank: link.djuplank,
-              roller: link.roller,
-              expires_on: link.expiresOn,
+              djuplank: minted.link.djuplank,
+              roller: minted.link.roller,
+              expires_on: minted.link.expiresOn,
             },
           })
         } catch (err) {
@@ -1556,8 +1969,20 @@ export const skatteverketExtension: Extension = {
             return vatRefusalResponse(response, 'validate')
           }
 
-          const data = await response.json()
-          return NextResponse.json({ data })
+          // Kontrollera answers the kontrollresultat itself (status and
+          // resultat at the top level, RAML 200_kontrollresultat.raml). The
+          // panel reads { kontrollResultat }, as from the utkast answer.
+          const kontrollResultat = readKontrollResultat(await response.json().catch(() => null))
+          if (!kontrollResultat) {
+            // Read as no findings, an answer we cannot read would tell the
+            // person Skatteverket had no objections.
+            ctx.log.error('VAT validate answer unreadable', { redovisningsperiod })
+            return NextResponse.json(
+              { error: 'Skatteverkets svar på kontrollen gick inte att läsa. Försök igen om en stund.' },
+              { status: 502 }
+            )
+          }
+          return NextResponse.json({ data: { kontrollResultat } })
         } catch (err) {
           return handleSkvError(err)
         }
@@ -1626,7 +2051,7 @@ export const skatteverketExtension: Extension = {
               status: 'draft_saved',
               redovisare,
               redovisningsperiod,
-              kontrollresultat: data.kontrollresultat,
+              kontrollresultat: readKontrollResultat(data),
               updatedAt: new Date().toISOString(),
             })
           )
@@ -1719,16 +2144,13 @@ export const skatteverketExtension: Extension = {
         try {
           const { redovisare, redovisningsperiod } = await parseQueryParams(request, ctx)
 
-          // 'declaration/lock' with outcome 'ok' is read by the reset
-          // guards: never relabel it.
-          const response = await skvRequest(
-            ctx.supabase,
-            ctx.userId,
-            ctx.companyId,
-            'PUT',
-            `/las/${redovisare}/${redovisningsperiod}`,
-            { endpoint: 'declaration/lock', agRegistreradId: redovisare, redovisningsperiod }
-          )
+          // The chain's lock step (lib/vat-submit.ts): a lock that got no
+          // answer in time, but was made, has no signing link to hand over.
+          const lock = await lockVatDraft(ctx, redovisare, redovisningsperiod)
+          if (lock.kind === 'locked_unanswered') {
+            return NextResponse.json({ error: VAT_LOCKED_UNANSWERED_SV, locked_without_link: true }, { status: 504 })
+          }
+          const response = lock.response
 
           if (!response.ok) return vatRefusalResponse(response, 'lock')
 
@@ -1797,7 +2219,9 @@ export const skatteverketExtension: Extension = {
     // the lock step stored: read-only and local, no call to Skatteverket.
     // The Moms page shows "Väntar på signering" from it when the lock
     // happened elsewhere, e.g. an approved submit_vat_declaration in
-    // /pending, or before a reload (crm#1478).
+    // /pending, or before a reload (crm#1478). A lock Skatteverket deleted
+    // unsigned after 30 days (seen by the kvittens cron) comes back as
+    // `expired`, with no link: the page says to send the declaration again.
     {
       method: 'GET',
       path: '/declaration/signing',
@@ -1807,7 +2231,8 @@ export const skatteverketExtension: Extension = {
           return NextResponse.json({ error: 'Ogiltig redovisningsperiod' }, { status: 400 })
         }
         const stored = await ctx.settings.get<unknown>(`submission_${redovisningsperiod}`)
-        return NextResponse.json({ data: awaitingSignatureOf(stored) })
+        const expired = expiredLockOf(stored)
+        return NextResponse.json({ data: awaitingSignatureOf(stored), ...(expired ? { expired } : {}) })
       },
     },
 
@@ -1852,6 +2277,7 @@ export const skatteverketExtension: Extension = {
                 error: result.error,
                 stage: result.stage,
                 draft_saved: result.draftSaved,
+                ...(result.lockedWithoutLink ? { locked_without_link: true } : {}),
                 kontrollResultat: result.kontrollresultat,
                 ...(result.completenessChecks
                   ? { code: 'VAT_DECLARATION_INCOMPLETE', completeness_checks: result.completenessChecks }
@@ -2181,6 +2607,11 @@ export const skatteverketExtension: Extension = {
                   .order('created_at', { ascending: false })
                   .limit(1)
                   .maybeSingle()
+            // An unread declaration is not "no declaration": that branch moves
+            // the period's state to signed and leaves the declaration unfiled.
+            // The receipts above are stored with ignoreDuplicates, so the
+            // panel's next check stores nothing twice.
+            if (latestRead.error) throw dbError(latestRead.error, 'agi_declarations read failed')
             const latest = latestRead.data as {
               id: string
               salary_run_id: string | null
@@ -2403,6 +2834,181 @@ export const skatteverketExtension: Extension = {
     },
 
     // ══════════════════════════════════════════════════════════════
+    // Inkomstdeklaration 2-4 routes (INK2, INK3)
+    //
+    // Hidden until SKATTEVERKET_INKOMSTDEKLARATION_API_BASE_URL names the
+    // API's base URL and, on the hosted app, the company is switched on for it
+    // (incomeTaxApiAvailable): every route answers 404 until then. The calls,
+    // and what each of Skatteverket's answers means, are in
+    // lib/income-tax-client.ts.
+    // ══════════════════════════════════════════════════════════════
+
+    // ── Income tax: the year as the INK2 page shows it ──────────────
+    // Query: fiscal_period_id. Answers { data: { raTom, form, stored,
+    // upload } }: what Skatteverket last said about the year
+    // (lib/income-tax-status.ts) and the year's uploads
+    // (lib/income-tax-submissions.ts), without a call to Skatteverket. Its
+    // 404 while the API is off is how the page knows to show nothing.
+    {
+      method: 'GET',
+      path: '/income-tax/overview',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        if (!incomeTaxApiAvailable(ctx.companyId)) return incomeTaxApiOffResponse()
+        const fiscalPeriodId = new URL(request.url).searchParams.get('fiscal_period_id') ?? ''
+        if (!isUuid(fiscalPeriodId)) {
+          return NextResponse.json(
+            { error: 'Ange räkenskapsåret (fiscal_period_id).', code: 'VALIDATION_ERROR' },
+            { status: 400 },
+          )
+        }
+
+        try {
+          const year = await readIncomeTaxYear(ctx, fiscalPeriodId)
+          if (!year.ok) return year.response
+          const incomeTaxYear = incomeTaxYearOf(year, fiscalPeriodId)
+          const stored = await keptIncomeTaxStatus(ctx, incomeTaxYear)
+          return NextResponse.json({
+            data: {
+              raTom: year.raTom,
+              form: year.form,
+              stored,
+              upload: await incomeTaxUploadOverview(ctx, incomeTaxYear, stored),
+            },
+          })
+        } catch (err) {
+          return handleSkvError(err)
+        }
+      },
+    },
+
+    // ── Income tax: status at Skatteverket ──────────────────────────
+    // Query: fiscal_period_id. Answers { data: { raTom, form, current,
+    // statuses, checkedAt } }: every räkenskapsår Skatteverket lists for the
+    // company, and the one ending on this year's last day (null when not
+    // listed). Read on a member's own BankID token, the caller's when they
+    // have one, as the other company reads are (#1673): no ombud role is
+    // asked for. The answer for the year is kept (recordIncomeTaxStatus),
+    // and a return Skatteverket has received ticks off the year's deadline.
+    {
+      method: 'GET',
+      path: '/income-tax/status',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        if (!incomeTaxApiAvailable(ctx.companyId)) return incomeTaxApiOffResponse()
+        const fiscalPeriodId = new URL(request.url).searchParams.get('fiscal_period_id') ?? ''
+        if (!isUuid(fiscalPeriodId)) {
+          return NextResponse.json(
+            { error: 'Ange räkenskapsåret (fiscal_period_id).', code: 'VALIDATION_ERROR' },
+            { status: 400 },
+          )
+        }
+
+        try {
+          const year = await readIncomeTaxYear(ctx, fiscalPeriodId)
+          if (!year.ok) return year.response
+
+          const resolved = await resolveUserReadAuth(ctx.supabase, ctx.companyId, { userId: ctx.userId })
+          if (!resolved.ok) return readAuthFailureResponse(resolved.reason)
+
+          const outcome = await getIncomeTaxStatuses(resolved.auth, year.idPers, {
+            companyId: ctx.companyId,
+            userId: ctx.userId,
+          })
+          if (!outcome.ok) {
+            return NextResponse.json({ error: outcome.messageSv, code: 'SKATTEVERKET_API_ERROR' }, { status: 502 })
+          }
+          const checked = {
+            raTom: year.raTom,
+            form: year.form,
+            current: statusForYear(outcome.statuses, year.raTom),
+            checkedAt: new Date().toISOString(),
+          }
+          await recordIncomeTaxStatus(ctx, fiscalPeriodId, checked)
+          return NextResponse.json({ data: { ...checked, statuses: outcome.statuses } })
+        } catch (err) {
+          return handleSkvError(err)
+        }
+      },
+    },
+
+    // ── Income tax: send to Skatteverket ────────────────────────────
+    // Body: { fiscal_period_id, confirmed? }. Builds the year's INK2 or
+    // INK3 as XBRL from the books and puts it in the company's eget utrymme on the
+    // caller's own BankID token (lib/income-tax-upload.ts). Nothing is filed:
+    // a behörig företrädare signs it on Mina sidor through the deep link.
+    // Answers { data: { outcome: 'saved', signingUrl, mottaget } }, or
+    // { error, code, outcome, errors?, opensOn? } with what Skatteverket's
+    // answer means and whether anything was saved (Allmänna villkor
+    // Inkomstdeklaration 2-4 avsnitt 8).
+    //
+    // Before anything is sent (lib/income-tax-send-check.ts): 422 for figures
+    // that cannot be filed, a year that has not ended and a result not
+    // carried into eget kapital; then 409 with { confirm: { filed, warnings } }
+    // for a return Skatteverket already has (another signature files again,
+    // and after the slutskattebesked it is a begäran om omprövning,
+    // Tjänstebeskrivning v1.04, 1.3 and 2.3), for a status that could not be
+    // read, and for the declaration's own warnings, until the caller sends
+    // them back as `confirmed`.
+    {
+      method: 'POST',
+      path: '/income-tax/upload',
+      handler: async (request: Request, ctx: ExtensionContext) => {
+        if (!incomeTaxApiAvailable(ctx.companyId)) return incomeTaxApiOffResponse()
+        const blocked = await requireSkvCapability(ctx)
+        if (blocked) return blocked
+        const roleBlocked = await requireSkvWriteRole(ctx)
+        if (roleBlocked) return roleBlocked
+
+        const parsed = IncomeTaxUploadSchema.safeParse(await request.json().catch(() => null))
+        if (!parsed.success) {
+          return NextResponse.json(
+            { error: 'Ange räkenskapsåret (fiscal_period_id).', code: 'VALIDATION_ERROR' },
+            { status: 400 },
+          )
+        }
+        // A sandbox company speaks to no tax authority (lib/sandbox/guard.ts).
+        if (await isSandboxCompany(ctx.supabase, ctx.companyId)) return sandboxBlockedResponse()
+
+        try {
+          const { fiscal_period_id: fiscalPeriodId, confirmed } = parsed.data
+          const year = await readIncomeTaxYear(ctx, fiscalPeriodId)
+          if (!year.ok) return year.response
+          const running = yearNotEndedSv(year.raTom, todayIsoStockholm())
+          if (running) return incomeTaxNotReadyResponse(running)
+
+          const contact = await readFilerContact(ctx)
+          if (!contact) {
+            return NextResponse.json(
+              { error: INCOME_TAX_CONTACT_MISSING_SV, code: 'INCOME_TAX_CONTACT_MISSING' },
+              { status: 422 },
+            )
+          }
+
+          const incomeTaxYear = incomeTaxYearOf(year, fiscalPeriodId)
+          const underlag = await buildIncomeTaxUnderlag(ctx, incomeTaxYear)
+          const unfinished = resultNotCarriedSv(underlag.check)
+          if (unfinished) return incomeTaxNotReadyResponse(unfinished)
+
+          const questions = openSendQuestions(
+            { filed: filedQuestion(await statusBeforeUpload(ctx, incomeTaxYear)), warnings: underlag.check.warnings },
+            confirmed,
+          )
+          if (questions) return incomeTaxQuestionsResponse(questions)
+
+          const result = await uploadIncomeTaxReturn(ctx, incomeTaxYear, underlag, {
+            namn: underlag.companyName,
+            kontaktperson: contact.name,
+            epost: contact.email,
+          })
+          return incomeTaxUploadResponse(result)
+        } catch (err) {
+          const refused = incomeTaxXbrlRefusal(err)
+          if (refused) return refused
+          return handleSkvError(err)
+        }
+      },
+    },
+
+    // ══════════════════════════════════════════════════════════════
     // Skattekonto routes (read-only balance + transactions)
     // ══════════════════════════════════════════════════════════════
 
@@ -2432,10 +3038,23 @@ export const skatteverketExtension: Extension = {
         }
         const snapshot = await ctx.settings.get<SkattekontoBalanceSnapshot>(SKATTEKONTO_BALANCE_SNAPSHOT_KEY)
         const lastSyncedAt = await ctx.settings.get<string>(SKATTEKONTO_LAST_SYNCED_AT_KEY)
+        // What has to be paid in, the answer Hem shows. The page makes a
+        // bank-app code of it, so a failed read answers null, never an amount
+        // that leaves out the saldo or a payment on its way.
+        const paymentDue = snapshot
+          ? await listSkattekontoPaymentDue(ctx.supabase, ctx.companyId, undefined, { failClosed: true }).catch((error) => {
+              log.warn('skattekonto payment due read failed', {
+                companyId: ctx.companyId,
+                error: error instanceof Error ? error.message : String(error),
+              })
+              return null
+            })
+          : null
         return NextResponse.json({
           data: snapshot?.saldo ?? null,
           fetchedAt: snapshot ? new Date(snapshot.fetchedAt).toISOString() : null,
           lastSyncedAt: lastSyncedAt ?? null,
+          payment_due: paymentDue,
         })
       },
     },
@@ -2461,51 +3080,51 @@ export const skatteverketExtension: Extension = {
         const includeIgnored =
           includeIgnoredParam === '1' || includeIgnoredParam === 'true'
 
-        // Paged, id as the unique tiebreaker: past 1,000 rows the oldest
-        // fell out of every bucket.
+        // Read at once, none needs another:
+        //   * the rows on Skatteverket's side (a Kronofogden-only row is no
+        //     event here, whereSkatteverketRow), paged with id as the unique
+        //     tiebreaker: past 1,000 rows the oldest fell out of every bucket;
+        //   * whether the books run the skattekonto at all
+        //     (lib/company/skattekonto-in-books.ts). Outside them the rows
+        //     are shown as they stand at Skatteverket: no row is work, so no
+        //     booking or match suggestion and no opening balance to read;
+        //   * the skattekonto's ledger account (1630, or 2012 for an enskild
+        //     firma that runs it there): the suggestions below and the
+        //     page's labels use it.
         let rows: StoredSkattekontoTransaction[]
+        let inBooks: boolean
+        let skattekontoAccount: SkattekontoLedgerAccount
         try {
-          rows = await fetchAllRows<StoredSkattekontoTransaction>(({ from: rangeFrom, to: rangeTo }) => {
-            let query = ctx.supabase
-              .from('skattekonto_transactions')
-              .select('*')
-              .eq('company_id', ctx.companyId)
-              .order('transaktionsdatum', { ascending: false })
-              .order('id', { ascending: true })
+          ;[rows, inBooks, skattekontoAccount] = await Promise.all([
+            fetchAllRows<StoredSkattekontoTransaction>(({ from: rangeFrom, to: rangeTo }) => {
+              let query = whereSkatteverketRow(
+                ctx.supabase
+                  .from('skattekonto_transactions')
+                  .select('*')
+                  .eq('company_id', ctx.companyId),
+              )
+                .order('transaktionsdatum', { ascending: false })
+                .order('id', { ascending: true })
 
-            if (from) query = query.gte('transaktionsdatum', from)
+              if (from) query = query.gte('transaktionsdatum', from)
 
-            return query.range(rangeFrom, rangeTo)
-          })
+              return query.range(rangeFrom, rangeTo)
+            }),
+            readSkattekontoInBooksOrDefault(ctx.supabase, ctx.companyId, (error) =>
+              log.warn('skattekonto in-books read failed; rows show as work', {
+                companyId: ctx.companyId,
+                error: error instanceof Error ? error.message : String(error),
+              }),
+            ),
+            resolveSkattekontoAccount(ctx.supabase, ctx.companyId),
+          ])
         } catch (error) {
-          log.error('skattekonto transactions read failed', toError(error))
+          log.error('skattekonto list read failed', toError(error))
           return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 })
         }
 
         const today = todayIsoStockholm()
         const { booked, overdue, upcoming, ignored } = splitTransactions(rows, today)
-
-        // Whether the books run the skattekonto at all
-        // (lib/company/skattekonto-in-books.ts). Outside them the rows
-        // are shown as they stand at Skatteverket: no row is work, so no
-        // booking or match suggestion and no opening balance to read.
-        const inBooks = await readSkattekontoInBooksOrDefault(ctx.supabase, ctx.companyId, (error) =>
-          log.warn('skattekonto in-books read failed; rows show as work', {
-            companyId: ctx.companyId,
-            error: error instanceof Error ? error.message : String(error),
-          }),
-        )
-
-        // The skattekonto's ledger account (1630, or 2012 for an enskild
-        // firma that runs it there): the suggestions below and the page's
-        // labels use it.
-        let skattekontoAccount: SkattekontoLedgerAccount
-        try {
-          skattekontoAccount = await resolveSkattekontoAccount(ctx.supabase, ctx.companyId)
-        } catch (error) {
-          log.error('skattekonto account read failed', toError(error))
-          return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 })
-        }
 
         if (!inBooks) {
           return NextResponse.json({
@@ -2522,49 +3141,14 @@ export const skatteverketExtension: Extension = {
           })
         }
 
-        // Enrich obokförda rader with a single-best-candidate suggestion.
-        // Only attached when there's exactly one match: avoids the UI
-        // confidently pointing at the wrong verifikat.
-        const suggestions = await findMatchSuggestionsBulk(
-          ctx.supabase,
-          ctx.companyId,
-          booked.map(r => ({
-            id: r.id,
-            transaktionsdatum: r.transaktionsdatum,
-            transaktionstext: r.transaktionstext,
-            belopp_skatteverket: Number(r.belopp_skatteverket),
-            journal_entry_id: r.journal_entry_id,
-          })),
-          skattekontoAccount,
-        )
-
-        // Deterministic booking suggestion per unbooked row (one hoisted
-        // rules fetch): the UI shows what "Bokför" will do and uses it to
-        // decide bulk-booking eligibility.
-        const withBookingSuggestions = await attachBookingSuggestions(
-          ctx.supabase,
-          ctx.companyId,
-          booked,
-          skattekontoAccount,
-        )
-
-        const bookedEnriched = withBookingSuggestions.map(r => ({
-          ...r,
-          match_suggestion: suggestions.get(r.id) ?? null,
-        }))
-
         // The date of the ingående balans on the skattekonto account: an
         // unbooked row dated before it is carried by the IB and is no work
         // (isOpenSkattekontoRow, crm#2010). Read only when such a row can
         // exist. Unreadable: null, so every unbooked row shows as work.
-        const firstRowDate = booked.reduce<string | null>(
-          (first, r) => (first === null || r.transaktionsdatum < first ? r.transaktionsdatum : first),
-          null,
-        )
-        let openingBalanceDate: string | null = null
-        if (firstRowDate) {
+        const readOpeningBalanceDate = async (): Promise<string | null> => {
+          if (booked.length === 0) return null
           try {
-            openingBalanceDate = await readSkattekontoOpeningDate(ctx.supabase, ctx.companyId, {
+            return await readSkattekontoOpeningDate(ctx.supabase, ctx.companyId, {
               account: skattekontoAccount,
               through: today,
             })
@@ -2573,8 +3157,37 @@ export const skatteverketExtension: Extension = {
               companyId: ctx.companyId,
               error: error instanceof Error ? error.message : String(error),
             })
+            return null
           }
         }
+
+        const [suggestions, withBookingSuggestions, openingBalanceDate] = await Promise.all([
+          // Enrich obokförda rader with a single-best-candidate suggestion.
+          // Only attached when there's exactly one match: avoids the UI
+          // confidently pointing at the wrong verifikat.
+          findMatchSuggestionsBulk(
+            ctx.supabase,
+            ctx.companyId,
+            booked.map(r => ({
+              id: r.id,
+              transaktionsdatum: r.transaktionsdatum,
+              transaktionstext: r.transaktionstext,
+              belopp_skatteverket: Number(r.belopp_skatteverket),
+              journal_entry_id: r.journal_entry_id,
+            })),
+            skattekontoAccount,
+          ),
+          // Deterministic booking suggestion per unbooked row (one hoisted
+          // rules fetch): the UI shows what "Bokför" will do and uses it to
+          // decide bulk-booking eligibility.
+          attachBookingSuggestions(ctx.supabase, ctx.companyId, booked, skattekontoAccount),
+          readOpeningBalanceDate(),
+        ])
+
+        const bookedEnriched = withBookingSuggestions.map(r => ({
+          ...r,
+          match_suggestion: suggestions.get(r.id) ?? null,
+        }))
 
         return NextResponse.json({
           data: {
@@ -2628,6 +3241,7 @@ export const skatteverketExtension: Extension = {
         try {
           parsedBody = await request.json()
         } catch {
+          // A body that is not JSON is answered as a 400.
           return NextResponse.json({ error: 'Ogiltig JSON i förfrågan.' }, { status: 400 })
         }
 
@@ -2695,6 +3309,7 @@ export const skatteverketExtension: Extension = {
           try {
             body = JSON.parse(rawBody)
           } catch {
+            // A body that is not JSON is answered as a 400.
             return NextResponse.json({ error: 'Ogiltig JSON i förfrågan.' }, { status: 400 })
           }
           const fields = (body ?? {}) as { allow_duplicate?: unknown; duplicate_reason?: unknown; voucher_series?: unknown }
@@ -2755,6 +3370,10 @@ export const skatteverketExtension: Extension = {
               : err.code === 'LEDGER_DIRECT_EXISTS' ? 409
               : err.code === 'PERIOD_LOCKED' ? 423
               : err.code === 'NO_COUNTER_ACCOUNT' ? 422
+              : err.code === 'SKATTEKONTO_LEDGER_READ_FAILED' ? 503
+              : err.code === 'CLAIM_FAILED' ? 503
+              : err.code === 'ROT_RUT_REQUEST_NOT_FOUND' ? 409
+              : err.code === 'ROT_RUT_REQUEST_CANCELLED_OR_REJECTED' ? 409
               : 400
             return NextResponse.json(
               {
@@ -2818,6 +3437,7 @@ export const skatteverketExtension: Extension = {
         try {
           body = await request.json()
         } catch {
+          // A body that is not JSON is answered as a 400.
           return NextResponse.json({ error: 'Ogiltig JSON i förfrågan.' }, { status: 400 })
         }
         const parsed = SkattekontoGroupMatchSchema.safeParse(body)
@@ -2869,6 +3489,7 @@ export const skatteverketExtension: Extension = {
         try {
           body = (await request.json()) as { journal_entry_id?: string; also_transaction_ids?: unknown }
         } catch {
+          // A body that is not JSON is answered as a 400.
           return NextResponse.json({ error: 'Ogiltig request body' }, { status: 400 })
         }
         if (!body.journal_entry_id || typeof body.journal_entry_id !== 'string') {
@@ -2935,6 +3556,7 @@ export const skatteverketExtension: Extension = {
         try {
           body = (await request.json()) as { is_ignored?: unknown }
         } catch {
+          // A body that is not JSON is answered as a 400.
           return NextResponse.json({ error: 'Ogiltig request body' }, { status: 400 })
         }
         if (typeof body.is_ignored !== 'boolean') {
@@ -2993,13 +3615,11 @@ export const skatteverketExtension: Extension = {
     validateAgiUppgift,
     syncSkattekontoNow,
     previewSkattekontoSync,
-    // Ombud state for core surfaces (Hem, the reconnect notice, onboarding)
-    // that must stop asking for BankID once reads run on the ombud grant.
-    // Contract in lib/skatteverket/ombud-access.ts.
-    isOmbudEnabled: async () => isSystemReadActive(),
-    hasOmbudReadAccess,
-    getOmbudAppointment: async (companyId: string) =>
-      ombudAppointment(await getConnection(companyId, currentSkvEnvironment())),
+    // The ombud state core's pages ask for is in ./page-services.ts.
+    // The deep link and the check for the client connect link, which has no
+    // session (lib/skatteverket/ombud-link.ts).
+    ombudLinkForCompany,
+    checkOmbudForCompany,
   },
 }
 
@@ -3230,7 +3850,9 @@ function handleSkvError(err: unknown): NextResponse {
       : 403
 
     return NextResponse.json(
-      { error: err.message, code: err.code },
+      // Connecting again is the way out of a token without the API's scope,
+      // whose code says only that access was refused.
+      { error: err.message, code: err.code, ...(err.detail === 'SCOPE_NOT_GRANTED' ? { connect: true } : {}) },
       { status }
     )
   }
@@ -3380,6 +4002,21 @@ async function commitBookSkattekontoRows(
         error: entry?.message_sv ?? (err as Error).message,
       }
     }
+    // A read that failed for a moment (a statement timeout, a dropped
+    // connection) before the first row: nothing was booked, so the operation
+    // is kept and approved again instead of used up.
+    if (
+      failedBeforeAnyBooking(err) &&
+      isTransientFailure(err, err instanceof Error ? err.message : String(err))
+    ) {
+      const transient = getErrorEntry('TRANSIENT_ERROR')!
+      log.warn('a transient read stopped the skattekonto booking before any row; the operation stays pending', {
+        companyId,
+        rowCount: ids.length,
+        error: err instanceof Error ? err.message : String(err),
+      })
+      return { ok: false, code: 'TRANSIENT_ERROR', http_status: transient.httpStatus, recoverable: true, error: transient.message_sv }
+    }
     // bokforSkattekontoTransactionsBatch catches per-row errors itself; a
     // throw here is a batch-level failure (e.g. rule-context load): internal,
     // non-recoverable, the user re-stages after the underlying issue is fixed.
@@ -3461,6 +4098,18 @@ function mapServiceError(
   if (held) {
     return { ok: false, code: 'SIE_IMPORT_UNFINISHED', http_status: held.httpStatus, recoverable: true, error: held.message_sv }
   }
+  // A read of our own database that failed for a moment (a statement
+  // timeout, a dropped connection): nothing is filed before the BankID
+  // signature, as for Skatteverket's own 503 above, so the operation is kept
+  // and approved again instead of consumed.
+  if (isTransientFailure(err, err instanceof Error ? err.message : String(err))) {
+    const transient = getErrorEntry('TRANSIENT_ERROR')!
+    log.warn(`a transient failure stopped the ${declaration} submit`, {
+      companyId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+    return { ok: false, code: 'TRANSIENT_ERROR', http_status: transient.httpStatus, recoverable: true, error: transient.message_sv }
+  }
   // The thrown text is for the log, and this is its only record: the approver
   // (a person in the app, or an agent) reads a sentence.
   log.error('commit service failed', err)
@@ -3511,9 +4160,13 @@ async function commitSubmitVatDeclaration(
       // Skatteverket's own answer rides along in fields (status, kod, its
       // messages, the boxes it names), so the approver and the stored
       // operation say why, not only that it was refused (crm#1866).
+      // A declaration locked without a signing link (locked_without_link)
+      // carries no answer of Skatteverket's, so it is consumed below: an
+      // approval given again would meet the lock.
       const details = {
         stage: result.stage,
         draft_saved: result.draftSaved,
+        ...(result.lockedWithoutLink ? { locked_without_link: true } : {}),
         ...(result.skv ?? {}),
         ...(result.kontrollresultat ? { kontrollresultat: result.kontrollresultat } : {}),
       }

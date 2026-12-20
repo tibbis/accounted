@@ -8,6 +8,8 @@
  * every vacation line that carries no amount. A line with an amount is the
  * operator's own pricing (a kollektivavtal may deviate from 16-16 b §§ and
  * 26 §, Semesterlagen 2 a § andra stycket) and is left as it is.
+ * Vacation in the payroll calendar is priced the same way, as one more
+ * days-only line (lib/salary/register-vacation-days.ts).
  *
  * Statute: Semesterlagen (1977:480), riksdagen.se, read 2026-10-23. The
  * decisions and their sources: docs/research/payroll-semester-derived-pay.md.
@@ -36,7 +38,7 @@
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { roundOre, sumOre } from '@/lib/money'
+import { multiplyDivideOre, roundOre, sumOre } from '@/lib/money'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import type { CalculationStep } from './calculation-engine'
 import { isCalculatedLine } from './calculated-line-items'
@@ -65,6 +67,7 @@ export interface VacationLineInput {
   calculation_source?: unknown
   source_benefit_id?: unknown
   source_recurring_line_id?: unknown
+  source_pay_input_id?: unknown
 }
 
 /**
@@ -324,7 +327,7 @@ export function procentregelnDayValue(input: {
     rate,
     earnedDays,
     payslips: counted.length,
-    perDay: roundOre((rate * base) / earnedDays),
+    perDay: multiplyDivideOre(rate, base, earnedDays),
   }
 }
 
@@ -438,7 +441,8 @@ function pct(rate: number): string {
   return `${roundOre(rate * 10000) / 100}`.replace('.', ',') + ' %'
 }
 
-function dayCount(n: number): string {
+/** A number of days in text: whole, or with a decimal comma. */
+export function dayCount(n: number): string {
   return Number.isInteger(n) ? String(n) : swedishNumber(n, 2).replace(/0+$/, '').replace(/,$/, '')
 }
 

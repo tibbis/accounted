@@ -20,6 +20,19 @@
  * dividend in the register names (payoutsAwaitingRecipients): a dividend
  * paid before the aktiebok existed, until who received it is recorded.
  *
+ * A payout straight from eget kapital (D 2091 or 2098 / K an asset) that no
+ * dividend names is warned about, not blocked on: the company reports every
+ * dividend it paid to a natural person, however it was booked (SFL 19 kap.
+ * 1-3 §§), but such a verifikat can also be another value transfer or a
+ * correction against eget kapital (ABL 17 kap. 1 §), and only the person
+ * knows. Recorded as who received it, it is in the file like any other.
+ *
+ * So is a dividend decided on 2898 that only the ledger has and that was unpaid
+ * when the year ended (dividendsUnpaidAtYearEnd). KU31 follows the year the recipient is
+ * taxed (Skatteverket, KU31 guidance), which is the year the dividend could be
+ * drawn, paid or not (IL 42 kap. 12 §), and the ledger has the debt but not
+ * that day.
+ *
  * Amounts: field 574 is whole kronor with the öre dropped
  * (truncateToWholeKronor, SFF 2011:1261 22:1, as every Skatteverket-bound
  * amount here), summed per recipient over the year's dividends first.
@@ -35,6 +48,7 @@
  * were all cancelled still gets a file, of borttag only.
  */
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { getKontrolluppgifterLastDay } from '@/lib/tax/deadline-config'
 import { roundOre, sumOre, truncateToWholeKronor } from '@/lib/money'
 import { readCompanyOrgNumber } from '@/lib/company/org-number'
 import { normalizeOrgNumber } from '@/lib/invariants/org-number'
@@ -43,11 +57,15 @@ import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { loadFullPersonnummer, loadRegisterParties } from '../people'
 import { loadShareRegisterData } from '../share-register'
 import type { RegisterParty } from '../types'
-import { loadDistributions, loadDividends, payoutsAwaitingRecipients, type DividendRow, type LedgerPayout } from './dividends'
+import { DIVIDEND_LIABILITY_ACCOUNT } from './types'
+import { dividendsUnpaidAtYearEnd, equityPayoutsSv, loadDistributions, loadDividends, payoutsAwaitingRecipients, unbookedDividendsSv, unbookedIn, unpaidDecisions, unpaidDividendsSv, type DividendRow, type LedgerPayout } from './dividends'
 import { deriveFamansforetag, type FamansDerivation } from './famans'
+import { ku31IncomeYear } from './filing-year'
 import { isForeignHolder } from './foreign-holders'
+import { ku31Statements, type KuStatementsPdfData } from './ku-statements'
 import { loadKuBorttag, loadKuWithdrawals, recordKuFile, type KuCarried, type KuWithdrawal } from './ku-file-identifiers'
 import { buildKu31Xml, KU31_INCOME_YEAR, KU31_SCHEMA_VERSION, validateKu31File, type Ku31FileInput, type Ku31Recipient } from './ku31-xml'
+import { loadRegisteredRepayments, registeredRepaymentSv } from './repayment-reporting'
 
 export const KU31_PROGRAM_NAME = 'Accounted'
 
@@ -80,6 +98,9 @@ export interface Ku31Blocker {
   code: string
   message_sv: string
   party_id?: string
+  /** KU31_UNPAID_DIVIDEND: the verifikat it is about and the amount, for the page's own sentence. */
+  vouchers?: string
+  amount?: number
 }
 
 export interface Ku31Status {
@@ -92,6 +113,8 @@ export interface Ku31Status {
   unbooked_dividends: number
   /** Payouts in the ledger in the year without recipients in the register: they block the file (KU31_LEDGER_PAYOUT) until who received them is recorded. */
   ledger_payouts: LedgerPayout[]
+  /** Payouts in the year straight from eget kapital (2091, 2098) without recipients in the register: warned about (KU31_EQUITY_PAYOUT), recorded the same way when they are dividends. */
+  equity_payouts: LedgerPayout[]
   recipients: Ku31RecipientView[]
   /** Kontrolluppgifter an earlier downloaded file carried that the next file withdraws (borttag), unless said never filed. */
   withdrawals: KuWithdrawal[]
@@ -100,11 +123,20 @@ export interface Ku31Status {
   contact: { name: string | null; phone: string | null; email: string | null }
   last_generated_at: string | null
   blockers: Ku31Blocker[]
+  /**
+   * What the file leaves out without blocking it: a payout straight from eget
+   * kapital (KU31_EQUITY_PAYOUT), a dividend only the ledger has, unpaid when
+   * the year ended (KU31_UNPAID_DIVIDEND), and a minskning av
+   * aktiekapitalet för återbetalning registered in the year, which
+   * Skatteverket wants on KU31 (without indragning) or KU32 (inlösen) and
+   * Accounted does not report yet (KU31_REPAYMENT_NOT_INCLUDED).
+   */
+  warnings: Ku31Blocker[]
   ready: boolean
 }
 
 function yearOf(d: DividendRow): number {
-  return Number(d.payment_date.slice(0, 4))
+  return ku31IncomeYear(d.payment_date)
 }
 
 export async function loadKu31Settings(ctx: OperationContext, year: number): Promise<Ku31Settings | null> {
@@ -144,18 +176,22 @@ async function yearRecipients(ctx: OperationContext, dividends: readonly Dividen
 }
 
 export async function loadKu31Status(ctx: OperationContext, year: number): Promise<Ku31Status> {
-  const [all, settings, derivation] = await Promise.all([
+  const [all, settings, derivation, repayments] = await Promise.all([
     loadDividends(ctx.supabase, ctx.companyId),
     loadKu31Settings(ctx, year),
     famansDerivationFor(ctx, year),
+    loadRegisteredRepayments(ctx, year),
   ])
   const ofYear = all.filter((d) => yearOf(d) === year)
   const reportable = ofYear.filter((d) => d.status === 'booked' || d.status === 'paid')
-  const unbooked = ofYear.filter((d) => d.status === 'decided').length
-  const [{ totals, parties }, ledgerPayouts] = await Promise.all([
+  const unbooked = all.filter((d) => unbookedIn(d, year)).length
+  const [{ totals, parties }, awaiting, unpaid] = await Promise.all([
     yearRecipients(ctx, reportable),
     payoutsAwaitingRecipients(ctx.supabase, ctx.companyId, year, all),
+    dividendsUnpaidAtYearEnd(ctx.supabase, ctx.companyId, year, all),
   ])
+  const ledgerPayouts = awaiting.filter((p) => p.account === DIVIDEND_LIABILITY_ACCOUNT)
+  const equityPayouts = awaiting.filter((p) => p.account !== DIVIDEND_LIABILITY_ACCOUNT)
 
   const recipients: Ku31RecipientView[] = [...totals.entries()]
     .map(([partyId, amount]) => {
@@ -188,16 +224,14 @@ export async function loadKu31Status(ctx: OperationContext, year: number): Promi
     })
   }
   if (unbooked > 0) {
-    blockers.push({
-      code: 'KU31_UNBOOKED_DIVIDEND',
-      message_sv: `${unbooked === 1 ? 'En utdelning' : `${unbooked} utdelningar`} med betalningsdag ${year} är ${unbooked === 1 ? 'beslutad men inte bokförd' : 'beslutade men inte bokförda'}. Bokför eller avbryt ${unbooked === 1 ? 'den' : 'dem'} innan filen skapas.`,
-    })
+    const { which, fix } = unbookedDividendsSv(year, unbooked)
+    blockers.push({ code: 'KU31_UNBOOKED_DIVIDEND', message_sv: `Filen kan inte skapas än: ${which}. ${fix}` })
   }
   if (ledgerPayouts.length > 0) {
     const one = ledgerPayouts.length === 1
     blockers.push({
       code: 'KU31_LEDGER_PAYOUT',
-      message_sv: `${one ? 'En utbetalning' : `${ledgerPayouts.length} utbetalningar`} på 2898 under ${year} saknar mottagare. Ange vem som fick ${one ? 'den' : 'dem'} under Bolaget, Kapital, innan filen skapas.`,
+      message_sv: `${one ? 'En utbetalning' : `${ledgerPayouts.length} utbetalningar`} på 2898 under ${year} saknar mottagare. Ange vem som fick ${one ? 'den' : 'dem'} under Bolaget, Kapital, innan filen skapas. Ange inte en utdelning som är registrerad med Ny utdelning: då kommer den med två gånger.`,
     })
   } else if (!recipients.some((r) => r.reported) && !withdrawals.some((w) => !w.never_filed)) {
     blockers.push({ code: 'KU31_NO_RECIPIENTS', message_sv: `Ingen utdelning till fysiska personer är bokförd med betalningsdag ${year}.` })
@@ -222,7 +256,7 @@ export async function loadKu31Status(ctx: OperationContext, year: number): Promi
 
   return {
     income_year: year,
-    deadline: `${year + 1}-01-31`,
+    deadline: getKontrolluppgifterLastDay(year),
     schema_version: KU31_SCHEMA_VERSION,
     file_supported: fileSupported,
     dividends: ofYear.map((d) => ({
@@ -235,6 +269,7 @@ export async function loadKu31Status(ctx: OperationContext, year: number): Promi
     })),
     unbooked_dividends: unbooked,
     ledger_payouts: ledgerPayouts,
+    equity_payouts: equityPayouts,
     recipients,
     withdrawals,
     famansforetag: settings?.famansforetag ?? null,
@@ -242,6 +277,11 @@ export async function loadKu31Status(ctx: OperationContext, year: number): Promi
     contact: { name: settings?.contact_name ?? null, phone: settings?.contact_phone ?? null, email: settings?.contact_email ?? null },
     last_generated_at: settings?.last_generated_at ?? null,
     blockers,
+    warnings: [
+      ...(equityPayouts.length > 0 ? [{ code: 'KU31_EQUITY_PAYOUT', message_sv: equityPayoutsSv(year, equityPayouts, 'filen') }] : []),
+      ...(unpaid ? [{ code: 'KU31_UNPAID_DIVIDEND', message_sv: unpaidDividendsSv(year, unpaid, 'filen'), vouchers: unpaidDecisions(unpaid), amount: unpaid.amount }] : []),
+      ...repayments.map((r) => ({ code: 'KU31_REPAYMENT_NOT_INCLUDED', message_sv: registeredRepaymentSv(r) })),
+    ],
     ready: blockers.length === 0,
   }
 }
@@ -363,10 +403,18 @@ export function kuRecipientIdentity(
 ): KuRecipientIdentity | null {
   const pnr = personnummer.get(partyId)
   if (!pnr) return null
+  return { identity: pnr.replace('-', ''), ...kuNameAndAddress(name, parties.get(partyId)) }
+}
+
+/**
+ * The name split in two and the postal address as a Kontrolluppgifter file
+ * states them (fields 216-220), for kuRecipientIdentity and for a status
+ * that checks them before the file is made.
+ */
+export function kuNameAndAddress(name: string, party: RegisterParty | undefined): Omit<KuRecipientIdentity, 'identity'> {
   const split = splitName(name)
-  const address = parties.get(partyId)?.address ?? null
+  const address = party?.address ?? null
   return {
-    identity: pnr.replace('-', ''),
     first_name: split.first,
     last_name: split.last,
     street: address?.line1 ?? null,
@@ -375,13 +423,21 @@ export function kuRecipientIdentity(
   }
 }
 
+/**
+ * Where a KU20 recipient's particulars are completed: Uppgifter on the
+ * recipient's row under KU20, for every lender, also one the aktiebok does
+ * not name (the same form as a holder's under Aktiebok).
+ */
+export const KU20_PARTICULARS_WHERE = 'under Bolaget, Ägarskatt (Uppgifter på mottagarens rad under KU20)'
+
 /** The refusal when a recipient's personnummer does not read (KU31 or KU20). */
 export function unreadablePersonnummer(form: 'KU31' | 'KU20', r: { party_id: string; name: string }): Extract<OperationOutcome<never>, { ok: false }> {
   return {
     ok: false,
     code: `${form}_NOT_READY`,
     details: { blockers: [{ code: `${form}_PERSONNUMMER_MISSING`, party_id: r.party_id }] },
-    messageSv: `${r.name || 'En mottagare'} saknar ett läsbart personnummer. Ange det igen under Bolaget, Aktiebok.`,
+    // A KU31 recipient is a holder (Aktiebok); a KU20 lender need not be one.
+    messageSv: `${r.name || 'En mottagare'} saknar ett läsbart personnummer. Ange det igen ${form === 'KU20' ? KU20_PARTICULARS_WHERE : 'under Bolaget, Aktiebok'}.`,
   }
 }
 
@@ -425,6 +481,27 @@ export interface Ku31File {
   /** Borttag blanketter: kontrolluppgifter an earlier file carried, withdrawn. */
   withdrawals: number
   total_reported: number
+}
+
+/**
+ * The page each KU31 recipient is given (SFL 34 kap. 3 §: by 31 January, the
+ * uppgifter the kontrolluppgift states): what the file reports for them, so
+ * only once the file can be made. Masked identities only.
+ */
+export async function generateKu31Statements(ctx: OperationContext, year: number): Promise<OperationOutcome<KuStatementsPdfData>> {
+  const status = await loadKu31Status(ctx, year)
+  if (!status.ready) {
+    return { ok: false, code: 'KU31_NOT_READY', details: { blockers: status.blockers }, messageSv: status.blockers.map((b) => b.message_sv).join(' ') }
+  }
+  const company = await companyIdentity(ctx)
+  return {
+    ok: true,
+    data: {
+      company: { name: company.name, org_number: company.org_number },
+      statements: ku31Statements({ income_year: year, famansforetag: status.famansforetag === true, recipients: status.recipients }),
+      generated_at: todayIsoStockholm(),
+    },
+  }
 }
 
 /**

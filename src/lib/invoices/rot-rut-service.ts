@@ -5,6 +5,8 @@ import {
   buildRotRutFile,
   evaluateInvoiceForFile,
   isPastRequestDeadline,
+  type BegaranAnswers,
+  type BegaranItemInput,
   type BuildRotRutFileResult,
   type ClaimProperty,
   type RotRutBlocker,
@@ -12,11 +14,13 @@ import {
 } from './rot-rut-file'
 import { evaluateGronTeknikClaim, type GronTeknikInstallation } from './gron-teknik-claim'
 import { buildGronTeknikFile, type BuildGronTeknikFileResult } from './gron-teknik-file'
+import { begaranRequiresAnswers } from './begaran-version'
 import { companyRedovisare } from '@/lib/company/org-number'
 import { FilingIdentityError } from '@/lib/invariants/org-number'
 import { DEDUCTION_TYPE_LABELS, deductionKindsOf, type HusDeductionType } from '@/lib/bookkeeping/rot-rut-rules'
 import { uploadDocument } from '@/lib/core/documents/document-service'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { createLogger } from '@/lib/logger'
 
 /**
  * Shared service behind the rot/rut payout-file API routes and the MCP tool
@@ -124,6 +128,33 @@ interface ActiveItemRow {
  * begäran read could make an invoice already requested look requestable.
  * Each read orders on a unique tail (id) so pages never skip or repeat a row.
  */
+const log = createLogger('invoices/rot-rut-service')
+
+/**
+ * The verifikat lines of an invoice's payments, embedded in every invoice
+ * read the begäran evaluates: paidToKassaAccount (rot-rut-file.ts) warns
+ * when a payment was booked to a kassa account.
+ */
+const PAYMENT_LINES_EMBED =
+  'payments:invoice_payments(journal_entry:journal_entries(lines:journal_entry_lines(account_number, debit_amount)))'
+
+/**
+ * The company's 12-digit identity for the buyer check (checkClaimBuyer), or
+ * null when it cannot be read: the check is then left to Skatteverket's
+ * e-tjänst, and nothing else waits on it.
+ */
+async function ownIdentityForBuyerCheck(supabase: SupabaseClient, companyId: string): Promise<string | null> {
+  try {
+    return await companyRedovisare(supabase, companyId)
+  } catch (error) {
+    log.warn('rot/rut buyer check: company identity unreadable, left to the e-tjänst', {
+      companyId,
+      error: error instanceof Error ? error.message : String(error),
+    })
+    return null
+  }
+}
+
 async function fetchDeductionCandidates(
   supabase: SupabaseClient,
   companyId: string,
@@ -139,7 +170,7 @@ async function fetchDeductionCandidates(
       ({ from, to }) =>
         supabase
           .from('invoices')
-          .select('*, items:invoice_items(*, article:articles(type)), customer:customers(id, name)')
+          .select(`*, items:invoice_items(*, article:articles(type)), customer:customers(id, name), ${PAYMENT_LINES_EMBED}`)
           .eq('company_id', companyId)
           .eq('document_type', 'invoice')
           .in('status', CANDIDATE_STATUSES)
@@ -155,7 +186,7 @@ async function fetchDeductionCandidates(
         supabase
           .from('invoices')
           .select(
-            '*, items:invoice_items(*, article:articles(type)), customer:customers(id, name), deduction_lines:invoice_items!inner(deduction_type)',
+            `*, items:invoice_items(*, article:articles(type)), customer:customers(id, name), deduction_lines:invoice_items!inner(deduction_type), ${PAYMENT_LINES_EMBED}`,
           )
           .eq('company_id', companyId)
           .eq('document_type', 'invoice')
@@ -275,6 +306,7 @@ export async function listRotRutCandidates(
 > {
   const fetched = await fetchDeductionCandidates(supabase, companyId)
   if (!fetched.ok) return fetched
+  const utforare = await ownIdentityForBuyerCheck(supabase, companyId)
 
   const eligible: RotRutCandidateSummary[] = []
   const blocked: RotRutBlockedSummary[] = []
@@ -299,7 +331,7 @@ export async function listRotRutCandidates(
       continue
     }
 
-    const result = evaluateInvoiceForFile(type, invoice, { today })
+    const result = evaluateInvoiceForFile(type, invoice, { today, utforare })
 
     // Wrong-type next: even when the invoice sits in an in-flight begäran,
     // the useful fact under THIS type is that it belongs to the other list
@@ -359,6 +391,7 @@ export async function listGronTeknikCandidates(
 > {
   const fetched = await fetchDeductionCandidates(supabase, companyId)
   if (!fetched.ok) return fetched
+  const utforare = await ownIdentityForBuyerCheck(supabase, companyId)
 
   const eligible: GronTeknikCandidateSummary[] = []
   const blocked: RotRutBlockedSummary[] = []
@@ -379,7 +412,7 @@ export async function listGronTeknikCandidates(
       continue
     }
 
-    const result = evaluateGronTeknikClaim(invoice, { today })
+    const result = evaluateGronTeknikClaim(invoice, { today, utforare })
     if (!result.ok) {
       blocked.push(blockedSummary(invoice, result.blocker))
       continue
@@ -436,6 +469,41 @@ export type CreateRotRutRequestResult =
       missingInvoiceIds?: string[]
     }
 
+interface RequestItemRow {
+  request_id: string
+  invoice_id: string
+  requested_amount: number
+  underentreprenor?: boolean
+  bemanningsforetag?: boolean
+}
+
+/** The answer columns of a request item: none when the file stated no answers. */
+function answerColumns(answers: BegaranAnswers | null): Pick<RequestItemRow, 'underentreprenor' | 'bemanningsforetag'> {
+  return answers ? { underentreprenor: answers.underentreprenor, bemanningsforetag: answers.bemanningsforetag } : {}
+}
+
+/**
+ * Insert a begäran's items. Vercel ships the code before the migration that
+ * adds the answer columns reaches prod: while they are missing (42703, or
+ * PostgREST's PGRST204), the items go in without them, as before, and the
+ * archived file still holds the answers it stated.
+ */
+async function insertRequestItems(
+  supabase: SupabaseClient,
+  rows: RequestItemRow[],
+): Promise<{ code?: string; message?: string } | null> {
+  const insert = (withAnswers: boolean) =>
+    supabase
+      .from('rot_rut_payout_request_items')
+      .insert(rows.map((row) => (withAnswers ? row : { request_id: row.request_id, invoice_id: row.invoice_id, requested_amount: row.requested_amount })))
+  const { error } = await insert(true)
+  if (!error) return null
+  const code = (error as { code?: string }).code
+  if (code !== '42703' && code !== 'PGRST204') return error
+  const { error: retryError } = await insert(false)
+  return retryError ?? null
+}
+
 /**
  * Generate the begäran file for the given invoices and record the request +
  * items. All-or-nothing: any blocked invoice rejects the whole call with the
@@ -446,6 +514,11 @@ export type CreateRotRutRequestResult =
  * the surfaces treat a failed archive differently: the web route returns the
  * XML inline and archives best-effort, the MCP tool can deliver the file only
  * through the archive.
+ *
+ * From 2027-01-01 (begaranRequiresAnswers) the file is Begaran.xsd V1.1 for
+ * every kind: it names the company as Utforare, and each invoice needs the
+ * user's two answers (`answers`; MISSING_ANSWERS otherwise), which its
+ * request item keeps.
  */
 export async function createRotRutPayoutRequest(
   supabase: SupabaseClient,
@@ -456,6 +529,8 @@ export async function createRotRutPayoutRequest(
     invoiceIds: string[]
     name?: string
     today?: string
+    /** Whether underentreprenörer and bemanningsföretag were used, per invoice. */
+    answers?: readonly BegaranItemInput[]
   },
 ): Promise<CreateRotRutRequestResult> {
   const today = params.today ?? todayIsoStockholm()
@@ -466,7 +541,7 @@ export async function createRotRutPayoutRequest(
 
   const { data: invoices, error: invoicesError } = await supabase
     .from('invoices')
-    .select('*, items:invoice_items(*, article:articles(type))')
+    .select(`*, items:invoice_items(*, article:articles(type)), ${PAYMENT_LINES_EMBED}`)
     .eq('company_id', companyId)
     .eq('document_type', 'invoice')
     .in('id', params.invoiceIds)
@@ -480,22 +555,32 @@ export async function createRotRutPayoutRequest(
     return { ok: false, code: 'ROT_RUT_REQUEST_NOT_FOUND', missingInvoiceIds: missing }
   }
 
-  const fileInput = { name, invoices: (invoices ?? []) as unknown as Invoice[], today }
-  let file: BuildRotRutFileResult | BuildGronTeknikFileResult
-  if (params.type === 'gron_teknik') {
-    // The grön teknik file names the company as Utforare, and the e-tjänst
-    // refuses a file whose org number is not the company's own.
-    let utforare: string | null
+  const fileInput = { name, invoices: (invoices ?? []) as unknown as Invoice[], today, answers: params.answers }
+  // The Begaran file (grön teknik, and from 2027-01-01 V1.1 for rot and rut
+  // too) names the company as Utforare, and the e-tjänst refuses a file
+  // whose org number is not the company's own.
+  let utforare: string | undefined
+  if (params.type === 'gron_teknik' || begaranRequiresAnswers(today)) {
+    let redovisare: string | null
     try {
-      utforare = await companyRedovisare(supabase, companyId)
+      redovisare = await companyRedovisare(supabase, companyId)
     } catch (error) {
       if (error instanceof FilingIdentityError) return { ok: false, code: 'ROT_RUT_COMPANY_ORG_NUMBER_INVALID' }
       return { ok: false, code: 'ROT_RUT_FILE_CREATE_FAILED' }
     }
+    if (!redovisare) return { ok: false, code: 'ROT_RUT_COMPANY_ORG_NUMBER_INVALID' }
+    utforare = redovisare
+  }
+  // A V6 file (made before 2027-01-01) names no utförare and reads no
+  // identity: the buyer check against the utförare runs from the V1.1 file
+  // on, and the e-tjänst runs it on every begäran.
+  let file: BuildRotRutFileResult | BuildGronTeknikFileResult
+  if (params.type === 'gron_teknik') {
+    // Read above: a grön teknik file always names the company.
     if (!utforare) return { ok: false, code: 'ROT_RUT_COMPANY_ORG_NUMBER_INVALID' }
     file = buildGronTeknikFile({ ...fileInput, utforare })
   } else {
-    file = buildRotRutFile({ ...fileInput, type: params.type })
+    file = buildRotRutFile({ ...fileInput, type: params.type, utforare })
   }
 
   if (!file.xml) {
@@ -524,19 +609,24 @@ export async function createRotRutPayoutRequest(
   }
 
   // One item per invoice: a grön teknik invoice with two installation types
-  // is two ärenden in the file but one invoice in the begäran.
-  const requestedByInvoice = new Map<string, number>()
+  // is two ärenden in the file but one invoice in the begäran. Each item
+  // keeps the two answers the file states for its invoice (null before
+  // 2027-01-01, when the file cannot state them).
+  const itemRows = new Map<string, RequestItemRow>()
   for (const a of file.arenden) {
-    requestedByInvoice.set(a.invoice_id, (requestedByInvoice.get(a.invoice_id) ?? 0) + a.begart_belopp)
+    const row = itemRows.get(a.invoice_id)
+    if (row) {
+      row.requested_amount += a.begart_belopp
+      continue
+    }
+    itemRows.set(a.invoice_id, {
+      request_id: payoutRequest.id,
+      invoice_id: a.invoice_id,
+      requested_amount: a.begart_belopp,
+      ...answerColumns(a.answers),
+    })
   }
-  const itemRows = Array.from(requestedByInvoice, ([invoiceId, requested]) => ({
-    request_id: payoutRequest.id,
-    invoice_id: invoiceId,
-    requested_amount: requested,
-  }))
-  const { error: itemsError } = await supabase
-    .from('rot_rut_payout_request_items')
-    .insert(itemRows)
+  const itemsError = await insertRequestItems(supabase, Array.from(itemRows.values()))
 
   if (itemsError) {
     // Roll back the header row: without items the request is meaningless.

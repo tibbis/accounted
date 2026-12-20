@@ -2,8 +2,9 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 
 const sendEmailMock = vi.hoisted(() => vi.fn())
+const isConfiguredMock = vi.hoisted(() => vi.fn(() => true))
 vi.mock('@/lib/email/service', () => ({
-  getEmailService: () => ({ sendEmail: sendEmailMock, isConfigured: () => true }),
+  getEmailService: () => ({ sendEmail: sendEmailMock, isConfigured: isConfiguredMock }),
 }))
 
 const resolveBrandResultByHostMock = vi.hoisted(() => vi.fn())
@@ -20,6 +21,7 @@ vi.mock('@/lib/branding/service', () => ({
   getBranding: () => ({ appName: 'Accounted', appUrl: 'https://app.gnubok.se' }),
 }))
 
+import { bankIdSignupProof } from '@/lib/auth/pending-bankid'
 import {
   buildConfirmationUrl,
   sendBankIdSignupConfirmation,
@@ -50,6 +52,7 @@ const LINK_OK = { data: { properties: { hashed_token: 'hashed-123' } }, error: n
 beforeEach(() => {
   vi.clearAllMocks()
   process.env.NEXT_PUBLIC_APP_URL = CANONICAL
+  vi.stubEnv('SUPABASE_SERVICE_ROLE_KEY', 'service-role-key')
   // Registry: only the test brand host is registered; everything else is
   // unknown. Both resolvers read the same table.
   resolveBrandResultByHostMock.mockImplementation(async (host: string) => ({
@@ -65,9 +68,9 @@ afterEach(() => {
 })
 
 describe('buildConfirmationUrl', () => {
-  it('appends the token_hash + magiclink verify pattern to the resolved origin', () => {
-    expect(buildConfirmationUrl('https://app.testbrand.example', 'tok')).toBe(
-      'https://app.testbrand.example/auth/callback?token_hash=tok&type=magiclink',
+  it('appends the token_hash + magiclink verify pattern and the signup proof to the resolved origin', () => {
+    expect(buildConfirmationUrl('https://app.testbrand.example', 'user-1', 'tok')).toBe(
+      `https://app.testbrand.example/auth/callback?token_hash=tok&type=magiclink&proof=${bankIdSignupProof('user-1', 'tok')}`,
     )
   })
 })
@@ -78,6 +81,7 @@ describe('sendBankIdSignupConfirmation', () => {
 
     const result = await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host: 'app.gnubok.se',
     })
@@ -102,6 +106,7 @@ describe('sendBankIdSignupConfirmation', () => {
 
     await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host: BRAND_HOST,
     })
@@ -128,6 +133,7 @@ describe('sendBankIdSignupConfirmation', () => {
 
     const result = await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host,
     })
@@ -150,6 +156,7 @@ describe('sendBankIdSignupConfirmation', () => {
 
     const result = await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host: BRAND_HOST,
     })
@@ -169,6 +176,7 @@ describe('sendBankIdSignupConfirmation', () => {
 
     const result = await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host: BRAND_HOST,
     })
@@ -184,6 +192,7 @@ describe('sendBankIdSignupConfirmation', () => {
 
     const result = await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host: 'app.gnubok.se',
     })
@@ -199,6 +208,7 @@ describe('sendBankIdSignupConfirmation', () => {
 
     const result = await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host: '',
     })
@@ -208,15 +218,49 @@ describe('sendBankIdSignupConfirmation', () => {
   })
 
   it('reports a send failure so the caller can roll the signup back', async () => {
+    sendEmailMock.mockResolvedValue({ success: false, error: 'no reply from the provider' })
+    const { supabase } = serviceClient(LINK_OK)
+
+    const result = await sendBankIdSignupConfirmation({
+      supabase,
+      userId: 'user-1',
+      email: 'fresh@example.com',
+      host: '',
+    })
+
+    // The service did not say whether it went out: read as unknown.
+    expect(result).toEqual({ ok: false, step: 'send', message: 'no reply from the provider', outcomeUnknown: true })
+  })
+
+  it.each([
+    [false, false],
+    [true, true],
+  ])('passes on the email service outcomeUnknown %s as %s', async (serviceSays, reported) => {
+    sendEmailMock.mockResolvedValue({ success: false, error: 'no', outcomeUnknown: serviceSays })
+    const { supabase } = serviceClient(LINK_OK)
+
+    const result = await sendBankIdSignupConfirmation({
+      supabase,
+      userId: 'user-1',
+      email: 'fresh@example.com',
+      host: '',
+    })
+
+    expect(result).toEqual({ ok: false, step: 'send', message: 'no', outcomeUnknown: reported })
+  })
+
+  it('reports a refusal when no email provider is configured: nothing can have gone out', async () => {
+    isConfiguredMock.mockReturnValueOnce(false)
     sendEmailMock.mockResolvedValue({ success: false, error: 'Email service not configured' })
     const { supabase } = serviceClient(LINK_OK)
 
     const result = await sendBankIdSignupConfirmation({
       supabase,
+      userId: 'user-1',
       email: 'fresh@example.com',
       host: '',
     })
 
-    expect(result).toEqual({ ok: false, step: 'send', message: 'Email service not configured' })
+    expect(result).toEqual({ ok: false, step: 'send', message: 'Email service not configured', outcomeUnknown: false })
   })
 })

@@ -1,5 +1,6 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { resolveDefaultSeriesForSource } from '@/lib/bookkeeping/voucher-series-resolver'
+import { dbError } from '@/lib/errors/db-error'
 import { eventBus } from '@/lib/events'
 import { createLogger } from '@/lib/logger'
 import { degreeAdjustedMonthlySalary } from './work-schedule'
@@ -12,6 +13,7 @@ import {
 } from './deviation-period'
 import { isSalaryExtraRunsEnabled } from '@/lib/env/salary-extra-runs-switch'
 import { findRosterClashes, nextRunNumber, readSiblingRuns } from './extra-runs'
+import { externalPayLinesInsertColumns, isExternalPayLinesRun } from './external-pay-lines'
 
 export interface CreateSalaryRunResult {
   run: Record<string, unknown>
@@ -135,6 +137,12 @@ export async function createSalaryRunWithEmployees(
      * company outside the list or one with regionalt stöd.
      */
     extraRun?: boolean
+    /**
+     * The run's pay lines come finished from another system
+     * (external-pay-lines.ts): no Grundlön or Timlön row is seeded, since the
+     * lines the caller sends are the whole payslip. Set here only, never later.
+     */
+    externalPayLines?: boolean
   },
 ): Promise<CreateSalaryRunResult> {
   // A company in the list seeds no employee a sibling run already has (one
@@ -176,6 +184,16 @@ export async function createSalaryRunWithEmployees(
     runNumber !== null ? { samePeriod: { periodYear: params.periodYear, periodMonth: params.periodMonth } } : undefined,
   )
   const voucherSeries = await resolveSalaryRunSeries(supabase, companyId, params.voucherSeries)
+  const { data: employees, error: employeesError } = params.seedEmployees === false
+    ? { data: [], error: null }
+    : await supabase
+        .from('employees')
+        .select('*')
+        .eq('company_id', companyId)
+        .eq('is_active', true)
+  // Before the run is written: read as "no employees", the run was created
+  // empty, and an empty run can be approved and filed as a nolldeklaration.
+  if (employeesError) throw dbError(employeesError, 'Employees read failed')
 
   const { data: run, error: runError } = await supabase
     .from('salary_runs')
@@ -190,6 +208,7 @@ export async function createSalaryRunWithEmployees(
       voucher_series: voucherSeries,
       ...(params.notes ? { notes: params.notes } : {}),
       ...(runNumber !== null ? { run_number: runNumber } : {}),
+      ...externalPayLinesInsertColumns(params.externalPayLines),
     })
     .select()
     .single()
@@ -198,6 +217,7 @@ export async function createSalaryRunWithEmployees(
       // The partial unique index (status != 'corrected') guarantees at most
       // one live run per period; surface it so the caller can continue with
       // gnubok_get_salary_run / the run page instead of guessing.
+      // read-error-ignored: the insert was already refused and nothing is written; the read only names the existing run in the 409, which answers without one
       const { data: existing } = await supabase
         .from('salary_runs')
         .select('id, status')
@@ -215,14 +235,6 @@ export async function createSalaryRunWithEmployees(
 
   let employeeCount = 0
   try {
-    const { data: employees } = params.seedEmployees === false
-      ? { data: [] }
-      : await supabase
-          .from('employees')
-          .select('*')
-          .eq('company_id', companyId)
-          .eq('is_active', true)
-
     // Pay period bounds (inclusive): used to skip employees whose employment
     // does not overlap the run. employment_start is NOT NULL on employees;
     // employment_end is nullable for ongoing employments.
@@ -279,6 +291,9 @@ export async function createSalaryRunWithEmployees(
       if (sreErr || !sre) {
         throw new Error(`Failed to add employee ${emp.id}: ${sreErr?.message ?? 'unknown error'}`)
       }
+      // Given lines: the caller's rows are the whole payslip, a seeded
+      // Grundlön would be paid on top of the one it sends.
+      if (isExternalPayLinesRun(run)) continue
 
       const itemType = baseSalaryLineType(emp.salary_type)
       const { error: liErr } = await supabase.from('salary_line_items').insert({

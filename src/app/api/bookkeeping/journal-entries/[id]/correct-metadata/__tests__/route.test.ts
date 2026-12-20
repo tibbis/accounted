@@ -6,9 +6,10 @@
  * rule-violation 409 passthrough (Swedish RPC messages verbatim), a booked
  * salary run's verifikat as SALARY_RUN_CORRECTION_OWN_FLOW, half of a month
  * end's currency revaluation pair as FX_MONTHLY_REVALUATION_CORRECTION_REFUSED,
+ * the K3 transition's verifikat as JOURNAL_RATTELSE_K3_TRANSITION_DATE,
  * tenant guard 403, unexpected RPC failure 500, and the happy path.
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { NextResponse } from 'next/server'
 import {
   createQueuedMockSupabase,
@@ -17,7 +18,7 @@ import {
   parseJsonResponse,
 } from '@/tests/helpers'
 
-const { supabase, reset } = createQueuedMockSupabase()
+const { supabase, reset, enqueue } = createQueuedMockSupabase()
 
 const rpcMock = vi.fn()
 ;(supabase as { rpc?: unknown }).rpc = rpcMock
@@ -43,6 +44,12 @@ vi.mock('@/lib/init', () => ({ ensureInitialized: vi.fn() }))
 const meetBankRowsMock = vi.fn().mockResolvedValue({ linked: 0, suggested: 0 })
 vi.mock('@/lib/reconciliation/voucher-bank-link', () => ({
   linkOpenBankRowsToCorrectedVoucher: (...args: unknown[]) => meetBankRowsMock(...args),
+}))
+
+// The behandlingshistorik record of a date moved past the warning.
+const appendHistoryMock = vi.fn().mockResolvedValue('evt-1')
+vi.mock('@/lib/processing-history/append', () => ({
+  appendProcessingHistory: (...args: unknown[]) => appendHistoryMock(...args),
 }))
 
 import { POST } from '../route'
@@ -146,6 +153,31 @@ describe('POST /api/bookkeeping/journal-entries/[id]/correct-metadata', () => {
     expect(body.error.message).toMatch(/omvärdera per månadsskiftet igen/)
   })
 
+  // A new date on the verifikat a K3 transition was booked with:
+  // correct_entry_metadata refuses it by its registered name (migration
+  // 20261210142317).
+  it("answers a date change of the K3 transition's verifikat as 409 JOURNAL_RATTELSE_K3_TRANSITION_DATE", async () => {
+    rpcMock.mockResolvedValue({
+      data: null,
+      error: {
+        code: 'PT409',
+        message: 'JOURNAL_RATTELSE_K3_TRANSITION_DATE',
+        hint: 'The transition voucher keeps the transition date: reverse it (storno), and the transition opens again and is booked again. Its text alone can be corrected.',
+        details: 'entry-1',
+      },
+    })
+
+    const response = await POST(makeRequest({ entry_date: '2026-06-30' }), params())
+    const { body } = await parseJsonResponse<{
+      error: { code: string; message: string; details?: { journal_entry_id?: string } }
+    }>(response)
+
+    expect(response.status).toBe(409)
+    expect(body.error.code).toBe('JOURNAL_RATTELSE_K3_TRANSITION_DATE')
+    expect(body.error.details).toEqual({ journal_entry_id: 'entry-1' })
+    expect(body.error.message).toMatch(/övergången till K3.*Återför verifikatet med storno/)
+  })
+
   it('maps the tenant guard (42501) to 403', async () => {
     rpcMock.mockResolvedValue({
       data: null,
@@ -237,5 +269,75 @@ describe('POST /api/bookkeeping/journal-entries/[id]/correct-metadata', () => {
     )
     // Only the text changed: the verifikat books what it booked before.
     expect(meetBankRowsMock).not.toHaveBeenCalled()
+  })
+})
+
+// A new date after today is asked as a typed verifikat's is
+// (VOUCHER_NEEDS_CONFIRMATION, acknowledged_warnings): one click moves it,
+// and the click is recorded on the verifikat.
+describe('POST /api/bookkeeping/journal-entries/[id]/correct-metadata: a date after today', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    reset()
+    requireAuthMock.mockResolvedValue({ user: { id: 'user-1' }, supabase })
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-16T10:00:00Z'))
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const moved = { changed: true, log_id: 'log-1', old_entry_date: '2026-12-10', new_entry_date: '2027-01-20' }
+
+  it('asks before the rättelse and changes nothing', async () => {
+    enqueue({ data: { entry_date: '2026-12-10' }, error: null }) // the verifikat's own date
+
+    const response = await POST(makeRequest({ entry_date: '2027-01-20' }), params())
+    const { body } = await parseJsonResponse<{ error: { code: string; details: { warnings: Array<{ code: string; message_sv: string }> } } }>(response)
+
+    expect(response.status).toBe(409)
+    expect(body.error.code).toBe('VOUCHER_NEEDS_CONFIRMATION')
+    expect(body.error.details.warnings).toHaveLength(1)
+    expect(body.error.details.warnings[0]).toMatchObject({ code: 'VOUCHER_DATED_AHEAD' })
+    expect(body.error.details.warnings[0].message_sv).toContain('2027-01-20, efter dagens datum 2026-12-16')
+    expect(rpcMock).not.toHaveBeenCalled()
+  })
+
+  it('moves the date once the code is acknowledged, and records the click on the verifikat', async () => {
+    enqueue({ data: { entry_date: '2026-12-10' }, error: null })
+    rpcMock.mockResolvedValue({ data: moved, error: null })
+
+    const response = await POST(makeRequest({ entry_date: '2027-01-20', acknowledged_warnings: ['VOUCHER_DATED_AHEAD'] }), params())
+
+    expect(response.status).toBe(200)
+    // The answer stays at the door: the RPC gets the rättelse alone.
+    expect(rpcMock).toHaveBeenCalledWith('correct_entry_metadata', expect.objectContaining({ p_entry_date: '2027-01-20' }))
+    expect(JSON.stringify(rpcMock.mock.calls)).not.toContain('acknowledged_warnings')
+    expect(appendHistoryMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        eventType: 'VoucherWarningsAcknowledged',
+        aggregateId: 'entry-1',
+        payload: expect.objectContaining({ door: 'dashboard_correct_metadata', codes: ['VOUCHER_DATED_AHEAD'] }),
+      }),
+    )
+  })
+
+  it('does not ask again when the verifikat already has that date', async () => {
+    enqueue({ data: { entry_date: '2027-01-20' }, error: null })
+    rpcMock.mockResolvedValue({ data: { changed: true, log_id: 'log-2', old_entry_date: '2027-01-20', new_entry_date: '2027-01-20' }, error: null })
+
+    const response = await POST(makeRequest({ description: 'Rättad text', entry_date: '2027-01-20' }), params())
+
+    expect(response.status).toBe(200)
+    expect(appendHistoryMock).not.toHaveBeenCalled()
+  })
+
+  it('asks nothing for a date up to today or a text-only rättelse', async () => {
+    rpcMock.mockResolvedValue({ data: { changed: true, log_id: 'log-3' }, error: null })
+
+    expect((await POST(makeRequest({ entry_date: '2026-12-16' }), params())).status).toBe(200)
+    expect((await POST(makeRequest({ description: 'Bara texten' }), params())).status).toBe(200)
+    expect(rpcMock).toHaveBeenCalledTimes(2)
+    expect(appendHistoryMock).not.toHaveBeenCalled()
   })
 })

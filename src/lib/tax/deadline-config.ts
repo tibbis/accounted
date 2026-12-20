@@ -4,16 +4,19 @@
  */
 
 import type { TaxDeadlineType, EntityType, MomsPeriod, TaxFilingMethod } from '@/types'
-import { companyLaw, filesIncomeReturn, fiscalYearLockedToCalendar, isEntityType, preparesForenklatArsbokslut } from '@/lib/company/entity-type'
+import { companyLaw, filesIncomeReturn, fiscalYearLockedToCalendar, incomeReturnDependsOnIncome, isEntityType, preparesForenklatArsbokslut } from '@/lib/company/entity-type'
 import { nextFiscalYearRange } from '@/lib/bookkeeping/suggest-fiscal-period'
 import { isDeclaredFirstFiscalYearName } from '@/lib/company/compute-fiscal-period'
-import { getNextBankingDay, isBankingDay } from './swedish-holidays'
+import { adjustDeadlineToNextBankingDay, getNextBankingDay, isBankingDay } from './swedish-holidays'
 import { helarsmomsHasEuTrade } from '@/lib/reports/eu-trade'
+import { formatKronor } from '@/lib/utils'
+import type { SkattekontoDecidedCharge, SkattekontoDecidedCharges } from './skattekonto-decided-charges'
 import {
   ANNUAL_MEETING_MONTHS,
   BOLAGSVERKET_FILING_MONTHS,
   lastDayMonthsAfterYearEnd,
 } from './annual-report-deadlines'
+import { ISO_DATE_RE } from '@/lib/invariants/iso-date'
 
 // Condition function type for determining if a deadline applies
 export type DeadlineCondition = (settings: CompanySettingsForDeadlines) => boolean
@@ -58,6 +61,31 @@ export interface CompanySettingsForDeadlines {
   punktskatt_enabled: boolean
   fyllnadsinbetalning_enabled: boolean
   /**
+   * The last day of the time Skatteverket's decision on befrielse from
+   * särskild uppgift covers (YYYY-MM-DD; SFL 33 kap. 4 §, applied for on
+   * SKV 2501): no Inkomstdeklaration 3 row for a räkenskapsår that ends on
+   * or before it (ink3FilingDates). Null: no decision. Undefined: not
+   * resolved (the generator reads it, tolerating a database that does not
+   * have the column yet).
+   */
+  ink3_exempt_through?: string | null
+  /**
+   * A förening whose duty to file an inkomstdeklaration depends on its
+   * income: its answer whether it files one (answeredIncomeReturn). False
+   * gives helårsmoms the 26 kap. 33 § date and makes the INK3 row the
+   * särskild uppgift; true keeps the INK3 row through a befrielse. Null: not
+   * answered. Undefined: not resolved (the generator reads it, tolerating a
+   * database that does not have the column yet).
+   */
+  income_return_required?: boolean | null
+  /**
+   * An enskild firma's byrå has byråanstånd for its helårsmoms (SFL 36 kap.
+   * 6 §): without EU trade it is due 26 June, not 12 May. Null or false:
+   * none. Undefined: not resolved (the generator reads it, tolerating a
+   * database that does not have the column yet).
+   */
+  vat_byraanstand?: boolean | null
+  /**
    * Derived, NOT a company_settings column: distinct years with paid ROT/RUT
    * invoices. Populated by the generator from the invoices table (a begäran
    * deadline for year Y only exists when Y actually has ROT/RUT payments,
@@ -67,6 +95,14 @@ export interface CompanySettingsForDeadlines {
   rot_rut_payment_years?: number[]
   /** Derived from active tax_assessment_notices rows by the generator. */
   tax_assessment_notices?: TaxAssessmentNoticeForDeadline[]
+  /**
+   * Derived, NOT a company_settings column: the kvarskatt and debiterad
+   * preliminärskatt Skatteverket has decided, read from the synced
+   * skattekonto (lib/tax/skattekonto-decided-charges.ts), with their
+   * förfallodagar and amounts. Undefined = not resolved (the generator
+   * resolves it); empty lists for a company that does not sync.
+   */
+  skattekonto_charges?: SkattekontoDecidedCharges
   /**
    * Derived, NOT a company_settings column: the company's fiscal_periods.
    * Where they exist they decide which räkenskapsår there are, and the
@@ -95,14 +131,19 @@ export interface CompanySettingsForDeadlines {
   eu_trade_fiscal_year_ends?: readonly string[]
   /**
    * Derived, NOT a company_settings column: the helårsmoms periods whose
-   * EU-trade date has passed, keyed like eu_trade_fiscal_year_ends, with the
-   * EU-trade answer their open row was placed by. Once the earlier date has
-   * passed, no later answer moves the row (the generator writes no row in the
-   * past): a row on that date stays the period's row, a row still ahead stays
-   * on the later date. Read from the open rows by the generator and the
-   * repair's detection alike (helarsmomsSettledByOpenRows). Undefined: none.
+   * earlier date (26 kap. 33 §: EU trade, or a förening that files no
+   * inkomstdeklaration) has passed, keyed like eu_trade_fiscal_year_ends,
+   * with the date their open row was placed on: true the earlier, false the
+   * later (33 a or 33 b §), or the row's own due date (YYYY-MM-DD) when it
+   * is a later date the answers no longer give and the one they give has
+   * passed (byråanstånd taken back after 12 May). Once the earlier date has
+   * passed, no later answer moves the row out of the window (the generator
+   * writes no row in the past): a row on that date stays the period's row, a
+   * row still ahead stays on a later date. Read from the open rows by the
+   * generator and the repair's detection alike (helarsmomsSettledByOpenRows).
+   * Undefined: none.
    */
-  helarsmoms_settled?: Readonly<Record<string, boolean>>
+  helarsmoms_settled?: Readonly<Record<string, boolean | string>>
 }
 
 /**
@@ -211,6 +252,10 @@ export interface VatDeadlineCalculationSettings {
   fiscal_year_start_month?: number | null
   vat_has_eu_trade?: boolean | null
   vat_filing_method?: TaxFilingMethod | null
+  /** The förening's answer whether it files an inkomstdeklaration (answeredIncomeReturn). */
+  income_return_required?: boolean | null
+  /** An enskild firma's byråanstånd for its helårsmoms (SFL 36 kap. 6 §). */
+  vat_byraanstand?: boolean | null
 }
 
 interface AnnualVatDeadlineSettings {
@@ -218,6 +263,25 @@ interface AnnualVatDeadlineSettings {
   fiscal_year_start_month: number
   vat_has_eu_trade: boolean
   vat_filing_method?: TaxFilingMethod | null
+  income_return_required?: boolean | null
+  vat_byraanstand?: boolean | null
+}
+
+/**
+ * The company's answer whether it files an inkomstdeklaration, as the
+ * deadlines read it: true or false for a form whose duty depends on its
+ * income (incomeReturnDependsOnIncome: an ideell förening, SFL 30 kap. 4 §
+ * 2-4, tax-free income not counted, 5 §) that has answered; null when it has
+ * not, and for a form that files whatever its income, whose return the
+ * deadlines take as due (30 kap. 4 § 1). The answer is the förening's own:
+ * Accounted never infers it from the books.
+ */
+export function answeredIncomeReturn(settings: {
+  entity_type?: EntityType | string | null
+  income_return_required?: boolean | null
+}): boolean | null {
+  if (!isEntityType(settings.entity_type) || !incomeReturnDependsOnIncome(settings.entity_type)) return null
+  return settings.income_return_required ?? null
 }
 
 /**
@@ -265,6 +329,14 @@ function underEkonomiskForeningLaw(settings: CompanySettingsForDeadlines): boole
 }
 
 /**
+ * A form registered under aktiebolagslagen (2005:551): its INK2, årsstämma
+ * and Bolagsverket filing are on the deadline list.
+ */
+function underAktiebolagLaw(settings: CompanySettingsForDeadlines): boolean {
+  return isEntityType(settings.entity_type) && companyLaw(settings.entity_type) === 'ABL'
+}
+
+/**
  * Month (1-12) the company's räkenskapsår ends, or null when it cannot be
  * known. A form bound to the calendar year (enskild firma, BFL 3 kap 1 §)
  * ends in December whatever fiscal_year_start_month says; every other form
@@ -283,8 +355,6 @@ function fiscalYearEndMonthFor(settings: {
   if (start == null || !Number.isInteger(start) || start < 1 || start > 12) return null
   return start === 1 ? 12 : start - 1
 }
-
-const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/
 
 function isoDate(year: number, month: number, day: number): string {
   return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`
@@ -314,7 +384,7 @@ type FiscalCalendar = Pick<CompanySettingsForDeadlines, 'fiscal_years'> &
 
 function recordedFiscalYears(settings: FiscalCalendar): FiscalYearForDeadlines[] {
   return (settings.fiscal_years ?? [])
-    .filter((fy) => ISO_DATE.test(fy.start) && ISO_DATE.test(fy.end) && fy.start <= fy.end)
+    .filter((fy) => ISO_DATE_RE.test(fy.start) && ISO_DATE_RE.test(fy.end) && fy.start <= fy.end)
     .sort((a, b) => (a.start < b.start ? -1 : a.start > b.start ? 1 : 0))
 }
 
@@ -478,18 +548,31 @@ function getAnnualVatDeadline(
   // published helårsmoms schedule). Every juridisk person (AB, ideell
   // förening) follows the räkenskapsår schedule below.
   if (fiscalYearLockedToCalendar(settings.entity_type)) {
-    return settings.vat_has_eu_trade
-      ? { day: 26, month: 1, year: fiscalYearEndYear + 1 }
-      : { day: 12, month: 4, year: fiscalYearEndYear + 1 }
+    if (settings.vat_has_eu_trade) return { day: 26, month: 1, year: fiscalYearEndYear + 1 }
+    // Byråanstånd (helarsmomsByraanstand): "längst till och med den 26 juni".
+    if (helarsmomsByraanstand(settings)) return { day: 26, month: 5, year: fiscalYearEndYear + 1 }
+    return { day: 12, month: 4, year: fiscalYearEndYear + 1 }
   }
 
-  if (settings.vat_has_eu_trade) {
-    const month = (fiscalYearEndMonth + 1) % 12
-    const year = fiscalYearEndYear + (fiscalYearEndMonth >= 11 ? 1 : 0)
-    // A 26 December due date lands on annandag jul; the banking-day
-    // adjustment moves it to Skatteverket's published 27th (or later).
-    return { day: 26, month, year }
-  }
+  // 26 kap. 33 §: "senast den 26 i andra månaden efter redovisningsperiodens
+  // utgång, med undantag för december då deklarationen i stället ska ha
+  // kommit in senast den 27". A 26 December due date lands on annandag jul;
+  // the banking-day adjustment moves it to the 27th (or later).
+  const twentySixthOfSecondMonth = () => ({
+    day: 26,
+    month: (fiscalYearEndMonth + 1) % 12,
+    year: fiscalYearEndYear + (fiscalYearEndMonth >= 11 ? 1 : 0),
+  })
+  // The 33 b § table "gäller inte" with EU trade (its third paragraph).
+  if (settings.vat_has_eu_trade) return twentySixthOfSecondMonth()
+  // Nor for a förening that files no inkomstdeklaration: 33 b § dates only a
+  // juridisk person "som har beskattningsår som redovisningsperiod och ska
+  // lämna inkomstdeklaration". Skatteverket (När ska jag deklarera moms?):
+  // "Du som har helt beskattningsår som redovisningsperiod, men inte ska
+  // lämna inkomstdeklaration eller om du har handel med andra EU-länder, ska
+  // deklarera och betala moms senast den 26:e i andra månaden efter
+  // redovisningsperioden (förutom i december då det är den 27:e som gäller)."
+  if (answeredIncomeReturn(settings) === false) return twentySixthOfSecondMonth()
 
   const paper = settings.vat_filing_method === 'paper'
   switch (groupedBeskattningsarEndMonth(fiscalYearEndMonth)) {
@@ -505,6 +588,40 @@ function getAnnualVatDeadline(
       return { day: paper ? 12 : 17, month: paper ? 6 : 7, year: fiscalYearEndYear + 1 }
   }
 }
+
+/**
+ * Whether a helårsmoms takes the byråanstånd date: the form whose helårsmoms
+ * is due with its income return under SFL 26 kap. 33 a § (the enskild firma,
+ * bound to the calendar year), without EU trade, whose byrå has byråanstånd.
+ * "Anstånd med att lämna mervärdesskattedeklaration ska beviljas för fysiska
+ * personer och dödsbon som ska lämna mervärdesskattedeklaration i enlighet
+ * med 26 kap. 33 a § och som anlitar deklarationshjälp, om hjälpen lämnas i
+ * en näringsverksamhet. ... Anstånd enligt första stycket får beviljas längst
+ * till och med den 26 juni." (36 kap. 6 §); 33 a § "gäller inte" with EU
+ * trade (its second paragraph). Skatteverket, När ska jag deklarera moms?:
+ * "Då ska du redovisa och betala momsen senast den 26 juni. Även om du har
+ * byråanstånd räknas kostnadsränta på moms att betala från dagen efter
+ * ordinarie inlämningsdatum 12 maj."
+ */
+function helarsmomsByraanstand(settings: {
+  entity_type?: EntityType | string | null
+  vat_has_eu_trade?: boolean | null
+  vat_byraanstand?: boolean | null
+}): boolean {
+  return (
+    isEntityType(settings.entity_type)
+    && fiscalYearLockedToCalendar(settings.entity_type)
+    && settings.vat_has_eu_trade !== true
+    && settings.vat_byraanstand === true
+  )
+}
+
+/**
+ * The title note of a helårsmoms on the byråanstånd date: the kostnadsränta
+ * still runs from the day after the ordinary date, 12 May (SFL 65 kap. 7 §:
+ * "från och med dagen efter beloppets ursprungliga förfallodag").
+ */
+const BYRAANSTAND_HELARSMOMS_NOTE = 'byråanstånd, kostnadsränta från 13 maj'
 
 /**
  * Resolve the raw statutory VAT filing date for one reporting period.
@@ -571,13 +688,19 @@ export function getVatDeadlineForPeriod(
     fiscal_year_start_month: fiscalYearStartMonth,
     vat_has_eu_trade: settings.vat_has_eu_trade,
     vat_filing_method: settings.vat_filing_method,
+    income_return_required: settings.income_return_required,
+    vat_byraanstand: settings.vat_byraanstand,
   })
   const fiscalYearLabel = getFiscalYearLabel(fiscalYearEndMonth, year)
 
   return {
     ...deadline,
     period: fiscalYearLabel,
-    periodLabel: fiscalYearLabel,
+    // The row's title says the date is the byråanstånd's and when the
+    // kostnadsränta starts all the same.
+    periodLabel: helarsmomsByraanstand(settings)
+      ? `${fiscalYearLabel} (${BYRAANSTAND_HELARSMOMS_NOTE})`
+      : fiscalYearLabel,
   }
 }
 
@@ -600,7 +723,8 @@ export function helarsmomsPeriodOf(fy: DeadlineFiscalYear, settings: FiscalCalen
 /**
  * A räkenskapsår's helårsmoms deadline, with or without the EU-trade date:
  * the one placement the generator, the repair's detection and the nightly
- * pass read (lib/tax/deadline-generator.ts).
+ * pass read (lib/tax/deadline-generator.ts). A förening that files no
+ * inkomstdeklaration has the earlier date either way (getAnnualVatDeadline).
  */
 export function helarsmomsDeadline(
   fy: DeadlineFiscalYear,
@@ -614,6 +738,44 @@ export function helarsmomsDeadline(
   })
 }
 
+/**
+ * A räkenskapsår's helårsmoms deadline on its later date, the one 26 kap.
+ * 33 a or 33 b § gives a company without EU trade that files an
+ * inkomstdeklaration, whatever the förening answered since: where an open
+ * row placed there stays once the earlier date has passed
+ * (helarsmoms_settled).
+ */
+export function helarsmomsLaterDeadline(
+  fy: DeadlineFiscalYear,
+  settings: CompanySettingsForDeadlines,
+): DeadlineInstance | null {
+  return helarsmomsDeadline(fy, { ...settings, income_return_required: null }, false)
+}
+
+/**
+ * The period's later date that falls on `dueIso` (YYYY-MM-DD, after the
+ * banking-day move), with or without byråanstånd: where an open row stays
+ * when the answers have moved on to a later date that has already passed.
+ * None matching: the later date the answers give.
+ */
+function helarsmomsLaterDeadlineOn(
+  fy: DeadlineFiscalYear,
+  settings: CompanySettingsForDeadlines,
+  dueIso: string,
+): DeadlineInstance | null {
+  for (const vat_byraanstand of [false, true]) {
+    const instance = helarsmomsLaterDeadline(fy, { ...settings, vat_byraanstand })
+    if (instance && bankingDayIso(instance) === dueIso) return instance
+  }
+  return helarsmomsLaterDeadline(fy, settings)
+}
+
+/** An instance's date as the rows carry it: moved to the next banking day. */
+function bankingDayIso(instance: DeadlineInstance): string {
+  const day = adjustDeadlineToNextBankingDay(new Date(instance.year, instance.month, instance.day))
+  return isoDate(day.getFullYear(), day.getMonth() + 1, day.getDate())
+}
+
 function generateAnnualVatDates(
   deadlineYear: number,
   settings: CompanySettingsForDeadlines,
@@ -624,12 +786,19 @@ function generateAnnualVatDates(
   // 10-11 §§): an extended first year is one period, dated by its own end.
   // EU trade the nightly job saw in that period's rutor dates it as the
   // setting would (eu_trade_fiscal_year_ends), until the earlier date has
-  // passed: then the period's open row stays where it is (helarsmoms_settled).
+  // passed: then the period's open row stays where it is (helarsmoms_settled),
+  // whatever the EU-trade or income-return answer says now.
   for (const fy of fiscalYearsEndingIn([deadlineYear - 1, deadlineYear], settings)) {
     const key = fiscalYearEndKey(helarsmomsPeriodOf(fy, settings))
     const booksShowEuTrade = settings.eu_trade_fiscal_year_ends?.includes(key) ?? false
-    const euTrade = settings.helarsmoms_settled?.[key] ?? helarsmomsHasEuTrade(settings.vat_has_eu_trade, booksShowEuTrade)
-    const instance = helarsmomsDeadline(fy, settings, euTrade)
+    const settled = settings.helarsmoms_settled?.[key]
+    const instance = settled === undefined
+      ? helarsmomsDeadline(fy, settings, helarsmomsHasEuTrade(settings.vat_has_eu_trade, booksShowEuTrade))
+      : settled === true
+        ? helarsmomsDeadline(fy, settings, true)
+        : settled === false
+          ? helarsmomsLaterDeadline(fy, settings)
+          : helarsmomsLaterDeadlineOn(fy, settings, settled)
     if (instance?.year === deadlineYear) results.push(instance)
   }
 
@@ -642,7 +811,12 @@ function generateAnnualVatDates(
  * fiscal year end month. Shared by the aktiebolag and ekonomisk förening
  * rules: same return, same schedule, form-specific labels.
  */
-function ink2DigitalFilingDates(year: number, settings: CompanySettingsForDeadlines): DeadlineInstance[] {
+function ink2DigitalFilingDates(
+  year: number,
+  settings: CompanySettingsForDeadlines,
+  /** Which räkenskapsår get a row (all when left out), each read by its own end. */
+  includes: (fy: DeadlineFiscalYear) => boolean = () => true,
+): DeadlineInstance[] {
   // Skatteverket digital filing deadline lookup, by the grouped beskattningsår
   // (groupedBeskattningsarEndMonth):
   // FY end Jan-Apr  → Dec 1 same year as FY end
@@ -665,6 +839,7 @@ function ink2DigitalFilingDates(year: number, settings: CompanySettingsForDeadli
   // A deadline in `year` belongs to a räkenskapsår ending in year-1 or year.
   const results: DeadlineInstance[] = []
   for (const fy of fiscalYearsEndingIn([year - 1, year], settings)) {
+    if (!includes(fy)) continue
     const dl = getDeadline(fy.endMonth, fy.endYear)
     if (dl.year === year) {
       const label = getFiscalYearLabel(fy.endMonth, fy.endYear)
@@ -693,8 +868,24 @@ function ink2DigitalFilingDates(year: number, settings: CompanySettingsForDeadli
  *
  * There is no byråanstånd for INK3 (Skatteverket skrivelse 2022-11-02), so
  * no later date exists for a byrå's clients.
+ *
+ * A befrielse (ink3_exempt_through) covers the särskild uppgift alone:
+ * "Skatteverket får besluta om undantag från skyldigheten att lämna
+ * särskilda uppgifter enligt 3 §" (SFL 33 kap. 4 §). A förening that has
+ * answered that it files an inkomstdeklaration (30 kap. 4 §) keeps its row
+ * through it.
  */
-const ink3FilingDates = ink2DigitalFilingDates
+function ink3FilingDates(year: number, settings: CompanySettingsForDeadlines): DeadlineInstance[] {
+  const exemptThrough = settings.ink3_exempt_through ?? null
+  if (!exemptThrough || answeredIncomeReturn(settings) === true) return ink2DigitalFilingDates(year, settings)
+  // Each räkenskapsår by its own end date, before it becomes a label: a
+  // short year after an omläggning can share its label with the year before.
+  return ink2DigitalFilingDates(
+    year,
+    settings,
+    (fy) => isoDate(fy.endYear, fy.endMonth, lastDayOfMonth(fy.endYear, fy.endMonth)) > exemptThrough,
+  )
+}
 
 /**
  * Seven months after the fiscal year end: the Bolagsverket filing deadline
@@ -791,38 +982,28 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
   // NOT on F-skatt approval: approval is a status with no recurring duty, and
   // Skatteverket debits nothing below 2 400 kr/år (SFL 55 kap. 2 §). The
   // monthly payment obligation exists only while an amount > 0 is debited
-  // (SFL 62 kap. 4-5 §§).
+  // (SFL 62 kap. 4-5 §§): the amount the company states, or a debit
+  // Skatteverket has decided on the synced skattekonto. A month with
+  // Skatteverket's debit takes its förfallodag and states its amount.
   {
     type: 'f_skatt',
     titleTemplate: 'Betala preliminärskatt {periodLabel}',
     description: 'Inbetalning av debiterad preliminärskatt',
-    condition: (s) => (s.preliminary_tax_monthly ?? 0) > 0,
+    condition: (s) => (s.preliminary_tax_monthly ?? 0) > 0 || (s.skattekonto_charges?.fSkatt.length ?? 0) > 0,
     priority: 'important',
     linkedReportType: null,
     generateDates: (year, settings) => {
-      // Small-company förfallodagar are the 12th, with the 17th in January
-      // and August; storföretag (VAT taxable base over SEK 40M) keep the
-      // 12th in August, January-only 17th (62 kap. 3-4 §§ SFL and
-      // Skatteverket's published storföretag calendar).
-      const storforetag = settings.vat_registered && settings.vat_taxable_base_over_40m
-      // A company whose first debitering comes later (F-skatt approved during
-      // the year) owes nothing before the first förfallodag of Skatteverket's
-      // decision. Compared by month: each month has one förfallodag, so the
-      // date's month is the first row whatever day was typed.
-      const firstMonth = settings.preliminary_tax_first_due_date?.slice(0, 7) ?? null
-      const instances: DeadlineInstance[] = []
-      for (let month = 0; month < 12; month++) {
-        const period = `${year}-${String(month + 1).padStart(2, '0')}`
-        if (firstMonth !== null && period < firstMonth) continue
-        instances.push({
-          day: month === 0 || (month === 7 && !storforetag) ? 17 : 12,
-          month,
-          year,
-          period,
-          periodLabel: getMonthLabel(month, year),
-        })
+      const byPeriod = new Map<string, DeadlineInstance>()
+      if ((settings.preliminary_tax_monthly ?? 0) > 0) {
+        for (const instance of statedFSkattInstances(year, settings)) byPeriod.set(instance.period, instance)
       }
-      return instances
+      for (const charge of settings.skattekonto_charges?.fSkatt ?? []) {
+        const { day, month, year: dueYear } = isoDateParts(charge.dueDate)
+        if (dueYear !== year) continue
+        const period = charge.dueDate.slice(0, 7)
+        byPeriod.set(period, { day, month, year, period, periodLabel: withChargeAmount(getMonthLabel(month, year), charge) })
+      }
+      return [...byPeriod.values()].sort((a, b) => (a.period < b.period ? -1 : a.period > b.period ? 1 : 0))
     },
   },
 
@@ -935,11 +1116,13 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
   // above the EUR 10 000 threshold, filed in Skatteverket's OSS portal
   // (ML 22 kap., Art. 369f VAT directive). Due the last day of the month
   // after the quarter. EU-law deadline: it does NOT move to the next
-  // banking day; a Sunday 31st stands.
+  // banking day; a Sunday 31st stands. The VAT is paid by the same day, in
+  // euro, to Skatteverket's own OSS account (ML 22 kap. 44 §), not the
+  // skattekonto.
   {
     type: 'oss_quarterly',
     titleTemplate: 'OSS-deklaration {periodLabel}',
-    description: 'OSS-deklaration (unionsordningen) för EU-försäljning till konsumenter',
+    description: 'OSS-deklaration (unionsordningen) för EU-försäljning till konsumenter, och betalning av momsen i euro senast samma dag',
     condition: (s) => s.vat_registered && s.oss_enabled,
     priority: 'important',
     linkedReportType: null,
@@ -1068,34 +1251,13 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
       const results: DeadlineInstance[] = []
       for (const { endMonth: fyEndMonth, endYear: fyEndYear } of fiscalYearsEndingIn([year - 1, year], settings)) {
         const fyLabel = getFiscalYearLabel(fyEndMonth, fyEndYear)
-        // The month the beskattningsår of these dates ends, in fyEndYear: the
-        // grouped one for a juridisk person; a form bound to the calendar year
-        // (enskild firma, a fysisk person) keeps its own.
-        const taxYearEndMonth = boundToCalendarYear(settings)
-          ? fyEndMonth
-          : groupedBeskattningsarEndMonth(fyEndMonth)
-        // taxYearEndMonth is 1-indexed; (taxYearEndMonth - 1 + n) is the
-        // 0-indexed month n months after it, counted from fyEndYear's January.
-        // 12th of the second month after the beskattningsår (amounts over
-        // 30 000 kr): February for a calendar fiscal year.
-        const over = {
-          day: 12,
-          month: (taxYearEndMonth + 1) % 12,
-          year: fyEndYear + Math.floor((taxYearEndMonth + 1) / 12),
-        }
-        if (over.year === year) {
+        const { over30k, rest } = fyllnadsinbetalningDays(fyEndMonth, fyEndYear, settings)
+        if (over30k.year === year) {
           results.push({
-            ...over,
+            ...over30k,
             period: `${fyLabel}-over30k`,
             periodLabel: `belopp över 30 000 kr, beskattningsår ${fyLabel}`,
           })
-        }
-        // 3rd of the fifth month after the beskattningsår (the remainder):
-        // May for a calendar fiscal year.
-        const rest = {
-          day: 3,
-          month: (taxYearEndMonth + 4) % 12,
-          year: fyEndYear + Math.floor((taxYearEndMonth + 4) / 12),
         }
         if (rest.year === year) {
           results.push({
@@ -1110,32 +1272,54 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
   },
 
   // Kvarskatt: the payment date is copied exactly from the final tax notice
-  // or reassessment decision. It must not be estimated or moved to a banking
+  // or reassessment decision, or from the förfallodag of the slutlig skatt on
+  // the synced skattekonto. It must not be estimated or moved to a banking
   // day because Skatteverket has already determined the statutory due date.
+  // A notice and the skattekonto on the same day are one kvarskatt: the
+  // notice's row, with the amount the skattekonto states.
   {
     type: 'kvarskatt',
     titleTemplate: 'Kvarskatt {periodLabel}',
-    description: 'Kvarskatt enligt slutskattebesked eller omprövningsbeslut',
-    condition: (s) => (s.tax_assessment_notices?.length ?? 0) > 0,
+    description: 'Kvarskatt enligt slutskattebesked, omprövningsbeslut eller skattekontot',
+    condition: (s) => (s.tax_assessment_notices?.length ?? 0) > 0 || (s.skattekonto_charges?.kvarskatt.length ?? 0) > 0,
     priority: 'critical',
     linkedReportType: null,
     skipBankingDayAdjustment: true,
-    generateDates: (year, settings) => (settings.tax_assessment_notices ?? [])
-      .filter((notice) => Number(notice.paymentDueDate.slice(0, 4)) === year)
-      .map((notice) => ({
-        day: Number(notice.paymentDueDate.slice(8, 10)),
-        month: Number(notice.paymentDueDate.slice(5, 7)) - 1,
-        year,
-        period: `notice:${notice.id}`,
-        periodLabel: notice.decisionType === 'reassessment'
-          ? `omprövning, ${notice.fiscalPeriodName}`
-          : `slutskattebesked, ${notice.fiscalPeriodName}`,
-        taxAssessmentNoticeId: notice.id,
-      })),
+    generateDates: (year, settings) => {
+      const fromSkattekonto = new Map((settings.skattekonto_charges?.kvarskatt ?? []).map((c) => [c.dueDate, c]))
+      const notices = settings.tax_assessment_notices ?? []
+      const instances: DeadlineInstance[] = notices
+        .filter((notice) => Number(notice.paymentDueDate.slice(0, 4)) === year)
+        .map((notice) => ({
+          ...isoDateParts(notice.paymentDueDate),
+          year,
+          period: `notice:${notice.id}`,
+          periodLabel: withChargeAmount(
+            notice.decisionType === 'reassessment'
+              ? `omprövning, ${notice.fiscalPeriodName}`
+              : `slutskattebesked, ${notice.fiscalPeriodName}`,
+            fromSkattekonto.get(notice.paymentDueDate),
+          ),
+          taxAssessmentNoticeId: notice.id,
+        }))
+      const noticeDates = new Set(notices.map((notice) => notice.paymentDueDate))
+      for (const charge of fromSkattekonto.values()) {
+        if (noticeDates.has(charge.dueDate) || isoDateParts(charge.dueDate).year !== year) continue
+        instances.push({
+          ...isoDateParts(charge.dueDate),
+          period: `skattekonto-${charge.dueDate}`,
+          periodLabel: withChargeAmount('enligt skattekontot', charge),
+        })
+      }
+      return instances
+    },
   },
 
-  // Kontrolluppgifter (KU10/KU20/KU31): annual income statements to
-  // Skatteverket, due 31 January after the income year (SFL 24 kap. 1 §).
+  // Kontrolluppgifter: annual income statements to Skatteverket, due 31
+  // January after the income year (SFL 24 kap. 1 §). Accounted makes KU31
+  // and KU20 for an aktiebolag; the others a form may owe are named, with
+  // Skatteverket's sentence on when, by kontrolluppgifterOutsideAccounted
+  // (lib/tax/kontrolluppgifter-outside-accounted.ts).
   // KU31 (utdelning) is never covered by the monthly AGI, so a fåmansbolag
   // paying utdelning must file it separately even when all salaries are
   // AGI-reported. Opt-in: the user confirms the flag in tax settings, where
@@ -1143,7 +1327,7 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
   {
     type: 'kontrolluppgifter',
     titleTemplate: 'Kontrolluppgifter {periodLabel}',
-    description: 'Kontrolluppgifter (KU10/KU20/KU31) till Skatteverket',
+    description: 'Kontrolluppgifter till Skatteverket (KU31, KU20 och de övriga typer företaget kan vara skyldigt att lämna)',
     condition: (s) => s.kontrolluppgifter_enabled,
     priority: 'important',
     linkedReportType: null,
@@ -1188,7 +1372,7 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
     type: 'inkomstdeklaration_ef',
     titleTemplate: 'Inkomstdeklaration + NE-bilaga {periodLabel}',
     description: 'Inkomstdeklaration för enskild firma',
-    condition: (s) => s.entity_type === 'enskild_firma',
+    condition: (s) => isEntityType(s.entity_type) && filesIncomeReturn(s.entity_type) === 'NE',
     priority: 'critical',
     linkedReportType: 'ne-declaration',
     generateDates: (year, settings) => {
@@ -1208,7 +1392,7 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
     type: 'inkomstdeklaration_ab',
     titleTemplate: 'Inkomstdeklaration AB {periodLabel}',
     description: 'Inkomstdeklaration för aktiebolag',
-    condition: (s) => s.entity_type === 'aktiebolag',
+    condition: underAktiebolagLaw,
     priority: 'critical',
     linkedReportType: null,
     generateDates: ink2DigitalFilingDates,
@@ -1219,7 +1403,7 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
     type: 'arsredovisning',
     titleTemplate: 'Årsredovisning till Bolagsverket {periodLabel}',
     description: 'Årsredovisning för aktiebolag',
-    condition: (s) => s.entity_type === 'aktiebolag',
+    condition: underAktiebolagLaw,
     priority: 'critical',
     linkedReportType: null,
     generateDates: bolagsverketFilingDates,
@@ -1234,7 +1418,7 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
     type: 'arsstamma',
     titleTemplate: 'Årsstämma räkenskapsår {periodLabel}',
     description: 'Årsstämma för aktiebolag (senast sex månader efter räkenskapsårets utgång)',
-    condition: (s) => s.entity_type === 'aktiebolag',
+    condition: underAktiebolagLaw,
     priority: 'important',
     linkedReportType: null,
     generateDates: annualMeetingDates,
@@ -1294,11 +1478,51 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
   // Inkomstdeklaration 3 for the form whose return the product prepares as
   // INK3 (ideell förening, lib/reports/ink3). Read from the profile, not the
   // form name, so another INK3 form gets the deadline with its profile.
+  // While Skatteverket's befrielse from särskild uppgift lasts
+  // (ink3_exempt_through, SFL 33 kap. 4 §) the räkenskapsår it covers get no
+  // row: "Föreningen får ingen deklaration på fem år om Skatteverket godkänner
+  // ansökan." (Skatteverket's deklarationsguide). A förening that owes an
+  // inkomstdeklaration under SFL 30 kap. 4 § (taxable income over the
+  // grundavdrag, punkt 2, or underlag for fastighetsskatt, fastighetsavgift,
+  // särskild löneskatt or avkastningsskatt, punkt 4) must still file: its
+  // answer (income_return_required true) keeps the row through the
+  // befrielse. One that has answered that it files no inkomstdeklaration
+  // gets the särskild uppgift row below instead; the two conditions exclude
+  // each other (pinned in deadline-config-ink3.test.ts).
   {
     type: 'inkomstdeklaration_ideell_forening',
     titleTemplate: 'Inkomstdeklaration 3 {periodLabel}',
     description: 'Inkomstdeklaration 3 (INK3) för ideell förening',
-    condition: (s) => isEntityType(s.entity_type) && filesIncomeReturn(s.entity_type) === 'INK3',
+    condition: (s) =>
+      isEntityType(s.entity_type) && filesIncomeReturn(s.entity_type) === 'INK3' && answeredIncomeReturn(s) !== false,
+    priority: 'critical',
+    linkedReportType: 'ink3-declaration',
+    generateDates: ink3FilingDates,
+  },
+
+  // The särskild uppgift of a förening that has answered that it files no
+  // inkomstdeklaration. An allmännyttig förening, undantagen från
+  // skattskyldighet, still files it, by the inkomstdeklaration's last day:
+  // "Stiftelser, ideella föreningar och registrerade trossamfund som är
+  // undantagna från skattskyldighet för inkomst ska lämna särskilda
+  // uppgifter" (SFL 33 kap. 3 §), which "ska ha kommit in till Skatteverket
+  // senast den sista dagen för inkomstdeklaration enligt 32 kap. 2 §" (33
+  // kap. 10 §), late at a förseningsavgift (48 kap. 1 §). Skatteverket:
+  // "Om föreningen eller trossamfundet uppfyller kraven för att vara
+  // allmännyttig och bara har skattefri verksamhet ska du bara lämna in
+  // bilagan särskild uppgift tillsammans med deklarationens första sida."
+  // Whether the förening is allmännyttig is its own statement per
+  // räkenskapsår in the INK3 underlag, not a setting, so the title says whom
+  // the row concerns; a befrielse removes it as before. Same type: the
+  // uppgift is filed on Inkomstdeklaration 3, which the linked report
+  // prepares (INK3SUF and the first page).
+  {
+    type: 'inkomstdeklaration_ideell_forening',
+    titleTemplate: 'Särskild uppgift {periodLabel} (allmännyttig förening)',
+    description:
+      'Särskild uppgift med Inkomstdeklaration 3:s första sida, för en allmännyttig förening som inte ska lämna inkomstdeklaration (33 kap. 3 och 10 §§ skatteförfarandelagen)',
+    condition: (s) =>
+      isEntityType(s.entity_type) && filesIncomeReturn(s.entity_type) === 'INK3' && answeredIncomeReturn(s) === false,
     priority: 'critical',
     linkedReportType: 'ink3-declaration',
     generateDates: ink3FilingDates,
@@ -1340,6 +1564,17 @@ export const TAX_DEADLINE_CONFIGS: TaxDeadlineConfig[] = [
     generateDates: annualMeetingDates,
   },
 ]
+
+/**
+ * The deadline types above that date an income return, by the blankett the
+ * legal form files (filings.incomeReturn): an INK2 is dated for an aktiebolag
+ * and for an ekonomisk förening, an INK3 for an ideell förening. Read when
+ * Skatteverket reports a return as filed, to tick off the year's row.
+ */
+export const INCOME_RETURN_DEADLINE_TYPES: Readonly<Record<'INK2' | 'INK3', readonly TaxDeadlineType[]>> = {
+  INK2: ['inkomstdeklaration_ab', 'inkomstdeklaration_ekonomisk_forening'],
+  INK3: ['inkomstdeklaration_ideell_forening'],
+}
 
 /**
  * The general filing duty for an ekonomisk förening applies to financial
@@ -1438,6 +1673,120 @@ export function getRotRutBegaranLastDay(paymentYear: number): string | null {
   return `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`
 }
 
+/** A day as a deadline instance places it: 0-indexed month. */
+export interface DeadlineDay {
+  day: number
+  month: number
+  year: number
+}
+
+/**
+ * The month (1-12, in the räkenskapsår's end year) the beskattningsår of a
+ * räkenskapsår ending in `fyEndMonth` ends in, for the dates SFL 3 kap. 5 §
+ * groups: the grouped one for a juridisk person
+ * (groupedBeskattningsarEndMonth); a form bound to the calendar year
+ * (enskild firma, a fysisk person) keeps its own.
+ */
+function taxYearEndMonthOf(fyEndMonth: number, settings: { entity_type?: EntityType | string | null }): number {
+  return boundToCalendarYear(settings) ? fyEndMonth : groupedBeskattningsarEndMonth(fyEndMonth)
+}
+
+/** Day `day` of the month `monthsAfter` months after month `month1` (1-12) of `year`. */
+function dayMonthsAfter(day: number, month1: number, year: number, monthsAfter: number): DeadlineDay {
+  const index = month1 - 1 + monthsAfter
+  return { day, month: ((index % 12) + 12) % 12, year: year + Math.floor(index / 12) }
+}
+
+/**
+ * The two fyllnadsinbetalning days of the räkenskapsår ending in `fyEndMonth`
+ * (1-12) of `fyEndYear`, before the banking-day move. No kostnadsränta runs
+ * on a kvarskatt paid in by the 12th of the second month after the
+ * beskattningsår, and none on up to 30 000 kr of it paid in by the 3rd of the
+ * fifth month (SFL 65 kap. 4 § andra stycket and 6 §): the part over
+ * 30 000 kr by `over30k`, the rest by `rest`. For a juridisk person the
+ * months count from the grouped beskattningsår of SFL 3 kap. 5 §, which
+ * names 65 kap. 6 §: a räkenskapsår ending in October has the calendar year's
+ * 12 February and 3 May, as Skatteverket's tables publish them.
+ */
+export function fyllnadsinbetalningDays(
+  fyEndMonth: number,
+  fyEndYear: number,
+  settings: { entity_type?: EntityType | string | null },
+): { over30k: DeadlineDay; rest: DeadlineDay } {
+  const taxYearEndMonth = taxYearEndMonthOf(fyEndMonth, settings)
+  return {
+    over30k: dayMonthsAfter(12, taxYearEndMonth, fyEndYear, 2),
+    rest: dayMonthsAfter(3, taxYearEndMonth, fyEndYear, 5),
+  }
+}
+
+/**
+ * The first and last day (YYYY-MM-DD) of the months the debiterad F-skatt of
+ * the räkenskapsår ending in `fyEndMonth` of `fyEndYear` is paid in: "från och
+ * med beskattningsårets andra månad till och med månaden efter
+ * beskattningsårets utgång" (SFL 62 kap. 4 § första stycket), counted for a
+ * juridisk person from the grouped beskattningsår of SFL 3 kap. 5 §, which
+ * names that paragraph. A beskattningsår of twelve months.
+ */
+export function fSkattPaymentWindow(
+  fyEndMonth: number,
+  fyEndYear: number,
+  settings: { entity_type?: EntityType | string | null },
+): { from: string; to: string } {
+  const taxYearEndMonth = taxYearEndMonthOf(fyEndMonth, settings)
+  const first = dayMonthsAfter(1, taxYearEndMonth, fyEndYear, -10)
+  const last = dayMonthsAfter(1, taxYearEndMonth, fyEndYear, 1)
+  return {
+    from: isoDate(first.year, first.month + 1, 1),
+    to: isoDate(last.year, last.month + 1, lastDayOfMonth(last.year, last.month + 1)),
+  }
+}
+
+/**
+ * The F-skatt förfallodagar of `year` from the debitering the company states
+ * (preliminary_tax_monthly, preliminary_tax_first_due_date), one per month
+ * (SFL 62 kap. 4 §), before the banking-day move. The cash forecast places
+ * the stated amount on the same days (lib/forecast/adapters/tax.ts).
+ */
+export function statedFSkattInstances(
+  year: number,
+  settings: Pick<CompanySettingsForDeadlines, 'vat_registered' | 'vat_taxable_base_over_40m' | 'preliminary_tax_first_due_date'>,
+): DeadlineInstance[] {
+  // Small-company förfallodagar are the 12th, with the 17th in January
+  // and August; storföretag (VAT taxable base over SEK 40M) keep the
+  // 12th in August, January-only 17th (62 kap. 3-4 §§ SFL and
+  // Skatteverket's published storföretag calendar).
+  const storforetag = settings.vat_registered && settings.vat_taxable_base_over_40m
+  // A company whose first debitering comes later (F-skatt approved during
+  // the year) owes nothing before the first förfallodag of Skatteverket's
+  // decision. Compared by month: each month has one förfallodag, so the
+  // date's month is the first row whatever day was typed.
+  const firstMonth = settings.preliminary_tax_first_due_date?.slice(0, 7) ?? null
+  const instances: DeadlineInstance[] = []
+  for (let month = 0; month < 12; month++) {
+    const period = `${year}-${String(month + 1).padStart(2, '0')}`
+    if (firstMonth !== null && period < firstMonth) continue
+    instances.push({
+      day: month === 0 || (month === 7 && !storforetag) ? 17 : 12,
+      month,
+      year,
+      period,
+      periodLabel: getMonthLabel(month, year),
+    })
+  }
+  return instances
+}
+
+/** A YYYY-MM-DD date as a deadline instance places it (0-indexed month). */
+function isoDateParts(iso: string): { day: number; month: number; year: number } {
+  return { day: Number(iso.slice(8, 10)), month: Number(iso.slice(5, 7)) - 1, year: Number(iso.slice(0, 4)) }
+}
+
+/** A period label with the amount Skatteverket's charge states, when it states one. */
+function withChargeAmount(label: string, charge: SkattekontoDecidedCharge | undefined): string {
+  return charge?.amount != null ? `${label}: ${formatKronor(charge.amount)}` : label
+}
+
 /**
  * Helper to get month label in Swedish
  */
@@ -1447,6 +1796,27 @@ function getMonthLabel(month: number, year: number): string {
     'juli', 'augusti', 'september', 'oktober', 'november', 'december'
   ]
   return `${months[month]} ${year}`
+}
+
+/**
+ * The last day (YYYY-MM-DD) kontrolluppgifter (KU10, KU20, KU31) for
+ * `incomeYear` may reach Skatteverket: the kontrolluppgifter row's date, 31
+ * January the year after ("senast den 31 januari närmast följande
+ * kalenderår", SFL 24 kap. 1 §), moved to the next banking day as the row is
+ * ("får åtgärden vidtas nästa vardag", lag 1930:173 2 §). Read from the
+ * config above, so the Bolaget KU31 reminder, the KU31 and KU20 status and
+ * the deadline list never disagree: 31 January 2027 is a Sunday, so
+ * inkomstår 2026 is due Monday 1 February 2027.
+ */
+export function getKontrolluppgifterLastDay(incomeYear: number): string {
+  const config = TAX_DEADLINE_CONFIGS.find((c) => c.type === 'kontrolluppgifter')!
+  // The generator reads no settings: kontrolluppgifter follow the income year.
+  const instance = config
+    .generateDates(incomeYear + 1, {} as CompanySettingsForDeadlines)
+    .find((i) => i.period === `${incomeYear}`)!
+  // Local noon: the day never shifts whatever the process time zone is.
+  const due = getNextBankingDay(new Date(instance.year, instance.month, instance.day, 12))
+  return `${due.getFullYear()}-${String(due.getMonth() + 1).padStart(2, '0')}-${String(due.getDate()).padStart(2, '0')}`
 }
 
 /**

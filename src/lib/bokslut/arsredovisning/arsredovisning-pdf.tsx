@@ -1,9 +1,11 @@
 import { Document, Page, Text, View, StyleSheet } from '@react-pdf/renderer'
-import type { ArsredovisningData, StatementRow } from './types'
+import type { ArsredovisningData } from './types'
+import { StatementTable, StatementTableHead, statementsNoteColumn } from './statement-table-pdf'
 import { formatPdfKronor } from './pdf-format'
-import { roundThousands } from '@/lib/bokslut/ixbrl/thousand-kronor'
+import { FlerarsoversiktPdfTable } from './flerarsoversikt-pdf'
 import { pdfTextDeep } from '@/lib/pdf/number-text'
 import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
+import { writesArsredovisningUnderEfl } from '@/lib/company/entity-type'
 import { EquitySpecificationTable } from './equity-specification-pdf'
 import {
   type ArsredovisningPdfMode,
@@ -145,51 +147,6 @@ function memberAmount(amount: number | null | undefined, unanswered: string): st
   return amount === 0 ? 'inga' : `${fmt(amount)} kr`
 }
 
-/**
- * Renders ÅRL post-level statement rows (see statement-rows.ts) with a
- * jämförelseår column. Headings carry no amounts; totals get the bordered
- * bold style. The previous-year column stays empty for the company's first
- * fiscal year.
- */
-function StatementTable({
-  rows,
-  hasPrevious,
-}: {
-  rows: StatementRow[]
-  hasPrevious: boolean
-}) {
-  return (
-    <>
-      {rows.map((line, i) => {
-        const indentPad = (line.indent ?? 0) * 12
-        if (line.is_heading) {
-          return (
-            <View key={i} style={styles.tableRow}>
-              <Text
-                style={{
-                  flex: 1,
-                  fontFamily: 'Helvetica-Bold',
-                  paddingLeft: indentPad,
-                  marginTop: 6,
-                }}
-              >
-                {line.label}
-              </Text>
-            </View>
-          )
-        }
-        return (
-          <View key={i} style={line.is_total ? styles.tableRowTotal : styles.tableRow}>
-            <Text style={{ flex: 1, paddingLeft: indentPad }}>{line.label}</Text>
-            <Text style={styles.colAmount}>{fmt(line.current ?? 0)}</Text>
-            <Text style={styles.colAmount}>{hasPrevious ? fmt(line.previous ?? 0) : ''}</Text>
-          </View>
-        )
-      })}
-    </>
-  )
-}
-
 function PageChrome({
   data,
   pageLabel,
@@ -232,14 +189,14 @@ export function ArsredovisningPDF({
   // typed texts (förvaltningsberättelse, resultatdisposition, notes) are
   // made safe here, once, like the amounts are in fmt (crm#1887).
   const data = pdfTextDeep(reportData)
+  const noteColumn = statementsNoteColumn(data)
   // The year's choice to state the flerårsöversikt in thousands of kronor:
   // the figures the iXBRL document tags (roundThousands), so the two agree.
   const overviewTkr = data.forvaltningsberattelse.flerarsoversikt_tkr === true
-  const overviewAmount = (kronor: number) => fmt(overviewTkr ? roundThousands(kronor) : kronor)
   // An ekonomisk förening adopts the statements at its ordinarie
   // föreningsstämma (EFL 6 kap. 9-10 §§), owns no share capital and must add
   // the ÅRL 6 kap. 3 § member disclosures to förvaltningsberättelsen.
-  const isForening = data.company.entity_type === 'ekonomisk_forening'
+  const isForening = writesArsredovisningUnderEfl(data.company.entity_type)
   const meeting = isForening ? 'föreningsstämman' : 'årsstämman'
   const meetingNoun = isForening ? 'föreningsstämma' : 'årsstämma'
   const entityNoun = isForening ? 'föreningens' : 'bolagets'
@@ -292,22 +249,7 @@ export function ArsredovisningPDF({
         )}
 
         <Text style={styles.sectionTitle}>Flerårsöversikt ({overviewTkr ? 'tkr' : 'kr'})</Text>
-        <View style={styles.tableHeader}>
-          <Text style={styles.colLabel}>År</Text>
-          <Text style={styles.colAmount}>Nettoomsättning</Text>
-          <Text style={styles.colAmount}>Resultat e.fin.poster</Text>
-          <Text style={styles.colAmount}>Soliditet (%)</Text>
-        </View>
-        {data.forvaltningsberattelse.flerarsoversikt.map((row) => (
-          <View key={row.year} style={styles.tableRow}>
-            <Text style={styles.colLabel}>{row.year}</Text>
-            <Text style={styles.colAmount}>{overviewAmount(row.net_revenue)}</Text>
-            <Text style={styles.colAmount}>{overviewAmount(row.result_after_financial)}</Text>
-            <Text style={styles.colAmount}>
-              {row.soliditet_pct === null ? '-' : row.soliditet_pct.toFixed(1)}
-            </Text>
-          </View>
-        ))}
+        <FlerarsoversiktPdfTable rows={data.forvaltningsberattelse.flerarsoversikt} tkr={overviewTkr} />
 
         {isForening && member && (
           <>
@@ -379,32 +321,38 @@ export function ArsredovisningPDF({
       <Page size="A4" style={styles.page} wrap>
         <PageChrome data={data} mode={mode} pageLabel="Resultaträkning" />
         <Text style={styles.sectionTitle}>Resultaträkning (kr)</Text>
-        <View style={styles.tableHeader}>
-          <Text style={styles.colLabel}>Post</Text>
-          <Text style={styles.colAmount}>{data.fiscal_period.name}</Text>
-          <Text style={styles.colAmount}>{data.previous_period?.name ?? ''}</Text>
-        </View>
-        <StatementTable rows={data.resultatrakning} hasPrevious={data.previous_period !== null} />
+        <StatementTableHead
+          current={data.fiscal_period.name}
+          previous={data.previous_period?.name ?? ''}
+          noteColumn={noteColumn}
+        />
+        <StatementTable
+          rows={data.resultatrakning}
+          hasPrevious={data.previous_period !== null}
+          noteColumn={noteColumn}
+        />
       </Page>
 
       {/* Balansräkning - ÅRL post level, no account numbers. */}
       <Page size="A4" style={styles.page} wrap>
         <PageChrome data={data} mode={mode} pageLabel="Balansräkning" />
         <Text style={styles.sectionTitle}>Tillgångar (kr)</Text>
-        <View style={styles.tableHeader}>
-          <Text style={styles.colLabel}>Post</Text>
-          <Text style={styles.colAmount}>{data.fiscal_period.period_end}</Text>
-          <Text style={styles.colAmount}>{data.previous_period?.period_end ?? ''}</Text>
-        </View>
+        <StatementTableHead
+          current={data.fiscal_period.period_end}
+          previous={data.previous_period?.period_end ?? ''}
+          noteColumn={noteColumn}
+        />
         <StatementTable
           rows={data.balansrakning.assets}
           hasPrevious={data.previous_period !== null}
+          noteColumn={noteColumn}
         />
 
         <Text style={styles.sectionTitle}>Eget kapital och skulder (kr)</Text>
         <StatementTable
           rows={data.balansrakning.equity_liabilities}
           hasPrevious={data.previous_period !== null}
+          noteColumn={noteColumn}
         />
       </Page>
 

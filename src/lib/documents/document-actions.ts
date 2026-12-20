@@ -26,6 +26,7 @@ import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { decodeDefaultCursor, encodeDefaultCursor } from '@/lib/api/v1/pagination'
 import { deleteDocument } from '@/lib/core/documents/document-service'
 import { canDeleteDocument, documentDeleteRefusal, inboxItemsLeftEmpty, readDocumentDeletePins } from '@/lib/documents/deletion'
+import { documentsHeldByOpenExpenseReports } from '@/lib/documents/expense-report-hold'
 import { UUID_RE } from '@/lib/invariants/uuid'
 import { toSameOriginStorageRequest } from '@/lib/core/documents/storage-proxy'
 import type { DocumentDetail, DocumentDetailPart, readDocumentDetail } from '@/lib/documents/read/document-detail'
@@ -130,6 +131,8 @@ function toPublic(row: DocumentRow): DocumentPublic {
 export interface ListDocumentsFilters {
   linked?: 'true' | 'false'
   journal_entry_id?: string
+  /** Only the underlag of a verifikat in this fiscal period (PERIOD_ENTRY_JOIN). */
+  fiscal_period_id?: string
   uploaded_from?: string
   uploaded_to?: string
   current_only?: 'true' | 'false'
@@ -141,6 +144,15 @@ export interface ListDocumentsFilters {
   cursor?: string
   limit?: number
 }
+
+/**
+ * The verifikat a document is underlag for (journal_entry_id), joined only to
+ * filter on its fiscal period: a document belongs to the year of its
+ * verifikat, not to the year it was uploaded in. Inner, so a document with no
+ * verifikat is never in a period's list. Not aliased, so the filter names the
+ * table (journal_entries.fiscal_period_id) and the schema guard can check it.
+ */
+const PERIOD_ENTRY_JOIN = 'journal_entries!document_attachments_journal_entry_id_fkey!inner(fiscal_period_id)'
 
 /** The day after a YYYY-MM-DD date, for an exclusive upper bound. */
 function nextDay(date: string): string {
@@ -161,17 +173,40 @@ export async function listDocumentsPage(
   const limit = filters.limit ?? 50
   const decoded = decodeDefaultCursor(filters.cursor)
   const byType = filters.types !== undefined
+  const columns = [
+    DOCUMENT_COLUMNS,
+    ...(byType ? [EFFECTIVE_TYPE_JOIN] : []),
+    ...(filters.fiscal_period_id ? [PERIOD_ENTRY_JOIN] : []),
+  ].join(', ')
   let query = ctx.supabase
     .from('document_attachments')
-    .select(byType ? `${DOCUMENT_COLUMNS}, ${EFFECTIVE_TYPE_JOIN}` : DOCUMENT_COLUMNS)
+    .select(columns)
     .eq('company_id', ctx.companyId)
     .order('created_at', { ascending: false })
     .order('id', { ascending: false })
     .limit(limit + 1)
   if (filters.current_only !== 'false') query = query.eq('is_current_version', true)
   if (filters.linked === 'true') query = query.not('journal_entry_id', 'is', null)
-  if (filters.linked === 'false') query = query.is('journal_entry_id', null)
+  if (filters.linked === 'false') {
+    query = query.is('journal_entry_id', null)
+    // Asked for the documents still waiting for a verifikat: the receipt of an expense an employee sent in is
+    // decided under Utlägg while its report is open, and is not among them (./expense-report-hold.ts).
+    let held: Set<string>
+    try {
+      held = await documentsHeldByOpenExpenseReports(ctx.supabase, ctx.companyId)
+    } catch (err) {
+      return failed(err)
+    }
+    if (held.size > 0) query = query.not('id', 'in', `(${[...held].join(',')})`)
+  }
   if (filters.journal_entry_id) query = query.eq('journal_entry_id', filters.journal_entry_id)
+  if (filters.fiscal_period_id) {
+    // A cancelled draft is no verifikat, and GET /journal-entries hides it by
+    // default: its document would point at an entry the period's list lacks.
+    query = query
+      .eq('journal_entries.fiscal_period_id', filters.fiscal_period_id)
+      .neq('journal_entries.status', 'cancelled')
+  }
   if (filters.uploaded_from) query = query.gte('created_at', `${filters.uploaded_from}T00:00:00Z`)
   if (filters.uploaded_to) query = query.lt('created_at', `${nextDay(filters.uploaded_to)}T00:00:00Z`)
   if (filters.types !== undefined) query = whereEffectiveType(query, filters.types)
@@ -307,14 +342,15 @@ export async function removeDocument(
   options: { dryRun?: boolean } = {},
 ): Promise<OperationOutcome<{ id: string; file_name: string; deleted: true }>> {
   if (options.dryRun) {
-    // A failed read answers 404, as deleteDocument() does on the commit path.
+    // A failed read answers the error, as deleteDocument() does on the commit path.
     const { data, error } = await ctx.supabase
       .from('document_attachments')
       .select('id, file_name, journal_entry_id, journal_entry_line_id')
       .eq('id', documentId)
       .eq('company_id', ctx.companyId)
       .maybeSingle()
-    if (error || !data) return NOT_FOUND
+    if (error && error.code !== '22P02') return failed(error)
+    if (!data) return NOT_FOUND
     const row = data as { id: string; file_name: string; journal_entry_id: string | null; journal_entry_line_id: string | null }
     if (!canDeleteDocument(row)) {
       return { ok: false, code: 'DOC_DELETE_LINKED', details: { journal_entry_id: row.journal_entry_id, journal_entry_line_id: row.journal_entry_line_id } }

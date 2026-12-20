@@ -15,9 +15,10 @@ import type { CreditedInvoiceRefDto, CustomerDto, SupplierDto, SalesInvoiceDto, 
 import { linkMigratedRegistrationVouchers, type MigratedInvoiceLinkInput, type RegistrationLinkReport } from '@/lib/invoices/link-migrated-registration-vouchers'
 import { supplierPayableEffectSek } from '@/lib/supplier-invoices/credit-note'
 import { ORE_TOLERANCE } from '@/lib/money'
-import { reconcileSupplierInvoiceVouchers } from '@/lib/invoices/bulk-reconcile-supplier-vouchers'
+import { reconcileSupplierInvoiceVouchers, type ReconcileReviewReason } from '@/lib/invoices/bulk-reconcile-supplier-vouchers'
+import { readRejectedInvoicesOfVouchers } from '@/lib/reconciliation/rejected-pairs'
 import { findMissingActiveAccounts } from '@/lib/bookkeeping/account-validation'
-import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { whereMigrationImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
 import { chartAccountNamesLoader } from '@/lib/bookkeeping/chart-vat-treatments'
 import { mapCustomer, mapSupplier, mapSalesInvoice, mapSupplierInvoice, buildFxRateIndex, proposedExpenseAccount } from './entity-mapper'
 import { nameVoucherRows } from './voucher-row-names'
@@ -51,6 +52,8 @@ export interface MigrationChunk {
       /** The credited invoice as the provider named it; pairMigratedCreditNotes resolves it. */
       creditedInvoiceRef?: CreditedInvoiceRefDto | null
     }
+    /** What the reconcile phase planned: the verifikat that paid the invoice. */
+    payment?: { journal_entry_id?: string } | null
   }
 }
 
@@ -568,7 +571,7 @@ export async function enrichCommittedParties(supabase: SupabaseClient, job: Prov
  */
 async function importedInvoiceScope(supabase: SupabaseClient, job: ProviderMigrationJob,
   deadline: number): Promise<MigrationJobScope | null> {
-  const { data, error } = await withinMigrationDeadline(whereSieImportInPlace(supabase.from('sie_imports')
+  const { data, error } = await withinMigrationDeadline(whereMigrationImportInPlace(supabase.from('sie_imports')
     .select('fiscal_year_start,fiscal_year_end').eq('company_id', job.company_id)), deadline)
   if (error) throw new Error(error.message)
   return invoiceScopeNow(job.fiscal_year_scope, fiscalYearScopeFromImports(data))
@@ -622,6 +625,34 @@ async function importBatch(supabase: SupabaseClient, job: ProviderMigrationJob, 
   }
 }
 
+/**
+ * The reconciliation's reasons that rule out every verifikat it proposed: each
+ * is dated before the invoice, or names another invoice. None of them can be
+ * this invoice's payment, so the invoice is open, as the source system lists
+ * it, and the job records no match instead of something to look at. The
+ * maintenance scan still lists both.
+ */
+const NOT_ITS_PAYMENT: ReadonlySet<ReconcileReviewReason> = new Set<ReconcileReviewReason>(['paid_before_invoice', 'names_other_invoice'])
+
+/**
+ * The settle phase's records. A planned payment whose invoice a person has
+ * dismissed for a bank row of the verifikat goes to review. Asked here and not
+ * when planned: the plan stays on the receipt, and the followup refuses every
+ * invoice of the job that claims the same verifikat, in the same batch or another. A
+ * failed read settles nothing of the batch.
+ */
+async function settleRecords(supabase: SupabaseClient, job: ProviderMigrationJob, chunks: MigrationChunk[]): Promise<Record<string, unknown>[]> {
+  const entryIds = chunks.flatMap(c => c.receipt.payment?.journal_entry_id ?? [])
+  const dismissed = await readRejectedInvoicesOfVouchers(supabase, job.company_id, entryIds)
+  const reason: ReconcileReviewReason = 'dismissed_for_bank_row'
+  return chunks.map(c => {
+    const entryId = c.receipt.payment?.journal_entry_id
+    return entryId && c.target_id && dismissed.get(entryId)?.has(c.target_id)
+      ? { id: c.id, error: 'MIGRATION_PAYMENT_REVIEW', review: { kind: 'payment', reason } }
+      : { id: c.id }
+  })
+}
+
 async function followupBatch(supabase: SupabaseClient, job: ProviderMigrationJob, chunks: MigrationChunk[], deadline: number): Promise<void> {
   let records: Record<string, unknown>[]
   if (job.phase === 'link') {
@@ -641,13 +672,14 @@ async function followupBatch(supabase: SupabaseClient, job: ProviderMigrationJob
     })
   } else if (job.phase === 'reconcile') {
     const result = await reconcileSupplierInvoiceVouchers({ supabase, companyId: job.company_id, userId: job.user_id,
-      dryRun: true, invoiceIds: chunks.map(c => c.target_id!), maxInvoices: BATCH_SIZE })
+      dryRun: true, keepClaims: true, invoiceIds: chunks.map(c => c.target_id!), maxInvoices: BATCH_SIZE })
     records = chunks.map(c => {
-      const review = result.review.find(item => item.supplier_invoice_id === c.target_id)
+      const found = result.review.find(item => item.supplier_invoice_id === c.target_id)
+      const review = found && !NOT_ITS_PAYMENT.has(found.reason) ? found : undefined
       return { id: c.id, payment: result.links.find(link => link.supplier_invoice_id === c.target_id) ?? null,
         ...(review ? { error: 'MIGRATION_PAYMENT_REVIEW', review: { kind: 'payment', reason: review.reason } } : {}) }
     })
-  } else records = chunks.map(c => ({ id: c.id }))
+  } else records = await settleRecords(supabase, job, chunks)
   await commitFollowup(supabase, job, records, deadline)
 }
 

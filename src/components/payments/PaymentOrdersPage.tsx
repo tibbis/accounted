@@ -37,10 +37,12 @@ import {
   byPaymentDay,
   canCancel,
   debitTotals,
+  listedStatus,
   needsResolution,
   PAYMENT_ORDER_SECTIONS,
   PAYMENT_ORDER_STATUS_BADGE,
   sectionOf,
+  shownRefusalCode,
   signAgainOrders,
   type PaymentOrderSection,
 } from './payment-order-status'
@@ -56,6 +58,8 @@ import {
   PaymentsClientError,
   startCompanyVerification,
   unapprovePaymentOrders,
+  ownerMustSignFor,
+  signerKnownFor,
   type CompanyVerification,
   type PaymentOrder,
   type PaymentsAvailability,
@@ -565,8 +569,12 @@ export function PaymentOrdersPage() {
                   </thead>
                   <tbody className="stagger-enter">
                     {rows.map((order) => {
-                      const variant = PAYMENT_ORDER_STATUS_BADGE[order.status]
+                      const shownStatus = listedStatus(order)
+                      const variant = PAYMENT_ORDER_STATUS_BADGE[shownStatus]
                       const held = needsResolution(order)
+                      // The day the bank is asked to pay is not the day the invoice falls due.
+                      const dueDate = order.supplier_invoice?.due_date
+                      const invoiceDue = dueDate ? t('invoice_due', { date: formatDate(dueDate) }) : null
                       const silentSince = bankSilentSince(order)
                       const checked = selected.has(order.id)
                       const canPick = isToSign && canWrite && available && selectable(order)
@@ -602,10 +610,10 @@ export function PaymentOrdersPage() {
                             </Badge>
                           ) : variant ? (
                             <Badge variant={variant} className="font-normal">
-                              {order.sign_second ? tStatus('status_awaiting_second_signer_here') : statusLabel(order.status)}
+                              {order.sign_second ? tStatus('status_awaiting_second_signer_here') : statusLabel(shownStatus)}
                             </Badge>
                           ) : (
-                            <span className="text-muted-foreground">{statusLabel(order.status)}</span>
+                            <span className="text-muted-foreground">{statusLabel(shownStatus)}</span>
                           )}
                           {order.approval_note && (
                             <span className="ml-2 inline-block max-w-[16rem] truncate align-bottom text-xs text-muted-foreground" title={order.approval_note} data-ph-mask="">
@@ -615,8 +623,8 @@ export function PaymentOrdersPage() {
                           {order.status === 'approved' && linkByOrder.has(order.id) && (
                             <SigningLinkRowNote link={linkByOrder.get(order.id)!} canCancel={canWrite} onCancelled={refresh} />
                           )}
-                          {order.provider_error_code && (order.status === 'failed' || order.status === 'rejected') && (
-                            <span className="ml-2 text-xs text-muted-foreground">{providerCodeText(tStatus, order.provider_error_code) ?? order.provider_error_code}</span>
+                          {shownRefusalCode(order) && (
+                            <span className="ml-2 text-xs text-muted-foreground">{providerCodeText(tStatus, shownRefusalCode(order)) ?? shownRefusalCode(order)}</span>
                           )}
                           {silentSince && (
                             <span className="ml-2 text-xs text-muted-foreground">{tStatus('bank_silent_since', { date: formatDate(silentSince) })}</span>
@@ -700,6 +708,7 @@ export function PaymentOrdersPage() {
                             </span>
                             <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground sm:hidden [&>*]:ml-0">
                               <span className="date-figures">{formatDate(order.requested_execution_date)}</span>
+                              {invoiceDue && <span>{invoiceDue}</span>}
                               {payeeWarning}
                               {statusContent}
                               {canWrite && <span className={cn('flex flex-wrap items-center gap-x-4 gap-y-1', HOVER_REVEAL_CLASS)}>{actions}</span>}
@@ -709,7 +718,10 @@ export function PaymentOrdersPage() {
                             {payeeLabel(order)}
                             {payeeWarning}
                           </td>
-                          <td className={cn(TD_CLASS, 'hidden whitespace-nowrap date-figures sm:table-cell')}>{formatDate(order.requested_execution_date)}</td>
+                          <td className={cn(TD_CLASS, 'hidden whitespace-nowrap date-figures sm:table-cell')}>
+                            {formatDate(order.requested_execution_date)}
+                            {invoiceDue && <span className="ml-2 text-xs text-muted-foreground">{invoiceDue}</span>}
+                          </td>
                           {showStatus && <td className={cn(TD_CLASS, 'hidden whitespace-nowrap sm:table-cell')}>{statusContent}</td>}
                           {/* The paying account sits before the amount on the
                               same line, so the amounts still align right. A
@@ -789,7 +801,9 @@ export function PaymentOrdersPage() {
       {signing && availability && (
         <SignPaymentOrdersDialog
           orders={signing}
-          signerKnown={availability.signer_known}
+          signerKnown={signerKnownFor(availability, signing[0]?.cash_account_id)}
+          signerRemembered={availability.signer_remembered}
+          ownerMustSign={ownerMustSignFor(availability, signing[0]?.cash_account_id)}
           bankName={availability.accounts.find((a) => a.id === signing[0]?.cash_account_id)?.bank_name ?? null}
           resume={resume}
           pendingBatchId={signAgainBatch}

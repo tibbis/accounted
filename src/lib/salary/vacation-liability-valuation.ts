@@ -45,6 +45,7 @@ import { liabilityAvgifterRate, liabilitySettlementYear, vacationLiabilityDays, 
 import { deriveVacationLedgerRow, type BookedRunRow, type LedgerOpeningRow } from './vacation-ledger'
 import { remainingSavedDays, sumDays } from './vacation-category'
 import { runDeviationWindow } from './deviation-period'
+import { sportsCompensationEmployeeIds } from './sports-compensation-year'
 import { getVacationYearStart, type VacationYearBasis } from './vacation-year'
 import { loadVariablePayRuns, previousVacationYearStart, variableVacationPayOwed } from './variable-vacation-pay'
 import { resolveVacationPayRate } from './vacation-pay-rate'
@@ -170,6 +171,7 @@ export async function computeVacationLiability(
     totals: { computed_liability: 0, computed_avgifter: 0 },
   }
   if (roster.length === 0) return empty
+  const sportsIds = await sportsCompensationEmployeeIds(supabase, companyId)
 
   const ledgerRows = await fetchAllRows<LedgerRow & { id: string }>(({ from, to }) =>
     supabase
@@ -183,10 +185,8 @@ export async function computeVacationLiability(
 
   const { data: openingData, error: openingError } = await supabase
     .from('employee_opening_balances')
-    // One literal string, so the schema guard can check every column.
-    .select(
-      'employee_id, cutover_date, vacation_paid_days_remaining, vacation_days_taken_this_year, vacation_saved_days_by_year, vacation_as_of_date, vacation_unpaid_days_remaining, vacation_advance_days_remaining, vacation_extra_paid_days_remaining',
-    )
+    // Every column: advance_only may not exist yet (lib/salary/opening-row.ts).
+    .select('*')
     .eq('company_id', companyId)
   if (openingError) throw openingError
   const openingByEmployee = new Map(
@@ -309,7 +309,7 @@ export async function computeVacationLiability(
     const liability = procent ? procent.liability : roundOre(days.total_days * dayValue + variableVacationPay)
     const valuedDays = procent ? procent.valuedDays : days.total_days
     const earningSek = procent ? roundOre(liability - roundOre(valuedDays * dayValue)) : 0
-    const rate = liabilityAvgifterRate(emp.personnummer, settlementYear)
+    const rate = liabilityAvgifterRate(emp.personnummer, settlementYear, sportsIds.has(emp.id))
     rows.push({
       employee_id: emp.id,
       employee_name: `${emp.first_name} ${emp.last_name}`,

@@ -7,6 +7,7 @@ import {
   createInvoicePaymentJournalEntry,
 } from '@/lib/bookkeeping/invoice-entries'
 import { buildInvoiceCashPartialLines } from '@/lib/bookkeeping/invoice-lines'
+import { fiscalPeriodForBooking } from '@/lib/bookkeeping/booking-period'
 import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
 import { invoicePaymentBusinessEvent, type InvoicePaymentPostingContext } from '@/lib/bookkeeping/invoice-business-events'
 import { cashPartialBlockReason } from '@/lib/bookkeeping/booking-mode'
@@ -16,6 +17,7 @@ import { ORE_TOLERANCE, equalOre, isZeroOre, roundOre } from '@/lib/money'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
 import { resolveInvoicePaymentSourceType } from '@/lib/bookkeeping/propose-payment-lines'
 import { isBookkeepingError } from '@/lib/bookkeeping/errors'
+import { InvoiceForeignVatRateError } from '@/lib/bookkeeping/invoice-accounts'
 import { cancelOrphanedPaymentEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { planInvoicePaymentForLines } from '@/lib/invoices/apply-invoice-payment'
 import { clearSettledInvoiceSuggestions } from '@/lib/invoices/clear-settled-invoice-suggestions'
@@ -48,6 +50,9 @@ import {
   type SaleFirstPlan,
   type SaleFirstRefusal,
 } from '@/lib/invoices/sale-first'
+import { unlinkedPaymentRefusal } from '@/lib/invoices/unlinked-payment'
+import type { UnlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
+import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { createLogger } from '@/lib/logger'
 import type { OperationWarning } from '@/lib/operations/types'
 
@@ -187,6 +192,8 @@ export type SettleInvoicePaymentResult =
    * details.sale_first. Nothing was written.
    */
   | { ok: false; code: 'SALE_FIRST_REFUSED'; refusal: SaleFirstRefusal }
+  /** A verifikat for this payment is posted already and the invoice does not name it: nothing was written. */
+  | ({ ok: false } & UnlinkedVerifikatRefusal)
 
 /**
  * Why a settled payment is linked to its invoice. "Markera som betald"
@@ -259,6 +266,17 @@ export async function settleInvoicePayment(
   // betala" there, not the reskontra's öre total.
   const paymentBooksSale = customLines ? !clearsReceivable(customLines) : useCashEntry
   const opCtx = { supabase, companyId, userId, log: log.child({ invoiceId: invoice.id }) }
+
+  // A verifikat that already books this, posted while its answer or its link
+  // was lost, refuses the payment: never a second one.
+  try {
+    const standing = await unlinkedPaymentRefusal(supabase, companyId, invoice, paymentBooksSale)
+    if (standing) return { ok: false, ...standing }
+  } catch (err) {
+    opCtx.log.error('payment stopped: a verifikat already posted could not be ruled out', err as Error)
+    return { ok: false, code: 'INVOICE_PAID_BOOK_FAILED', details: { reason: getErrorMessage(err, { context: 'invoice' }) } }
+  }
+
   let salePlan: SaleFirstPlan = SALE_FIRST_NOT_REQUIRED
   if (isRealInvoice && !paymentBooksSale) {
     const plan = await planSaleBeforeSettlement(opCtx, invoice, { settlementDate: paymentDate })
@@ -433,7 +451,7 @@ export async function settleInvoicePayment(
         }
       }
 
-      customLinesPeriodId = await findFiscalPeriod(supabase, companyId, paymentDate)
+      customLinesPeriodId = await fiscalPeriodForBooking(supabase, companyId, paymentDate)
       if (!customLinesPeriodId) {
         return {
           ok: false,
@@ -533,7 +551,9 @@ export async function settleInvoicePayment(
         journalEntryId = journalEntry?.id ?? null
       }
     } catch (err) {
-      if (isBookkeepingError(err)) {
+      // A foreign VAT rate on a line (generatePerRateLines) keeps its own
+      // registered code, like a typed bookkeeping error: nothing was written.
+      if (isBookkeepingError(err) || err instanceof InvoiceForeignVatRateError) {
         return { ok: false, code: 'BOOKKEEPING_ERROR', error: err }
       }
       return {
@@ -688,6 +708,7 @@ export async function settleInvoicePayment(
       invoice: {
         id: invoice.id,
         invoice_number: invoice.invoice_number,
+        invoice_date: invoice.invoice_date ?? null,
         customer_name: invoice.customer?.name,
         currency: invoice.currency ?? null,
         total: invoice.total ?? null,

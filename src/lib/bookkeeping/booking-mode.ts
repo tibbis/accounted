@@ -6,8 +6,9 @@ import { supplierInvoiceReverseChargeKind } from './vat-entries'
  * a supplier invoice, sending a customer invoice) books it inline.
  *
  * Inline booking happens only under faktureringsmetoden (accrual) with
- * defer_invoice_booking off. Kontantmetoden companies never book at issue
- * (they book at payment), and deferred companies book via the explicit
+ * defer_invoice_booking off. Kontantmetoden companies book at payment (except
+ * an EU goods acquisition, supplierInvoiceBookingMoment, and an EU sale,
+ * customerInvoiceBookingMoment), and deferred companies book via the explicit
  * "Bokför" routes (POST /api/supplier-invoices/[id]/book,
  * POST /api/invoices/[id]/book) instead.
  *
@@ -34,15 +35,16 @@ export function booksInvoicesOnIssue(
  * verifikat. Only a faktura books at issue: a proforma, an offert and a
  * följesedel are marked sent without one in every accounting method. One rule
  * for the issue step and the send dialog that describes it beforehand, so the
- * dialog never promises a booking for a quote (crm#1202). Credit notes have
- * their own rule (creditNoteNeedsJournalEntry).
+ * dialog never promises a booking for a quote (crm#1202). A faktura books at
+ * the moment customerInvoiceBookingMoment gives it. Credit notes have their
+ * own rule (creditNoteNeedsJournalEntry).
  */
 export function issueBooksDocument(
-  document: { document_type?: string | null },
+  document: { document_type?: string | null; vat_treatment?: string | null },
   settings: Parameters<typeof booksInvoicesOnIssue>[0],
 ): boolean {
   const isRealInvoice = !document.document_type || document.document_type === 'invoice'
-  return isRealInvoice && booksInvoicesOnIssue(settings)
+  return isRealInvoice && customerInvoiceBookingMoment(invoiceBookingMoment(settings), document) === 'issue'
 }
 
 /**
@@ -62,6 +64,42 @@ export function invoiceBookingMoment(
 ): InvoiceBookingMoment {
   if (booksInvoicesOnIssue(settings)) return 'issue'
   return settings?.accounting_method === 'cash' ? 'payment' : 'manual'
+}
+
+/**
+ * When THIS customer invoice's own verifikat is posted, from the company's
+ * moment (invoiceBookingMoment): the same, except that a sale to a business
+ * in another EU country (vat_treatment 'reverse_charge': goods on 3108,
+ * ruta 35, services on 3308, ruta 39) is booked at issue under kontantmetoden
+ * too.
+ *
+ * Such a sale is reported in the period its invoice is issued, not the period
+ * it is paid in. ML 2023:200 7 kap. 29 § reports a leverans of goods to
+ * another EU country "för den redovisningsperiod då fakturan har utfärdats",
+ * 7 kap. 30 § a service that goes in the periodisk sammanställning for the
+ * period of its beskattningsgrundande händelse, and SFL 35 kap. 2 § puts the
+ * periodisk sammanställning in the same period. Neither depends on the
+ * method: Skatteverket, "Sälja varor till andra EU-länder": "Bestämmelserna
+ * gäller oavsett om du har bokslutsmetoden eller faktureringsmetoden som
+ * redovisningsmetod". Kontantmetoden (7 kap. 16 §) is a rule for utgående
+ * skatt, which these sales do not carry. For a service Skatteverket accepts
+ * the invoice date when the invoice follows the supply closely (Handledning
+ * för skatteförfarandet, avsnitt 35.2.2), the date faktureringsmetoden books
+ * on too.
+ *
+ * Booked at issue, the sale reaches rutor 35 and 39 and the sammanställning
+ * in the invoice's period, and the payment clears 1510: every payment,
+ * credit and cut-off door routes on invoices.journal_entry_id, as for an
+ * invoice the kontantmetod year-end carry links. BFL 5 kap. 2 § only allows a
+ * kontantmetod company to wait for the payment; it never requires it. The
+ * mirror of supplierInvoiceBookingMoment.
+ */
+export function customerInvoiceBookingMoment(
+  companyMoment: InvoiceBookingMoment,
+  invoice: { vat_treatment?: string | null },
+): InvoiceBookingMoment {
+  if (companyMoment === 'payment' && invoice.vat_treatment === 'reverse_charge') return 'issue'
+  return companyMoment
 }
 
 /**
@@ -194,6 +232,56 @@ export function cashPartialBlockReason(opts: {
   if (!opts.paysRemainingInFull) return 'partial_payment'
   if (Math.round((opts.priorPaidAmount ?? 0) * 100) !== 0) return 'previously_partially_paid'
   return null
+}
+
+/**
+ * The one rule for a supplier invoice that has no rows: a verifikat GENERATED
+ * from the invoice books the purchase from its rows, so an invoice that holds
+ * only a header gives one with no amounts, which the engine refused only at
+ * posting (as unbalanced), after the doors had read and planned everything.
+ * No cost account or moms is guessed, as the kontantmetod cut-off carries no
+ * such invoice either (rowlessSupplierInvoices). Two verifikat are built from
+ * the rows, each refused before anything is written:
+ *
+ *   - `registration`, SI_BOOK_NO_ROWS: the faktureringsmetoden registration
+ *     (supplierInvoiceRegistrationLines: a cost line per account, the
+ *     ingående moms, and 2440 by their balance). Asked by the Bokför step
+ *     (bookSupplierInvoice), so its dry run (the kontering on the invoice)
+ *     and every door that books the registration before a payment
+ *     (registration-first.ts) refuse with it too.
+ *   - `cash_payment`, SI_CASH_NO_ROWS: the kontantmetoden payment of a
+ *     never-booked invoice (buildSupplierInvoiceCashLines: a cost line per
+ *     account, the ingående moms per rate, the payment account credited with
+ *     their sum). Rows the person writes for the payment (`ownLines`) book
+ *     what they say and read none of the invoice's rows, so they are not
+ *     refused; an invoice booked at registration is a 2440 clearing and never
+ *     reaches this (`useCashEntry` false). Asked by the bank match plan
+ *     (planSupplierBankMatch) and the mark-paid plan (planSupplierSettlement).
+ */
+type SupplierRowsItems = ReadonlyArray<unknown> | null | undefined
+type SupplierRowsRefusal<Code> = { code: Code; details: { reason: 'no_rows' } } | null
+
+export function supplierRowsRefusal(opts: {
+  verifikat: 'registration'
+  items: SupplierRowsItems
+}): SupplierRowsRefusal<'SI_BOOK_NO_ROWS'>
+export function supplierRowsRefusal(opts: {
+  verifikat: 'cash_payment'
+  useCashEntry: boolean
+  ownLines: boolean
+  items: SupplierRowsItems
+}): SupplierRowsRefusal<'SI_CASH_NO_ROWS'>
+export function supplierRowsRefusal(
+  opts:
+    | { verifikat: 'registration'; items: SupplierRowsItems }
+    | { verifikat: 'cash_payment'; useCashEntry: boolean; ownLines: boolean; items: SupplierRowsItems },
+): SupplierRowsRefusal<'SI_BOOK_NO_ROWS' | 'SI_CASH_NO_ROWS'> {
+  if (opts.verifikat === 'cash_payment' && (!opts.useCashEntry || opts.ownLines)) return null
+  if ((opts.items ?? []).length > 0) return null
+  return {
+    code: opts.verifikat === 'registration' ? 'SI_BOOK_NO_ROWS' : 'SI_CASH_NO_ROWS',
+    details: { reason: 'no_rows' },
+  }
 }
 
 /**

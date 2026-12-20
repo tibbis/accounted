@@ -50,7 +50,7 @@ vi.mock('@/lib/bookkeeping/engine', async () => {
 })
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
-import { TargetPeriodLockedError } from '@/lib/bookkeeping/errors'
+import { K3TransitionCorrectionOwnFlowError, TargetPeriodLockedError } from '@/lib/bookkeeping/errors'
 import { POST as correctMetadata } from '../[id]/correct-metadata/route'
 import { POST as strikeLines } from '../[id]/strike-lines/route'
 import { POST as correctLines } from '../[id]/correct/route'
@@ -763,6 +763,17 @@ describe('POST /journal-entries/:id/strike-lines', () => {
       '?dry_run=true',
     )
     expect((await same.json()).error.code).toBe('MEANINGLESS_CORRECTION')
+  })
+
+  it.each([
+    ['the underlag of a struck line', 'document_attachments'],
+    ['a payment the verifikat books', 'invoice_payments'],
+  ])('dry run: a failed read of %s fails the preview instead of passing it', async (_name, table) => {
+    const failed = { data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } }
+    mockServiceClient.mockReturnValue(makeClient(strikePreviewTables({ [table]: failed })))
+    const res = await post(SWAP, '?dry_run=true')
+    expect(res.status).not.toBe(200)
+    expect((await res.json()).error.code).toBe('JOURNAL_RATTELSE_FAILED')
   })
 
   it('dry run: a non-BAS account missing from the chart is ACCOUNTS_NOT_IN_CHART; a BAS one would be seeded', async () => {
@@ -1772,5 +1783,200 @@ describe("inline rättelse of half of a month end's currency revaluation pair", 
     const res = await strike(SWAP, '?dry_run=true')
     expect(res.status).toBe(200)
     expect((await res.json()).data.preview.struck_lines).toEqual([expect.objectContaining({ id: LINE_A })])
+  })
+})
+
+// The verifikat a K3 transition was booked with keeps its lines and its date:
+// the inline rättelse functions refuse them by a registered name (migration
+// 20261210142317), every door answers it as a 409 naming the verifikat, and
+// the dry runs read the same pointer, so a staged rättelse is refused before
+// it is approved. Its text is still corrected.
+describe("inline rättelse of the K3 transition's verifikat", () => {
+  const metadata = (body: unknown, query = '') =>
+    correctMetadata(
+      request(`${BASE}/${ENTRY_ID}/correct-metadata${query}`, { method: 'POST', body: JSON.stringify(body) }),
+      entryParams,
+    )
+  const strike = (body: unknown, query = '') =>
+    strikeLines(
+      request(`${BASE}/${ENTRY_ID}/strike-lines${query}`, { method: 'POST', body: JSON.stringify(body) }),
+      entryParams,
+    )
+  const SWAP = { strike_line_ids: [LINE_A], lines: [{ account_number: '5420', debit_amount: 500, credit_amount: 0 }] }
+  const TRANSITION = {
+    ...POSTED,
+    description: 'Övergång till K3 (BFNAR 2012:1 kap. 35)',
+    entry_date: '2026-01-01',
+    source_type: 'system',
+    source_id: null,
+  }
+  const NAMED = { data: { id: 'k3t-1' }, error: null }
+  /** The verifikat, no storno of it, and the transition naming it (or not). */
+  const previewTables = (pointer: Resp = NAMED) =>
+    strikePreviewTables({
+      journal_entries: [{ data: TRANSITION, error: null }, { data: [], error: null }],
+      k3_transitions: pointer,
+    })
+
+  it.each([
+    ['correct-metadata', 'correct_entry_metadata', 'JOURNAL_RATTELSE_K3_TRANSITION_DATE', () => metadata({ entry_date: '2026-06-30' })],
+    ['strike-lines', 'correct_entry_lines_inline', 'JOURNAL_RATTELSE_K3_TRANSITION_LINES', () => strike(SWAP)],
+  ])('%s: 409 naming the verifikat when the RPC refuses it', async (_door, rpc, code, send) => {
+    const refusal = { code: 'PT409', message: code, hint: 'reverse it (storno)', details: ENTRY_ID }
+    mockServiceClient.mockReturnValue(makeClient({ company_members: OWNER, [`rpc:${rpc}`]: { data: null, error: refusal } }))
+    const res = await send()
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe(code)
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+    expect(body.error.message).toMatch(/övergången till K3/)
+  })
+
+  it('correct-metadata dry run: a new date of it is refused the same way, writing nothing', async () => {
+    const client = makeClient(previewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await metadata({ entry_date: '2026-06-30' }, '?dry_run=true')
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('JOURNAL_RATTELSE_K3_TRANSITION_DATE')
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+    expect(client.calls).toContainEqual({ table: 'k3_transitions', method: 'eq', args: ['journal_entry_id', ENTRY_ID] })
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('correct-metadata dry run: its text alone is previewed, without reading the transition', async () => {
+    const client = makeClient(previewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await metadata({ description: 'Övergång till K3 per 2026-01-01' }, '?dry_run=true')
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview).toMatchObject({ changed: true, new_entry_date: '2026-01-01' })
+    expect(client.calls.some((c) => c.table === 'k3_transitions')).toBe(false)
+  })
+
+  it('strike-lines dry run: it is refused before any line is read, writing nothing', async () => {
+    const client = makeClient(previewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await strike(SWAP, '?dry_run=true')
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('JOURNAL_RATTELSE_K3_TRANSITION_LINES')
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+    expect(client.calls.some((c) => c.table === 'journal_entry_lines')).toBe(false)
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('both dry runs: a system verifikat no transition names is previewed as before', async () => {
+    const free = { data: null, error: null }
+    mockServiceClient.mockReturnValue(makeClient(previewTables(free)))
+    const moved = await metadata({ entry_date: '2026-06-30' }, '?dry_run=true')
+    expect(moved.status).toBe(200)
+    expect((await moved.json()).data.preview).toMatchObject({ changed: true, new_entry_date: '2026-06-30' })
+
+    mockServiceClient.mockReturnValue(makeClient(previewTables(free)))
+    const struck = await strike(SWAP, '?dry_run=true')
+    expect(struck.status).toBe(200)
+    expect((await struck.json()).data.preview.struck_lines).toEqual([expect.objectContaining({ id: LINE_A })])
+  })
+
+  it('both dry runs fail closed when the transition cannot be read', async () => {
+    const failing = { data: null, error: { code: '08006', message: 'connection reset' } }
+    mockServiceClient.mockReturnValue(makeClient(previewTables(failing)))
+    expect((await (await metadata({ entry_date: '2026-06-30' }, '?dry_run=true')).json()).error.code).toBe('JOURNAL_RATTELSE_FAILED')
+    mockServiceClient.mockReturnValue(makeClient(previewTables(failing)))
+    expect((await (await strike(SWAP, '?dry_run=true')).json()).error.code).toBe('JOURNAL_RATTELSE_FAILED')
+  })
+
+  it('both dry runs: an ordinary verifikat never reads the transition', async () => {
+    const client = makeClient(strikePreviewTables())
+    mockServiceClient.mockReturnValue(client)
+    expect((await metadata({ entry_date: '2026-09-11' }, '?dry_run=true')).status).toBe(200)
+    expect((await strike(SWAP, '?dry_run=true')).status).toBe(200)
+    expect(client.calls.some((c) => c.table === 'k3_transitions')).toBe(false)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// The storno track of the K3 transition's verifikat
+// ---------------------------------------------------------------------------
+
+// A move to another date is a storno and a copy: on the verifikat a booked
+// K3 transition was posted with, the storno would open the transition again
+// and the copy book its adjustment beside it once it is booked again
+// (lib/core/bookkeeping/own-correction-flow.ts). recordateEntry refuses it
+// before anything is written, and the dry run (v1 ?dry_run=true and the MCP
+// staging of gnubok_redate_entry) reads the same pointer, so nothing that
+// could only fail is staged. Återför stays the way.
+describe("POST /journal-entries/:id/redate: the K3 transition's verifikat", () => {
+  const post = (body: unknown, query = '') =>
+    redate(request(`${BASE}/${ENTRY_ID}/redate${query}`, { method: 'POST', body: JSON.stringify(body) }), entryParams)
+  const TRANSITION = {
+    ...POSTED,
+    description: 'Övergång till K3 (BFNAR 2012:1 kap. 35)',
+    entry_date: '2026-01-01',
+    source_type: 'system',
+    source_id: null,
+    correction_of_id: null,
+    reverses_id: null,
+    lines: [
+      { account_number: '2091', debit_amount: 20600, credit_amount: 0, line_description: null, currency: 'SEK', amount_in_currency: null, dimensions: {}, sort_order: 0 },
+      { account_number: '2240', debit_amount: 0, credit_amount: 20600, line_description: null, currency: 'SEK', amount_in_currency: null, dimensions: {}, sort_order: 1 },
+    ],
+  }
+  const NAMED = { data: { id: 'k3t-1' }, error: null }
+  /** The tables the redate preview reads, the transition naming the verifikat (or not). */
+  const previewTables = (pointer: Resp = NAMED) => ({
+    company_members: OWNER,
+    journal_entries: { data: TRANSITION, error: null },
+    company_settings: NO_LOCK,
+    fiscal_periods: { data: { id: PERIOD_ID, is_closed: false, locked_at: null }, error: null },
+    k3_transitions: pointer,
+    chart_of_accounts: { data: [{ account_number: '2091' }, { account_number: '2240' }], error: null },
+  })
+
+  it('a dry run refuses it with 409 naming the verifikat, and writes nothing', async () => {
+    const client = makeClient(previewTables())
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ new_entry_date: '2026-06-30' }, '?dry_run=true')
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('K3_TRANSITION_CORRECTION_OWN_FLOW')
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+    expect(body.error.message).toMatch(/övergången till K3.*Återför det med storno/)
+    expect(client.calls).toContainEqual({ table: 'k3_transitions', method: 'eq', args: ['journal_entry_id', ENTRY_ID] })
+    expect(recordateEntryMock).not.toHaveBeenCalled()
+    expect(wrote(client)).toBe(false)
+  })
+
+  it("the commit answers recordateEntry's refusal as the same 409", async () => {
+    mockServiceClient.mockReturnValue(makeClient({ company_members: OWNER }))
+    recordateEntryMock.mockRejectedValue(new K3TransitionCorrectionOwnFlowError(ENTRY_ID))
+    const res = await post({ new_entry_date: '2026-06-30' })
+    expect(res.status).toBe(409)
+    const body = await res.json()
+    expect(body.error.code).toBe('K3_TRANSITION_CORRECTION_OWN_FLOW')
+    expect(body.error.details).toEqual({ journal_entry_id: ENTRY_ID })
+  })
+
+  it('a dry run previews a system verifikat no transition names as before', async () => {
+    const client = makeClient(previewTables({ data: null, error: null }))
+    mockServiceClient.mockReturnValue(client)
+    const res = await post({ new_entry_date: '2026-06-30' }, '?dry_run=true')
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview).toMatchObject({ old_entry_date: '2026-01-01', new_entry_date: '2026-06-30' })
+    expect(wrote(client)).toBe(false)
+  })
+
+  it('a dry run fails closed when the transition cannot be read', async () => {
+    mockServiceClient.mockReturnValue(makeClient(previewTables({ data: null, error: { code: '08006', message: 'connection reset' } })))
+    const res = await post({ new_entry_date: '2026-06-30' }, '?dry_run=true')
+    expect(res.status).toBe(500)
+    expect((await res.json()).error.code).toBe('BOOKKEEPING_DATABASE_ERROR')
+  })
+
+  it('a dry run of an ordinary verifikat never reads the transition', async () => {
+    const client = makeClient({ ...previewTables(), journal_entries: { data: { ...TRANSITION, source_type: 'manual' }, error: null } })
+    mockServiceClient.mockReturnValue(client)
+    expect((await post({ new_entry_date: '2026-06-30' }, '?dry_run=true')).status).toBe(200)
+    expect(client.calls.some((c) => c.table === 'k3_transitions')).toBe(false)
   })
 })

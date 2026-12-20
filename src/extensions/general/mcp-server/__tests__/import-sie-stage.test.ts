@@ -9,6 +9,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import { tools } from '../server'
+// The filed-momsperiod note (lib/pending-operations/filed-vat-note.ts, tested
+// there) reads the filing record at staging: stubbed, so the queued reads stay
+// the tool's own.
+vi.mock('@/lib/pending-operations/filed-vat-note', () => ({ stagedFiledVatNote: async () => null }))
 
 const importSie = tools.find((t) => t.name === 'gnubok_import_sie')!
 
@@ -214,7 +218,7 @@ describe('gnubok_import_sie: stage-time validation', () => {
         supabase as never,
         { type: 'api_key' },
       ),
-    ).rejects.toThrow(/ogiltig/i)
+    ).rejects.toMatchObject({ code: 'SIE_PARSE_VALIDATION_FAILED', message: expect.stringMatching(/invalid/i) })
   })
 
   it('rejects required-field gaps before parsing', async () => {

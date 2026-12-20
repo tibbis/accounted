@@ -38,6 +38,7 @@ import {
 } from '@/lib/auth/api-keys'
 import { toError } from '@/lib/errors/to-error'
 import { createLogger } from '@/lib/logger'
+import { readFormOr400 } from '@/lib/api/read-form'
 
 const log = createLogger('mcp-oauth/authorize')
 
@@ -119,6 +120,7 @@ function verifyScopeBinding(scopeParam: string, signature: string): boolean {
   try {
     presentedBuf = Buffer.from(signature, 'base64url')
   } catch {
+    // A signature that does not decode cannot match: refused, never accepted.
     return false
   }
   if (expectedBuf.length !== presentedBuf.length) return false
@@ -1216,7 +1218,9 @@ export async function POST(request: Request) {
   }
 
   // Parse form body
-  const formData = await request.formData()
+  const read = await readFormOr400(request, log)
+  if (!read.ok) return read.response
+  const formData = read.form
   const consent = formData.get('consent')
 
   if (consent !== 'allow') {
@@ -1245,7 +1249,8 @@ export async function POST(request: Request) {
     let memberships: PickerCompany[]
     try {
       memberships = await listUserCompaniesForPicker(supabase, user.id, { activeCompanyId })
-    } catch {
+    } catch (err) {
+      log.error('consent companies read failed', toError(err))
       return errorRedirect(
         request,
         redirectUri,

@@ -108,6 +108,7 @@
     "event-log"
   ],
   "invoice.created": [
+    "customer-invoice-retro-match",
     "event-log",
     "webhooks"
   ],
@@ -123,6 +124,7 @@
     "ext:stripe"
   ],
   "invoice.sent": [
+    "customer-invoice-retro-match",
     "event-log",
     "webhooks"
   ],
@@ -131,7 +133,8 @@
   ],
   "journal_entry.committed": [
     "event-log",
-    "webhooks"
+    "webhooks",
+    "product-outcomes"
   ],
   "journal_entry.corrected": [
     "unlearn-on-reversal",
@@ -141,6 +144,7 @@
   ],
   "journal_entry.reversed": [
     "unlearn-on-reversal",
+    "tax-account-row-follows-correction",
     "accrual-origin-reversal",
     "event-log",
     "webhooks"
@@ -168,6 +172,27 @@
   ],
   "mcp.workflow_started": [
     "event-log"
+  ],
+  "nyehandel.connected": [
+    "suggestion-detectors"
+  ],
+  "pending_operation.approved": [
+    "event-log",
+    "webhooks",
+    "product-outcomes"
+  ],
+  "pending_operation.created": [
+    "event-log",
+    "webhooks"
+  ],
+  "pending_operation.failed": [
+    "event-log",
+    "webhooks"
+  ],
+  "pending_operation.rejected": [
+    "event-log",
+    "webhooks",
+    "product-outcomes"
   ],
   "period.lock_date_changed": [
     "event-log",

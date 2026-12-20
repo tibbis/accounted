@@ -6,7 +6,8 @@ import { eventBus } from '@/lib/events/bus'
 import { logMatchEvent } from '@/lib/invoices/match-log'
 import { descriptionMentionsReference, normalizeOcrReference } from '@/lib/invariants/reference-number'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { dbError } from '@/lib/errors/db-error'
+import { isLockNotAvailable, LOCKED_WRITE_RETRY_DELAYS_MS, retryWhileLocked } from '@/lib/supabase/retry-while-locked'
+import { dbError, errorCauseTag } from '@/lib/errors/db-error'
 import {
   hasLiveJournalEntryLink,
   isBankMovementEntry,
@@ -28,6 +29,7 @@ import { readCandidateSlices, type CandidateLineKey } from './candidate-slices'
 import { findOpeningBalanceFloor, sumAccountBalance } from './gl-balance'
 import { ID_READ_CHUNK, MAX_BANK_ROW_SPLIT } from './limits'
 import { DEFAULT_SETTLEMENT_ACCOUNT } from './cash-account-scope'
+import { mergeRejectedPairs, readRejectedPairs, readVouchersOfRejectedInvoices, type RejectedPairs } from './rejected-pairs'
 import { linkBasisForReconciliationMethod, type LinkEvidence } from '@/lib/links/link-basis'
 import { linkBasisColumns, type LinkBasisInput } from '@/lib/links/stamp'
 import { learnFromBankLink, learnFromBankLinks, type BankLinkToLearn } from '@/lib/transactions/link-learning'
@@ -130,6 +132,9 @@ export const DEFAULT_UNATTENDED_CONFIDENCE_THRESHOLD = 0.9
  * the rule and never a second number.
  */
 export const MATCH_DATE_RANGE_DAYS = 5
+
+/** How far apart a bank row and a verifikat line may be dated when an OCR or reference ties them (auto_reference). */
+export const REFERENCE_MATCH_RANGE_DAYS = 90
 
 /**
  * Within this many days an amount match is a close one (auto_date_range at 0.85); from here
@@ -413,6 +418,16 @@ export interface ReconciliationOptions {
    */
   onlyJournalEntryIds?: readonly string[]
   /**
+   * Leave out every pair a person has turned down (rejected-pairs.ts): the row
+   * is neither linked to that verifikat nor gets it as a proposal again, and
+   * takes the next one that fits, or none. Off unless asked for: every other
+   * run proposes such a pair again. A verifikat that paid a supplier invoice
+   * turned down for the row is left out in every run, asked for or not. For the run that then marks the rows no
+   * verifikat fits (lib/transactions/previous-system-rows.ts), where the
+   * proposal a person said no to would hold its row back every time.
+   */
+  skipRejectedPairs?: boolean
+  /**
    * Server-side confidence floor for the apply path (0..1; out-of-range values
    * are clamped, mirroring gnubok_auto_match_period). Matches below it are NOT
    * applied: they stay in `matches` and are counted in skippedBelowThreshold.
@@ -622,6 +637,9 @@ export function tryReconcileTransaction(
 
     const amountMatches = Math.abs(Math.abs(txAmount) - Math.abs(lineAmount)) < 0.005
     const fuzzyAmountMatches = Math.abs(Math.abs(txAmount) - Math.abs(lineAmount)) <= 0.01
+    // Every pass below needs the amount, and nearly every pair of a run fails
+    // it: the dates are read only for a line whose amount fits.
+    if (!fuzzyAmountMatches) continue
     const exactDateMatch = txDate === line.entry_date
     const dateWithinRange = isDateWithinRange(txDate, line.entry_date, MATCH_CLOSE_DATE_RANGE_DAYS)
     const dateWithinWideRange = isDateWithinRange(txDate, line.entry_date, MATCH_DATE_RANGE_DAYS)
@@ -630,7 +648,7 @@ export function tryReconcileTransaction(
     // charges (same description, same amount, different year). Never cross-year.
     const referenceMatch =
       hasOcrReferenceMatch(txReference, line) &&
-      isDateWithinRange(txDate, line.entry_date, 90)
+      isDateWithinRange(txDate, line.entry_date, REFERENCE_MATCH_RANGE_DAYS)
 
     let method: ReconciliationMethod | null = null
     let confidence = 0
@@ -673,6 +691,9 @@ export function tryReconcileTransaction(
 // Batch reconciliation
 // ============================================================
 
+/** For a run that proposes a rejected verifikat again (ReconciliationOptions.skipRejectedPairs). */
+const NONE_REJECTED: RejectedPairs = new Map()
+
 /**
  * Run auto-reconciliation for all unmatched transactions.
  * Fetches data, runs 4-pass matching, optionally applies matches.
@@ -693,6 +714,7 @@ export async function runReconciliation(
     includeUnassigned = true,
     applyOnly,
     onlyJournalEntryIds,
+    skipRejectedPairs = false,
     confidenceThreshold,
     persistSuggestions = false,
   } = options
@@ -760,9 +782,12 @@ export async function runReconciliation(
       openAmountByEntry(await fetchUnlinkedGLLines(supabase, companyId, accountNumber, from, to), currency),
   )
   const candidateLines = glLines.filter((line) => !settlements.settled.has(line.journal_entry_id))
+  const rowIds = transactions.map((tx) => tx.id)
+  const rejectedVouchers = skipRejectedPairs ? await readRejectedPairs(supabase, companyId, rowIds) : NONE_REJECTED
+  const rejected = mergeRejectedPairs(await readVouchersOfRejectedInvoices(supabase, companyId, rowIds), rejectedVouchers)
 
   // Run greedy matching, highest confidence first
-  let matches = matchWithSecondLegs(transactions, candidateLines, currency)
+  let matches = matchWithSecondLegs(transactions, candidateLines, currency, rejected, rejectedVouchers)
 
   // A run for named verifikat keeps their matches only, after the full run
   // has assigned every row, and none that a row or a verifikat rivals: see
@@ -770,7 +795,7 @@ export async function runReconciliation(
   if (onlyJournalEntryIds) {
     const wanted = new Set(onlyJournalEntryIds)
     matches = matches.filter(
-      (m) => wanted.has(m.glLine.journal_entry_id) && isUnrivalledMatch(m, transactions, candidateLines, currency),
+      (m) => wanted.has(m.glLine.journal_entry_id) && isUnrivalledMatch(m, transactions, candidateLines, currency, rejectedVouchers),
     )
   }
 
@@ -820,8 +845,18 @@ export async function runReconciliation(
   let applied = 0
   let errors = 0
   const appliedLinks: BankLinkToLearn[] = []
+  // A link to an imported verifikat meets guard_sie_held_attachment, which
+  // refuses it for the moment an SIE import of the company holds the year
+  // (55P03). Counted failed, the row stayed open next to the verifikat that
+  // books it: the post-sync sweep never comes back to it. So the write is
+  // tried again once the import lets go (retryWhileLocked), but a run tries
+  // again after at most one round of waits in all, whichever rows they fall
+  // on: about half a minute per run, never half a minute per row. After that
+  // a refused link is counted at once.
+  let lockRetriesLeft = LOCKED_WRITE_RETRY_DELAYS_MS.length
 
   for (const match of toApply) {
+    const journalEntryId = match.glLine.journal_entry_id
     try {
       // .is('journal_entry_id', null) is an optimistic-lock guard: if a
       // concurrent user (or another surface) linked this transaction between
@@ -838,20 +873,51 @@ export async function runReconciliation(
           ? { reference: String(match.transaction.reference).slice(0, 200) }
           : {}),
       }
-      const { data: updatedRows, error } = await supabase
-        .from('transactions')
-        .update({
-          journal_entry_id: match.glLine.journal_entry_id,
-          reconciliation_method: match.method,
-          is_business: true,
-          ...linkBasisColumns(applyOnly ? 'user_confirmed' : linkBasisForReconciliationMethod(match.method), evidence),
+      const link = async () => {
+        const answer = await supabase
+          .from('transactions')
+          .update({
+            journal_entry_id: journalEntryId,
+            reconciliation_method: match.method,
+            is_business: true,
+            ...linkBasisColumns(applyOnly ? 'user_confirmed' : linkBasisForReconciliationMethod(match.method), evidence),
+          })
+          .eq('id', match.transaction.id)
+          .eq('company_id', companyId)
+          .is('journal_entry_id', null)
+          .select('id')
+        if (isLockNotAvailable(answer.error)) throw dbError(answer.error, null)
+        return answer
+      }
+      // After a wait the link is written only while the run has a try left
+      // and the bank link core still takes the pair: the row still open, the
+      // verifikat still posted with room on its bank leg. The import may have
+      // reversed it, and another row may have taken it meanwhile.
+      const stillWanted = async () => {
+        if (lockRetriesLeft === 0) return false
+        lockRetriesLeft--
+        const pair = await prepareBankLink(supabase, companyId, {
+          transactionId: match.transaction.id,
+          journalEntryId,
+          accountNumber,
+          txColumns: '*',
         })
-        .eq('id', match.transaction.id)
-        .eq('company_id', companyId)
-        .is('journal_entry_id', null)
-        .select('id')
+        return pair.ok
+      }
+      const { data: updatedRows, error } = lockRetriesLeft > 0 ? await retryWhileLocked(link, stillWanted, () => lockRetriesLeft > 0) : await link()
 
       if (error || !updatedRows || updatedRows.length === 0) {
+        // Zero rows is a race (the row was linked meanwhile); an error is a
+        // refusal nobody else sees, so it is logged.
+        if (error) {
+          log.warn('auto-reconciliation link refused', {
+            companyId,
+            transactionId: match.transaction.id,
+            journalEntryId,
+            code: error.code ?? null,
+            message: error.message,
+          })
+        }
         errors++
       } else {
         applied++
@@ -883,7 +949,14 @@ export async function runReconciliation(
           // Event emission is non-critical
         }
       }
-    } catch {
+    } catch (error) {
+      log.warn('auto-reconciliation link failed', {
+        companyId,
+        transactionId: match.transaction.id,
+        journalEntryId,
+        code: errorCauseTag(error),
+        message: error instanceof Error ? error.message : String(error),
+      })
       errors++
     }
   }
@@ -1129,7 +1202,7 @@ export async function getReconciliationStatus(
   // split).
   const glPeriodMovement = glBalance - glOpeningBalance - beforeHistoryTotal
 
-  const difference = Math.round((bankTotal - glPeriodMovement) * 100) / 100
+  const difference = roundOre(bankTotal - glPeriodMovement)
 
   // The candidate RPCs project neither `currency` nor `amount_in_currency`, so
   // on a foreign account every line resolves to null and there is no sum to
@@ -1186,16 +1259,16 @@ export async function getReconciliationStatus(
 
   return {
     currency,
-    bank_transaction_total: Math.round(bankTotal * 100) / 100,
+    bank_transaction_total: roundOre(bankTotal),
     bank_transaction_inflow: roundOre(bankInflow),
     bank_transaction_outflow: roundOre(bankOutflow),
     bank_transaction_count: Number(facts.bank.count),
     ignored_transaction_total: roundOre(ignoredTotal),
     ignored_transaction_count: Number(facts.bank.ignored_count),
-    gl_1930_balance: openingBalanceKnown ? Math.round(glBalance * 100) / 100 : null,
-    gl_1930_period_movement: Math.round(glPeriodMovement * 100) / 100,
-    gl_1930_opening_balance: openingBalanceKnown ? Math.round(glOpeningBalance * 100) / 100 : null,
-    gl_1930_correction_adjustment: Math.round(glCorrectionAdjustment * 100) / 100,
+    gl_1930_balance: openingBalanceKnown ? roundOre(glBalance) : null,
+    gl_1930_period_movement: roundOre(glPeriodMovement),
+    gl_1930_opening_balance: openingBalanceKnown ? roundOre(glOpeningBalance) : null,
+    gl_1930_correction_adjustment: roundOre(glCorrectionAdjustment),
     difference,
     // Avstämt requires BOTH sides to hold: the totals agree AND nothing is left
     // unidentified. A zero net difference alone is not a reconciliation, two
@@ -1573,7 +1646,22 @@ export async function manualLink(
   })
   if (!written.ok) {
     if (written.race) return refused('LINK_RACE', 'Transaktionen är redan kopplad till en verifikation.')
-    return bankAnchorRefusal(written.error) ?? refused('WRITE_FAILED', 'Kunde inte koppla transaktionen. Försök igen.')
+    const anchorRefusal = bankAnchorRefusal(written.error)
+    if (anchorRefusal) return anchorRefusal
+    // Every other refusal of the write is logged with its code: the auto-link
+    // after an invoice link answers nobody, so it was seen nowhere. A year an
+    // SIE import holds for a moment (55P03) is among them, not waited out
+    // here: a migration links up to 2000 invoices in one loop. The import
+    // sweeps the year's open bank rows itself once it completes
+    // (lib/import/sie-post-import-sweep.ts).
+    log.warn('bank link write refused', {
+      companyId,
+      transactionId,
+      journalEntryId,
+      code: written.error?.code ?? null,
+      message: written.error?.message ?? null,
+    })
+    return refused('WRITE_FAILED', 'Kunde inte koppla transaktionen. Försök igen.')
   }
 
   // On a link someone chose, the row's underlag goes onto the verifikat it
@@ -1696,8 +1784,12 @@ export async function linkTransactionToVouchers(
     .select('*, transaction_voucher_links(journal_entry_id, role)')
     .eq('id', transactionId)
     .eq('company_id', companyId)
-    .single()
-  if (txError || !txRow) {
+    .maybeSingle()
+  // A failed read is not a missing row; an id that is no uuid (22P02) is.
+  if (txError && txError.code !== '22P02') {
+    return refused('WRITE_FAILED', 'Kunde inte läsa transaktionen. Försök igen.')
+  }
+  if (!txRow) {
     return refused('TRANSACTION_NOT_FOUND', 'Transaktionen kunde inte hittas.')
   }
   const { transaction_voucher_links: junctionRows, ...tx } = txRow as Record<string, unknown> & {
@@ -1742,6 +1834,7 @@ export async function linkTransactionToVouchers(
   }
   const paymentAnchor = (paymentAnchors ?? [])[0] as { journal_entry_id: string | null } | undefined
   if (paymentAnchor) {
+    // read-error-ignored: the voucher only labels a refusal given either way; unread, the message names no voucher
     const { data: holder } = paymentAnchor.journal_entry_id
       ? await supabase
           .from('journal_entries')
@@ -1761,12 +1854,15 @@ export async function linkTransactionToVouchers(
   // as manualLink). Sibling-ledger re-pointing is deliberately not offered on
   // the split path: every verifikat must carry its line on this account.
   if (typeof tx.cash_account_id === 'string') {
-    const { data: txCa } = await supabase
+    const { data: txCa, error: txCaError } = await supabase
       .from('cash_accounts')
       .select('ledger_account')
       .eq('id', tx.cash_account_id)
       .eq('company_id', companyId)
       .maybeSingle()
+    if (txCaError) {
+      return refused('WRITE_FAILED', 'Kunde inte läsa transaktionens bankkonto. Försök igen.')
+    }
     if (txCa?.ledger_account && txCa.ledger_account !== accountNumber) {
       return refused('TRANSACTION_OTHER_ACCOUNT', `Transaktionen hör till ${txCa.ledger_account}, inte ${accountNumber}`)
     }
@@ -1783,11 +1879,12 @@ export async function linkTransactionToVouchers(
     source_type?: string | null
   }> = []
   for (const part of idParts) {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('journal_entries')
       .select('id, status, voucher_series, voucher_number, source_type')
       .eq('company_id', companyId)
       .in('id', part)
+    if (error) return refused('WRITE_FAILED', 'Kunde inte läsa verifikaten. Försök igen.')
     entries.push(...((data ?? []) as typeof entries))
   }
   const entryById = new Map(entries.map((e) => [e.id, e]))
@@ -1815,11 +1912,12 @@ export async function linkTransactionToVouchers(
   const currency = typeof tx.currency === 'string' && tx.currency ? tx.currency : 'SEK'
   const lines: Array<LedgerLineAmount & { journal_entry_id: string }> = []
   for (const part of idParts) {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('journal_entry_lines')
       .select('journal_entry_id, debit_amount, credit_amount, currency, amount_in_currency')
       .in('journal_entry_id', part)
       .eq('account_number', accountNumber)
+    if (error) return refused('WRITE_FAILED', 'Kunde inte läsa verifikatens rader. Försök igen.')
     lines.push(...((data ?? []) as typeof lines))
   }
   const netByEntry = new Map<string, number | null>()
@@ -2063,11 +2161,14 @@ export async function unlinkReconciliation(
   // previous_journal_entry_id are never null for a split row.
   const previousJournalEntryIds: string[] = tx.journal_entry_id ? [tx.journal_entry_id as string] : []
   if (!tx.journal_entry_id) {
-    const { data: junctionRows } = await supabase
+    const { data: junctionRows, error: junctionError } = await supabase
       .from('transaction_voucher_links')
       .select('journal_entry_id')
       .eq('company_id', companyId)
       .eq('transaction_id', transactionId)
+    if (junctionError) {
+      return { success: false, code: 'DB_ERROR', error: 'Failed to read transaction links', cause: junctionError }
+    }
     for (const row of (junctionRows ?? []) as Array<{ journal_entry_id: string }>) {
       previousJournalEntryIds.push(row.journal_entry_id)
     }
@@ -2155,7 +2256,10 @@ interface CashAccountInfo {
  *     bank accounts, or an AR/AP reclass with none, is left alone), and
  *   • exactly ONE unbooked, non-ignored transaction on that account matches the
  *     bank movement (same amount within tolerance, same direction) inside a
- *     tight date window.
+ *     tight date window, and
+ *   • no person has turned down, for that transaction, a supplier invoice the
+ *     voucher paid (rejected-pairs.ts). A dismissed row still counts as a match
+ *     above: the answer never makes another row the only one left.
  * Anything else is left untouched: the user can still match it by hand from the
  * Transactions list. The link itself uses manualLink (no new journal entry, no
  * JE mutation), so this is a reconciliation link, never a second booking.
@@ -2186,30 +2290,32 @@ export async function autoReconcileTransactionForLinkedVoucher(
   const holders = held.holders.get(journalEntryId) ?? []
 
   // 2. Load the voucher (must be posted) and its lines.
-  const { data: entry } = await supabase
+  const { data: entry, error: entryError } = await supabase
     .from('journal_entries')
     .select('id, entry_date, status')
     .eq('id', journalEntryId)
     .eq('company_id', companyId)
     .maybeSingle()
-  if (!entry || entry.status !== 'posted' || !entry.entry_date) return null
+  if (entryError || !entry || entry.status !== 'posted' || !entry.entry_date) return null
 
   // currency + amount_in_currency: this path PERSISTS a reconciliation link, so
   // the bank movement it compares against must be in the cash account's own
   // currency. Without them a 100 EUR voucher leg was compared as its 1150 SEK
   // debit figure, and any unbooked 1150 EUR row on the account looked like the
   // settlement. See ledgerLineAmountIn.
-  const { data: lines } = await supabase
+  const { data: lines, error: linesError } = await supabase
     .from('journal_entry_lines')
     .select('account_number, debit_amount, credit_amount, currency, amount_in_currency')
     .eq('journal_entry_id', journalEntryId)
-  if (!lines || lines.length === 0) return null
+  if (linesError || !lines || lines.length === 0) return null
 
   // 3. Which BAS codes carry a bank feed? cash_accounts is the source of truth.
-  const { data: cashAccounts } = await supabase
+  const { data: cashAccounts, error: cashAccountsError } = await supabase
     .from('cash_accounts')
     .select('id, ledger_account, currency, is_primary')
     .eq('company_id', companyId)
+  // Unread accounts are not none: 1930 would stand in for every account.
+  if (cashAccountsError) return null
 
   const cashByAccount = new Map<string, CashAccountInfo>()
   for (const raw of (cashAccounts ?? []) as Array<{
@@ -2255,6 +2361,8 @@ export async function autoReconcileTransactionForLinkedVoucher(
   // it, linked before the invoice was (a sweep, a typed verifikat linked at
   // posting), still gets the invoice tag the link below writes (#204).
   if (holders.length > 0) {
+    // Nor the tag of an invoice a person has turned down for that row.
+    if (options.supplierInvoiceId && (await paidRejectedInvoice(supabase, companyId, holders.map((h) => h.transactionId), journalEntryId))) return null
     await tagHeldBankRow(supabase, companyId, userId, journalEntryId, holders, {
       cashAccountId: cashAccount.id,
       currency: cashAccount.currency,
@@ -2280,7 +2388,8 @@ export async function autoReconcileTransactionForLinkedVoucher(
     cashAccount.currency,
     cashAccount.isPrimary,
   )
-  const { data: candidates } = await candQuery
+  const { data: candidates, error: candidatesError } = await candQuery
+  if (candidatesError) return null
 
   const matches = (
     (candidates ?? []) as Array<{ id: string; amount: number; transaction_voucher_links?: Array<{ role?: string | null }> | null }>
@@ -2293,6 +2402,7 @@ export async function autoReconcileTransactionForLinkedVoucher(
   // Two same-amount unbooked lines near the same date → don't guess.
   if (matches.length !== 1) return null
   const transactionId = matches[0].id
+  if (await paidRejectedInvoice(supabase, companyId, [transactionId], journalEntryId)) return null
 
   // 5. Reconcile via the exact path Bankavstämning uses (manualLink re-validates
   //    posted status, the cash-account line, and the not-already-linked guard,
@@ -2337,6 +2447,17 @@ export async function autoReconcileTransactionForLinkedVoucher(
   })
 
   return { linkedTransactionId: transactionId }
+}
+
+/** Whether the verifikat paid a supplier invoice a person has turned down for one of these rows. Throws on a failed read. */
+async function paidRejectedInvoice(
+  supabase: SupabaseClient,
+  companyId: string,
+  transactionIds: string[],
+  journalEntryId: string,
+): Promise<boolean> {
+  const rejected = await readVouchersOfRejectedInvoices(supabase, companyId, transactionIds)
+  return [...rejected.values()].some((vouchers) => vouchers.has(journalEntryId))
 }
 
 /**
@@ -2566,24 +2687,22 @@ export async function fetchGLLinesForMatching(
 ): Promise<GLLineForMatching[]> {
   // get_account_gl_lines_for_matching's rows (bank_account_candidate_entries,
   // then bank_account_candidate_lines), all of them in its chronological
-  // order, for the same reasons as fetchUnlinkedGLLines.
-  let data: GLLineForMatching[]
-  try {
-    data = await readCandidateLines<GLLineForMatching>(
-      supabase,
-      'bank_account_candidate_entries',
-      'bank_account_candidate_lines',
-      {
-        p_company_id: companyId,
-        p_account_number: accountNumber,
-        p_date_from: dateFrom || null,
-        p_date_to: dateTo || null,
-        p_include_matched: includeMatched,
-      },
-    )
-  } catch {
-    return []
-  }
+  // order, for the same reasons as fetchUnlinkedGLLines. A failed read throws:
+  // an empty list reads as "no verifikat to match", which invites booking the
+  // bank row a second time, and a settlement re-check that read nothing would
+  // call every cut settlement broken.
+  const data = await readCandidateLines<GLLineForMatching>(
+    supabase,
+    'bank_account_candidate_entries',
+    'bank_account_candidate_lines',
+    {
+      p_company_id: companyId,
+      p_account_number: accountNumber,
+      p_date_from: dateFrom || null,
+      p_date_to: dateTo || null,
+      p_include_matched: includeMatched,
+    },
+  )
   // count(*) can arrive as a bigint string over the wire: coerce defensively.
   return data.map((line) => ({
     ...line,
@@ -2633,22 +2752,41 @@ function isDateWithinRange(date1: string, date2: string, dayRange: number): bool
 }
 
 /**
+ * The match of one row and one line in a run, or null. A pair a person has
+ * turned down (`rejected`: the verifikat itself, or a supplier invoice it
+ * paid) is none.
+ */
+function matchLine(
+  transaction: Transaction,
+  line: UnlinkedGLLine,
+  expectedCurrency: string,
+  rejected: RejectedPairs,
+): ReconciliationMatch | null {
+  const match = tryReconcileTransaction(transaction, [line], expectedCurrency)
+  return match && rejected.get(transaction.id)?.has(line.journal_entry_id) ? null : match
+}
+
+/**
  * Whether nothing in the run fits either side of a match as well as its own
  * pair does: no other open row fits the verifikat's line at this confidence
  * or higher, and no line of another verifikat fits the row at this
  * confidence or higher. Two rows of one amount on one date, or two unlinked
  * verifikat that both book the row, are a choice for a person
  * (the rule autoReconcileTransactionForLinkedVoucher keeps for the invoice
- * door: two same-amount rows near the date, don't guess).
+ * door: two same-amount rows near the date, don't guess). A verifikat turned
+ * down for the row (`rejectedVouchers`) is no rival. A pair held back for a
+ * dismissed supplier invoice still is: the dismissal says what the row did not
+ * pay, and leaves what it did pay, and which row did, to a person.
  */
 function isUnrivalledMatch(
   match: ReconciliationMatch,
   transactions: Transaction[],
   glLines: UnlinkedGLLine[],
   expectedCurrency: string,
+  rejectedVouchers: RejectedPairs,
 ): boolean {
   const fitsAsWell = (tx: Transaction, line: UnlinkedGLLine) =>
-    (tryReconcileTransaction(tx, [line], expectedCurrency)?.confidence ?? 0) >= match.confidence
+    (matchLine(tx, line, expectedCurrency, rejectedVouchers)?.confidence ?? 0) >= match.confidence
   const rivalRow = transactions.some((tx) => tx.id !== match.transaction.id && fitsAsWell(tx, match.glLine))
   if (rivalRow) return false
   return !glLines.some(
@@ -2674,17 +2812,19 @@ function matchWithSecondLegs(
   transactions: Transaction[],
   glLines: UnlinkedGLLine[],
   expectedCurrency: string,
+  rejected: RejectedPairs,
+  rejectedVouchers: RejectedPairs,
 ): ReconciliationMatch[] {
-  const matches = greedyMatch(transactions, glLines.filter((line) => !line.linked_elsewhere), expectedCurrency)
+  const matches = greedyMatch(transactions, glLines.filter((line) => !line.linked_elsewhere), expectedCurrency, rejected)
   const secondLegs = glLines.filter((line) => line.linked_elsewhere)
   if (secondLegs.length === 0) return matches
   const wideByRow = new Map(matches.filter(isWideDateRangeMatch).map((m) => [m.transaction.id, m]))
   const taken = new Set(matches.filter((m) => !wideByRow.has(m.transaction.id)).map((m) => m.transaction.id))
   const leftOpen = transactions.filter((tx) => !taken.has(tx.id))
-  const legs = greedyMatch(leftOpen, secondLegs, expectedCurrency).filter(
+  const legs = greedyMatch(leftOpen, secondLegs, expectedCurrency, rejected).filter(
     (m) =>
       m.confidence > (wideByRow.get(m.transaction.id)?.confidence ?? 0) &&
-      isUnrivalledMatch(m, transactions, glLines, expectedCurrency),
+      isUnrivalledMatch(m, transactions, glLines, expectedCurrency, rejectedVouchers),
   )
   const displaced = new Set(legs.map((m) => m.transaction.id))
   return [...matches.filter((m) => !(wideByRow.has(m.transaction.id) && displaced.has(m.transaction.id))), ...legs]
@@ -2697,7 +2837,8 @@ function matchWithSecondLegs(
 function greedyMatch(
   transactions: Transaction[],
   glLines: UnlinkedGLLine[],
-  expectedCurrency: string = 'SEK',
+  expectedCurrency: string,
+  rejected: RejectedPairs,
 ): ReconciliationMatch[] {
   const usedTransactions = new Set<string>()
   const usedGLLines = new Set<string>()
@@ -2710,7 +2851,7 @@ function greedyMatch(
     if (tx.currency !== expectedCurrency) continue
 
     for (const line of glLines) {
-      const match = tryReconcileTransaction(tx, [line], expectedCurrency)
+      const match = matchLine(tx, line, expectedCurrency, rejected)
       if (match) {
         candidates.push(match)
       }

@@ -36,13 +36,24 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // verifikat is posted. The person reads them and confirms; the approval is
   // sent again with acknowledged_warnings, the guard runs again, and the
   // booking leaves a behandlingshistorik record of what was confirmed.
-  VOUCHER_NEEDS_CONFIRMATION: { operationTypes: ['create_voucher'] },
+  // post_draft_entry: the same guard on a draft, also after reads only
+  // (lib/operations/draft-posting.ts).
+  VOUCHER_NEEDS_CONFIRMATION: { operationTypes: ['create_voucher', 'post_draft_entry'] },
   // prepare_salary_payment_orders: a paid or booked run, or one with a
   // payment file, may have been paid another way. The service refuses after
   // reads only, before the draft payments are written. The person confirms
   // the pay has not left, and the approval is sent again with this code in
   // acknowledged_warnings (lib/operations/salary-run-bank-payment.ts).
   SALARY_RUN_BANK_PAYMENT_CONFIRMATION_REQUIRED: { operationTypes: ['prepare_salary_payment_orders'] },
+  // book_salary_run: no fiscal year covers the run's payment date (next
+  // year's first run, approved before that year is created). The walk
+  // answers it after reads only (bookingPeriodRefusal in
+  // lib/salary/book-run.ts), before the run's status moves, before the
+  // booking claim and before any verifikat. The person creates the year
+  // under Räkenskapsår, and the same proposal is right. The approvals page
+  // words it for a salary run: another operation type listed here needs
+  // its own words there.
+  NO_OPEN_PERIOD_FOR_DATE: { operationTypes: ['book_salary_run'], fixHref: '/settings/fiscal-years' },
   // The Skatteverket filings and skattekonto bookings: the person's BankID
   // session with Skatteverket is missing or has run out (they last about ten
   // hours). Answered before anything is sent or booked, and already kept
@@ -80,6 +91,11 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // outside the proposal; once it is done the same proposal is right. The
   // link opens the import history, where Fortsätt and Ångra import are.
   SIE_IMPORT_UNFINISHED: { operationTypes: ['import_sie'], fixHref: IMPORT_HISTORY_HREF },
+  // import_sie: the fiscal year is closed, or the books are locked through a
+  // date the file reaches (planSIEAppend, lib/import/sie-append.ts). Answered
+  // after reads only, before the file is archived or a job is queued. The
+  // person unlocks, and the same proposal is right.
+  SIE_IMPORT_PERIOD_LOCKED: { operationTypes: ['import_sie'], fixHref: '/settings/bookkeeping' },
   // create_transaction: the bank account on the row's ledger_account is
   // turned off and marked to be printed on invoices, which rows never turn
   // back on (reenableIfUnused in lib/cash-accounts/service.ts). Refused in

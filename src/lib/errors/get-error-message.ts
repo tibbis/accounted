@@ -37,6 +37,7 @@ import {
   loadErrorTexts,
   siCreateInvalidInputMessages,
 } from './structured-errors'
+import { EXTEND_FIRST_FISCAL_YEAR_SV } from './missing-fiscal-year'
 import { bankRowAlreadyBookedMessages } from './match-si-tx-already-booked'
 import { FOREIGN_KEY_REFUSAL_CODES, foreignKeyRefusal } from './foreign-key-refusal'
 import { DOCUMENT_PERIOD_LOCK_REFUSAL } from './document-period-lock-refusal'
@@ -341,6 +342,22 @@ const FINANCE_LEASE_NAMED_REFUSALS: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * The kontantmetoden cut-off's refusals to the button on Bokslut > Kontroll,
+ * each written where it is refused with the invoices or the filed VAT
+ * periods named (kontantmetod-cutoff-staging.ts).
+ */
+const KONTANTMETOD_CUTOFF_NAMED_REFUSALS: ReadonlySet<string> = new Set([
+  'KONTANTMETOD_CUTOFF_REFUSED',
+  'KONTANTMETOD_CUTOFF_VAT_PERIOD_FILED',
+  'KONTANTMETOD_CUTOFF_PERIOD_LOCKED',
+  'KONTANTMETOD_CUTOFF_ROWLESS_SUPPLIER_INVOICE',
+  'KONTANTMETOD_CUTOFF_INVOICE_NOT_CARRIABLE',
+  'KONTANTMETOD_LEGACY_COVERED',
+  'KONTANTMETOD_CUTOFF_ROT_PARTIAL_MANUAL',
+  'KONTANTMETOD_CUTOFF_PAID_BEFORE_POSTING_MANUAL',
+])
+
+/**
  * Whether `code` is registered but its entry is not in this runtime yet: in
  * the browser, a code outside FIRST_LOAD_ERROR_CODES in the moment before
  * the registry's sentences have arrived. The caller then answers with the
@@ -579,6 +596,30 @@ export function isSwedishUserMessage(message: string): boolean {
   return swedishPatterns.some((p) => p.test(message)) || looksLikeUserFacingSwedish(message)
 }
 
+/** The first three of a refusal's reasons, and how many more there are. */
+function firstThreeReasons(reasons: string[], locale: ErrorLocale): string {
+  const remaining = reasons.length - 3
+  return reasons.slice(0, 3).join(' ') + (remaining > 0
+    ? ` (+${remaining} ${locale === 'en' ? 'more' : 'till'})` : '')
+}
+
+/**
+ * The reader's sentence of each issue that carries one in both languages (the
+ * Peppol rules an invoice breaks, peppolIssueDetails). Null when none does: any
+ * other issue has a field and a message, and is read with its field.
+ */
+function bilingualIssueReasons(details: unknown, locale: ErrorLocale): string | null {
+  const issues = (details as { issues?: unknown } | null | undefined)?.issues
+  if (!Array.isArray(issues)) return null
+  const reasons = issues.flatMap((issue: unknown) => {
+    const { message_sv: sv, message_en: en } = (issue ?? {}) as { message_sv?: unknown; message_en?: unknown }
+    if (typeof sv !== 'string' || typeof en !== 'string') return []
+    const sentence = (locale === 'en' ? en : sv).trim()
+    return sentence ? [sentence] : []
+  })
+  return reasons.length > 0 ? firstThreeReasons(reasons, locale) : null
+}
+
 /**
  * Extract a user-friendly message from a Zod validation error shape.
  * Returns null if the error is not a Zod error.
@@ -709,6 +750,8 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
           )
         }
       } else {
+        const reasons = obj.code === 'VALIDATION_ERROR' ? bilingualIssueReasons(obj.details, locale) : null
+        if (reasons) return reasons
         if (locale === 'en' && typeof obj.message_en === 'string' && obj.message_en.trim()) {
           return obj.message_en
         }
@@ -755,6 +798,8 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       // The canonical envelope keeps Zod issues under error.details. Read
       // them before the generic VALIDATION_ERROR registry message in either locale.
       if (structured.code === 'VALIDATION_ERROR') {
+        const reasons = bilingualIssueReasons(structured.details, locale)
+        if (reasons) return reasons
         const details = structured.details as { issues?: unknown } | undefined
         if (Array.isArray(details?.issues)) {
           const messages = details.issues.flatMap((issue: unknown) => {
@@ -781,11 +826,7 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
             const message = item.message.slice(0, 500)
             return [field ? `${field}: ${message}` : message]
           })
-          if (messages.length) {
-            const remaining = messages.length - 3
-            return messages.slice(0, 3).join(' ') + (remaining > 0
-              ? ` (+${remaining} ${locale === 'en' ? 'more' : 'till'})` : '')
-          }
+          if (messages.length) return firstThreeReasons(messages, locale)
         }
       }
 
@@ -824,6 +865,16 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       const booked = typeof structured.code === 'string' ? bankRowAlreadyBookedMessages(structured.code, structured.details) : null
       if (booked) return locale === 'en' ? booked.message_en : booked.message_sv
 
+      // A verifikat that stands unlinked: the sentence says to open it, so it
+      // names which, unless the route already did.
+      if (structured.code === 'VOUCHER_POSTED_NOT_LINKED') {
+        const voucher = (structured.details as { voucher?: unknown } | undefined)?.voucher
+        const sentence = locale === 'en' ? structured.message_en : structured.message
+        if (typeof voucher === 'string' && typeof sentence === 'string' && !sentence.includes(voucher)) {
+          return locale === 'en' ? `${sentence} The voucher is ${voucher}.` : `${sentence} Verifikationen är ${voucher}.`
+        }
+      }
+
       // A refused re-date names each blocker (a verifikat, a lock date, a
       // filed declaration) in Swedish domain copy, and the blockers are what
       // the user can act on: an English UI gets the English lead with them,
@@ -854,17 +905,31 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       // refused while sending is off, waits for the provider or was declined,
       // an underlag file the import kept off a verifikat because its bytes
       // are already underlag on another (it names both), an invoice
-      // issued on a date no fiscal year covers (it names the date), and a
-      // finance lease the register refuses (it names the lease or the account).
+      // issued on a date no fiscal year covers (it names the date), a
+      // finance lease the register refuses (it names the lease or the
+      // account), and a giro payment Nordea takes from another account (it
+      // names that account), payments too far ahead to sign (it names the
+      // last day the bank takes), the kontantmetoden cut-off the year-end
+      // check prepares (it names the invoices or the filed VAT periods), and
+      // an attest policy whose project has no förattestant left (it names the
+      // project), and a supplier match that stopped after its storno (it names
+      // the reversed verifikat).
       if (
         locale === 'en' &&
         (FINANCE_LEASE_NAMED_REFUSALS.has(structured.code as string) ||
+          KONTANTMETOD_CUTOFF_NAMED_REFUSALS.has(structured.code as string) ||
           structured.code === 'SALARY_RUN_VACATION_PAY_UNDETERMINED' ||
           structured.code === 'SALARY_RUN_PAYMENT_FILE_MISSING_BANK_DETAILS' ||
           structured.code === 'DIGITAL_MAILBOX_SENDING_NOT_ACTIVE' ||
           structured.code === 'UNDERLAG_ALREADY_ELSEWHERE' ||
           structured.code === 'INVOICE_BOOK_NO_FISCAL_PERIOD' ||
           structured.code === 'PEPPOL_FISCAL_PERIOD_MISSING' ||
+          structured.code === 'PAYMENT_ORDERS_PLUSGIRO_ACCOUNT_REQUIRED' ||
+          structured.code === 'PAYMENT_DATE_TOO_FAR_AHEAD' ||
+          structured.code === 'PAYMENT_RELEASE_NEEDS_BANK_CHECK' ||
+          structured.code === 'ATTEST_PROJECT_NO_PRE_ATTESTER' ||
+          structured.code === 'MATCH_SI_PAYMENT_FAILED_AFTER_STORNO' ||
+          structured.code === 'MATCH_SI_ROW_TAKEN_AFTER_STORNO' ||
           structured.code === 'FORBIDDEN') &&
         typeof structured.message_en === 'string' &&
         structured.message_en.trim()
@@ -990,7 +1055,7 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
       }
 
       if (structured.code === 'NO_OPEN_PERIOD_FOR_DATE') {
-        return 'Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först.'
+        return `Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först, under Inställningar → Bokföring → Räkenskapsår. ${EXTEND_FIRST_FISCAL_YEAR_SV}`
       }
 
       // TARGET_PERIOD_CLOSED has no branch here: the registry's sentence (both
@@ -1091,6 +1156,13 @@ function mapErrorMessage(error: unknown, options: GetErrorMessageOptions): strin
           if (entry?.message_sv && !entry.thrown_message_sv) return entry.message_sv
         }
         return structured.message
+      }
+      // A refusal the browser found itself is a code with no sentence: the
+      // registry has one, as the English path above already answers.
+      if (typeof structured.code === 'string') {
+        if (awaitingRegistryText(structured.code)) return fallbackMessage(options)
+        const entry = getErrorEntry(structured.code)
+        if (entry?.message_sv) return entry.message_sv
       }
     }
 
@@ -1345,6 +1417,7 @@ export async function getResponseErrorMessage(
     const body = await response.json()
     return getErrorMessage(body, { context, statusCode: response.status, locale })
   } catch {
+    // The body is not JSON: the message comes from the status code alone.
     return getErrorMessage(null, { context, statusCode: response.status, locale })
   }
 }

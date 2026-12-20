@@ -24,9 +24,16 @@
  *   - assets_disposal_journal_entry_id_fkey: avyttring or utrangering.
  *   - accrual_schedule_installments_journal_entry_id_fkey: a periodisering's
  *     monthly upplösning (7 refusals).
- *   - accrual_schedules_origin_journal_entry_id_fkey: the invoice booking a
- *     periodisering starts from. Crediting the invoice cancels the schedule
- *     and reverses its upplösningar (cancelSchedulesForSource).
+ *   - accrual_schedules_origin_journal_entry_id_fkey: the verifikat a
+ *     periodisering starts from. The constraint does not say which kind of
+ *     plan, so the sentence answers both. A verifikat that books an invoice:
+ *     the credit cancels the invoice's own schedule and reverses its
+ *     upplösningar (cancelSchedulesForSource), but not a plan set up by hand
+ *     on that verifikat, which is undone by itself (cancelManualSchedule).
+ *     Any other verifikat: a storno cancels its plans set up by hand
+ *     (cancelManualSchedulesForOrigin), and never an invoice's. Such a plan is
+ *     undone by itself too when the origin is a storno, which reverseEntry
+ *     refuses, or when a posted month could not be reversed with it.
  *   - salary_runs_*_entry_id_fkey: the four verifikat a booked payroll run
  *     posts (2 refusals). The run's own storno (Korrigera lönekörning,
  *     gnubok_correct_salary_run, v1 POST /salary-runs/{id}/correct)
@@ -36,8 +43,9 @@
  *     after its payment file was generated. The file is räkenskapsinformation
  *     kept for seven years (migration 20260919105035), so the run stays
  *     (3 refusals).
- *   - salary_absence_days_carried_to_run_fkey and
- *     salary_worked_days_carried_to_run_fkey: a draft that late days from an
+ *   - salary_absence_days_carried_to_run_fkey,
+ *     salary_worked_days_carried_to_run_fkey and
+ *     salary_pay_inputs_carried_to_run_fkey: a draft that late days from an
  *     earlier, already paid period are carried to (migration 20261125183000).
  *     Deleting it would leave the days deducted by no run, so the days go
  *     first (lib/salary/late-days.ts).
@@ -123,12 +131,11 @@ const ACCRUAL_RELEASE_VOUCHER: MappedRefusal = {
 const ACCRUAL_ORIGIN_VOUCHER: MappedRefusal = {
   code: 'JOURNAL_ENTRY_DELETE_BLOCKED_BY_REGISTER',
   register: 'accrual_origin',
-  sv: 'Verifikatet bokför en faktura som periodiseras och kan inte raderas. Kreditera fakturan i stället, så avbryts periodiseringen.',
-  en: 'This voucher books an invoice that is being accrued and cannot be deleted. Credit the invoice instead, which cancels the accrual.',
+  sv: 'En periodisering utgår från verifikatet, så det kan inte raderas. Om verifikatet bokför en faktura krediterar du fakturan, annars återför du verifikatet med storno. Ligger en periodisering som lagts upp för hand kvar ångrar du den under Periodiseringar.',
+  en: 'An accrual starts from this voucher, so it cannot be deleted. If the voucher books an invoice, credit the invoice, otherwise reverse the voucher (storno). If an accrual set up by hand is still there, undo it under Accruals.',
   remediation: {
     description:
-      'Credit the invoice this voucher books (gnubok_credit_supplier_invoice for a supplier invoice, gnubok_credit_invoice for a customer invoice). Crediting cancels the accrual schedule and reverses its posted releases.',
-    tool: 'gnubok_credit_supplier_invoice',
+      'A voucher that books an invoice: credit the invoice (gnubok_credit_supplier_invoice for a supplier invoice, gnubok_credit_invoice for a customer invoice), which cancels the accrual schedule the invoice set up and reverses its posted releases. An accrual set up by hand on that voucher is not cancelled by the credit: undo it with gnubok_cancel_accrual_schedule. Any other voucher: reverse it with storno (gnubok_reverse_journal_entry), which cancels the accrual set up by hand and reverses its posted releases. A voucher that is itself a storno cannot be reversed, and a release that could not be reversed leaves the accrual active: undo an accrual set up by hand with gnubok_cancel_accrual_schedule in both cases. The voucher stays either way.',
   },
 }
 const PAYROLL_VOUCHER: MappedRefusal = {
@@ -176,6 +183,15 @@ const PAYROLL_RUN_WITH_LATE_HOURS: MappedRefusal = {
   },
 }
 
+/** The same refusal when pay inputs from another system are what is carried to the run. */
+const PAYROLL_RUN_WITH_LATE_PAY_INPUTS: MappedRefusal = {
+  ...PAYROLL_RUN_WITH_LATE_DAYS,
+  remediation: {
+    description:
+      'Pay inputs from an earlier, already paid or declared period are carried to this draft run (carried_to_run_id) and would be paid by no run without it. Delete those rows first (DELETE /api/v1/companies/{companyId}/salary/pay-inputs for their source and dates; list them with GET /salary/pay-inputs), then delete the run, or keep it.',
+  },
+}
+
 const DOCUMENT_ON_TRANSACTION: MappedRefusal = {
   code: 'DOCUMENT_DELETE_BLOCKED_BY_TRANSACTION',
   register: 'bank_transaction',
@@ -199,6 +215,7 @@ const MAPPED_REFUSALS: Record<string, MappedRefusal> = {
   salary_payment_files_salary_run_id_fkey: PAYROLL_RUN_WITH_PAYMENT_FILE,
   salary_absence_days_carried_to_run_fkey: PAYROLL_RUN_WITH_LATE_DAYS,
   salary_worked_days_carried_to_run_fkey: PAYROLL_RUN_WITH_LATE_HOURS,
+  salary_pay_inputs_carried_to_run_fkey: PAYROLL_RUN_WITH_LATE_PAY_INPUTS,
   transactions_document_id_fkey: DOCUMENT_ON_TRANSACTION,
 }
 

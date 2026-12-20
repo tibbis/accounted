@@ -8,7 +8,7 @@
  * that replaces the old silent ignoring.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { createQueuedMockSupabase } from '@/tests/helpers'
+import { createQueuedMockSupabase, createRowsMockSupabase } from '@/tests/helpers'
 import { eventBus } from '@/lib/events/bus'
 import { generateIncomeStatement } from '@/lib/reports/income-statement'
 import { generateBalanceSheet } from '@/lib/reports/balance-sheet'
@@ -167,6 +167,20 @@ describe('report period resolved from a date when period_id is absent (#2185)', 
       fromDate: undefined,
       toDate: '2023-06-30',
     })
+  })
+
+  // Each of these used to say the period, or the year, does not exist. The
+  // last one went on and reported a year nobody asked for.
+  const READ_FAILED = { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } }
+  it.each([
+    ['by id', { period_id: 'fp-1' }, [READ_FAILED]],
+    ['by a date', { from_date: '2023-06-30' }, [READ_FAILED, { data: [], error: null }]],
+    ['by default', {}, [READ_FAILED, { data: { id: 'fp-coming' }, error: null }, { data: PERIOD_ROW, error: null }]],
+  ])('income statement: a failed read of the period %s is an error, never an answer', async (_how, args, reads) => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    for (const read of reads) enqueue(read)
+    await expect(incomeStatement.execute(args, 'company-1', 'user-1', supabase as never)).rejects.toMatchObject({ code: '57014' })
+    expect(mockIncomeStatement).not.toHaveBeenCalled()
   })
 
   it('income statement: a date no period covers names the span the company has', async () => {
@@ -375,5 +389,25 @@ describe('gnubok_get_general_ledger: from_date/to_date', () => {
     await generalLedger.execute({ period_id: 'fp-1', account_from: '1930', account_to: '1930' }, 'company-1', 'user-1', supabase as never)
 
     expect(mockGeneralLedger).toHaveBeenCalledWith(supabase, 'company-1', 'fp-1', '1930', '1930', undefined)
+  })
+})
+
+describe('the year a report reads when the call names none', () => {
+  it('is the newest one that has begun, not one opened ahead of New Year', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-16T10:00:00Z') })
+    const { supabase } = createRowsMockSupabase({
+      fiscal_periods: [
+        { ...PERIOD_ROW, company_id: 'company-1' },
+        { id: 'fp-2', name: '2027', company_id: 'company-1', period_start: '2027-01-01', period_end: '2027-12-31' },
+      ],
+    })
+    mockIncomeStatement.mockResolvedValue({ net_result: 42 } as never)
+    await incomeStatement.execute({}, 'company-1', 'user-1', supabase as never)
+    expect(mockIncomeStatement.mock.calls[0][2]).toBe('fp-1')
+
+    vi.setSystemTime(new Date('2027-01-02T10:00:00Z'))
+    await incomeStatement.execute({}, 'company-1', 'user-1', supabase as never)
+    vi.useRealTimers()
+    expect(mockIncomeStatement.mock.calls[1][2]).toBe('fp-2')
   })
 })

@@ -56,7 +56,7 @@ import { DialogLoadingSkeleton } from '@/components/ui/dialog-loading-skeleton'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
-import { cn, formatDate, formatRowAmount } from '@/lib/utils'
+import { cn, formatCurrency, formatDate, formatRowAmount } from '@/lib/utils'
 import { supplierInvoiceDisplayFigures } from '@/lib/bookkeeping/supplier-invoice-display-figures'
 import {
   canApproveSupplierInvoice,
@@ -68,12 +68,15 @@ import {
   isAwaitingAttestInList,
   isOutstandingInList,
   isToPayInList,
+  DEFAULT_SUPPLIER_INVOICE_LIST_TAB,
   listTabFromParam,
   SUPPLIER_INVOICE_LIST_TABS,
   type SupplierInvoiceListTab as ListTab,
 } from '@/lib/supplier-invoices/list-tabs'
 import { supplierInvoiceMatchesSearch } from '@/lib/supplier-invoices/list-search'
+import { selectionTotals } from '@/lib/supplier-invoices/selection-totals'
 import {
+  SUPPLIER_INVOICE_LIST_SORT_COLUMNS,
   sortSupplierInvoiceList,
   type SupplierInvoiceListSort,
   type SupplierInvoiceListSortColumn,
@@ -87,14 +90,26 @@ import {
 import { useUiState } from '@/lib/hooks/use-ui-state'
 import { persistUiState } from '@/lib/ui-state/client'
 import { listContextKey, writeListContext } from '@/lib/navigation/list-context'
-import { useCompanyOptional } from '@/contexts/CompanyContext'
+import { listSortKeys, readListSearch, readListSort } from '@/lib/navigation/list-view-query'
+import { useListViewAddress } from '@/lib/hooks/use-list-view-address'
+import { isRecordPath, lastReadKey } from '@/lib/lists/last-read'
+import {
+  SUPPLIER_INVOICE_RECORD_BASE,
+  supplierInvoiceListLastRead,
+  type SupplierInvoiceListLastRead,
+  type SupplierInvoiceListRow,
+} from '@/lib/supplier-invoices/supplier-invoice-list-last-read'
+import { useCompanyOptional, useInboxHref } from '@/contexts/CompanyContext'
 import type { SupplierInvoice } from '@/types'
 import { useCompanySettings } from '@/components/settings/useSettings'
 import { fetchPaymentsAvailability, type CompanyVerification } from '@/components/payments/payments-client'
 import { PaymentsVerificationLine } from '@/components/payments/PaymentsVerificationLine'
 import { SupplierInboxAddress } from '@/components/supplier-invoices/SupplierInboxAddress'
 import { useAttestPolicyOn } from '@/components/supplier-invoices/use-attest-policy-on'
-import { supplierInvoiceStatusDisplay } from '@/lib/supplier-invoices/status-display'
+import { PaymentStateChips } from '@/components/supplier-invoices/PaymentStateLabel'
+import { useSupplierInvoicePaymentFacts } from '@/components/supplier-invoices/use-payment-facts'
+import { supplierInvoicePaymentState, supplierInvoicePaymentStateNeedsProof } from '@/lib/supplier-invoices/payment-state'
+import { todayIsoStockholm } from '@/lib/dates/iso'
 import {
   attestWaitCount,
   listAttestLine,
@@ -104,12 +119,7 @@ import {
 import { shortDate } from '@/lib/inkorg/dates'
 import { ReskontraTieSentence, useReskontraTie } from '@/components/reports/ReskontraTie'
 import { UnderlagHoverPreview } from '@/components/documents/UnderlagHoverPreview'
-import {
-  hasOpenBankPaymentOrder,
-  openPaymentMarker,
-  OPEN_PAYMENT_MARKER_LABEL_KEYS,
-  type OpenPaymentInstruction,
-} from '@/lib/supplier-invoices/stages'
+import { openPaymentMarker, takesNoNewPayment } from '@/lib/supplier-invoices/stages'
 
 const NewSupplierInvoiceDialog = dynamic(
   () => import('@/components/supplier-invoices/NewSupplierInvoiceDialog'),
@@ -129,6 +139,10 @@ const PaymentFileDialog = dynamic(
 
 // Betala via banken (connections plan, milestone 1): shown only for companies
 // where bank payments are switched on (GET /api/payments/availability).
+const ProviderHandoffDialog = dynamic(
+  () => import('@/components/supplier-invoices/ProviderHandoffDialog'),
+  { ssr: false },
+)
 const PayViaBankDialog = dynamic(
   () => import('@/components/payments/PayViaBankDialog'),
   { loading: DialogLoadingSkeleton },
@@ -151,12 +165,7 @@ function isBatchSelectable(inv: SupplierInvoice, abroad = false): boolean {
 }
 
 /** A list row: the invoice, its supplier, the payment instruction that already covers it and its attest (GET /api/supplier-invoices?attest=1). */
-type ListInvoice = SupplierInvoice & {
-  supplier?: { id: string; name: string }
-  open_payment?: OpenPaymentInstruction | null
-  /** Who attested it or whom it waits for; absent where the company has no attest step (lib/supplier-invoices/list-attest.ts). */
-  attest?: ListAttest | null
-}
+type ListInvoice = SupplierInvoiceListRow
 
 /**
  * The attest mark: an amber dot, on the Registrerade segment and before a
@@ -202,16 +211,6 @@ const TAB_LABEL_KEYS: Record<ListTab, string> = {
   paid: 'tab_paid',
 }
 
-
-/** Debited by the supplier itself on the due date and not settled yet (crm#1463). */
-function awaitsAutoDebit(inv: ListInvoice): boolean {
-  return (
-    !!inv.auto_debit &&
-    !inv.is_credit_note &&
-    ['registered', 'approved', 'partially_paid', 'overdue'].includes(inv.status)
-  )
-}
-
 // Same shape as the invoices list header (app/(dashboard)/invoices/page.tsx).
 // Like the verifikat list (and unlike /invoices, which starts unsorted), this
 // list has a meaningful default order (förfallodatum stigande from the API),
@@ -253,6 +252,7 @@ const WHERE_EXTRA_COLUMNS_SHOW_HIDDEN_CLASS = '@min-[1260px]:hidden'
 
 export default function SupplierInvoicesPage() {
   const t = useTranslations('supplier_invoices')
+  const tHandoff = useTranslations('provider_handoff')
   const tCommon = useTranslations('common')
   const tFiscalYear = useTranslations('fiscal_year')
   const locale = useLocale()
@@ -261,8 +261,19 @@ export default function SupplierInvoicesPage() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const company = useCompanyOptional()?.company ?? null
-  const [invoices, setInvoices] = useState<ListInvoice[]>([])
-  const [isLoading, setIsLoading] = useState(true)
+  // The company's own inbox address, where an inbox conversion returns to.
+  const inboxPageHref = useInboxHref()
+  // The list as it stood when it was left for one of its invoices, for the
+  // same company, while nothing has changed since
+  // (lib/supplier-invoices/supplier-invoice-list-last-read.ts): its rows and
+  // markers are the state the list opens with, and the first read reconciles
+  // behind them instead of from a skeleton. Used once: the mount clears it.
+  const [lastRead] = useState(() => (company ? supplierInvoiceListLastRead.get(lastReadKey(company.id)) : null))
+  useEffect(() => {
+    supplierInvoiceListLastRead.clear()
+  }, [])
+  const [invoices, setInvoices] = useState<ListInvoice[]>(() => lastRead?.invoices ?? [])
+  const [isLoading, setIsLoading] = useState(lastRead === null)
   // The last read failed. With no rows on screen the list says so in place
   // of them; rows already on screen stay, with one line above them.
   const [loadFailed, setLoadFailed] = useState(false)
@@ -273,8 +284,12 @@ export default function SupplierInvoicesPage() {
   // way, or its read failed with only the open invoices on screen), a search
   // claims nothing about the settled ones: no hidden-hits count, no "no
   // match".
-  const [wholeRegisterLoaded, setWholeRegisterLoaded] = useState(false)
+  const [wholeRegisterLoaded, setWholeRegisterLoaded] = useState(lastRead !== null)
   const loadSeq = useRef(0)
+  // The whole register on screen is a complete read with none on its way:
+  // false from the start of a read until the whole register lands. Only then
+  // is the list kept on the way to one of its invoices (supplierInvoiceListLastRead).
+  const wholeReadOnScreen = useRef(lastRead !== null)
   // ?tab= opens a status tab directly: the Att göra row and the byrå client
   // list link to Att betala (to_pay) and the attest queue (registered).
   // Without one the list opens on Att hantera.
@@ -296,7 +311,11 @@ export default function SupplierInvoicesPage() {
     accountingMethod: companySettings ? (companySettings.accounting_method ?? null) : undefined,
   })
   const reskontraLine = reskontraTie ? <ReskontraTieSentence tie={reskontraTie} ledger="supplier" /> : null
-  const [searchTerm, setSearchTerm] = useState('')
+  // The search and the sort open from the address as the tab does
+  // (lib/navigation/list-view-query.ts), so Back from an invoice, its link
+  // back here and a reload show the list as it was. Read once, on mount;
+  // from then on the state is the view and the address follows it (listHref).
+  const [searchTerm, setSearchTerm] = useState(() => readListSearch(searchParams))
   // The list draws its first 100 rows and more on request, as the invoice
   // list does. It drew every row: 8 500 for the largest register in
   // production, each with its links, chips and checkboxes, on every render
@@ -305,7 +324,9 @@ export default function SupplierInvoicesPage() {
   const [visibleCount, setVisibleCount] = useState(SHOW_MORE_STEP)
   const resetPaging = () => setVisibleCount(SHOW_MORE_STEP)
   // null = the API's default order (förfallodatum stigande).
-  const [sort, setSort] = useState<SupplierInvoiceListSort | null>(null)
+  const [sort, setSort] = useState<SupplierInvoiceListSort | null>(() =>
+    readListSort(searchParams, SUPPLIER_INVOICE_LIST_SORT_COLUMNS),
+  )
   // The extra columns this person switched on, stored on the person
   // (ui_state.si_columns), so the choice follows them to every company.
   const { uiState } = useUiState()
@@ -327,6 +348,17 @@ export default function SupplierInvoicesPage() {
   const [groupMode, setGroupMode] = useState<GroupMode>(() => {
     const param = searchParams.get('group')
     return param && GROUP_MODES.includes(param as never) ? (param as GroupMode) : 'none'
+  })
+  // The address follows the view with the History API, the way the verifikat
+  // list does it: no navigation and no server render per search, tab or sort.
+  // Each default owns the address without its key; ?new=, ?inbox_item_id=
+  // and ?supplier= (the register dialog) stay as they are, and the view's own
+  // address (listHref) never holds them.
+  const { href: listHref, flush: flushListAddress } = useListViewAddress('/supplier-invoices', {
+    tab: activeTab === DEFAULT_SUPPLIER_INVOICE_LIST_TAB ? null : activeTab,
+    group: groupMode === 'none' ? null : groupMode,
+    q: searchTerm,
+    ...listSortKeys(sort),
   })
   // Fiscal-year scope (convention 8): null = all years.
   // The year is app-wide context (the sidebar); "all years" lists everything.
@@ -363,6 +395,11 @@ export default function SupplierInvoicesPage() {
   // false (the default) hides every bank-payment control, so companies outside
   // the pilot see the list exactly as before.
   const [bankPaymentsAvailable, setBankPaymentsAvailable] = useState(false)
+  // Connected payment providers that take supplier invoices; none on most companies, which then see nothing of it.
+  const [paymentProviders, setPaymentProviders] = useState<Array<{ connection_id: string; name: string }>>([])
+  const [handoffProvider, setHandoffProvider] = useState<{ connection_id: string; name: string } | null>(null)
+  // The invoices as they were picked when the dialog opened: a refresh behind it never changes what is sent.
+  const [handoffIds, setHandoffIds] = useState<string[]>([])
   // Payments abroad open for the company (availability cross_border): an invoice in another currency gets a checkbox.
   const [abroadPaymentsAvailable, setAbroadPaymentsAvailable] = useState(false)
   // The company's verification, when it stands between the company and a
@@ -378,6 +415,13 @@ export default function SupplierInvoicesPage() {
   // A viewer registers nothing, so the link opens nothing for one (use-can-write.ts).
   const showNewInvoice = canWrite && searchParams.has('new')
   const inboxItemId = searchParams.get('inbox_item_id')
+  // ?supplier= (a supplier card's Ny faktura) opens the dialog with that
+  // supplier chosen. The form only selects it from the company's own supplier
+  // list; an inbox item's reading decides the supplier itself. Like ?new=,
+  // it is the dialog's and never the list view's: closeNewInvoice drops it
+  // and a registration replaces the dialog's address, so Back never reopens
+  // the dialog with it.
+  const initialSupplierId = inboxItemId ? null : searchParams.get('supplier')
   const closeNewInvoice = () => router.replace('/supplier-invoices', { scroll: false })
   const openNewInvoice = () => router.push('/supplier-invoices?new=1', { scroll: false })
 
@@ -390,6 +434,7 @@ export default function SupplierInvoicesPage() {
     // replaying the entrance animation.
     const firstLoad = invoices.length === 0
     if (firstLoad) setIsLoading(true)
+    wholeReadOnScreen.current = false
     const readList = async (status: 'unsettled' | 'all') => {
       const res = await fetch(`/api/supplier-invoices?status=${status}&attest=1`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
@@ -420,6 +465,7 @@ export default function SupplierInvoicesPage() {
       const data = await whole
       wholeLanded = true
       if (!isCurrent()) return
+      wholeReadOnScreen.current = true
       setInvoices(data)
       setWholeRegisterLoaded(true)
       setLoadFailed(false)
@@ -437,7 +483,7 @@ export default function SupplierInvoicesPage() {
 
   // Invoices whose stated bank details hold their payment back: a marker per
   // row (lib/payments/payee-alerts.ts). Marker data only: the list renders without it.
-  const [payeeMarkers, setPayeeMarkers] = useState<Map<string, PayeeAlertMarker>>(new Map())
+  const [payeeMarkers, setPayeeMarkers] = useState<Map<string, PayeeAlertMarker>>(() => lastRead?.payeeMarkers ?? new Map())
   async function fetchPayeeMarkers() {
     try {
       setPayeeMarkers(await fetchPayeeAlertMarkers())
@@ -460,11 +506,17 @@ export default function SupplierInvoicesPage() {
   // refresh the list in place.
   const handleCreated = (invoiceId?: string) => {
     if (inboxItemId) {
-      router.push('/e/general/invoice-inbox')
+      router.push(inboxPageHref)
       return
     }
     if (invoiceId) {
-      router.push(`/supplier-invoices/${invoiceId}`)
+      // The rows on screen do not hold the invoice just registered, so they
+      // are not kept for the way back from it (lib/lists/last-read.ts).
+      wholeReadOnScreen.current = false
+      // In place of the dialog's address (?new=, ?supplier=): Back from the
+      // invoice goes to where the dialog was opened from, never into a
+      // second registration of the same invoice.
+      router.replace(`/supplier-invoices/${invoiceId}`)
       return
     }
     closeNewInvoice()
@@ -552,6 +604,15 @@ export default function SupplierInvoicesPage() {
   }, [groupMode, sortedInvoices])
   // The rows on screen: the ordered list cut at visibleCount.
   const visibleInvoices = orderedInvoices.slice(0, visibleCount)
+  // What the rows on screen cannot say themselves: which account paid, whether
+  // the accounts were searched (lib/supplier-invoices/payment-facts.ts). The
+  // list shows each row's state at once and adds the proof when it lands.
+  const today = todayIsoStockholm()
+  const paymentFacts = useSupplierInvoicePaymentFacts(
+    visibleInvoices
+      .filter((inv) => supplierInvoicePaymentStateNeedsProof(inv, today))
+      .map((inv) => ({ id: inv.id, version: inv.updated_at })),
+  )
   // Status sections only earn headers when there is more than one of them;
   // supplier/month grouping is an explicit ask, so headers always show.
   const showGroupHeaders = groupMode !== 'none' && (groupMode !== 'status' || groupMeta.size > 1)
@@ -574,25 +635,43 @@ export default function SupplierInvoicesPage() {
     return `${meta?.label ?? key} (${count})`
   }
 
+  // The grouping reaches the address (?group=) through useListViewAddress above.
   const updateGroup = (mode: GroupMode) => {
     setGroupMode(mode)
     resetPaging()
-    const params = new URLSearchParams(searchParams.toString())
-    // Flat is the default, so it owns the URL-less state; every other mode
-    // is written out so it round-trips through reload and back-navigation.
-    if (mode === 'none') params.delete('group')
-    else params.set('group', mode)
-    const qs = params.toString()
-    router.replace(qs ? `/supplier-invoices?${qs}` : '/supplier-invoices', { scroll: false })
   }
 
   // Detail-pager context: the list as rendered (filtered + sectioned +
-  // sorted), written when the user navigates into a row.
+  // sorted), written when the user navigates into a row. The list's own
+  // address rides along for the invoice's link back here.
   const rememberListContext = () => {
+    // A search still resting reaches the address before the row's navigation.
+    flushListAddress()
     writeListContext(listContextKey('supplier-invoices', company?.id), {
       ids: orderedInvoices.map((inv) => inv.id),
+      href: listHref,
     })
   }
+
+  // The list as it stands, for the way back (supplierInvoiceListLastRead):
+  // only the whole register with no read on its way. Taken when the list
+  // unmounts, and kept only when the address it left for is one of its
+  // invoices: a row opened in a new tab, or a navigation that never happens,
+  // keeps nothing.
+  const listAsItStands = useRef<() => { key: string; read: SupplierInvoiceListLastRead } | null>(() => null)
+  useEffect(() => {
+    listAsItStands.current = () => {
+      if (!company || !wholeReadOnScreen.current || isLoading || loadFailed || historyPending) return null
+      return { key: lastReadKey(company.id), read: { invoices, payeeMarkers } }
+    }
+  })
+  useEffect(
+    () => () => {
+      const kept = isRecordPath(window.location.pathname, SUPPLIER_INVOICE_RECORD_BASE) ? listAsItStands.current() : null
+      if (kept) supplierInvoiceListLastRead.set(kept.key, kept.read)
+    },
+    [],
+  )
 
   // Each segment's count, over every year (the rows follow the sidebar's year).
   const segmentCounts = Object.fromEntries(
@@ -602,9 +681,9 @@ export default function SupplierInvoicesPage() {
   // The invoices that wait on their attest: the Registrerade segment carries their mark.
   const attestWaiting = attestWaitCount(invoices)
 
-  // An invoice with an open bank payment takes no new payment: no checkbox
+  // An invoice with an open bank payment, or with a payment provider, takes no new payment: no checkbox
   // (the server refuses it in both channels anyway).
-  const isRowSelectable = (inv: ListInvoice) => isBatchSelectable(inv, abroadPaymentsAvailable) && !hasOpenBankPaymentOrder(openPaymentMarker(inv))
+  const isRowSelectable = (inv: ListInvoice) => isBatchSelectable(inv, abroadPaymentsAvailable) && !takesNoNewPayment(openPaymentMarker(inv))
   const selectableInvoices = filteredInvoices.filter(isRowSelectable)
   // The selection is the payable invoices of the current tab, filter and
   // search: a row they hide leaves it (useBulkSelection). Ranges walk the
@@ -616,6 +695,11 @@ export default function SupplierInvoicesPage() {
     { rangeIds: visibleInvoices.filter(isRowSelectable).map((inv) => inv.id) },
   )
   const { selectedIds, toggle: toggleSelect } = selection
+  // What the picked invoices come to, per currency: the sum to have in the
+  // bank before paying them.
+  const selectedAmountLabel = selectionTotals(selectableInvoices.filter((inv) => selectedIds.has(inv.id)))
+    .map((total) => formatCurrency(total.amount, total.currency))
+    .join(', ')
 
   // Labels the excluded rows in the payment dialog ("Derome CD3014794407"),
   // so a server-side exclusion never reads as a bare UUID. An invoice without
@@ -638,7 +722,9 @@ export default function SupplierInvoicesPage() {
       .then((data) => {
         if (cancelled) return
         setBankPaymentsAvailable(data.available)
-        setAbroadPaymentsAvailable(data.available && data.cross_border === true)
+        setPaymentProviders(data.payment_providers ?? [])
+        // A provider pays abroad whether or not the bank payments do.
+        setAbroadPaymentsAvailable((data.available && data.cross_border === true) || (data.payment_providers ?? []).length > 0)
         const inTheWay = data.readiness === 'verification_needed' || data.readiness === 'verification_pending'
         setVerificationInTheWay(inTheWay && data.verification ? data.verification : null)
       })
@@ -746,9 +832,11 @@ export default function SupplierInvoicesPage() {
         return t('attest_blocked')
       case 'below_threshold':
         return t('attest_below_threshold')
+      case 'supplier_never':
+        return t('attest_supplier_never')
       case 'attested': {
-        const date = shortDate(attest.at, locale)
-        return attest.by ? t('attest_attested_by', { name: attest.by, date }) : t('attest_attested_at', { date })
+        const date = shortDate(attest.at, locale).replace('.', '')
+        return attest.by ? t('state_attested_by', { name: attest.by, date }) : t('state_attested_at', { date })
       }
     }
   }
@@ -845,7 +933,8 @@ export default function SupplierInvoicesPage() {
               ) : (
                 t(TAB_LABEL_KEYS[tab])
               ),
-              count: segmentCounts[tab],
+              // Not known until the list is read: a 0 then would be a claim.
+              count: isLoading || (loadFailed && invoices.length === 0) ? undefined : segmentCounts[tab],
             }))}
           />
         </div>
@@ -863,6 +952,14 @@ export default function SupplierInvoicesPage() {
             label: t(TAB_LABEL_KEYS[tab]),
           }))}
         />
+        {/* The way into paying several at once, in view before anything is
+            ticked: the row boxes show only on hover, and the bulk bar (which
+            also offers it) only once a row is ticked. */}
+        {canWrite && selectedIds.size === 0 && selectableInvoices.length > 1 && (
+          <Button variant="outline" size="toolbar" onClick={selection.selectAll}>
+            {t('bulk_select_all', { count: selectableInvoices.length })}
+          </Button>
+        )}
         <ToolbarSearch
           containerClassName={TOOLBAR_SEARCH_END_CLASS}
           placeholder={t('search_placeholder')}
@@ -902,6 +999,7 @@ export default function SupplierInvoicesPage() {
         selection={selection}
         selectableCount={selectableInvoices.length}
         countLabel={t('bulkbar_selected', { count: selectedIds.size })}
+        amountLabel={selectedAmountLabel}
         selectAllLabel={t('bulk_select_all', { count: selectableInvoices.length })}
         clearLabel={t('bulk_clear')}
       >
@@ -914,6 +1012,18 @@ export default function SupplierInvoicesPage() {
         <Button variant={bankPaymentsAvailable ? 'outline' : 'default'} onClick={() => setShowPaymentDialog(true)}>
           {t('bulk_create_file')}
         </Button>
+        {paymentProviders.map((provider) => (
+          <Button
+            key={provider.connection_id}
+            variant="outline"
+            onClick={() => {
+              setHandoffIds(Array.from(selectedIds))
+              setHandoffProvider(provider)
+            }}
+          >
+            {tHandoff('send_to', { provider: provider.name })}
+          </Button>
+        ))}
       </BulkSelectionBar>
 
       {loadFailed && invoices.length > 0 && (
@@ -1116,16 +1226,9 @@ export default function SupplierInvoicesPage() {
             </thead>
             <tbody className="stagger-enter">
               {visibleInvoices.map((inv, rowIndex) => {
-                // One chip per row, the same as the detail header and the
-                // supplier page (lib/supplier-invoices/status-display.ts).
-                const statusDisplay = supplierInvoiceStatusDisplay(inv.status, { attests })
-                const chipVariant = statusDisplay?.chip ?? undefined
-                const chipLabel =
-                  inv.status === 'paid' && inv.paid_at
-                    ? t('status_paid_date', { date: formatDate(inv.paid_at) })
-                    : statusDisplay
-                      ? t(statusDisplay.labelKey)
-                      : inv.status
+                // Paid or not, in the words every surface uses
+                // (lib/supplier-invoices/payment-state.ts).
+                const paymentState = supplierInvoicePaymentState(inv, { today, proof: paymentFacts[inv.id]?.proof })
                 // Aged-but-unapproved invoices sit on 'overdue' (the cron flips
                 // them there), so attest keys off approved_at, not the status.
                 // Without an attest step (attests above) nothing waits for it.
@@ -1145,7 +1248,7 @@ export default function SupplierInvoicesPage() {
                   !canApprove &&
                   !inv.auto_debit &&
                   canMarkSupplierInvoiceBankEntered(inv, companySettings?.accounting_method, attestPolicyOn) &&
-                  (bankEntered || (canWrite && !hasOpenBankPaymentOrder(openPayment)))
+                  (bankEntered || (canWrite && !takesNoNewPayment(openPayment)))
                 // Found by its OCR alone: the list has no column for it, so
                 // the row shows it (under the number, under the supplier on
                 // a phone) or nothing on the row would say why it is here.
@@ -1173,11 +1276,14 @@ export default function SupplierInvoicesPage() {
                     )}
                   </IntentLink>
                 )
-                // Who attested or whom it waits for, after the status: the
+                // Who attested or whom it waits for, after the state: the
                 // list has no column to spare (lib/supplier-invoices/list-attest.ts).
-                // Only where the page itself shows an attest step, so the
-                // status label and the attest never disagree while it loads.
-                const attestLine = attests ? listAttestLine(inv.attest, inv.status) : null
+                // Only while the invoice waits to be attested or paid: past
+                // that the line says what pays it, or what did.
+                const attestLine =
+                  attests && (paymentState?.code === 'to_attest' || paymentState?.code === 'to_pay')
+                    ? listAttestLine(inv.attest, inv.status)
+                    : null
                 return (
                   <Fragment key={inv.id}>
                     {showHeader && (
@@ -1305,43 +1411,33 @@ export default function SupplierInvoicesPage() {
                     <td className={cn(TD_CLASS, 'hidden whitespace-nowrap text-right tabular-nums rr-mask lg:table-cell')}>
                       {formatRowAmount(inv.remaining_amount, inv.currency)}
                     </td>
+                    {/* One chip for the state, a marker chip beside it only
+                        where it adds a fact (lib/supplier-invoices/payment-state-display.ts).
+                        A standing "I banken" tick is the bock in the trailing cell: no second chip. */}
                     <td className={cn(TD_CLASS, 'hidden whitespace-nowrap date-figures sm:table-cell')}>
-                      <span className="inline-flex items-center gap-1">
-                        {chipVariant ? (
-                          <Badge variant={chipVariant} className="font-normal">
-                            {chipLabel}
-                          </Badge>
-                        ) : (
-                          <span className="text-xs text-muted-foreground">{chipLabel}</span>
-                        )}
-                        {attestLine && (
-                          <span
-                            className="ml-1 inline-flex min-w-0 max-w-36 items-center gap-1.5 text-xs text-muted-foreground"
-                            title={
-                              attestLine.attest.kind === 'waiting' && attestLine.attest.on.length > 1
-                                ? attestLine.attest.on.join(', ')
-                                : undefined
-                            }
-                          >
-                            {attestLine.waits && <AttestMark />}
-                            <span data-ph-mask="" className="min-w-0 truncate">
-                              {attestText(attestLine.attest)}
+                      <PaymentStateChips
+                        invoice={inv}
+                        state={paymentState}
+                        attests={attests}
+                        hideMarkers={showBankEntered ? ['bank_entered'] : undefined}
+                        note={
+                          attestLine && (
+                            <span
+                              className="ml-1 inline-flex min-w-0 max-w-48 items-center gap-1.5 text-xs text-muted-foreground"
+                              title={
+                                attestLine.attest.kind === 'waiting' && attestLine.attest.on.length > 1
+                                  ? attestLine.attest.on.join(', ')
+                                  : undefined
+                              }
+                            >
+                              {attestLine.waits && <AttestMark />}
+                              <span data-ph-mask="" className="min-w-0 truncate">
+                                {attestText(attestLine.attest)}
+                              </span>
                             </span>
-                          </span>
-                        )}
-                        {/* A standing "I banken" tick is its own mark on the
-                            row (the bock in the trailing cell): no second chip. */}
-                        {openPayment && !(openPayment === 'bank_entered' && showBankEntered) && (
-                          <Badge variant="outline" className="font-normal">
-                            {t(OPEN_PAYMENT_MARKER_LABEL_KEYS[openPayment])}
-                          </Badge>
-                        )}
-                        {awaitsAutoDebit(inv) && (
-                          <Badge variant="outline" className="font-normal">
-                            {t('auto_debit_badge', { date: formatDate(inv.due_date) })}
-                          </Badge>
-                        )}
-                      </span>
+                          )
+                        }
+                      />
                     </td>
                     {/* Attest as a hover action on registered rows (concept):
                         approval gates payment, so it lives right on the row. */}
@@ -1423,6 +1519,7 @@ export default function SupplierInvoicesPage() {
             if (!open) closeNewInvoice()
           }}
           inboxItemId={inboxItemId}
+          initialSupplierId={initialSupplierId}
           onCreated={handleCreated}
         />
       )}
@@ -1436,6 +1533,19 @@ export default function SupplierInvoicesPage() {
           invoiceIds={Array.from(selectedIds)}
           invoiceLabelById={invoiceLabelById}
           onCreated={handleBatchCreated}
+        />
+      )}
+
+      {handoffProvider && (
+        <ProviderHandoffDialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setHandoffProvider(null)
+          }}
+          provider={handoffProvider}
+          invoiceIds={handoffIds}
+          invoiceLabelById={invoiceLabelById}
+          onSent={handleBatchCreated}
         />
       )}
 

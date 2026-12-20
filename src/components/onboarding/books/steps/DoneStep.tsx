@@ -4,12 +4,15 @@ import { useCallback, useEffect, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { ChevronDownIcon, ChevronRightIcon } from '@/components/icons'
 import useSWR from 'swr'
+import { useTheme } from 'next-themes'
 import { useBookingScreenEnabled, useCompany } from '@/contexts/CompanyContext'
 import { toBookDoor } from '@/lib/bookkeeping/to-book'
 import { useBranding } from '@/lib/branding/brand-context'
 import { useFormat } from '@/lib/hooks/use-format'
 import { AI_CLIENTS } from '@/lib/onboarding/ai-clients'
 import { yearsOfBooks } from '@/lib/onboarding/books-years'
+import { unfinishedBank } from '@/lib/bank-sync/company-bank-state'
+import { booksVerdict, hasBankFeed } from '@/lib/onboarding/checklist'
 import { AI_TASK_LABEL_KEY, aiTaskHref, foundTasksStartOpen, listAiTasks, type AiTaskCategory } from '@/lib/worklist/ai-task'
 import type { WorklistCounts } from '@/lib/worklist/types'
 import { AiTaskAction } from '@/components/dashboard/AiTaskAction'
@@ -18,6 +21,7 @@ import { Confetti } from '../ui/Confetti'
 import { AgentChips } from '../ui/AgentChips'
 import { FactsImport } from '../ui/FactsImport'
 import { useAiConnection } from '../ui/use-ai-connection'
+import { usePaletteLabel } from '@/components/theme/use-palette-label'
 import type { BooksCtx } from '../context'
 import { Button } from '@/components/ui/button'
 
@@ -28,7 +32,8 @@ async function fetchWorklistCounts(): Promise<WorklistCounts> {
 }
 
 /**
- * Klart: a few flecks let go, the card of what got connected, the three
+ * Klart: a few flecks let go, whether the bookkeeping is running (the same
+ * sentences Kom igång and Hem use), the card of what got connected, the three
  * agent chips, then what the app already found to do (open when bank rows
  * wait to be booked, otherwise folded until asked; each row opens the page
  * in the app or hands the row to a connected agent), and the door to Hem.
@@ -45,10 +50,16 @@ export function DoneStep({ ctx, onLeave, leaving }: {
 }) {
   const t = useTranslations('books')
   const d = useTranslations('dashboard')
+  const tCommon = useTranslations('common')
+  const tHem = useTranslations('hem')
+  const tSetup = useTranslations('initial_setup')
+  const tBankState = useTranslations('bank_state')
+  const { theme } = useTheme()
+  const paletteLabel = usePaletteLabel()
   const { company } = useCompany()
   const { appName } = useBranding()
   const { formatDateLong } = useFormat()
-  const { findings, state } = ctx
+  const { findings, findingsFailed, loadingFindings, state } = ctx
   const bookingScreen = useBookingScreenEnabled()
   // null until the toggle is clicked: the list then follows what it holds (foundTasksStartOpen).
   const [toggled, setToggled] = useState<boolean | null>(null)
@@ -79,7 +90,22 @@ export function DoneStep({ ctx, onLeave, leaving }: {
   }, [connectionKey, refetch])
 
   const b = findings?.books
-  const rows: [string, string][] = [
+  // Nothing is claimed while the findings are read (what is held may be from
+  // before the bank was connected), or when the last read failed.
+  const verdict = findings && !loadingFindings && !findingsFailed
+    ? booksVerdict({
+        bookedHere: findings.books.bookedHere,
+        hasBankFeed: hasBankFeed({ activeBankConnections: findings.bank.connected ? 1 : 0, transactionCount: findings.bank.transactions }),
+      })
+    : null
+  const unfinished = unfinishedBank(findings?.bank.state)
+  const bankAnswer = findings?.bank.connected
+    ? findings.bank.bankName ?? t('answer_connected')
+    : unfinished?.bankName
+      ? `${unfinished.bankName} · ${tBankState(`status_${unfinished.kind}`)}`
+      : t('card_not_connected')
+  // The third value draws the chosen main colour before the row's value.
+  const rows: [string, string, boolean?][] = [
     [
       t('card_books'),
       b && b.entries > 0
@@ -88,13 +114,15 @@ export function DoneStep({ ctx, onLeave, leaving }: {
           ? t('answer_fresh')
           : t('card_books_none'),
     ],
-    [t('card_bank'), findings?.bank.connected ? (findings.bank.bankName ?? t('answer_connected')) : t('card_not_connected')],
+    [t('card_bank'), bankAnswer],
     [t('card_skv'), findings?.skv.connected ? t('answer_connected') : t('card_not_connected')],
   ]
   if (sourcesFlow) {
     const names = connected.map((id) => AI_CLIENTS.find((c) => c.id === id)?.name ?? id)
     rows.splice(2, 0, [t('card_ai'), names.length > 0 ? names.join(', ') : connection.connected ? t('ai_agent') : t('card_not_connected')])
   }
+  const modeKey = theme === 'dark' ? 'theme_dark' : theme === 'light' ? 'theme_light' : 'theme_system'
+  rows.push([t('card_look'), `${paletteLabel} · ${tCommon(modeKey)}`, true])
   const next = findings?.skv.nextDeadlines[0]
   if (next) rows.push([t('card_next'), `${t(`deadline_${next.type}`)} ${formatDateLong(next.dueDate)}`])
 
@@ -104,12 +132,14 @@ export function DoneStep({ ctx, onLeave, leaving }: {
       <h1 className="jny-qtitle">
         <InkText text={t('done_title', { name: company?.name?.split(' ')[0] ?? '' })} />
       </h1>
-      <p className="done-sub">{t('done_sub')}</p>
+      {verdict && (
+        <p className="done-sub">{verdict === 'running' ? tSetup('completed_verdict') : tHem('headline_not_started')}</p>
+      )}
       <div className="jny-card">
         <div className="jny-card-name">{company?.name}</div>
         <dl>
-          {rows.map(([k, v], i) => (
-            <CardRow key={k} label={k} value={v} delay={250 + i * 140} />
+          {rows.map(([k, v, swatch], i) => (
+            <CardRow key={k} label={k} value={v} swatch={swatch} delay={250 + i * 140} />
           ))}
         </dl>
       </div>
@@ -181,7 +211,7 @@ export function DoneStep({ ctx, onLeave, leaving }: {
   )
 }
 
-function CardRow({ label, value, delay }: { label: string; value: string; delay: number }) {
+function CardRow({ label, value, swatch, delay }: { label: string; value: string; swatch?: boolean; delay: number }) {
   const [on, setOn] = useState(false)
   useEffect(() => {
     const id = window.setTimeout(() => setOn(true), delay)
@@ -190,7 +220,10 @@ function CardRow({ label, value, delay }: { label: string; value: string; delay:
   return (
     <div className={`jny-card-row${on ? ' is-on' : ''}`}>
       <dt>{label}</dt>
-      <dd>{value}</dd>
+      <dd>
+        {swatch && <span className="done-sw" aria-hidden="true" />}
+        {value}
+      </dd>
     </div>
   )
 }

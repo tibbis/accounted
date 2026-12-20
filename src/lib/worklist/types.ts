@@ -163,10 +163,13 @@ export const WORKLIST_CATEGORIES = [
    *           last synced saldo (extension_data skattekonto_balance_snapshot).
    *           Ignored rows take part: Skatteverket draws regardless of our
    *           flag. With no snapshot the whole charge is the amount to pay in.
+   *           So does a charge already drawn and not paid in: a saldo that
+   *           has stood below zero for three banking days
+   *           (lib/payments/orders/skattekonto-debt.ts).
    * Done:     the saldo covers the charge (the payment reached Skatteverket
-   *           and the next sync or file import shows it), or the due date
-   *           passes and the charge becomes a booked event, which is then
-   *           book_skattekonto's work, not this row's.
+   *           and the next sync or file import shows it), or a payment of the
+   *           debt is on its way. The due date passing ends nothing by itself:
+   *           the booked event is book_skattekonto's work, the money this row's.
    * Never counts with book_skattekonto: that one is a verifikat to write for
    * a settled event; this one is money that has to move before a date.
    */
@@ -522,8 +525,8 @@ export interface ExpensePayoutDue {
   key: string
   employee_id: string | null
   claimant_name: string
-  /** 2893 (AB owner), 2018 (EF owner) or 2820 (employee). */
-  liability_account: string
+  /** What repaying the whole total debits, per debt account: 2893 (AB owner), 2820 (employee), or the 28xx account a corrected verifikat moved a debt to. */
+  debits: Array<{ account_number: string; amount_sek: number }>
   claim_count: number
   /** The registered claims behind the total, in expense_date order. */
   claim_ids: string[]
@@ -581,24 +584,31 @@ export interface PaymentsToSignDue {
 }
 
 /**
- * The next charge Skatteverket will draw that the skattekonto balance does
- * not cover: the Att göra row "Betala in till Skatteverket". Same math as the
- * /skattekonto page's Nästa dragning line and its payment dialog.
+ * What has to be paid in to the skattekonto: the Att göra row "Betala in till
+ * Skatteverket", the /skattekonto page's line and the payment dialog.
  */
 export interface SkattekontoPaymentDue {
-  /** ISO due date of the charge (forfallodatum, else transaktionsdatum). */
+  /**
+   * charge: the next charge Skatteverket will draw, which the saldo does not
+   * cover. negative_balance: a charge already drawn and not paid in, so the
+   * saldo stands below zero and costs kostnadsränta every day
+   * (lib/payments/orders/skattekonto-debt.ts): due now.
+   */
+  kind: 'charge' | 'negative_balance'
+  /** ISO due date of the charge (forfallodatum, else transaktionsdatum); today for negative_balance. */
   due: string
-  /** Everything Skatteverket draws on `due`, as a positive amount. */
+  /** Everything Skatteverket draws on `due`, as a positive amount; 0 for negative_balance. */
   charge: number
   /** Last synced saldo; null when no balance snapshot exists. */
   balance: number | null
   /**
-   * What has to be paid in: charge minus balance, or the full charge when the balance is unknown, less what
-   * bank payments to the skattekonto already cover (on their way, or executed after the saldo was fetched).
+   * What has to be paid in: charge minus balance, or the full charge when the balance is unknown (for
+   * negative_balance: the debt that has stood), less what bank payments to the skattekonto already cover
+   * (on their way, or executed and not yet booked by Skatteverket).
    * Always above 0: nothing left to pay in is no row at all.
    */
   amount: number
-  /** Number of skattekonto rows drawn on `due`. */
+  /** Number of skattekonto rows drawn on `due`; 0 for negative_balance. */
   count: number
   /** OCR reference for the payment; null when the company's org number cannot produce one. */
   ocr: string | null
@@ -632,9 +642,13 @@ export interface WorklistCounts {
    * every open bank row (open_bank_rows, rows triaged as business but never
    * booked included) and the receipts the list shows on their bank row.
    * Hem's Att bokföra row counts with them as the list does. Absent elsewhere
-   * and from older payloads.
+   * and from older payloads. feedRowsFolded, where the decision inbox is
+   * switched on (lib/env/att-gora-list-switch.ts isDecisionInboxEnabled):
+   * how many of the bank rows that list gathers into its feed rows, one per
+   * cash account (categories.ts countFeedRowsFoldedAway), so Hem's row counts
+   * them as one each too; absent elsewhere.
    */
-  toBook?: { bankRows: number; foundPairs: number }
+  toBook?: { bankRows: number; foundPairs: number; feedRowsFolded?: number }
   /**
    * True when at least one count could not be read and answered zero
    * (lib/worklist/categories.ts watchCountFailures): a zero total then does

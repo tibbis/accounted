@@ -14,9 +14,11 @@ import {
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Skeleton } from '@/components/ui/skeleton'
 import JournalEntryForm, { type FormLine } from '@/components/bookkeeping/JournalEntryForm'
+import { useVoucherRun, type CreatedVoucher } from '@/components/bookkeeping/use-voucher-run'
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import { DOCUMENT_SPLIT_GRID, DocumentSplitDivider, useDocumentSplit } from '@/components/bookkeeping/DocumentSplit'
 import type { UploadedFile } from '@/components/bookkeeping/DocumentUploadZone'
+import type { AvailableInboxDoc } from '@/lib/documents/inbox-available'
 import { shownUnderlag, underlagPaneOpen, viewableUnderlag } from '@/components/bookkeeping/underlag-pane'
 import { useMediaQuery } from '@/lib/hooks/use-media-query'
 import { cn } from '@/lib/utils'
@@ -46,7 +48,7 @@ export interface SkvLinkPrefill {
 interface Props {
   open: boolean
   onOpenChange: (open: boolean) => void
-  /** Fired after a verifikat is created/saved as draft. */
+  /** Fired after a verifikat is created/saved as draft; the dialog closes itself when it is done. */
   onCreated: () => void
   /** Fired with the created entry's id (both posted and draft saves). */
   onEntryCreated?: (entryId: string) => void
@@ -64,11 +66,16 @@ interface Props {
  * instead of an inline tab. Wraps the standalone JournalEntryForm; the form's
  * own review/confirm dialogs stack on top of this one.
  *
- * Once a file attached in the form has uploaded, the dialog shows it beside
- * the konteringsrader (crm#1954), so the figures are read off the underlag
- * while they are typed: side by side on a wide screen, above the form behind
- * "Visa underlag" on a narrow one. The form keeps the files; the dialog only
- * hears about them (onUploadedFilesChange).
+ * It stays open after each verifikat, on a blank one (useVoucherRun), until
+ * the person closes it. A copied verifikat or a skattekonto row is one
+ * verifikat: the dialog closes after it.
+ *
+ * Once a file attached in the form has uploaded, or a document was picked
+ * from the inbox, the dialog shows it beside the konteringsrader (crm#1954),
+ * so the figures are read off the underlag while they are typed: side by
+ * side on a wide screen, above the form behind "Visa underlag" on a narrow
+ * one. The form keeps the files and the picks; the dialog only hears about
+ * them (onUploadedFilesChange, onPickedInboxDocsChange).
  */
 export default function NewJournalEntryDialog({
   open,
@@ -81,14 +88,22 @@ export default function NewJournalEntryDialog({
 }: Props) {
   const t = useTranslations('bookkeeping')
   const activeSkvPrefill = copyPrefill ? null : (skvPrefill ?? null)
+  const prefilled = !!copyPrefill || !!activeSkvPrefill
+  const { round, previous, next } = useVoucherRun()
+  const handleCreated = (created: CreatedVoucher) => {
+    onCreated()
+    if (prefilled) onOpenChange(false)
+    else next(created)
+  }
   const [hasUnsavedInput, setHasUnsavedInput] = useState(false)
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
+  const [pickedInboxDocs, setPickedInboxDocs] = useState<AvailableInboxDoc[]>([])
   // The switcher's pick, and the show/hide control's choice (null until used).
   const [pickedUnderlagId, setPickedUnderlagId] = useState<string | null>(null)
   const [paneChoice, setPaneChoice] = useState<boolean | null>(null)
   const sideBySide = useMediaQuery(SIDE_BY_SIDE_QUERY)
   const paneId = useId()
-  const underlag = useMemo(() => viewableUnderlag(uploadedFiles), [uploadedFiles])
+  const underlag = useMemo(() => viewableUnderlag(uploadedFiles, pickedInboxDocs), [uploadedFiles, pickedInboxDocs])
   const shown = shownUnderlag(underlag, pickedUnderlagId)
   const paneOpen = underlagPaneOpen({ hasUnderlag: shown != null, wide: sideBySide, choice: paneChoice })
   const documentSplit = useDocumentSplit()
@@ -216,9 +231,11 @@ export default function NewJournalEntryDialog({
                 </div>
               )}
               <JournalEntryForm
-                key={copyPrefill?.sourceId ?? activeSkvPrefill?.transactionId ?? 'fresh'}
+                key={copyPrefill?.sourceId ?? activeSkvPrefill?.transactionId ?? `fresh-${round}`}
                 bare
-                onCreated={onCreated}
+                suggestDate={!prefilled}
+                previousVoucher={prefilled ? null : previous}
+                onCreated={handleCreated}
                 onEntryCreated={onEntryCreated}
                 initialLines={copyPrefill?.lines ?? activeSkvPrefill?.lines}
                 initialDate={activeSkvPrefill?.date}
@@ -226,6 +243,7 @@ export default function NewJournalEntryDialog({
                 initialNotes={copyPrefill?.notes}
                 onHasContentChange={setHasUnsavedInput}
                 onUploadedFilesChange={setUploadedFiles}
+                onPickedInboxDocsChange={setPickedInboxDocs}
               />
             </div>
           </div>

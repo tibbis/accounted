@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react'
 import DashboardContent from '@/components/dashboard/DashboardContent'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
-import type { AiClient } from '@/lib/onboarding/ai-clients'
+import { companyBankState, type BankStateRow } from '@/lib/bank-sync/company-bank-state'
 import { hasBankFeed } from '@/lib/onboarding/checklist'
 import { roleMayWrite } from '@/lib/auth/role-may-write'
 import { loadAiClientsBoundTo } from '@/lib/onboarding/ai-clients.server'
@@ -15,7 +15,7 @@ import { ANSWER_PICKUP_WINDOW_MS, walkQuestions } from '@/lib/onboarding/questio
 import { hasAnswerSince, listAppQuestions } from '@/lib/questions/app-answer'
 import { getWorklistCounts } from '@/lib/worklist'
 import type { UserUiState } from '@/types'
-import { countCompletedSieImports, countTransactions, readActiveBankConnections } from './hem-reads'
+import { countCompletedSieImports, countTransactions, readBankConnections, readHemAiConnection } from './hem-reads'
 import { getDashboardAuthContext, getDashboardCompanyMemberships, getDashboardSettings } from './request-context'
 
 const log = createLogger('hem-question-first')
@@ -37,7 +37,6 @@ export async function HemFirstThingSection({
   now,
   notices,
   hem,
-  clients,
 }: {
   companyId: string
   userId: string
@@ -45,8 +44,6 @@ export async function HemFirstThingSection({
   notices: ReactNode
   /** Hem as it is without the rollout. */
   hem: ReactNode
-  /** The AI clients this person has connected, to any company. */
-  clients: AiClient[]
 }) {
   const { supabase } = await getDashboardAuthContext()
   const today = todayIsoStockholm(now)
@@ -96,7 +93,7 @@ export async function HemFirstThingSection({
 
   const [worklist, bankConnections, transactions, sieImports, readingAnswers] = await Promise.all([
     getWorklistCounts(supabase, companyId),
-    readActiveBankConnections(companyId),
+    readBankConnections(companyId),
     countTransactions(companyId),
     countCompletedSieImports(companyId),
     // An answer given a moment ago: the block says it is being gone through and reads itself again.
@@ -106,10 +103,11 @@ export async function HemFirstThingSection({
   if (bankConnections.error || transactions.error || sieImports.error) return hem
 
   const transactionCount = transactions.count || 0
+  const bankState = companyBankState((bankConnections.data ?? []) as unknown as BankStateRow[], now.getTime())
   const firstThing = pickFirstThing({
     inRollout: true,
     counts: worklist.counts,
-    hasBankFeed: hasBankFeed({ activeBankConnections: (bankConnections.data ?? []).length, transactionCount }),
+    hasBankFeed: hasBankFeed({ activeBankConnections: bankState.kind === 'active' ? 1 : 0, transactionCount }),
     hasImportedBooks: (sieImports.count || 0) > 0,
     hasTransactions: transactionCount > 0,
     companyCreatedAt: createdAt,
@@ -126,9 +124,10 @@ export async function HemFirstThingSection({
   // The chat a hand-off opens gets a prompt that names no company, and a
   // connection starts such a task in its own company: only the clients whose
   // connection belongs to this company are offered here. Service role, for
-  // the reason the page's own connection read gives; the read filters on the
-  // person.
-  const boundClients = clients.length > 0 ? await loadAiClientsBoundTo(await createServiceClient(), userId, companyId) : []
+  // the reason Hem's own connection read gives (hem-reads.ts); the read
+  // filters on the person.
+  const { clients } = await readHemAiConnection(userId)
+  const boundClients = clients.length > 0 ? await loadAiClientsBoundTo(createServiceClient(), userId, companyId) : []
 
   // Loaded only where the block shows, so Hem's module graph is the same for everyone else.
   const { HemFirstThing } = await import('@/components/dashboard/HemFirstThing')
@@ -144,6 +143,7 @@ export async function HemFirstThingSection({
           clients={boundClients}
           bankHref={ENABLED_EXTENSION_IDS.has('enable-banking') ? '/import?mode=psd2' : '/import?mode=bank'}
           bankFileHref="/import?mode=bank"
+          bankState={bankState}
           inboxHref={worklist.inboxHref ?? null}
           companyId={companyId}
           proposals={worklist.counts.pending_operations ?? 0}

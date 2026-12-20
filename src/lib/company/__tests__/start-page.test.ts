@@ -41,11 +41,23 @@ describe('startPageFor', () => {
     expect(startPageFor('bookkeeping', COMPANY_A, owner).path).toBe('/')
   })
 
+  it('lands on Nyckeltal when the person chose it', () => {
+    expect(startPageFor({ [COMPANY_A]: 'kpi' }, COMPANY_A, owner).path).toBe('/kpi')
+    expect(isStartPagePath('/kpi')).toBe(true)
+  })
+
+  it('keeps a stored Rapporter choice on Resultat, the page it always opened, and names it so', () => {
+    const page = startPageFor({ [COMPANY_A]: 'reports' }, COMPANY_A, owner)
+    expect(page.path).toBe('/reports/resultatrapport')
+    expect(page.labelKey).toBe('v3_report_result')
+  })
+
   it('lands the invoicing role on Att göra when it chose a page it cannot open', () => {
     const invoicer: StartPageContext = { role: 'invoicer', bookingScreenEnabled: true }
     expect(startPageFor({ [COMPANY_A]: 'bookkeeping' }, COMPANY_A, invoicer).path).toBe('/')
     expect(startPageFor({ [COMPANY_A]: 'supplier_invoices' }, COMPANY_A, invoicer).path).toBe('/')
     expect(startPageFor({ [COMPANY_A]: 'reports' }, COMPANY_A, invoicer).path).toBe('/')
+    expect(startPageFor({ [COMPANY_A]: 'kpi' }, COMPANY_A, invoicer).path).toBe('/')
     expect(startPageFor({ [COMPANY_A]: 'invoices' }, COMPANY_A, invoicer).path).toBe('/invoices')
   })
 

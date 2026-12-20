@@ -1006,13 +1006,22 @@ export async function deleteSession(sessionId: string): Promise<void> {
     // error panel.
     const alreadyGone = response.status === 404 || isSessionExpiredResponse(response.status, body)
       || (response.status === 400 && envelopeErrorCode(body) === 'CLOSED_SESSION')
+    // Enable Banking is retired as a provider: our application is no longer
+    // active there, and it refuses every call with exactly this 403. No
+    // session of ours can be used under an inactive application, so it is
+    // as good as gone and worth an info line, not an error on every
+    // disconnect. Only this answer: any other 403 stays an error.
+    const applicationInactive = response.status === 403
+      && envelopeMessage(body) === APPLICATION_NOT_ACTIVE_MESSAGE
     const logLine = {
       status: response.status,
       statusText: response.statusText,
       body,
       sessionId,
     }
-    if (alreadyGone) {
+    if (applicationInactive) {
+      console.info('[enable-banking] deleteSession: application not active at Enable Banking, session treated as gone', logLine)
+    } else if (alreadyGone) {
       console.warn('[enable-banking] deleteSession: session already gone at Enable Banking', logLine)
     } else {
       console.error('[enable-banking] deleteSession failed', logLine)
@@ -1032,17 +1041,34 @@ function envelopeErrorCode(body: string): string | null {
   }
 }
 
+/** Enable Banking's 403 message once our application is no longer active there. */
+const APPLICATION_NOT_ACTIVE_MESSAGE = 'Application is not active'
+
+/** The message of an Enable Banking error envelope ({"message":"...", ...}), or null for any other body. */
+function envelopeMessage(body: string): string | null {
+  try {
+    const { message } = (JSON.parse(body) ?? {}) as { message?: unknown }
+    return typeof message === 'string' ? message : null
+  } catch {
+    // Not JSON, so no envelope and no message: deleteSession logs the raw body.
+    return null
+  }
+}
+
 /**
  * Get account balances
  *
  * @param accountUid - The account UID (from session.accounts[].uid)
  * @param psu - The person who asked (./psu-headers.ts); omit for a background read.
+ * @param backgroundRetry - Whether a bank that refuses the PSU headers is read
+ *   again without them. That read counts against the account's daily balance
+ *   calls, so a caller whose stored balance is still fresh passes false.
  */
-export async function getAccountBalances(accountUid: string, psu?: PsuHeaders): Promise<Balance[]> {
+export async function getAccountBalances(accountUid: string, psu?: PsuHeaders, backgroundRetry = true): Promise<Balance[]> {
   const endpoint = `/accounts/${accountUid}/balances`
   let response = await authenticatedFetchWithRetry(endpoint, psu ? { headers: psu } : {})
 
-  if (!response.ok && psu) {
+  if (!response.ok && psu && backgroundRetry) {
     const body = await response.clone().text().catch(() => '')
     if (isPsuHeaderRefusal(body)) {
       console.warn('[enable-banking] getAccountBalances: bank refused the PSU headers, reading in the background', {
@@ -1122,8 +1148,9 @@ export async function getAccountBalance(
   accountUid: string,
   psu?: PsuHeaders,
   accountCurrency?: string,
+  backgroundRetry = true,
 ): Promise<{ amount: number; referenceDate: string | null; type: string; available: number | null } | null> {
-  const reported = await getAccountBalances(accountUid, psu)
+  const reported = await getAccountBalances(accountUid, psu, backgroundRetry)
   const wanted = usableCurrency(accountCurrency)
   const balances = wanted
     ? reported.filter(b => {

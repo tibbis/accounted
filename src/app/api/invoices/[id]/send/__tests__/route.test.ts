@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import {
+  createRowsMockSupabase,
   createMockRequest,
   parseJsonResponse,
   createMockRouteParams,
@@ -12,10 +13,15 @@ import { eventBus } from '@/lib/events'
 import { MandatoryDimensionMissingError } from '@/lib/bookkeeping/dimension-errors'
 import { getActor, type CommitActor } from '@/lib/bookkeeping/actor-context'
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({ unlinkedVerifikatRefusal: vi.fn(async () => null) }))
+
 const { supabase: mockSupabase, enqueue, reset, findCalls } = createQueuedMockSupabase()
+// The restore of an unbooked draft asks the books on the service role first.
+const noBooks = createRowsMockSupabase({ journal_entries: [] })
 vi.mock('@/lib/supabase/server', () => ({
   createClient: () => Promise.resolve(mockSupabase),
-  createServiceClient: () => ({}),
+  createServiceClient: () => noBooks.supabase,
 }))
 
 vi.mock('@/lib/init', () => ({
@@ -770,9 +776,9 @@ describe('POST /api/invoices/[id]/send', () => {
   // year to create, the send passes it on, and nothing is emailed.
   it('answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, for a credit note dated where no fiscal year exists', async () => {
     const noYearSv =
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.'
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
     const noYearEn =
-      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again.'
+      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.'
     const creditNote = makeInvoice({
       id: 'credit-1',
       invoice_number: 'KR-F-2024001',
@@ -1037,7 +1043,8 @@ describe('POST /api/invoices/[id]/send', () => {
     )
 
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
-    enqueue({ data: null, error: null }) // rollback to draft
+    enqueue({ data: null, error: null }) // no verifikat was posted
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // rollback to draft
 
     const emitSpy = vi.spyOn(eventBus, 'emit')
     const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST' })
@@ -1059,7 +1066,8 @@ describe('POST /api/invoices/[id]/send', () => {
     enqueue({ data: company, error: null })
     mockCreateInvoiceJournalEntry.mockRejectedValue(new Error('socket hang up'))
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
-    enqueue({ data: null, error: null }) // rollback to draft
+    enqueue({ data: null, error: null }) // no verifikat was posted
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // rollback to draft
 
     const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST' })
     const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
@@ -1217,7 +1225,7 @@ describe('POST /api/invoices/[id]/send', () => {
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
     enqueue({ data: null, error: null }) // journal_entry_id link
 
-    mockSendEmail.mockResolvedValue({ success: false, error: 'SMTP error' })
+    mockSendEmail.mockResolvedValue({ success: false, error: 'SMTP error', outcomeUnknown: false })
 
     const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST' })
     const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
@@ -1247,7 +1255,7 @@ describe('POST /api/invoices/[id]/send', () => {
     enqueue({ data: cashCompany, error: null })
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // restore draft (nothing booked)
-    mockSendEmail.mockResolvedValue({ success: false, error: 'SMTP error' })
+    mockSendEmail.mockResolvedValue({ success: false, error: 'SMTP error', outcomeUnknown: false })
 
     const emitSpy = vi.spyOn(eventBus, 'emit')
     const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST' })
@@ -1263,6 +1271,48 @@ describe('POST /api/invoices/[id]/send', () => {
     expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
     expect(mockUploadDocument).not.toHaveBeenCalled()
     expect(emitSpy).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'invoice.sent' }))
+  })
+
+  // A lost reply, and a service that cannot tell: the customer may have the mail.
+  it.each([
+    ['a lost reply', { success: false, error: 'timeout', outcomeUnknown: true }],
+    ['a service that cannot tell', { success: false, error: 'SMTP error' }],
+  ])('no clear answer from the provider (%s): the invoice stays issued and booked, and the answer asks to check', async (_, answer) => {
+    enqueue({ data: invoice, error: null })
+    enqueue({ data: company, error: null })
+    mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-1' })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
+    enqueue({ data: null, error: null }) // journal_entry_id link
+    mockSendEmail.mockResolvedValue(answer)
+
+    const emitSpy = vi.spyOn(eventBus, 'emit')
+    const response = await POST(createMockRequest('/api/invoices/inv-1/send', { method: 'POST' }), createMockRouteParams({ id: 'inv-1' }))
+    const { status, body } = await parseJsonResponse<{
+      error: { code: string; message: string; details: { journal_entry_id: string; retryable?: boolean } }
+    }>(response)
+
+    expect(status).toBe(502)
+    expect(body.error.code).toBe('INVOICE_SEND_UNCONFIRMED')
+    expect(body.error.message).toContain('kan ha kommit fram')
+    expect(body.error.details.journal_entry_id).toBe('je-1')
+    expect(body.error.details.retryable).not.toBe(true)
+    expect(findCalls('invoices', 'update')).toEqual([[{ status: 'sent' }], [{ journal_entry_id: 'je-1' }]])
+    expect(emitSpy).toHaveBeenCalledWith(expect.objectContaining({ type: 'invoice.sent' }))
+  })
+
+  it('no clear answer with nothing booked (kontantmetoden): no draft comes back, since sending it would mail the customer twice', async () => {
+    enqueue({ data: invoice, error: null })
+    enqueue({ data: makeCompanySettings({ accounting_method: 'cash', bankgiro: '123-4567' }), error: null })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
+    mockSendEmail.mockResolvedValue({ success: false, error: 'timeout', outcomeUnknown: true })
+
+    const response = await POST(createMockRequest('/api/invoices/inv-1/send', { method: 'POST' }), createMockRouteParams({ id: 'inv-1' }))
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(response)
+
+    expect(status).toBe(502)
+    expect(body.error.code).toBe('INVOICE_SEND_UNCONFIRMED')
+    expect(findCalls('invoices', 'update')).toEqual([[{ status: 'sent' }]])
+    expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
   })
 
   it('does not call the provider when delivery history cannot be saved (the issued invoice is delivered by hand)', async () => {
@@ -1306,7 +1356,7 @@ describe('POST /api/invoices/[id]/send', () => {
       error: null,
     })
     enqueue({ data: [{ id: 'credit-1' }], error: null }) // credit note flip
-    mockSendEmail.mockResolvedValue({ success: false, error: 'SMTP error' })
+    mockSendEmail.mockResolvedValue({ success: false, error: 'SMTP error', outcomeUnknown: false })
 
     const response = await POST(
       createMockRequest('/api/invoices/credit-1/send', { method: 'POST' }),

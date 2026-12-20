@@ -5,11 +5,16 @@ import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { CheckIcon } from '@/components/icons'
+import { SendClientLink, useOffersClientLink } from '@/components/client-link/SendClientLink'
 import { HemPrimaryTaken } from '@/components/dashboard/need-count'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import JourneyOrb from '@/components/onboarding/journey/JourneyOrb'
 import { cn } from '@/lib/utils'
+import { BankStateLine } from '@/components/bank-feed/BankStateLine'
+import { unfinishedBank, unfinishedBankHref, type CompanyBankState } from '@/lib/bank-sync/company-bank-state'
+import { bankLogoUrl } from '@/lib/cash-accounts/bank-logos'
+import { POPULAR_BANKS } from '@/lib/cash-accounts/popular-banks'
 import { useErrorToast } from '@/lib/hooks/use-error-toast'
 import { useFormat } from '@/lib/hooks/use-format'
 import { captureAnalyticsEvent } from '@/lib/analytics/client'
@@ -26,7 +31,8 @@ import {
 } from '@/lib/onboarding/checklist'
 import { persistUiState } from '@/lib/ui-state/client'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
-import { useAssistantAvailable, useCompanyOptional } from '@/contexts/CompanyContext'
+import { useAssistantAvailable, useCompanyOptional, useInboxHref } from '@/contexts/CompanyContext'
+import { ADD_COMPANY_HREF } from '@/components/settings/company-deletion'
 import { PROVIDER_DISPLAY_NAMES } from '@/lib/providers/unfinished-connect'
 import type { UnfinishedMove } from '@/lib/onboarding-books/move-stop'
 import type { ProviderName } from '@/lib/providers/types'
@@ -39,6 +45,8 @@ interface NewUserChecklistProps {
   className?: string
   hasBookkeepingImported?: boolean
   hasBankConnected?: boolean
+  /** How far the bank connection has come: one that stopped part way is named by the bank step, which goes on there. */
+  bankState?: CompanyBankState | null
   hasSkatteverketConnected?: boolean
   /**
    * Accounted can be the company's ombud (system auth on): the Skatteverket
@@ -103,6 +111,7 @@ export default function NewUserChecklist({
   className,
   hasBookkeepingImported = false,
   hasBankConnected = false,
+  bankState = null,
   hasSkatteverketConnected = false,
   skvOmbudEnabled = false,
   skvOmbudWaiting = false,
@@ -114,6 +123,7 @@ export default function NewUserChecklist({
   unfinishedMove = null,
 }: NewUserChecklistProps) {
   const t = useTranslations('initial_setup')
+  const tBankState = useTranslations('bank_state')
   const locale = useLocale()
   const { appName } = useBranding()
   const router = useRouter()
@@ -124,6 +134,7 @@ export default function NewUserChecklist({
   // member still gets every step as plain navigation: see
   // canRecordInitialSetup.
   const companyContext = useCompanyOptional()
+  const inboxPageHref = useInboxHref()
   const canRecord = canRecordInitialSetup(companyContext?.role)
   const companyId = companyContext?.company?.id ?? null
   const [state, setState] = useState(initialState)
@@ -146,6 +157,9 @@ export default function NewUserChecklist({
   const [sideDoor, setSideDoor] = useState<SideDoor | null>(null)
   const [serverUrlCopied, setServerUrlCopied] = useState(false)
   const tOmbud = useTranslations('skatteverket_ombud')
+  const tClients = useTranslations('clients')
+  // In a byrå's client the bank is the client's to sign for: the step offers the link beside its button.
+  const linkOffered = useOffersClientLink(bankState) && ENABLED_EXTENSION_IDS.has('enable-banking')
   // Every finished check re-renders: granted ticks the step, a wait shows it.
   const ombud = useOmbudAppointWithToasts(() => router.refresh())
 
@@ -302,16 +316,18 @@ export default function NewUserChecklist({
     void persist({ path: 'fresh' }, 'fresh').then((updated) => {
       if (updated) captureSetup('onboarding_setup_step_started', { step: 'books', path: 'fresh' })
     })
+  const unfinished = unfinishedBank(bankState)
   const goBank = async () => {
     const updated = canRecord ? await persist({ path: state.path ?? 'bank' }, 'bank') : state
     if (updated) {
-      captureSetup('onboarding_setup_step_started', { step: 'bank' })
-      router.push(hasBanking ? '/import?mode=psd2' : '/import?mode=bank')
+      captureSetup('onboarding_setup_step_started', { step: 'bank', ...(unfinished ? { resumed: unfinished.kind } : {}) })
+      const connectHref = hasBanking ? '/import?mode=psd2' : '/import?mode=bank'
+      router.push(unfinished ? unfinishedBankHref(unfinished, connectHref) : connectHref)
     }
   }
   const goReceipts = () => {
     captureSetup('onboarding_setup_step_started', { step: 'receipts' })
-    router.push('/e/general/invoice-inbox')
+    router.push(inboxPageHref)
   }
   // Product call 2026-08-27: the closing CTA is "Anslut till Claude".
   // A user who finishes the hosted onboarding lands in Claude with everything
@@ -425,7 +441,7 @@ export default function NewUserChecklist({
             unfinishedMove ? undefined : (
               <>
                 <LogoMark src="/logos/fortnox.svg" name="Fortnox" />
-                <LogoMark name="Visma" />
+                <LogoMark src="/logos/visma.jpeg" name="Visma" />
                 <LogoMark src="/logos/bokio.png" name="Bokio" />
                 <span className="text-xs text-muted-foreground">{t('step_books_sie')}</span>
               </>
@@ -459,18 +475,38 @@ export default function NewUserChecklist({
           title={t('step_bank_title')}
           last={lastStep === 'bank'}
           action={(variant) => (
-            <Button
-              variant={variant}
-              disabled={saving !== null}
-              onClick={() => void goBank()}
-            >
-              {t('step_bank_action')}
-            </Button>
+            <>
+              <Button
+                variant={variant}
+                disabled={saving !== null}
+                onClick={() => void goBank()}
+              >
+                {unfinished ? tBankState(`action_${unfinished.kind}`) : t('step_bank_action')}
+              </Button>
+              {linkOffered && (
+                <SendClientLink
+                  trigger={(open) => (
+                    <Button
+                      variant="outline"
+                      onClick={() => {
+                        captureSetup('onboarding_setup_step_started', { step: 'bank', path: 'client_link' })
+                        open()
+                      }}
+                    >
+                      {tClients('connect_send_to_client')}
+                    </Button>
+                  )}
+                />
+              )}
+            </>
           )}
-          marks={
-            hasBanking ? (
-              <LogoMark src="/logos/enable-banking-icon.png" name="Enable Banking" mono />
-            ) : undefined
+          // The three banks companies here connect most, as step 1 shows three systems.
+          marks={unfinished ? undefined :
+            <>
+              {POPULAR_BANKS.slice(0, 3).map((bank) => (
+                <LogoMark key={bank.bic} src={bankLogoUrl(bank.name) ?? undefined} name={bank.name} />
+              ))}
+            </>
           }
           doneNote={
             step2Done &&
@@ -489,7 +525,8 @@ export default function NewUserChecklist({
             ) : undefined
           }
         >
-          {t('step_bank_description')}
+          {unfinished ? <BankStateLine state={unfinished} /> : t('step_bank_description')}
+          {linkOffered && ` ${t('step_bank_client_link')}`}
         </Step>
 
         {hasSkatteverket && (
@@ -503,6 +540,7 @@ export default function NewUserChecklist({
             onSkip={skipStep && (() => skipStep('skatteverket'))}
             skipLabel={t('step_skip')}
             doneNote={skvSkipped ? skippedNote : undefined}
+            marks={<LogoMark src="/logos/skatteverket_color.svg" name="Skatteverket" />}
             action={(variant) =>
               skvOmbudEnabled ? (
                 <Button
@@ -596,6 +634,7 @@ export default function NewUserChecklist({
               {t('step_claude_action')}
             </Button>
           )}
+          marks={<LogoMark src="/logos/claude.webp" name="Claude" />}
           footnote={
             <div className="mt-2">
               {/* What the click leads to on Claude's side: the link carries
@@ -647,7 +686,38 @@ export default function NewUserChecklist({
         </Step>
         )}
       </ol>
+      <OtherCompaniesLine />
     </section>
+  )
+}
+
+/**
+ * The person's other companies from their BankID (CompanyContext.offeredCompanies),
+ * named once under the getting-started steps: inside the app, after the first
+ * company's onboarding, never in the journey itself. "Lägg till" opens the
+ * BankID picker, which lists them all. Nothing when there are none.
+ */
+function OtherCompaniesLine() {
+  const t = useTranslations('initial_setup')
+  const offered = useCompanyOptional()?.offeredCompanies ?? []
+  if (offered.length === 0) return null
+  const [first, second] = offered.map((company) => company.legalName)
+  const text =
+    offered.length === 1
+      ? t('other_companies_one', { a: first })
+      : offered.length === 2
+        ? t('other_companies_two', { a: first, b: second })
+        : t('other_companies_more', { a: first, b: second, rest: offered.length - 2 })
+  return (
+    <p className="mt-3 border-t-hairline pt-3 text-xs leading-5 text-muted-foreground">
+      {text}{' '}
+      <Link
+        href={ADD_COMPANY_HREF}
+        className="underline decoration-foreground/25 underline-offset-4 transition-colors hover:text-foreground"
+      >
+        {t('other_companies_add')}
+      </Link>
+    </p>
   )
 }
 

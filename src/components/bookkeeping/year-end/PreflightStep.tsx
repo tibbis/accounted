@@ -7,11 +7,13 @@ import { Skeleton, LateReveal } from '@/components/ui/skeleton'
 import { LoadError } from '@/components/ui/empty-state'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { ExclamationTriangleIcon, InformationCircleIcon, XCircleIcon } from '@/components/icons'
-import Link from 'next/link'
+import { FiscalYearLink } from '@/components/common/FiscalYearLink'
 import { useTranslations } from 'next-intl'
 import type { BokslutReadinessReport } from '@/lib/bokslut/readiness-aggregator'
 import { BokslutChecklist } from './BokslutChecklist'
 import { K3TransitionCard } from './K3TransitionCard'
+import { KontantmetodCutoffAction } from './KontantmetodCutoffAction'
+import { PriorResultAction } from './PriorResultAction'
 
 interface PreflightStepProps {
   report: BokslutReadinessReport | null
@@ -20,6 +22,8 @@ interface PreflightStepProps {
   /** Runs the readiness check again after a failed load. */
   onRetry: () => void
   onContinue: () => void
+  /** Shows another räkenskapsår on the page (the year before, when it has to be closed first). */
+  onOpenYear: (periodId: string) => void
 }
 
 /** A blocker as rendered: code is null for legacy responses without codes. */
@@ -41,7 +45,7 @@ function SectionHead({ icon, children }: { icon?: React.ReactNode; children: Rea
   )
 }
 
-export function PreflightStep({ report, isLoading, error, onRetry, onContinue }: PreflightStepProps) {
+export function PreflightStep({ report, isLoading, error, onRetry, onContinue, onOpenYear }: PreflightStepProps) {
   if (isLoading) {
     return (
       <LateReveal className="space-y-3">
@@ -65,6 +69,9 @@ export function PreflightStep({ report, isLoading, error, onRetry, onContinue }:
   // strings: fall back so blockers never disappear, just without links.
   const blockerItems: DisplayBlocker[] =
     report.blockerItems ?? report.blockers.map((message) => ({ code: null, message }))
+  // The cut-off can name several things left to do, each its own row; one
+  // proposal settles what the rule can, so the action sits on the first.
+  const cutoffActionIndex = blockerItems.findIndex((b) => b.code === 'KONTANTMETOD_CUTOFF_REQUIRED')
 
   return (
     <div className="space-y-8">
@@ -89,6 +96,17 @@ export function PreflightStep({ report, isLoading, error, onRetry, onContinue }:
               key={`${blocker.code ?? 'blocker'}-${i}`}
               blocker={blocker}
               periodId={report.period.id}
+              action={
+                i === cutoffActionIndex ? (
+                  <KontantmetodCutoffAction periodId={report.period.id} />
+                ) : blocker.code === 'PRIOR_RESULT_NOT_DISPOSED' && !report.rawValidation.priorResultByHand ? (
+                  <PriorResultAction
+                    periodId={report.period.id}
+                    openPreviousYear={report.rawValidation.openPreviousYear ?? null}
+                    onOpenYear={onOpenYear}
+                  />
+                ) : null
+              }
             />
           ))}
         </section>
@@ -123,9 +141,9 @@ export function PreflightStep({ report, isLoading, error, onRetry, onContinue }:
             >
               <p className="flex-1">{reminder.message}</p>
               {reminder.href && (
-                <Link href={reminder.href} className={QUIET_LINK_CLASS}>
+                <FiscalYearLink periodId={report.period.id} href={reminder.href} className={QUIET_LINK_CLASS}>
                   Öppna
-                </Link>
+                </FiscalYearLink>
               )}
             </div>
           ))}
@@ -151,18 +169,27 @@ export function PreflightStep({ report, isLoading, error, onRetry, onContinue }:
  */
 /**
  * One blocker line with its remediation link, where a surface exists for the
- * remedy. periodId scopes links into period-oriented lists (the verifikat
- * list's gap rows) to the räkenskapsår this preflight is for.
+ * remedy. periodId is the räkenskapsår this preflight is for: the page a link
+ * opens follows that year (FiscalYearLink), so an unbooked bank row of last
+ * year is on the list it opens, also once the next year is the app's year.
  */
-function BlockerRow({ blocker, periodId }: { blocker: DisplayBlocker; periodId: string }) {
+function BlockerRow({
+  blocker,
+  periodId,
+  action,
+}: {
+  blocker: DisplayBlocker
+  periodId: string
+  /** The row's own way to settle it: a button that stages the proposal. */
+  action: React.ReactNode
+}) {
   const t = useTranslations('year_end_preflight')
   let href: string | null = null
   let actionLabel: string | null = null
 
   if (blocker.code === 'DRAFT_ENTRIES') {
-    // The verifikat list has its own Utkast tab; it does not read a status
-    // query param, so the link goes to the plain list.
-    href = '/bookkeeping'
+    // The verifikat list's Utkast view, which lists the drafts of every year.
+    href = '/bookkeeping?status=draft'
     actionLabel = 'Visa utkast'
   } else if (blocker.code === 'UNBOOKED_TRANSACTIONS') {
     // Transaktionslistan is where an unbooked transaction is either booked or
@@ -187,15 +214,28 @@ function BlockerRow({ blocker, periodId }: { blocker: DisplayBlocker; periodId: 
     // the two things the message says to change.
     href = '/settings/bookkeeping'
     actionLabel = t('open_bookkeeping_settings')
+  } else if (blocker.code === 'NEXT_PERIOD_LOCKED') {
+    // The list of years, where a locked year is unlocked and a closed one reopened.
+    href = '/settings/fiscal-years'
+    actionLabel = t('open_fiscal_years')
+  }
+
+  if (action) {
+    return (
+      <div className="border-b-hairline px-1 py-3 text-[13px] leading-5 last:border-b-0">
+        <p>{blocker.message}</p>
+        {action}
+      </div>
+    )
   }
 
   return (
     <div className="flex items-baseline justify-between gap-3 border-b-hairline px-1 py-3 text-[13px] leading-5 last:border-b-0">
       <p className="flex-1">{blocker.message}</p>
       {href && actionLabel && (
-        <Link href={href} className={QUIET_LINK_CLASS}>
+        <FiscalYearLink periodId={periodId} href={href} className={QUIET_LINK_CLASS}>
           {actionLabel}
-        </Link>
+        </FiscalYearLink>
       )}
     </div>
   )

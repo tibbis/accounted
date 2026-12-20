@@ -71,6 +71,7 @@ import {
   type VacationLiabilityDays,
 } from './vacation-liability-days'
 import { loadProcentregelnLiabilityValues, procentregelnLiabilitySek } from './procentregeln-liability'
+import { sportsCompensationEmployeeIds } from './sports-compensation-year'
 import { DRIFT_TOLERANCE_SEK } from './vacation-liability-plan'
 import { vacationDayValuePolicyFrom, type VacationDayValuePolicy } from './calculation-policy'
 import {
@@ -111,8 +112,11 @@ export interface VacationCloseEmployeeRow {
   earning_days?: number
   /** Obetalda days still unused at close: they lapse (Semesterlagen 8 §), never carry. */
   unpaid_days_lapsed: number
-  /** Förskott days taken during the closing year: they reduce next year's
-   *  entitlement; the förskottsskuld itself stays on the opening row. */
+  /** Förskott days taken during the closing year, for information. They do
+   *  not reduce next year's paid days, which follow Semesterlagen 7 § from
+   *  the employment time alone; förskott is settled only against the
+   *  semesterersättning when the employment ends within five years (29 a §),
+   *  and the förskottsskuld stays on the opening row. */
   advance_days_taken: number
   saved_days_before: Record<string, number>
   saved_days_after: Record<string, number>
@@ -316,12 +320,17 @@ export async function previewVacationYearClose(
   }
 
   // Replay guard for previews too: a closed year has a frozen report already.
-  const { data: existingClosure } = await supabase
+  // An unread closure is not a missing one: the preview would go on to
+  // resync the ledger of a year already closed.
+  const { data: existingClosure, error: closureErr } = await supabase
     .from('vacation_year_closures')
     .select('id')
     .eq('company_id', companyId)
     .eq('vacation_year_start', closingYearStart)
     .maybeSingle()
+  if (closureErr) {
+    return { ok: false, code: 'INTERNAL_ERROR', details: { message: closureErr.message } }
+  }
   if (existingClosure) {
     return {
       ok: false,
@@ -359,9 +368,10 @@ export async function previewVacationYearClose(
     ((ledgerRows ?? []) as unknown as VacationBalanceRow[]).map((r) => [r.employee_id, r]),
   )
 
-  // Cutover pools: förskott days taken during the closing year are the
-  // imported pool minus what the ledger still holds, and only the year that
-  // contains cutover_date ever seeded that pool.
+  // Opening pools: förskott days taken during the closing year are the
+  // opening row's pool minus what the ledger still holds, and only the year
+  // that contains cutover_date ever seeded that pool (an advance_only row
+  // included).
   const { data: openingRows, error: openingErr } = await supabase
     .from('employee_opening_balances')
     .select('employee_id, cutover_date, vacation_advance_days_remaining')
@@ -486,12 +496,10 @@ export async function previewVacationYearClose(
       advance_days_taken: advanceTaken,
       saved_days_before: savedBefore,
       saved_days_after: savedAfter,
-      // Förskott days taken this year were paid before they were earned:
-      // they come off the new year's entitlement.
-      next_year_entitled: Math.max(
-        0,
-        roundOre(nextYearEntitled(emp, basis, newYearStart) - advanceTaken),
-      ),
+      // Semesterlagen 7 §: next year's paid days follow the employment time
+      // in the intjänandeår, with no deduction for förskott taken (29 a §
+      // settles förskott only at termination).
+      next_year_entitled: nextYearEntitled(emp, basis, newYearStart),
       variable_vacation_pay_sek: variableVacationPay,
       ...(days.earning_days > 0 ? { earning_days: days.earning_days } : {}),
       liability_change_account: vacationLiabilityChangeAccount({
@@ -506,11 +514,14 @@ export async function previewVacationYearClose(
 
   // The company's day-value convention (calculation-policy.ts), read last:
   // it only prices the days counted above.
-  const { data: policyRow } = await supabase
+  const { data: policyRow, error: policyError } = await supabase
     .from('company_settings')
     .select('salary_calculation_policy')
     .eq('company_id', companyId)
     .maybeSingle()
+  // Priced by the default convention instead, the close would book the
+  // difference between the two as drift on 2920 and 2940.
+  if (policyError) return { ok: false, code: 'INTERNAL_ERROR', details: { message: policyError.message } }
   const dayValuePolicy = vacationDayValuePolicyFrom(
     (policyRow as { salary_calculation_policy?: unknown } | null)?.salary_calculation_policy,
   )
@@ -519,6 +530,7 @@ export async function previewVacationYearClose(
   // procentregeln-liability.ts), not today's salary; the estimate stands in
   // only where Accounted lacks the earning year.
   let procentValues: Awaited<ReturnType<typeof loadProcentregelnLiabilityValues>>
+  let sportsIds: Set<string>
   try {
     procentValues = await loadProcentregelnLiabilityValues(supabase, {
       companyId,
@@ -526,6 +538,7 @@ export async function previewVacationYearClose(
       asOfDate: yearEnd,
       employees: roster.data.filter((e) => e.vacation_rule === 'procentregeln'),
     })
+    sportsIds = await sportsCompensationEmployeeIds(supabase, companyId)
   } catch (err) {
     return { ok: false, code: 'INTERNAL_ERROR', details: { message: err instanceof Error ? err.message : 'unknown' } }
   }
@@ -540,7 +553,7 @@ export async function previewVacationYearClose(
       computed_liability_sek: procent
         ? procent.liability
         : roundOre(days.total_days * estimate + row.variable_vacation_pay_sek),
-      avgifter_rate: liabilityAvgifterRate(emp.personnummer, settlementYear),
+      avgifter_rate: liabilityAvgifterRate(emp.personnummer, settlementYear, sportsIds.has(emp.id)),
     }
   })
 
@@ -613,6 +626,7 @@ export async function commitVacationYearClose(
   if (!preview.ok) return preview
   const report = preview.data
 
+  let adjustmentPeriodId: string | null = null
   // Period-lock pre-check BEFORE any writes so a locked bokslut period fails
   // the whole close cleanly (the DB trigger is the backstop).
   if (options.bookAdjustment && report.sek.adjustment_needed) {
@@ -629,6 +643,24 @@ export async function commitVacationYearClose(
         },
       }
     }
+    const { data: period, error: periodError } = await supabase
+      .from('fiscal_periods')
+      .select('id')
+      .eq('company_id', companyId)
+      .lte('period_start', report.adjustment_date)
+      .gte('period_end', report.adjustment_date)
+      .maybeSingle()
+    // Read before the closure row: a year closed without its adjustment cannot
+    // be closed again to book it.
+    if (periodError) return { ok: false, code: 'INTERNAL_ERROR', details: { message: periodError.message } }
+    if (!period) {
+      return {
+        ok: false,
+        code: 'VALIDATION_ERROR',
+        details: { message: `Ingen räkenskapsperiod täcker ${report.adjustment_date}.` },
+      }
+    }
+    adjustmentPeriodId = (period as { id: string }).id
   }
 
   // 1. Closure row: the UNIQUE constraint is the replay anchor.
@@ -702,22 +734,8 @@ export async function commitVacationYearClose(
 
   // 4. Drift adjustment verifikation (7090/7290 vs 2920 + 7519/2940).
   let adjustmentEntryId: string | null = null
-  if (options.bookAdjustment && report.sek.adjustment_needed) {
-    const { data: period } = await supabase
-      .from('fiscal_periods')
-      .select('id')
-      .eq('company_id', companyId)
-      .lte('period_start', report.adjustment_date)
-      .gte('period_end', report.adjustment_date)
-      .maybeSingle()
-    if (!period) {
-      return {
-        ok: false,
-        code: 'VALIDATION_ERROR',
-        details: { message: `Ingen räkenskapsperiod täcker ${report.adjustment_date}.` },
-      }
-    }
-
+  if (adjustmentPeriodId) {
+    const fiscalPeriodId = adjustmentPeriodId
     const lines: Array<{ account_number: string; debit_amount: number; credit_amount: number; line_description?: string }> = []
     const d2920 = report.sek.drift_2920
     if (Math.abs(d2920) > DRIFT_TOLERANCE_SEK) {
@@ -765,7 +783,7 @@ export async function commitVacationYearClose(
           // Built only while the port is on: off, the call is the one it was.
           event: () => vacationYearCloseBusinessEvent(report, linkBasisColumns('user_created')),
           input: {
-            fiscal_period_id: (period as { id: string }).id,
+            fiscal_period_id: fiscalPeriodId,
             entry_date: report.adjustment_date,
             description: `Semesterårsavslut ${closingYearStart.slice(0, 4)}: justering semesterlöneskuld`,
             source_type: 'salary_payment',

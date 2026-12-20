@@ -84,6 +84,8 @@ export interface IxbrlNote {
   concept?: string
   /** K3 note 1: its parts and the concept each is tagged with (NoteEntry.conceptTexts). */
   conceptTexts?: import('@/lib/bokslut/arsredovisning/types').NoteConceptText[]
+  /** K3: a note of figures, each row and the comment tagged with its concept (NoteEntry.figures). */
+  figures?: import('@/lib/bokslut/arsredovisning/note-figures').NoteFigures
 }
 
 export interface IxbrlSigner {
@@ -162,6 +164,15 @@ export interface IxbrlArsredovisningInput {
   }
 
   noter: IxbrlNote[]
+  /**
+   * The note references of the statements: for each line a note is about,
+   * keyed by the line's concept, the numbers of its notes, printed in the
+   * statements' Not column as links to the notes (note-references.ts, the
+   * same numbers the PDF prints). Presentation only: no fact is tagged from
+   * it. Absent when no line has a note, and on versions locked before the
+   * column existed, which print without it.
+   */
+  noteReferences?: import('@/lib/bokslut/arsredovisning/note-references').NoteReferences
   disclosures: {
     longTermDebtOverFiveYears: number
     securitiesPledged: string

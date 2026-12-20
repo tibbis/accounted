@@ -49,12 +49,27 @@ export const STATED_EQUITY_POSTS = [
 export type StatedEquityPost = (typeof STATED_EQUITY_POSTS)[number]
 
 /**
+ * K3 rows read from a year's verifikat alone (K3_TRANSFER_ROWS in
+ * equity-specification.ts: K3 ÅR rows 16, 18 and 25 of the eget kapital
+ * matrix). A comparison year read from a balance file states such a
+ * transfer as an omföring, as it did before the rows were read. Leaving
+ * them out keeps the narrative save's schema (workflow-schemas.ts), which
+ * every company's save and its API and MCP doors take, K2 included, as it
+ * was.
+ */
+const READ_FROM_VERIFIKAT_ONLY: ReadonlySet<EquityMovementKind> = new Set<EquityMovementKind>([
+  'minskning_aktiekapital',
+  'minskning_bunden_overkursfond',
+  'upplosning_uppskrivningsfond',
+])
+
+/**
  * The rows a stated movement can be: every kind of the specification but
- * Årets resultat, which the file's #RES gives, and Övriga förändringar,
- * which is what is left when nothing is stated.
+ * Årets resultat, which the file's #RES gives, Övriga förändringar, which
+ * is what is left when nothing is stated, and READ_FROM_VERIFIKAT_ONLY.
  */
 export const STATED_EQUITY_KINDS: readonly EquityMovementKind[] = EQUITY_MOVEMENT_KINDS.map((info) => info.kind).filter(
-  (kind) => kind !== 'arets_resultat' && kind !== 'ovrigt',
+  (kind) => kind !== 'arets_resultat' && kind !== 'ovrigt' && !READ_FROM_VERIFIKAT_ONLY.has(kind),
 )
 
 /** One post's stated rows: whole kronor, an increase of the post > 0 (a dividend < 0), as the table prints them. */
@@ -155,3 +170,10 @@ export function statedEquityRowsTie(target: StatedEquityTarget | undefined, rows
  */
 export const PREVIOUS_YEAR_EQUITY_UNSTATED_CODE = 'AR-K3-EQUITY-PREVIOUS-YEAR-UNSTATED'
 export const PREVIOUS_YEAR_EQUITY_UNTIED_CODE = 'AR-K3-EQUITY-PREVIOUS-YEAR-UNTIED'
+
+/**
+ * Where those codes tell the one-page view to state the rows: in its K3
+ * editor. The nine steps state them in Förvaltningsberättelse and name that
+ * place instead (flow/issues.ts, inFlowTerms).
+ */
+export const PREVIOUS_YEAR_EQUITY_STATED_ON_ONE_PAGE = 'under K3-upplysningarna: Jämförelseårets förändringar i eget kapital'

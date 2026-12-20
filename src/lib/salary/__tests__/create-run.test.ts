@@ -40,6 +40,7 @@ function chain(result: { data?: unknown; error?: unknown }) {
 function mockDb(opts: {
   employees?: Array<Record<string, unknown>>
   failLineItems?: boolean
+  failEmployees?: boolean
   /** company_settings row; undefined = no row (fresh company). */
   settings?: Record<string, unknown> | null
   /** Live runs the overlap guard sees. */
@@ -50,7 +51,10 @@ function mockDb(opts: {
   const inserts: Record<string, Array<Record<string, unknown>>> = {}
   const deletes: string[] = []
 
-  const readResult = (table: string): { data: unknown } => {
+  const readResult = (table: string): { data: unknown; error?: unknown } => {
+    if (table === 'employees' && opts.failEmployees) {
+      return { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } }
+    }
     if (table === 'employees') return { data: opts.employees ?? [] }
     if (table === 'company_settings') return { data: opts.settings ?? null }
     if (table === 'salary_runs') return { data: opts.existingRuns ?? [] }
@@ -181,6 +185,36 @@ describe('createSalaryRunWithEmployees', () => {
     expect(inserts.salary_runs).toHaveLength(1)
     expect(inserts.salary_run_employees).toBeUndefined()
     expect(inserts.salary_line_items).toBeUndefined()
+  })
+
+  it('marks a run whose pay lines are given and seeds its roster without a Grundlön row', async () => {
+    const { client, inserts } = mockDb({ employees: [monthlyEmployee] })
+
+    const result = await createSalaryRunWithEmployees(client, 'company-1', 'user-1', {
+      periodYear: 2026,
+      periodMonth: 6,
+      paymentDate: '2026-06-25',
+      externalPayLines: true,
+    })
+
+    expect(inserts.salary_runs[0]).toMatchObject({ external_pay_lines: true })
+    expect(result.employeeCount).toBe(1)
+    expect(inserts.salary_run_employees).toHaveLength(1)
+    expect(inserts.salary_line_items).toBeUndefined()
+  })
+
+  it('writes no external_pay_lines column for an ordinary run', async () => {
+    const { client, inserts } = mockDb({ employees: [monthlyEmployee] })
+
+    await createSalaryRunWithEmployees(client, 'company-1', 'user-1', {
+      periodYear: 2026,
+      periodMonth: 6,
+      paymentDate: '2026-06-25',
+      externalPayLines: false,
+    })
+
+    expect(inserts.salary_runs[0]).not.toHaveProperty('external_pay_lines')
+    expect(inserts.salary_line_items).toHaveLength(1)
   })
 
   it('emits salary_run.created once, whatever door created the run', async () => {
@@ -336,6 +370,22 @@ describe('createSalaryRunWithEmployees', () => {
     expect(result.employeeCount).toBe(1)
     expect(inserts.salary_run_employees).toHaveLength(1)
     expect(inserts.salary_run_employees[0].employee_id).toBe('emp-1')
+  })
+
+  // Read as "no employees", the run was created empty.
+  it('creates no run when the employees could not be read', async () => {
+    const { client, inserts } = mockDb({ failEmployees: true })
+
+    await expect(
+      createSalaryRunWithEmployees(client, 'company-1', 'user-1', {
+        periodYear: 2026,
+        periodMonth: 6,
+        paymentDate: '2026-06-25',
+      }),
+    ).rejects.toThrow('Employees read failed')
+
+    expect(inserts.salary_runs).toBeUndefined()
+    expect(mockEmit).not.toHaveBeenCalled()
   })
 
   it('compensating-deletes the run when a child insert fails', async () => {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { tools, isStagingTool } from '../server'
+import { DIRECT_BRIDGE_NOTES, tools, isStagingTool } from '../server'
 import { isDefaultCatalogTool } from '../tool-reach'
 import { ALL_SCOPES } from '@/lib/auth/api-keys'
 
@@ -183,7 +183,7 @@ describe('gnubok_search_tools', () => {
 
   it('the kundorder list says where synced webshop orders are instead, and both tools it names exist', () => {
     const salesOrders = tools.find((t) => t.name === 'gnubok_list_sales_orders')!
-    expect(salesOrders.description).toContain('Webshop orders (Shopify, WooCommerce, Zettle): gnubok_list_webshop_orders')
+    expect(salesOrders.description).toContain('Shopify, WooCommerce, Nyehandel and Zettle orders: gnubok_list_webshop_orders')
     for (const name of ['gnubok_list_webshop_orders', 'gnubok_get_sales_order']) {
       expect(tools.some((t) => t.name === name), name).toBe(true)
     }
@@ -493,7 +493,7 @@ describe('gnubok_search_tools: callable_via per hit', () => {
         ? 'tools_list'
         : registryTool.annotations.readOnlyHint === true
           ? 'call_tool'
-          : isStagingTool(registryTool)
+          : isStagingTool(registryTool) || DIRECT_BRIDGE_NOTES.has(registryTool.name)
             ? 'stage_tool'
             : 'none'
       expect(hit.callable_via, hit.name).toBe(expected)

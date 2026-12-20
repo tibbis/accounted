@@ -59,18 +59,18 @@ import {
   type PaymentPartyContext,
   type SigningProgress,
 } from '@/lib/payments/initiation/provider'
+import { DEBIT_WINDOW_DAYS_AFTER, DEBIT_WINDOW_DAYS_BEFORE } from '@/lib/dates/debit-window'
 import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { UNLIMITED_RUN, type RunBudget } from '@/lib/api/run-budget'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import type { Transaction } from '@/types'
+import { EXPENSE_PAYOUT_DEBIT } from '@/lib/composition/expense-payout-debit'
 import { applyProviderState } from './apply-state'
 import { linkOrderToDebit, settleOrderWithDebit, withFinishedSignings } from './auto-settle'
 import { bookManualOrderDebit } from './manual-booking'
 import {
   DEBIT_FEEDS,
   DEBIT_LINKABLE_ORDER_STATUSES,
-  DEBIT_WINDOW_DAYS_AFTER,
-  DEBIT_WINDOW_DAYS_BEFORE,
   debitOfTransaction,
   findLinkableOrderForDebit,
   findOrderForDebit,
@@ -84,8 +84,10 @@ import { paymentAccountContext } from './debtor'
 import { cancelForClosedInvoice, endFailedSigning, unpayableOrders } from './release'
 import {
   BANK_HELD_PAYMENT_ORDER_STATUSES,
+  EXECUTED_ORDER_SWEEP_DAYS,
   SCHEDULED_PAYMENT_AHEAD_DAYS,
   SCHEDULED_PAYMENT_READ_EVERY_MS,
+  UNANSWERED_READ_STOP_DAYS,
   UNANSWERED_SIGNING_MINUTES,
   type PaymentOrderStatus,
 } from './status'
@@ -119,8 +121,6 @@ export const UNANSWERED_READS_PER_BANK = 1
 export const SIGNING_PASS_RESERVE_MS = 90_000
 /** A planned payment someone asked the bank to cancel this recently is read on every run (cancelAskedRecently). */
 export const CANCEL_FOLLOW_DAYS = 7
-/** An executed order is swept for its debit this long after the bank executed it. */
-export const EXECUTED_ORDER_SWEEP_DAYS = 14
 /** How often the status cron runs: every 15 minutes (vercel.json, docker/crontab.self-hosted). */
 export const STATUS_RUN_EVERY_MS = 15 * 60_000
 /**
@@ -132,18 +132,6 @@ export const STATUS_RUN_EVERY_MS = 15 * 60_000
  * payment whose one read a run left for the next is not slowed down.
  */
 export const UNANSWERED_READ_BACKOFF_MS = 2 * SCHEDULED_PAYMENT_READ_EVERY_MS
-/**
- * Such a payment is not asked about at all once the bank has not answered
- * about it for this many days and its execution date is this many days past:
- * a bank that was only down for a while is asked again when it is back. By
- * then the bank has paid it or never will, and its answer
- * would change nothing the poll can do: a debit in the bank feed still
- * settles one that was paid (ingest and the debit sweeps, which read no bank),
- * and the order keeps its status. Betalningar keeps saying since when the
- * bank has not answered (bankSilentSince), for a person to resolve. Two weeks,
- * as long as an executed order is swept for its debit (EXECUTED_ORDER_SWEEP_DAYS).
- */
-export const UNANSWERED_READ_STOP_DAYS = EXECUTED_ORDER_SWEEP_DAYS
 /**
  * The debit read is bounded by booking date; the matcher then applies the
  * exact window to the booking date or the value date, which may lie a few
@@ -1022,7 +1010,8 @@ async function linkableDebitFor(
  * Signed orders without an invoice (skattekonto, salary, manual) nobody has
  * linked, each linked to its own debit when exactly one debit in the feed is
  * it. Books nothing but a manual payment's debit, against the account the
- * person chose for it (bookManualOrderDebit). An order is read from the day before its execution date
+ * person chose for it (bookManualOrderDebit), and an utlägg payment's, against
+ * its claims (EXPENSE_PAYOUT_DEBIT). An order is read from the day before its execution date
  * (the earliest its debit may land) until EXECUTED_ORDER_SWEEP_DAYS after.
  * Idempotent: linkOrderToDebit reads the order, its signing and the debit
  * again, and a linked order leaves the read's filter.
@@ -1070,8 +1059,10 @@ async function linkOrdersWithoutInvoiceByDebit(writer: SupabaseClient, log: Logg
           fromStatus: outcome.fromStatus,
         })
         // A manual payment's debit is booked against the account the person
-        // chose; a refusal leaves the row for a person (manual-booking.ts).
+        // chose, an utlägg payment's books its claims paid; a refusal leaves
+        // the row for a person (manual-booking.ts, EXPENSE_PAYOUT_DEBIT).
         if (order.purpose === 'manual') await bookManualOrderDebit(writer, { order, transaction: debit.transaction, log })
+        if (order.purpose === 'expense_payout') await EXPENSE_PAYOUT_DEBIT.book(writer, { order, transaction: debit.transaction, log })
       } else {
         log.info('payment order without an invoice left unlinked', { orderId: order.id, transactionId: debit.transaction.id, reason: outcome.reason })
       }

@@ -11,20 +11,24 @@ import { SegmentedControl } from '@/components/ui/segmented-control'
 import { ContextPicker } from '@/components/common/ContextPicker'
 import { AttnLine } from '@/components/ui/attn-line'
 import { EmptyByraClients, EmptyState } from '@/components/ui/empty-state'
-import { HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
+import { HOVER_REVEAL_CLASS, LIST_BLEED_CLASS } from '@/components/ui/dry-table'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { ChevronLeftIcon, ChevronRightIcon, ClipboardDocumentCheckIcon, PencilIcon, PlusIcon, TrashIcon } from '@/components/icons'
 import { cn } from '@/lib/utils'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { addDaysIso } from '@/lib/dates/iso'
-import { dayHeading, weekNumber, weekRange, weekdayName } from '@/lib/byra/tasks/format'
+import { dayHeading, monthName, shortMonthName, weekNumber, weekRange, weekdayName } from '@/lib/byra/tasks/format'
+import { quarterlyMonths } from '@/lib/byra/tasks/schedule'
 import { filterWeekByOwner, matchesOwner, weekCounts, withTicks, type OwnerFilter, type TaskOccurrence } from '@/lib/byra/tasks/week'
 import type { ByraTaskRuleView, ByraTasksPageData } from '@/lib/byra/tasks/load'
 import { TaskRow } from './TaskRow'
 import { TaskRuleDialog } from './TaskRuleDialog'
 
 type View = 'week' | 'rules'
+
+/** A day's heading over its tasks, as the day bands of Aktivitet (GroupBand): the week reads as one list. */
+const DAY_BAND_CLASS = 'flex h-9 items-end border-b-hairline px-2 pb-1.5 text-xs font-medium text-muted-foreground'
 
 /** A tick made on this page: what it set, and whether it is still being saved. */
 type PageTick = { done: TaskOccurrence['done']; saving: boolean }
@@ -103,9 +107,13 @@ export default function ByraTasksView({ data }: { data: ByraTasksPageData }) {
 
   const scheduleOf = (rule: ByraTaskRuleView | undefined): string | null => {
     if (!rule) return null
-    return rule.cadence === 'weekly' && rule.weekday
-      ? t('schedule_weekly', { weekday: weekdayName(rule.weekday, locale) })
-      : t('schedule_monthly', { day: rule.month_day ?? 0 })
+    const day = rule.month_day ?? 0
+    if (rule.cadence === 'weekly' && rule.weekday) return t('schedule_weekly', { weekday: weekdayName(rule.weekday, locale) })
+    if (rule.cadence === 'quarterly' && rule.month) {
+      return t('schedule_quarterly', { day, months: quarterlyMonths(rule.month).map((m) => shortMonthName(m, locale)).join(', ') })
+    }
+    if (rule.cadence === 'yearly' && rule.month) return t('schedule_yearly', { day, month: monthName(rule.month, locale) })
+    return t('schedule_monthly', { day })
   }
 
   const showError = (json: unknown) =>
@@ -200,6 +208,7 @@ export default function ByraTasksView({ data }: { data: ByraTasksPageData }) {
     const rule = rulesById.get(task.ruleId)
     return {
       task,
+      today: data.today,
       ownerName: nameOf(task.ownerId),
       doneByName: nameOf(task.done?.byId),
       schedule: scheduleOf(rule),
@@ -270,7 +279,7 @@ export default function ByraTasksView({ data }: { data: ByraTasksPageData }) {
           </div>
 
           {view === 'week' ? (
-            <div className={cn('space-y-8 transition-opacity duration-150', navigating && 'opacity-60')}>
+            <div className={cn('space-y-4 transition-opacity duration-150', navigating && 'opacity-60')}>
               <p className="text-sm text-muted-foreground">
                 <span className="font-medium text-strong">{t('summary_tasks', { count: counts.tasks })}</span>
                 {' · '}
@@ -279,37 +288,41 @@ export default function ByraTasksView({ data }: { data: ByraTasksPageData }) {
                 <span className={cn(counts.late > 0 && 'text-attn')}>{t('summary_late', { count: counts.late })}</span>
               </p>
 
-              {week.late.length > 0 && (
-                <section className="space-y-2">
-                  <h2 className="text-sm font-medium text-muted-foreground">{t('late_title')}</h2>
-                  <ul className="stagger-enter">
-                    {week.late.map((task) => (
-                      <TaskRow key={task.key} {...rowProps(task)} showDate />
-                    ))}
-                  </ul>
-                </section>
-              )}
+              <div className={LIST_BLEED_CLASS}>
+                {week.late.length > 0 && (
+                  <section>
+                    <h2 className={DAY_BAND_CLASS}>{t('late_title')}</h2>
+                    <ul className="stagger-enter">
+                      {week.late.map((task) => (
+                        <TaskRow key={task.key} {...rowProps(task)} showDate />
+                      ))}
+                    </ul>
+                  </section>
+                )}
 
-              {daysWithTasks.map((day) => (
-                <section key={day.date} className="space-y-2">
-                  <h2 className="text-sm font-medium text-muted-foreground">
-                    {dayHeading(day.date, locale)}
-                    {day.date === data.today && <span className="text-foreground"> · {t('today')}</span>}
-                  </h2>
-                  <ul className="stagger-enter">
-                    {day.tasks.map((task) => (
-                      <TaskRow key={task.key} {...rowProps(task)} />
-                    ))}
-                  </ul>
-                </section>
-              ))}
+                {daysWithTasks.map((day) => (
+                  <section key={day.date}>
+                    <h2 className={DAY_BAND_CLASS}>
+                      <span>
+                        {dayHeading(day.date, locale)}
+                        {day.date === data.today && <span className="text-foreground"> · {t('today')}</span>}
+                      </span>
+                    </h2>
+                    <ul className="stagger-enter">
+                      {day.tasks.map((task) => (
+                        <TaskRow key={task.key} {...rowProps(task)} />
+                      ))}
+                    </ul>
+                  </section>
+                ))}
+              </div>
 
               {daysWithTasks.length === 0 && week.late.length === 0 && (
                 <p className="text-sm text-muted-foreground">{filter.kind === 'all' ? t('empty_week') : t('empty_filtered')}</p>
               )}
             </div>
           ) : (
-            <ul className="stagger-enter">
+            <ul className={cn('stagger-enter', LIST_BLEED_CLASS)}>
               {rules.map((rule) => (
                 <li key={rule.id} className="group flex min-h-11 items-center gap-3 border-b-hairline px-2 transition-colors duration-150 hover:bg-secondary/35">
                   <span className="min-w-0 flex-1 truncate text-sm">
@@ -345,7 +358,7 @@ export default function ByraTasksView({ data }: { data: ByraTasksPageData }) {
                   </span>
                 </li>
               ))}
-              {rules.length === 0 && <li className="py-3 text-sm text-muted-foreground">{t('empty_filtered')}</li>}
+              {rules.length === 0 && <li className="px-2 py-3 text-sm text-muted-foreground">{t('empty_filtered')}</li>}
             </ul>
           )}
         </>

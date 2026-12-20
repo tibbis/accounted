@@ -39,9 +39,11 @@ export const SE_IDEELL_FORENING: LegalFormProfile = {
   },
   filings: {
     incomeReturn: 'INK3',
+    incomeReturnDependsOnIncome: true,
     booksCurrentTax: false,
     corporateTaxDispositions: false,
     arsredovisning: false,
+    eflArsredovisning: false,
     frameworks: ['K1'],
     ixbrl: false,
     k3Document: false,
@@ -51,5 +53,6 @@ export const SE_IDEELL_FORENING: LegalFormProfile = {
     cashFlowStatement: null,
     housingKeyRatios: false,
   },
+  payroll: { sportsCompensation: true },
   glossary: { entity: 'föreningen', owner: 'Medlem', meeting: 'årsmöte' },
 }

@@ -23,6 +23,11 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 vi.mock('@/lib/transactions/filed-vat-categorize', () => ({
   filedPeriodCategorizeWarning: async () => null,
 }))
+// The question about a row dated after today (lib/transactions/dated-ahead-booking.ts)
+// reads the row: none here. Its own test and route.test.ts pin it.
+vi.mock('@/lib/transactions/dated-ahead-booking', () => ({
+  categorizeDatedAheadWarning: async () => null,
+}))
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createMockRequest, parseJsonResponse, createMockRouteParams, makeTransaction } from '@/tests/helpers'
 
@@ -116,6 +121,12 @@ vi.mock('@/lib/transactions/booking-duplicate-detection', async (importActual) =
   detectBookingDuplicate: (...args: unknown[]) => mockDetectDup(...args),
 }))
 
+// The period lock is read beside the kontering, so its company_settings read
+// would take this file's one settings page: open here, its own tests pin it.
+vi.mock('@/lib/api/v1/check-period-lock', () => ({
+  checkPeriodLock: vi.fn().mockResolvedValue({ locked: false }),
+}))
+
 vi.mock('@/lib/processing-history/append', () => ({
   appendProcessingHistory: vi.fn().mockResolvedValue('evt-1'),
 }))
@@ -127,6 +138,7 @@ vi.mock('@/lib/bookkeeping/mapping-engine', () => ({
 
 vi.mock('@/lib/bookkeeping/counterparty-templates', () => ({
   upsertCounterpartyTemplate: vi.fn().mockResolvedValue(undefined),
+  paysLearnedInvoices: vi.fn().mockResolvedValue(false),
 }))
 
 vi.mock('@/lib/bookkeeping/cancel-orphaned-entry', () => ({

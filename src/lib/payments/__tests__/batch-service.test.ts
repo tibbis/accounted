@@ -24,6 +24,17 @@ vi.mock('@/lib/logger', async (importOriginal) => {
 // an IBAN, which borrows the settings IBAN and BIC, as every batch did before
 // accounts carried one (crm#1483).
 const { resolvePayingAccountMock } = vi.hoisted(() => ({ resolvePayingAccountMock: vi.fn() }))
+// Read in lib/payments/provider-handoffs.ts; no invoice here is with a payment provider unless a test says so.
+const handoffs = vi.hoisted(() => ({
+  loadOpenProviderHandoffs: vi.fn(async () => new Map<string, unknown>()),
+  loadInvoiceTakingProviders: vi.fn(async () => [] as Array<{ connection_id: string; name: string }>),
+  wasHandedToProvider: vi.fn(async () => false),
+}))
+vi.mock('@/lib/payments/provider-handoffs', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/payments/provider-handoffs')>()),
+  ...handoffs,
+}))
+
 vi.mock('@/lib/payments/paying-account', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/payments/paying-account')>()),
   resolvePayingAccount: resolvePayingAccountMock,
@@ -91,6 +102,7 @@ const SWEDBANK_IDS = {
 function invoiceRow(overrides: Record<string, unknown> = {}) {
   return {
     id: 'inv-1',
+    supplier_id: 'sup-1',
     status: 'approved',
     approved_at: '2026-08-01T10:00:00Z',
     due_date: '2099-08-20',
@@ -158,6 +170,23 @@ describe('previewSupplierPaymentBatch', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     eventBus.clear()
+  })
+
+  it('leaves out an invoice that is with a payment provider, and refuses a create naming it', async () => {
+    const atProvider = new Map([['inv-1', { id: 'handoff-1' }]])
+    handoffs.loadOpenProviderHandoffs.mockResolvedValueOnce(atProvider)
+    const previewed = createQueuedMockSupabase()
+    previewed.enqueueMany([{ data: [invoiceRow()] }, { data: [] }, { data: companyRow }, { data: settingsRow }])
+    const preview = await previewSupplierPaymentBatch(previewed.supabase as unknown as SupabaseClient, COMPANY_ID, { ids: ['inv-1'] })
+    expect(preview.eligible).toEqual([])
+    expect(preview.excluded).toEqual([{ id: 'inv-1', reason: 'at_payment_provider' }])
+
+    handoffs.loadOpenProviderHandoffs.mockResolvedValueOnce(atProvider)
+    const created = createQueuedMockSupabase()
+    created.enqueueMany([{ data: companyRow }, { data: settingsRow }, { data: [invoiceRow()] }, { data: [] }])
+    await expect(
+      createSupplierPaymentBatch(created.supabase as unknown as SupabaseClient, COMPANY_ID, USER_ID, { items: [{ supplier_invoice_id: 'inv-1' }] }),
+    ).resolves.toEqual({ ok: false, code: 'ineligible', details: [{ id: 'inv-1', reason: 'at_payment_provider' }] })
   })
 
   it('returns eligible lines with payee, reference and totals', async () => {
@@ -503,6 +532,9 @@ describe('createSupplierPaymentBatch', () => {
       payee_city: 'Veddige',
       reference_type: 'invoice_number',
       reference: 'CD3014794407',
+      // The supplier the payee was worked out for: the RPC refuses the line
+      // when the invoice has moved to another supplier since.
+      supplier_id: 'sup-1',
     })
     // batch_id and company_id come from p_batch_id / p_company_id in SQL.
     expect(items[0]).not.toHaveProperty('batch_id')
@@ -586,6 +618,29 @@ describe('createSupplierPaymentBatch', () => {
       ok: false,
       code: 'amount_exceeds_remaining',
       details: [{ id: 'inv-1' }],
+    })
+  })
+
+  it('maps an invoice that moved to another supplier after the plan onto payee_changed, naming the payee it was worked out for', async () => {
+    const mock = createQueuedMockSupabase()
+    mock.enqueueMany([
+      { data: companyRow },
+      { data: settingsRow },
+      { data: [invoiceRow()] },
+      { data: [] },
+      { data: [] }, // open bank payment orders: none
+      { data: null }, // attest policy: none
+      { data: { ok: false, code: 'supplier_changed', details: [{ id: 'inv-1', supplier_id: 'sup-2' }] } },
+    ])
+
+    const result = await createSupplierPaymentBatch(mock.supabase as unknown as SupabaseClient, COMPANY_ID, USER_ID, {
+      items: [{ supplier_invoice_id: 'inv-1' }],
+    })
+
+    expect(result).toEqual({
+      ok: false,
+      code: 'payee_changed',
+      details: [{ id: 'inv-1', supplier_name: 'Derome Bygg & Industri AB', changed: ['payee'] }],
     })
   })
 
@@ -956,6 +1011,28 @@ describe('createSupplierPaymentBatch', () => {
         items: [{ supplier_invoice_id: 'inv-1' }],
       }),
     ).rejects.toBeTruthy()
+    expect(mock.supabase.rpc).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['the company', [{ error: { message: 'timeout' } }, { data: settingsRow }]],
+    ['its settings', [{ data: companyRow }, { error: { message: 'timeout' } }]],
+  ])('makes no file when %s could not be read, instead of naming the sender from what is left', async (_what, reads) => {
+    // The primary account has its own IBAN and BIC, so nothing else stops the file.
+    payingAccountsAre([cashAccount({ iban: settingsRow.iban, bic: settingsRow.bic })])
+    const mock = createQueuedMockSupabase()
+    mock.enqueueMany([
+      ...reads,
+      { data: [invoiceRow()] },
+      { data: [] },
+      { data: [] }, // open bank payment orders: none
+      { data: null }, // attest policy: none
+      { data: { ok: true, batch: batchRow() } },
+    ])
+
+    await expect(
+      createSupplierPaymentBatch(mock.supabase as unknown as SupabaseClient, COMPANY_ID, USER_ID, { items: [{ supplier_invoice_id: 'inv-1' }] }),
+    ).rejects.toThrow('timeout')
     expect(mock.supabase.rpc).not.toHaveBeenCalled()
   })
 
@@ -1716,5 +1793,33 @@ describe('renderSupplierPaymentBatchFile', () => {
     const strip = (xml: string) => xml.replace(/<InitgPty>[\s\S]*?<\/InitgPty>/, '')
     expect(strip(after.content)).toBe(strip(before.content))
     expect(after.content).toContain('<Cd>CUST</Cd>')
+  })
+})
+
+describe('a failed read of the invoices', () => {
+  const TIMEOUT = { message: 'canceling statement due to statement timeout', code: '57014' }
+
+  beforeEach(() => {
+    vi.clearAllMocks()
+    eventBus.clear()
+  })
+
+  it('throws from the preview instead of showing every invoice as not found', async () => {
+    const mock = createQueuedMockSupabase()
+    mock.enqueueMany([{ data: null, error: TIMEOUT }, { data: [] }, { data: companyRow }, { data: settingsRow }])
+
+    await expect(
+      previewSupplierPaymentBatch(mock.supabase as unknown as SupabaseClient, COMPANY_ID, { ids: ['inv-1'] }),
+    ).rejects.toMatchObject({ code: '57014' })
+  })
+
+  it('throws from the create before the RPC instead of refusing the invoices as not found', async () => {
+    const mock = createQueuedMockSupabase()
+    mock.enqueueMany([{ data: companyRow }, { data: settingsRow }, { data: null, error: TIMEOUT }, { data: [] }, { data: [] }])
+
+    await expect(
+      createSupplierPaymentBatch(mock.supabase as unknown as SupabaseClient, COMPANY_ID, USER_ID, { items: [{ supplier_invoice_id: 'inv-1' }] }),
+    ).rejects.toMatchObject({ code: '57014' })
+    expect(mock.supabase.rpc).not.toHaveBeenCalled()
   })
 })

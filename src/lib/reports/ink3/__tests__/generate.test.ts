@@ -10,6 +10,8 @@ vi.mock('@/lib/reports/trial-balance', () => ({
   generateTrialBalance: (...args: unknown[]) => trialBalance(...args),
 }))
 
+import { verifikat } from '@/lib/reports/__tests__/closed-year-fixture'
+import { checkResultWarning } from '@/lib/reports/declaration-tie'
 import { generateInk3Underlag, Ink3WrongLegalFormError } from '../ink3-engine'
 import { Ink3PeriodNotSupportedError } from '../field-table'
 import { Ink3UnderlagPDF } from '../pdf-template'
@@ -37,7 +39,7 @@ function setup(opts: { entityType?: string; periodEnd?: string; period?: boolean
   setTable(
     'fiscal_periods',
     opts.period === false
-      ? { data: null, error: { message: 'not found' } }
+      ? { data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned' } }
       : {
           data: {
             id: PERIOD,
@@ -71,7 +73,7 @@ beforeEach(() => {
 
 describe('generateInk3Underlag', () => {
   it('reads the period, the form, the inputs and both trial balances', async () => {
-    const { supabase } = setup({
+    const { supabase, findCall } = setup({
       inputs: { allmannyttig: true, account_treatments: { '3010': 'taxable', '5010': 'exempt' }, field_overrides: { '8822': true } },
     })
     const underlag = await generateInk3Underlag(supabase, COMPANY, PERIOD)
@@ -80,8 +82,51 @@ describe('generateInk3Underlag', () => {
     expect(underlag.companyInfo).toEqual({ companyName: 'Föreningen', orgNumber: '802400-0000' })
     expect(underlag.allmannyttig).toBe(true)
     expect(underlag.filing).toMatchObject({ '8650': 15_000, '8653': 5_000, '8673': 5_000, '8751': 10_000, '8663': 10_000, '8822': 'X' })
-    expect(underlag.complete).toBe(true)
+    expect(underlag).toMatchObject({ complete: true, blockers: [], resultNotInEquity: 0 })
     expect(trialBalance.mock.calls.map((c) => (c[3] as { closingEntry: string }).closingEntry)).toEqual(['include', 'exclude-final'])
+    // 2069 holds the result: no verifikat has to say where it went.
+    expect(findCall('rpc:get_entries_with_account_lines', 'rpc')).toBeUndefined()
+  })
+
+  it('answers what stops the send, and the result the bokslut has not moved to equity', async () => {
+    trialBalance.mockImplementation(async () => ({
+      rows: rows({ '1930': 30_000, '2068': -20_000, '3901': -15_000, '3010': -5_000, '5010': 10_000 }),
+      totalDebit: 0,
+      totalCredit: 0,
+      isBalanced: true,
+    }))
+    const underlag = await generateInk3Underlag(setup().supabase, COMPANY, PERIOD)
+    expect(underlag.complete).toBe(false)
+    expect(underlag.blockers).toEqual([expect.stringContaining('behöver din bedömning'), expect.stringContaining('allmännyttig')])
+    expect(underlag.warnings.slice(0, 2)).toEqual(underlag.blockers)
+    expect(underlag.resultNotInEquity).toBe(10_000)
+  })
+
+  // 7 000 from last year on 2069 and in the bank, beside this year's 10 000.
+  it.each([
+    ["files a 2069 that still holds last year's result", 10_000, []],
+    ['stops a 2069 the resultatavslut put something else on', 12_000, [expect.stringContaining('stämmer inte med det bokförda resultatet på konto 2069')]],
+  ])('%s: reads what the year moved to 5.12 Eget kapital', async (_case, moved, blockers) => {
+    trialBalance.mockImplementation(async (_s: unknown, _c: unknown, _p: unknown, options: { closingEntry: string }) => ({
+      rows:
+        options.closingEntry === 'include'
+          ? rows({ '1930': 37_000, '2069': -17_000, '2068': -20_000 })
+          : rows({ '1930': 37_000, '2069': -7_000, '2068': -20_000, '3901': -15_000, '3010': -5_000, '5010': 10_000 }),
+      totalDebit: 0,
+      totalCredit: 0,
+      isBalanced: true,
+    }))
+    const { supabase, setTable, findCall } = setup({
+      inputs: { allmannyttig: false, account_treatments: { '3010': 'taxable', '5010': 'exempt' }, field_overrides: {} },
+    })
+    setTable('rpc:get_entries_with_account_lines', { data: [verifikat({ '8999': moved, '2069': -moved })] })
+    const underlag = await generateInk3Underlag(supabase, COMPANY, PERIOD)
+    expect(underlag.blockers).toEqual(blockers)
+    // Without it the ingående balans would count as booked this year.
+    expect(findCall('fiscal_periods', 'select')).toEqual([expect.stringContaining('opening_balance_entry_id')])
+    expect(findCall('rpc:get_entries_with_account_lines', 'rpc')).toEqual([
+      expect.objectContaining({ p_company_id: COMPANY, p_start: '2026-01-01', p_end: '2026-12-31' }),
+    ])
   })
 
   it('takes 7.5a from the fonder the closed books\' trial balance opens the year with', async () => {
@@ -182,6 +227,16 @@ describe('Ink3UnderlagPDF', () => {
     expect(text).toContain('rutor markerade med *')
   })
 
+  it('prints the sign of a loss named in a warning', async () => {
+    const { supabase } = setup({})
+    const underlag = await generateInk3Underlag(supabase, COMPANY, PERIOD)
+    const warnings = [checkResultWarning(-17_996.4, -20_000, '2069') ?? '']
+    const pdf = await renderToBuffer(Ink3UnderlagPDF({ underlag: { ...underlag, warnings }, generatedAt: '2026-10-15T10:00:00Z' }))
+    const text = pdfTextStrings(Buffer.from(pdf)).join(' ').replace(/[\s\u00a0]+/g, ' ')
+    expect(text).toContain('(-17 996,40 kr)')
+    expect(text).toContain('(-20 000,00 kr)')
+  })
+
   it('prints the 2025P4 share of the fastighet let out as a percentage', async () => {
     const { supabase } = setup({
       periodEnd: '2026-06-30',
@@ -214,8 +269,116 @@ describe('INK3 inputs service', () => {
     const own = setup({ inputs: { allmannyttig: false, account_treatments: { '3010': 'exempt', '1930': 'taxable' }, field_overrides: {} } })
     expect(await getInk3UnderlagInputs(ctx(own.supabase), PERIOD)).toEqual({
       ok: true,
-      data: { allmannyttig: false, accountTreatments: { '3010': 'exempt' }, fieldOverrides: {} },
+      data: { allmannyttig: false, accountTreatments: { '3010': 'exempt' }, fieldOverrides: {}, firstPage: {} },
     })
+  })
+
+  it('reads the saved first page, dropping what is not a first-page input', async () => {
+    const own = setup({
+      inputs: { allmannyttig: true, account_treatments: {}, field_overrides: {}, first_page: { '1.3': 48_000, '1.1': 5, '1.7': -1 } },
+    })
+    expect(await getInk3UnderlagInputs(ctx(own.supabase), PERIOD)).toMatchObject({ ok: true, data: { firstPage: { '1.3': 48_000 } } })
+  })
+
+  // Vercel serves the code before the migrations job adds the column.
+  it('reads and saves without the first page while its column is missing', async () => {
+    const missing = { code: '42703', message: 'column ink3_underlag_inputs.first_page does not exist' }
+    const selects: string[] = []
+    const upserts: unknown[] = []
+    const chain = (columns: string) => {
+      const result = columns.includes('first_page')
+        ? { data: null, error: missing }
+        : { data: { allmannyttig: true, account_treatments: {}, field_overrides: {} }, error: null }
+      const q: Record<string, unknown> = {}
+      q.eq = () => q
+      q.maybeSingle = async () => result
+      q.single = async () => result
+      return q
+    }
+    const supabase = {
+      from: (table: string) => {
+        if (table === 'fiscal_periods') {
+          const q: Record<string, unknown> = {}
+          q.select = () => q
+          q.eq = () => q
+          q.maybeSingle = async () => ({ data: { id: PERIOD, period_start: '2026-01-01', period_end: '2026-12-31' }, error: null })
+          q.single = q.maybeSingle
+          return q
+        }
+        return {
+          select: (columns: string) => (selects.push(columns), chain(columns)),
+          upsert: (row: unknown) => (upserts.push(row), { select: (columns: string) => (selects.push(columns), chain(columns)) }),
+        }
+      },
+    } as unknown as SupabaseClient
+    const { loadInk3Inputs, saveInk3Inputs, Ink3FirstPageNotStoredError } = await import('../inputs')
+    expect(await loadInk3Inputs(supabase, COMPANY, PERIOD)).toMatchObject({ allmannyttig: true, firstPage: {} })
+    // The rest saves as before.
+    expect(await saveInk3Inputs(supabase, COMPANY, PERIOD, 'user-1', body)).toMatchObject({ allmannyttig: true })
+    expect(selects.filter((c) => c.includes('first_page'))).toHaveLength(2)
+    expect(upserts[1]).not.toHaveProperty('first_page')
+    // First-page figures are refused, never dropped: the form keeps them for a retry.
+    await expect(saveInk3Inputs(supabase, COMPANY, PERIOD, 'user-1', { ...body, first_page: { '1.3': 1 } })).rejects.toBeInstanceOf(
+      Ink3FirstPageNotStoredError,
+    )
+    expect(upserts).toHaveLength(3)
+    expect(upserts[2]).toMatchObject({ first_page: { '1.3': 1 } })
+  })
+
+  it('saves without the first page when PostgREST does not know the column yet (PGRST204)', async () => {
+    const unknownColumn = { code: 'PGRST204', message: "Could not find the 'first_page' column of 'ink3_underlag_inputs' in the schema cache" }
+    const upserts: unknown[] = []
+    const supabase = {
+      from: () => ({
+        upsert: (row: unknown) => {
+          upserts.push(row)
+          const named = Object.prototype.hasOwnProperty.call(row, 'first_page')
+          return {
+            select: () => ({
+              single: async () =>
+                named
+                  ? { data: null, error: unknownColumn }
+                  : { data: { allmannyttig: true, account_treatments: {}, field_overrides: {} }, error: null },
+            }),
+          }
+        },
+      }),
+    } as unknown as SupabaseClient
+    const { saveInk3Inputs, Ink3FirstPageNotStoredError } = await import('../inputs')
+    await expect(saveInk3Inputs(supabase, COMPANY, PERIOD, 'user-1', { ...body, first_page: { '1.3': 1 } })).rejects.toBeInstanceOf(
+      Ink3FirstPageNotStoredError,
+    )
+    // Nothing was written: the one request PostgREST refused.
+    expect(upserts).toHaveLength(1)
+    // With no first-page figures the rest saves without the column.
+    expect(await saveInk3Inputs(supabase, COMPANY, PERIOD, 'user-1', { ...body, first_page: {} })).toMatchObject({ allmannyttig: true })
+  })
+
+  it('answers a first page it cannot store yet as a transient error, so the form keeps the figures', async () => {
+    const env = setup()
+    env.setTable('ink3_underlag_inputs', {
+      data: null,
+      error: { code: 'PGRST204', message: "Could not find the 'first_page' column of 'ink3_underlag_inputs' in the schema cache" },
+    })
+    expect(await putInk3UnderlagInputs(ctx(env.supabase), PERIOD, { ...body, first_page: { '1.7': 9_287 } })).toMatchObject({
+      ok: false,
+      code: 'TRANSIENT_ERROR',
+      messageSv: 'Första sidans uppgifter kan inte sparas just nu. Försök igen om en stund.',
+    })
+  })
+
+  it('caps 1.15 förnybar el at 30 000 kWh in the 2025P4 edition only', async () => {
+    const p2025 = setup({ periodEnd: '2026-06-30' })
+    expect(await putInk3UnderlagInputs(ctx(p2025.supabase), PERIOD, { ...body, first_page: { '1.15': 30_001 } })).toMatchObject({
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      details: { issues: [{ code: '1.15', message: 'Ruta 1.15 tar högst 30 000 kilowattimmar.' }] },
+    })
+    expect(await putInk3UnderlagInputs(ctx(setup({ periodEnd: '2026-06-30' }).supabase), PERIOD, { ...body, first_page: { '1.15': 30_000 } }))
+      .toMatchObject({ ok: true })
+    // 2026P4: 1.15 is a gåva in kronor.
+    expect(await putInk3UnderlagInputs(ctx(setup().supabase), PERIOD, { ...body, first_page: { '1.15': 50_000 } }))
+      .toMatchObject({ ok: true })
   })
 
   it('refuses a form that does not file INK3, an unpinned period and an invalid override', async () => {

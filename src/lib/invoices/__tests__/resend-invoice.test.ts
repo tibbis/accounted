@@ -140,6 +140,27 @@ describe('resendInvoiceEmail', () => {
     expect(sent.text).toContain('Det här är en kopia av faktura 2026-0042 som skickades 2026-10-01.')
   })
 
+  it('throws a failed company settings read instead of answering the settings missing, and sends nothing', async () => {
+    enqueue({ data: sentInvoice })
+    enqueue({ data: [archivedDelivery], error: null })
+    enqueue({ data: archivedDocument })
+    enqueue({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+
+    await expect(run()).rejects.toMatchObject({ code: '57014' })
+    expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
+    expect(mockReserveInvoiceDelivery).not.toHaveBeenCalled()
+  })
+
+  it('still answers the settings missing when the company has no settings row', async () => {
+    enqueue({ data: sentInvoice })
+    enqueue({ data: [archivedDelivery], error: null })
+    enqueue({ data: archivedDocument })
+    enqueue({ data: null, error: null })
+
+    expect(await run()).toMatchObject({ ok: false, code: 'INVOICE_SEND_COMPANY_SETTINGS_MISSING' })
+    expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
+  })
+
   it('changes nothing on the invoice itself', async () => {
     enqueueReads()
 
@@ -316,10 +337,24 @@ describe('resendInvoiceEmail', () => {
     expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
   })
 
-  it('reports a provider failure as retryable', async () => {
+  it('no clear answer from the provider is never a failure to retry: the copy may have arrived', async () => {
+    mockSendTrackedInvoiceEmail.mockResolvedValue({
+      success: false,
+      error: 'timeout',
+      outcomeUnknown: true,
+      deliveryId: 'delivery-2',
+      documentId: 'doc-1',
+    })
+    enqueueReads()
+
+    expect(await run()).toEqual({ ok: false, code: 'INVOICE_SEND_UNCONFIRMED' })
+  })
+
+  it('reports a refusal by the provider as retryable', async () => {
     mockSendTrackedInvoiceEmail.mockResolvedValue({
       success: false,
       error: 'rejected',
+      outcomeUnknown: false,
       deliveryId: 'delivery-2',
       documentId: 'doc-1',
     })

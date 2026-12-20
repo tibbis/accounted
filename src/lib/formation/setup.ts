@@ -38,7 +38,7 @@ import { getTemplateById } from '@/lib/bookkeeping/booking-templates'
 import { orgNumberKey } from '@/lib/invariants/org-number'
 import { isSaneDateString } from '@/lib/invariants/iso-date'
 import { uploadDocument } from '@/lib/core/documents/document-service'
-import { roundOre } from '@/lib/money'
+import { multiplyOre, roundOre } from '@/lib/money'
 import { codedRefusal } from '@/lib/errors/refusal'
 import type { OperationContext } from '@/lib/operations/types'
 import { type FormationAnswers, type FormationParty, type RoleKey, founders, primaryName, quotaValue } from './answers'
@@ -138,7 +138,7 @@ export async function runFormationSetup(args: {
   input: SetupInput
   log: Logger
   today: string
-  /** Set by a door without a cookie session; the company is then rolled back with `service`. */
+  /** Set by a door without a cookie session. */
   insertCompany?: InsertCompanyRow
 }): Promise<SetupResult> {
   const { supabase, service, userId, log } = args
@@ -187,7 +187,6 @@ export async function runFormationSetup(args: {
       supabase,
       { ...plan.input, ticLookup: args.input.lookup ?? null },
       () => insertCompany(plan.input.companyName),
-      args.insertCompany ? service : supabase,
     )
     if (created.error !== undefined) throw codedRefusal('FORMATION_SETUP_FAILED', created.error)
     state.companyId = created.companyId
@@ -259,7 +258,7 @@ export async function runFormationSetup(args: {
             // class A (one vote a share), every later one uses that only class.
             to_party_id: partyOf(founder),
             share_count: founder.shares,
-            price_total: roundOre(founder.shares * quota),
+            price_total: multiplyOre(founder.shares, quota),
             registered_on: reg,
             note: 'Teckning vid bildandet',
             created_via: 'app',

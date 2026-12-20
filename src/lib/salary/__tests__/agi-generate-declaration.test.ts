@@ -8,7 +8,7 @@
  * and a second field in the same IU; before #82 that second field was FK131.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { decideAgiWrite, generateAgiDeclaration } from '../agi/generate-declaration'
+import { decideAgiWrite, findAgiCompanyDataGap, generateAgiDeclaration } from '../agi/generate-declaration'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import { eventBus } from '@/lib/events'
 import { roundOre } from '@/lib/money'
@@ -105,11 +105,12 @@ const F_SKATT_ROW = {
 function enqueueHappyPath(
   enqueueMany: (results: { data?: unknown; error?: unknown }[]) => void,
   roster: unknown[],
+  settings: Record<string, unknown> = SETTINGS,
 ) {
   enqueueMany([
     { data: RUN }, // salary_runs select
     { data: COMPANY }, // companies select
-    { data: SETTINGS }, // company_settings select
+    { data: settings }, // company_settings select
     { data: PROFILE }, // profiles select
     { data: roster }, // salary_run_employees select
     { data: [] }, // salary_absence_days select
@@ -180,6 +181,53 @@ describe('generateAgiDeclaration: a stale run', () => {
     const result = await generateAgiDeclaration({ ...ARGS, supabase: supabase as never })
 
     expect(result.ok).toBe(true)
+  })
+})
+
+describe('generateAgiDeclaration: a failed read stops the declaration', () => {
+  const TIMEOUT = { data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } }
+
+  it('stops on a failed company read instead of answering company not found', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: RUN }, TIMEOUT])
+
+    await expect(generateAgiDeclaration({ ...ARGS, supabase: supabase as never })).rejects.toMatchObject({ code: '57014' })
+    expect(findCall('agi_declarations', 'insert')).toBeUndefined()
+  })
+
+  it('the staging pre-check stops on a failed company read instead of passing it', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([TIMEOUT])
+
+    await expect(findAgiCompanyDataGap(supabase as never, 'company-1', 'user-1', null)).rejects.toMatchObject({ code: '57014' })
+  })
+
+  it('stops on a failed profile read instead of filing another kontaktperson', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: RUN },
+      { data: COMPANY },
+      { data: SETTINGS },
+      TIMEOUT,
+      { data: [REGULAR_ROW] },
+      { data: [] },
+      { data: [] },
+      { data: null },
+      { data: [] },
+      { data: { id: 'agi-1' } },
+      { data: null },
+    ])
+
+    await expect(generateAgiDeclaration({ ...ARGS, supabase: supabase as never })).rejects.toMatchObject({ code: '57014' })
+    expect(findCall('agi_declarations', 'insert')).toBeUndefined()
+  })
+
+  it('stops on a failed roster read with the database error, not as a run without employees', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueMany([{ data: RUN }, { data: COMPANY }, { data: SETTINGS }, { data: PROFILE }, TIMEOUT])
+
+    await expect(generateAgiDeclaration({ ...ARGS, supabase: supabase as never })).rejects.toMatchObject({ code: '57014' })
+    expect(findCall('agi_declarations', 'insert')).toBeUndefined()
   })
 })
 
@@ -315,6 +363,27 @@ describe('generateAgiDeclaration: the stored snapshot holds no personnummer (#58
     expect(insert.individuppgifter.map((iu) => iu.specificationNumber)).toEqual([1, 2])
     const stored = JSON.stringify(insert.individuppgifter)
     expect(maskPersonnummerInText(stored)).toBe(stored)
+  })
+})
+
+describe('generateAgiDeclaration: individuppgifter in FK570 order, whatever order the roster is read in', () => {
+  async function generateFrom(roster: unknown[]) {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueHappyPath(enqueueMany, roster)
+    const result = await generateAgiDeclaration({ supabase: supabase as never, ...ARGS })
+    expect(result.ok).toBe(true)
+    if (!result.ok) throw new Error('unreachable')
+    const insert = findCall('agi_declarations', 'insert')?.[0] as { individuppgifter: AGIIndividuppgiftSnapshot[] }
+    return { xml: result.xml.replace(/<gem:Skapad>[^<]*<\/gem:Skapad>/, ''), snapshot: insert.individuppgifter }
+  }
+
+  it('gives the same XML and snapshot for the same payslips read in another order', async () => {
+    const inOrder = await generateFrom([REGULAR_ROW, F_SKATT_ROW])
+    const reversed = await generateFrom([F_SKATT_ROW, REGULAR_ROW])
+
+    expect([...reversed.xml.matchAll(/faltkod="570">(\d+)</g)].map(([, fk570]) => Number(fk570))).toEqual([1, 2])
+    expect(reversed.snapshot.map((iu) => iu.specificationNumber)).toEqual([1, 2])
+    expect(reversed.xml).toBe(inOrder.xml)
   })
 })
 
@@ -827,6 +896,58 @@ describe('generateAgiDeclaration: no tax withheld still files FK001 (kontroll S_
   })
 })
 
+describe('generateAgiDeclaration: a negative tax is never filed (FK001 is BELOPP10, minInclusive 0)', () => {
+  // A kvittning larger than the month's pay, taxed at a jämkning percentage:
+  // the engine leaves the tax negative, and the payslip hands it back.
+  const NEGATIVE_TAX_ROW = {
+    ...REGULAR_ROW,
+    employee_id: '33333333-3333-4333-8333-333333333333',
+    monthly_salary: 0,
+    gross_salary: -2000,
+    tax_withheld: -600,
+    avgifter_basis: 0,
+    avgifter_amount: 0,
+    employee: { personnummer: 'emp2_encrypted', specification_number: 2, f_skatt_status: 'a_skatt' },
+  }
+
+  async function generate(roster: unknown[]) {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueHappyPath(enqueueMany, roster)
+    return generateAgiDeclaration({ supabase: supabase as never, ...ARGS })
+  }
+
+  it('refuses the declaration, naming the IU, where it used to drop the IU and keep its tax in FK497', async () => {
+    const result = await generate([REGULAR_ROW, NEGATIVE_TAX_ROW])
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.code).toBe('AGI_INCOMPLETE_DATA')
+    const details = result.details as { missing_fields: string[]; message: string }
+    expect(details.missing_fields).toEqual(['avdragen skatt'])
+    expect(details.message).toContain('negativ skatt för specifikationsnummer 2 (-600 kr)')
+    expect(details.message).toContain('"Ett redovisat skatteavdrag kan aldrig betalas tillbaka från Skatteverket."')
+    // It points to the correction of the month the wrong payment was made.
+    expect(details.message).toContain(
+      'Vid återkrav rättar du arbetsgivardeklarationen för den månaden: "Du ska göra rättelsen för den redovisningsperiod som den ' +
+        'felaktiga utbetalningen gjordes.',
+    )
+  })
+
+  it('refuses a negative tax next to positive pay too', async () => {
+    const result = await generate([REGULAR_ROW, { ...NEGATIVE_TAX_ROW, gross_salary: 500 }])
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.code).toBe('AGI_INCOMPLETE_DATA')
+  })
+
+  it('files once the tax is set to 0 kr in the run', async () => {
+    const result = await generate([REGULAR_ROW, { ...NEGATIVE_TAX_ROW, gross_salary: 500, tax_withheld_override: 0 }])
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(iuBlockFor(result.xml, '198506159876')).toContain('<gem:AvdrPrelSkatt faltkod="001">0</gem:AvdrPrelSkatt>')
+    expect(result.xml).toContain('<gem:SummaSkatteavdr faltkod="497">12000</gem:SummaSkatteavdr>')
+  })
+})
+
 describe('generateAgiDeclaration: avgifter overrides on an F-skatt row are ignored', () => {
   // Regression for the CodeRabbit finding on #1402: computed avgifter are
   // already 0 for f_skatt rows, but advanced-mode overrides used to coalesce
@@ -954,6 +1075,41 @@ describe('generateAgiDeclaration: an avgiftsunderlag override of 0 is declared a
     )
     expect(result.totals.totalAvgifterBasis).toBe(40000)
     expect(result.xml).toContain('<gem:SummaArbAvgSlf faltkod="487">12568</gem:SummaArbAvgSlf>')
+  })
+
+  it('declares a payslip calculated as idrottsersättning the same way, also after the tick is gone', async () => {
+    // The category is frozen on the payslip; the employee row has no say.
+    const result = await generate([
+      {
+        ...REGULAR_ROW,
+        monthly_salary: 5000,
+        gross_salary: 5000,
+        tax_withheld: 0,
+        avgifter_basis: 0,
+        avgifter_amount: 0,
+        avgifter_rate: 0,
+        avgifter_category: 'sports_compensation',
+        employee: { ...REGULAR_ROW.employee, sports_compensation: false },
+      },
+    ])
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const iu = iuBlockFor(result.xml, '199001011234')
+    expect(iu).toContain('<gem:KontantErsattningEjUlagSA faltkod="131">5000</gem:KontantErsattningEjUlagSA>')
+    expect(iu).toContain('<gem:AvdrPrelSkatt faltkod="001">0</gem:AvdrPrelSkatt>')
+    expect(iu).not.toContain('faltkod="011"')
+    expect(result.xml).not.toContain('faltkod="487"')
+    expect(result.totals.totalAvgifterBasis).toBe(0)
+    expect(result.totals.totalAvgifterAmount).toBe(0)
+  })
+
+  it('refuses an avgift typed in on idrottsersättning, and says what to do', async () => {
+    const result = await generate([
+      { ...REGULAR_ROW, avgifter_basis: 0, avgifter_amount: 0, avgifter_amount_override: 500, avgifter_category: 'sports_compensation' },
+    ])
+    expect(result).toMatchObject({ ok: false, code: 'AGI_INCOMPLETE_DATA' })
+    if (result.ok) return
+    expect((result.details as { message: string }).message).toContain('ta bort markeringen Idrottsersättning')
   })
 
   it('refuses an underlag of 0 whose avgift is still charged, instead of filing both', async () => {
@@ -1964,6 +2120,23 @@ describe('generateAgiDeclaration: regionalt stöd (PH 208)', () => {
     )
   })
 
+  it('declares only the employees the run names as working in the stödområde', async () => {
+    const result = await generate(
+      {
+        avgifterTotal: 0.3142,
+        salary_regional_support: true,
+        salary_regional_support_employee_ids: [YOUTH_ROW.employee_id],
+      },
+      [REGULAR_ROW, YOUTH_ROW, SENIOR_ROW],
+    )
+    // Underlag: the youth row's 20 000 alone. Avdrag 2 000, off the avgift on everybody.
+    expect(result.totals.regionalSupport).toEqual({ underlag: 20000, deduction: 2000 })
+    const hu = result.xml.match(/<gem:HU>[\s\S]*?<\/gem:HU>/)![0]
+    expect(hu).toContain('<gem:UlagRegionaltStod faltkod="471">20000</gem:UlagRegionaltStod>')
+    expect(hu).toContain('<gem:AvdragRegionaltStod faltkod="476">2000</gem:AvdragRegionaltStod>')
+    expect(hu).toContain('<gem:SummaArbAvgSlf faltkod="487">17793</gem:SummaArbAvgSlf>')
+  })
+
   it('files exactly as before when the run was calculated without it', async () => {
     const result = await generate({ avgifterTotal: 0.3142 }, [REGULAR_ROW, YOUTH_ROW, SENIOR_ROW])
     expect(result.totals.regionalSupport).toBeUndefined()
@@ -2768,5 +2941,110 @@ describe("generateAgiDeclaration: a filed month's rättelse carries no frånvaro
     // No lookup, so none can fail and refuse the declaration.
     expect(findCall('agi_kvittenser', 'select')).toBeUndefined()
     expect(findCall('agi_declarations', 'insert')).toEqual([expect.objectContaining({ xml_content: result.xml })])
+  })
+})
+
+describe('generateAgiDeclaration: where the employee works (fält 245, 246, 060)', () => {
+  const WORKING_AT = {
+    ...REGULAR_ROW,
+    employee: { ...REGULAR_ROW.employee, workplace_street: 'Storgatan 1', workplace_city: 'Sundsvall', workplace_several: false, arbetsstallenummer: 4711 },
+  }
+
+  it('states the tjänsteställe the employer answered on the individuppgift', async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueHappyPath(enqueueMany, [WORKING_AT])
+    const result = await generateAgiDeclaration({ supabase: supabase as never, ...ARGS })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const iu = iuBlockFor(result.xml, '199001011234')
+    expect(iu).toContain('<gem:ArbetsplatsensGatuadress faltkod="245">Storgatan 1</gem:ArbetsplatsensGatuadress>')
+    expect(iu).toContain('<gem:ArbetsplatsensOrt faltkod="246">Sundsvall</gem:ArbetsplatsensOrt>')
+    expect(iu).toContain('<gem:Arbetsstallenummer faltkod="060">4711</gem:Arbetsstallenummer>')
+    expect(String(findCall('salary_run_employees', 'select')?.[0])).toContain('workplace_street')
+  })
+
+  it('reads the roster without the columns before their migration (42703), with nothing stated', async () => {
+    const { supabase, enqueueMany, findCalls } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: RUN },
+      { data: COMPANY },
+      { data: SETTINGS },
+      { data: PROFILE },
+      { data: null, error: { code: '42703', message: 'column employees_1.workplace_street does not exist' } },
+      { data: [REGULAR_ROW] },
+      { data: [] }, // salary_absence_days
+      { data: [] }, // salary_absence_days: late days carried to the run
+      { data: null }, // agi_declarations maybeSingle
+      { data: [] }, // salary_runs: no other live run paid out in the month
+      { data: { id: 'agi-1' } }, // agi_declarations insert
+      { data: null }, // salary_runs update
+    ])
+    const result = await generateAgiDeclaration({ supabase: supabase as never, ...ARGS })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.xml).not.toMatch(/Arbetsplatsens|Arbetsstallenummer/)
+    const rosterReads = findCalls('salary_run_employees', 'select').map((args) => String(args[0]))
+    expect(rosterReads).toHaveLength(2)
+    expect(rosterReads[1]).not.toContain('workplace_street')
+  })
+})
+
+describe("generateAgiDeclaration: the company's tjänsteställe for employees without their own", () => {
+  // The company states it explicitly (company_settings.agi_workplace_*); an
+  // employee's own answer, one tjänsteställe or several, always wins.
+  const WITH_COMPANY_PLACE = { ...SETTINGS, agi_workplace_street: 'Kontorsvägen 2', agi_workplace_city: 'Umeå' }
+
+  it("states the company's tjänsteställe for an employee without an answer of their own", async () => {
+    const { supabase, enqueueMany, findCall } = createQueuedMockSupabase()
+    enqueueHappyPath(enqueueMany, [REGULAR_ROW], WITH_COMPANY_PLACE)
+    const result = await generateAgiDeclaration({ supabase: supabase as never, ...ARGS })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const iu = iuBlockFor(result.xml, '199001011234')
+    expect(iu).toContain('<gem:ArbetsplatsensGatuadress faltkod="245">Kontorsvägen 2</gem:ArbetsplatsensGatuadress>')
+    expect(iu).toContain('<gem:ArbetsplatsensOrt faltkod="246">Umeå</gem:ArbetsplatsensOrt>')
+    expect(String(findCall('company_settings', 'select')?.[0])).toContain('agi_workplace_street')
+  })
+
+  it("keeps the employee's own tjänsteställe, and leaves several without an address", async () => {
+    const own = { ...REGULAR_ROW, employee: { ...REGULAR_ROW.employee, workplace_street: 'Storgatan 1', workplace_city: 'Sundsvall' } }
+    const first = createQueuedMockSupabase()
+    enqueueHappyPath(first.enqueueMany, [own], WITH_COMPANY_PLACE)
+    const ownResult = await generateAgiDeclaration({ supabase: first.supabase as never, ...ARGS })
+    expect(ownResult.ok && iuBlockFor(ownResult.xml, '199001011234')).toContain('faltkod="245">Storgatan 1<')
+
+    const several = { ...REGULAR_ROW, employee: { ...REGULAR_ROW.employee, workplace_several: true } }
+    const second = createQueuedMockSupabase()
+    enqueueHappyPath(second.enqueueMany, [several], WITH_COMPANY_PLACE)
+    const severalResult = await generateAgiDeclaration({ supabase: second.supabase as never, ...ARGS })
+    expect(severalResult.ok).toBe(true)
+    if (!severalResult.ok) return
+    expect(severalResult.xml).not.toMatch(/Arbetsplatsens/)
+  })
+
+  it('reads the settings without the columns before their migration (42703): none stated, the contact kept', async () => {
+    const { supabase, enqueueMany, findCalls } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: RUN },
+      { data: COMPANY },
+      { data: null, error: { code: '42703', message: 'column company_settings.agi_workplace_street does not exist' } },
+      { data: SETTINGS },
+      { data: PROFILE },
+      { data: [REGULAR_ROW] },
+      { data: [] }, // salary_absence_days
+      { data: [] }, // salary_absence_days: late days carried to the run
+      { data: null }, // agi_declarations maybeSingle
+      { data: [] }, // salary_runs: no other live run paid out in the month
+      { data: { id: 'agi-1' } }, // agi_declarations insert
+      { data: null }, // salary_runs update
+    ])
+    const result = await generateAgiDeclaration({ supabase: supabase as never, ...ARGS })
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.xml).not.toMatch(/Arbetsplatsens/)
+    expect(result.xml).toContain('0701234567')
+    const settingsReads = findCalls('company_settings', 'select').map((args) => String(args[0]))
+    expect(settingsReads).toHaveLength(2)
+    expect(settingsReads[1]).not.toContain('agi_workplace_street')
   })
 })

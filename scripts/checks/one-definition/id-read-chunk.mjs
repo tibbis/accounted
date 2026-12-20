@@ -11,7 +11,6 @@ const rule = {
   sanctioned: ['lib/supabase/read-in-slices.ts'],
   allowed: {
     'app/(dashboard)/transactions/page.tsx': BEFORE_HOME,
-    'app/api/webshop-orders/kustom-settlement/route.ts': BEFORE_HOME,
     'components/transactions/potential-matches.ts': BEFORE_HOME,
     'extensions/general/arcim-migration/lib/deduction-backfill.ts': BEFORE_HOME,
     'extensions/general/arcim-migration/lib/import-documents.ts': BEFORE_HOME,
@@ -55,7 +54,6 @@ const rule = {
     'lib/invoices/peppol-plan-rule.ts': BEFORE_HOME,
     'lib/invoices/peppol-registration.ts': BEFORE_HOME,
     'lib/invoices/sale-first.ts': BEFORE_HOME,
-    'lib/pending-operations/resolve-handled.ts': BEFORE_HOME,
     'lib/portfolio/scope.ts': BEFORE_HOME,
     'lib/questions/fact-questions.ts': BEFORE_HOME,
     'lib/questions/list.ts': BEFORE_HOME,
@@ -78,7 +76,6 @@ const rule = {
     'lib/transactions/bulk-ignore.ts': BEFORE_HOME,
     'lib/transactions/channel-twins.ts': BEFORE_HOME,
     'lib/transactions/clearing-proposals.ts': BEFORE_HOME,
-    'lib/transactions/previous-system-rows.ts': BEFORE_HOME,
     'lib/unexplained/checks/reskontra.ts': BEFORE_HOME,
     'lib/usage/close-period.ts': BEFORE_HOME,
     'lib/vat/filed-period-changes.ts': BEFORE_HOME,

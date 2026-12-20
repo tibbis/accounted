@@ -161,6 +161,55 @@ describe('gnubok_list_employees: personnummer contract', () => {
   })
 })
 
+describe('gnubok_list_employees: employee_number lookup', () => {
+  it('finds the employee by anställningsnummer whatever its case and returns the number', async () => {
+    const { supabase, enqueue, findCall } = createQueuedMockSupabase()
+    // The mock hands out results in from() order: the roster query is built
+    // first (1), then findEmployeesByNumber reads the numbered employees (2)
+    // and the roster is narrowed to the matching id before it is awaited.
+    enqueue({
+      data: [
+        {
+          id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+          first_name: 'Anna',
+          last_name: 'Andersson',
+          personnummer: SAMPLE_PERSONNUMMER,
+          employee_number: 'A-17',
+          employment_type: 'employee',
+          is_active: true,
+        },
+      ],
+    })
+    enqueue({
+      data: [
+        { id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', employee_number: 'A-17' },
+        { id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', employee_number: 'A-170' },
+      ],
+    })
+
+    const result = (await listEmployees.execute(
+      { employee_number: ' a-17 ' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' },
+    )) as { employees: Array<Record<string, unknown>>; count: number }
+
+    expect(result.count).toBe(1)
+    expect(result.employees[0].employee_number).toBe('A-17')
+    expect(findCall('employees', 'in')).toEqual(['id', ['bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb']])
+  })
+
+  it('returns an empty roster when no employee has the number', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    // 1. the roster query (never awaited), 2. the number lookup.
+    enqueue({ data: [] })
+    enqueue({ data: [{ id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', employee_number: 'A-17' }] })
+
+    const result = (await listEmployees.execute(
+      { employee_number: '99' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' },
+    )) as { employees: unknown[]; count: number }
+
+    expect(result).toEqual({ employees: [], count: 0 })
+  })
+})
+
 describe('gnubok_get_salary_run: personnummer contract', () => {
   it('masks the embedded employee and never returns last4 or ciphertext', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
@@ -219,6 +268,49 @@ describe('gnubok_get_salary_run: personnummer contract', () => {
 
     expect(result.employees[0].employee).toBeNull()
   })
+})
+
+describe('gnubok_get_salary_run: personnel category', () => {
+  // salary_run_employees.personnel_category is the booking's stamp: until the
+  // run books, the column holds its default, 'tjansteman'.
+  const row = (stamped: string, onCard: string) => ({
+    id: 'sre-1',
+    salary_run_id: 'run-1',
+    employee_id: 'emp-1',
+    personnel_category: stamped,
+    employee: { first_name: 'Anna', last_name: 'Andersson', personnummer: SAMPLE_PERSONNUMMER, personnel_category: onCard },
+  })
+
+  it.each(['draft', 'review', 'approved', 'paid'])(
+    'a %s run shows the category on the employee card, which its booking will use',
+    async (status) => {
+      const { supabase, enqueue, findCall } = createQueuedMockSupabase()
+      enqueue({ data: { id: 'run-1', status } })
+      enqueue({ data: [row('tjansteman', 'arbetare')] })
+
+      const result = (await getSalaryRun.execute(
+        { salary_run_id: 'run-1' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' },
+      )) as { employees: Array<{ personnel_category: string }> }
+
+      expect(result.employees[0].personnel_category).toBe('arbetare')
+      expect(String(findCall('salary_run_employees', 'select')?.[0])).toMatch(/employee:employees\([^)]*personnel_category/)
+    },
+  )
+
+  it.each(['booked', 'corrected'])(
+    'a %s run shows the category its verifikat was posted with, whatever the card says now',
+    async (status) => {
+      const { supabase, enqueue } = createQueuedMockSupabase()
+      enqueue({ data: { id: 'run-1', status } })
+      enqueue({ data: [row('arbetare', 'tjansteman')] })
+
+      const result = (await getSalaryRun.execute(
+        { salary_run_id: 'run-1' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' },
+      )) as { employees: Array<{ personnel_category: string }> }
+
+      expect(result.employees[0].personnel_category).toBe('arbetare')
+    },
+  )
 })
 
 describe('gnubok_get_salary_run: effective figures', () => {

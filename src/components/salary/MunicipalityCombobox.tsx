@@ -3,7 +3,8 @@
 import { useState, useRef, useEffect, useMemo, useCallback } from 'react'
 import { useTranslations } from 'next-intl'
 import { Input } from '@/components/ui/input'
-import { POPOVER_SURFACE_CLASS, POPOVER_ENTER_CLASS } from '@/components/ui/popover-surface'
+import { AnchoredDropdownPanel } from '@/components/bookkeeping/AnchoredDropdownPanel'
+import { useAnchoredDropdown } from '@/components/bookkeeping/use-anchored-dropdown'
 import { useComboboxNavigation } from '@/lib/hooks/use-combobox-navigation'
 
 export interface KommunRate {
@@ -28,6 +29,30 @@ interface MunicipalityComboboxProps {
 const MAX_RESULTS = 50
 
 /**
+ * One request per year for every picker on the page: the employee import's
+ * review step shows one per row. A failed request is forgotten, so the next
+ * picker tries again.
+ */
+const kommunLists = new Map<number, Promise<KommunRate[]>>()
+
+function loadKommuner(year: number): Promise<KommunRate[]> {
+  const cached = kommunLists.get(year)
+  if (cached) return cached
+  const request = fetch(`/api/salary/tax-tables/kommuner?year=${year}`)
+    .then(async (res) => {
+      if (!res.ok) throw new Error(`status ${res.status}`)
+      const { data } = await res.json()
+      return (data.kommuner ?? []) as KommunRate[]
+    })
+    .catch((error: unknown) => {
+      kommunLists.delete(year)
+      throw error
+    })
+  kommunLists.set(year, request)
+  return request
+}
+
+/**
  * Searchable folkbokföringskommun picker. Loads the kommun → skattetabell map
  * from /api/salary/tax-tables/kommuner once, so picking a town auto-fills the
  * tax table. Degrades to a plain free-text field if the list can't be fetched.
@@ -47,7 +72,9 @@ export default function MunicipalityCombobox({
   const [kommuner, setKommuner] = useState<KommunRate[]>([])
   const [loadFailed, setLoadFailed] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
-  const listRef = useRef<HTMLDivElement>(null)
+  // Flush with the field (preferred width 0): a name and a table number fit it.
+  const dropdown = useAnchoredDropdown(containerRef, isOpen, 0)
+  const { panelRef } = dropdown
 
   // Sync external value changes into the search field
   useEffect(() => {
@@ -59,10 +86,8 @@ export default function MunicipalityCombobox({
     let cancelled = false
     async function load() {
       try {
-        const res = await fetch(`/api/salary/tax-tables/kommuner?year=${year}`)
-        if (!res.ok) throw new Error(`status ${res.status}`)
-        const { data } = await res.json()
-        if (!cancelled) setKommuner(data.kommuner ?? [])
+        const list = await loadKommuner(year)
+        if (!cancelled) setKommuner(list)
       } catch {
         if (!cancelled) setLoadFailed(true)
       }
@@ -89,7 +114,7 @@ export default function MunicipalityCombobox({
   )
 
   const close = useCallback(() => setIsOpen(false), [])
-  const insideRefs = useMemo(() => [containerRef], [])
+  const insideRefs = useMemo(() => [containerRef, panelRef], [panelRef])
   const { highlightedIndex, setHighlightedIndex, handleKeyDown } = useComboboxNavigation({
     count: filtered.length,
     isOpen,
@@ -100,7 +125,7 @@ export default function MunicipalityCombobox({
       if (!filtered[index]) return false
       select(filtered[index])
     },
-    listRef,
+    listRef: panelRef,
     insideRefs,
   })
 
@@ -122,6 +147,8 @@ export default function MunicipalityCombobox({
         value={search}
         onChange={handleInputChange}
         onFocus={() => setIsOpen(true)}
+        // The options keep the focus in the field, so a blur is the user leaving.
+        onBlur={close}
         onKeyDown={handleKeyDown}
         placeholder={t('kommun_search_placeholder')}
         autoComplete="off"
@@ -130,10 +157,7 @@ export default function MunicipalityCombobox({
       />
 
       {isOpen && filtered.length > 0 && (
-        <div
-          ref={listRef}
-          className={`absolute z-50 top-full left-0 mt-1 w-full max-h-[300px] overflow-y-auto ${POPOVER_SURFACE_CLASS} ${POPOVER_ENTER_CLASS}`}
-        >
+        <AnchoredDropdownPanel dropdown={dropdown}>
           {filtered.map((k, i) => {
             const isHighlighted = i === highlightedIndex
             return (
@@ -157,7 +181,7 @@ export default function MunicipalityCombobox({
               </button>
             )
           })}
-        </div>
+        </AnchoredDropdownPanel>
       )}
 
       {loadFailed && (

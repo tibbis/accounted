@@ -10,6 +10,8 @@ import { consumerInvoiceTerms } from '@/lib/invoices/consumer-credit'
 import { loadSalesOrder } from './load'
 import { qtyGreater, roundQty } from './progress'
 import { codeFromPgError, fail, failDb, type ServiceResult } from './result'
+import { customerVatChanged } from './customer-vat'
+import { requireSalesOrderVat } from './vat-statement'
 import { loadInvoiceTerms } from '@/lib/invoices/due-date'
 
 export type CreateInvoiceFromOrderInput = z.infer<typeof CreateInvoiceFromSalesOrderSchema>
@@ -138,22 +140,10 @@ export async function createInvoiceFromSalesOrder(
     .maybeSingle<Customer>()
   if (!customer) return fail('CUSTOMER_NOT_FOUND', { customerId: order.customer_id })
 
-  if (
-    order.customer_type_snapshot &&
-    (order.customer_type_snapshot !== customer.customer_type ||
-      (order.customer_vat_validated_snapshot ?? false) !== (customer.vat_number_validated ?? false))
-  ) {
-    return fail('SALES_ORDER_CUSTOMER_VAT_CHANGED', {
-      snapshot: {
-        customer_type: order.customer_type_snapshot,
-        vat_number_validated: order.customer_vat_validated_snapshot ?? false,
-      },
-      current: {
-        customer_type: customer.customer_type,
-        vat_number_validated: customer.vat_number_validated ?? false,
-      },
-    })
-  }
+  const vatChanged = customerVatChanged(order, customer)
+  if (vatChanged) return vatChanged
+  const vat = requireSalesOrderVat(order, customer)
+  if (!vat.ok) return vat
 
   const invoiceDate = input.invoice_date ?? todayIsoStockholm()
   const dueDate = input.due_date || invoiceDueDate(
@@ -205,6 +195,9 @@ export async function createInvoiceFromSalesOrder(
       invoice_marking: invoiceMarkingForNewInvoice(order.invoice_marking, customer) ?? undefined,
       notes: order.order_number ? `Kundorder ${order.order_number}` : undefined,
       default_dimensions: order.default_dimensions ?? {},
+      // What the order states about its own VAT; both null: the card decides.
+      vat_treatment: vat.statement.vat_treatment,
+      delivery_country: vat.statement.delivery_country,
       items,
     },
   })

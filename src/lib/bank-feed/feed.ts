@@ -28,6 +28,12 @@
  *     row waits in 'error' with that sentence and is read again. A provider
  *     failure leaves the row alone: the consent is fine and the next run
  *     tries again.
+ *   - A read that stops on an account no longer bound to the connection
+ *     (BANK_INGEST_ROUTE_UNRESOLVED) asks the person to save the account
+ *     choice again, unless another active connection holds every account it
+ *     reads (takenOverBy, ./handover.ts): then the scheduled sync ends it the
+ *     way a person removes a connection, since saving would move the
+ *     accounts back.
  */
 
 import type { SupabaseClient } from '@supabase/supabase-js'
@@ -43,7 +49,8 @@ import {
   persistBankSyncResult,
 } from '@/lib/bank-sync/persist-sync-result'
 import { sweepAfterOverlappingSync } from '@/lib/bank-sync/post-sync-sweep'
-import { SYNC_COOLDOWN_MS, type TriggerSyncInput, type TriggerSyncResult } from '@/lib/bank-sync/trigger-sync-contract'
+import { SYNC_COOLDOWN_MS, type TriggerSyncInput, type TriggerSyncLogger, type TriggerSyncResult } from '@/lib/bank-sync/trigger-sync-contract'
+import { createLogger, type Logger } from '@/lib/logger'
 import { eventBus } from '@/lib/events/bus'
 import { announceSyncedTransactions } from '@/lib/transactions/announce-synced'
 import { stableExternalIdHead } from '@/lib/transactions/external-id'
@@ -54,7 +61,11 @@ import { claimBankFeedLease, holdBankFeedLease, rateLimitCooldownMs, rateLimitHo
 import { buildBankFeedParty, UNATTENDED_SIGNER, type BankFeedSignerInput } from './party'
 import { syncOpenPaymentsAccount, type BankFeedAccount, type BankFeedIngestFn } from './sync'
 import { accountDedupScope } from './account-scope'
-import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { readBankConfiguration } from '@/lib/cash-accounts/configuration'
+import { takenOverBy, type BoundAccount, type HandoverCandidate } from './handover'
+import { disconnectBankFeedConnection } from './service'
+import { whereMigrationImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { mailedFileSyncOverlap } from '@/lib/bookkeeping/imported-entries'
 
 /** Shown on a connection whose consent is over; the bank notices surface it. */
 export const CONSENT_EXPIRED_MESSAGE = 'Samtycket till banken har löpt ut. Koppla banken igen med BankID för att fortsätta synka.'
@@ -190,6 +201,8 @@ export interface BankHistoryLimits {
   extendedWindowMinutes: number
 }
 
+const moduleLog = createLogger('bank-feed/feed')
+
 export const DEFAULT_BANK_HISTORY_LIMITS: BankHistoryLimits = { maxDays: DEFAULT_TRANSACTION_HISTORY_MAX_DAYS, extendedWindowMinutes: DEFAULT_EXTENDED_HISTORY_WINDOW_MINUTES }
 
 /**
@@ -215,7 +228,14 @@ export async function bankHistoryLimits(connect: BankFeedConnect, companyId: str
       maxDays: Math.min(UNATTENDED_MAX_LOOKBACK_DAYS, bank.transactionHistoryMaxDays && bank.transactionHistoryMaxDays > 0 ? bank.transactionHistoryMaxDays : DEFAULT_TRANSACTION_HISTORY_MAX_DAYS),
       extendedWindowMinutes: bank.extendedTransactionHistoryAvailableWindowMinutes ?? DEFAULT_EXTENDED_HISTORY_WINDOW_MINUTES,
     })
-  } catch {
+  } catch (error) {
+    // The defaults, as the docstring says: they only size the window asked
+    // for, and rows outside it are read by a later sync.
+    moduleLog.warn('bank details not read; the default history limits apply', {
+      companyId,
+      bic,
+      error: error instanceof Error ? error.message : String(error),
+    })
     return capExtendedWindow(bic, DEFAULT_BANK_HISTORY_LIMITS)
   }
 }
@@ -371,6 +391,77 @@ function classify(
   return { status: 'error', code: 'BANK_SYNC_FAILED', errorClass: 'unknown' }
 }
 
+/**
+ * The live Open Payments connection holding every account this one reads,
+ * if one does (takenOverBy); null when none does, or the company's rows
+ * cannot be read.
+ */
+async function connectionHoldingEveryAccount(supabase: SupabaseClient, connection: FeedConnection): Promise<string | null> {
+  const { data: liveRows, error } = await supabase
+    .from('bank_connections')
+    .select('id, aggregator, status, accounts_data')
+    .eq('company_id', connection.company_id)
+    .eq('status', 'active')
+    .is('superseded_by', null)
+    .neq('id', connection.id)
+  const live = Array.isArray(liveRows) ? (liveRows as Array<HandoverCandidate & { status: string }>) : []
+  if (error || live.length === 0) return null
+  const { data: bound, error: boundError } = await supabase
+    .from('cash_accounts')
+    .select('bank_connection_id, iban, currency, enabled')
+    .eq('company_id', connection.company_id)
+    .in('bank_connection_id', live.map((row) => row.id))
+  if (boundError || !Array.isArray(bound)) return null
+  return takenOverBy({ row: { ...connection, aggregator: OPEN_PAYMENTS_AGGREGATOR }, live, bound: bound as BoundAccount[] })
+}
+
+/** The sync's logger as an operation takes it (it has no child loggers to give). */
+function asOperationLog(log: TriggerSyncLogger): Logger {
+  const meta = (args: unknown[]) => args[0] as Record<string, unknown> | undefined
+  const operationLog: Logger = {
+    info: (message, ...args) => log.info(message, meta(args)),
+    warn: (message, ...args) => log.warn(message, meta(args)),
+    error: (message, ...args) => log.error(message, meta(args)),
+    child: () => operationLog,
+  }
+  return operationLog
+}
+
+/**
+ * Ends a connection another one has taken every account of, the way a person
+ * removes one (disconnectBankFeedConnection: its consents are ended, its
+ * history stays, the event names the connection that replaced it). It is
+ * decided on the connection as the bank configuration reads it, not as the
+ * sync began, and the removal is refused when that configuration has changed
+ * since (a save of either connection's choice, a removal), so a choice saved
+ * meanwhile is never lost and two connections never end each other. True
+ * when it is ended. Never throws: a sync answers with a code.
+ */
+async function endTakenOverConnection(
+  supabase: SupabaseClient,
+  input: { companyId: string; userId: string; connectionId: string; log: TriggerSyncLogger },
+  connection: FeedConnection,
+): Promise<boolean> {
+  try {
+    // The connection and the token come from one snapshot (read_bank_configuration).
+    const snapshot = await readBankConfiguration(supabase, input.companyId, input.connectionId)
+    const current = snapshot.connection
+    if (current.status !== 'active' && current.status !== 'error') return false
+    const accounts = Array.isArray(current.accounts_data) ? (current.accounts_data as BankFeedAccount[]) : []
+    const holder = await connectionHoldingEveryAccount(supabase, { ...connection, status: current.status, accounts_data: accounts })
+    if (!holder) return false
+    const ended = await disconnectBankFeedConnection({ supabase, companyId: input.companyId, userId: input.userId, log: asOperationLog(input.log) }, input.connectionId, holder, snapshot.token)
+    if (ended.ok) {
+      input.log.info('open payments sync: every account is read by another connection, which replaces this one', { connectionId: input.connectionId, supersededById: holder })
+      return true
+    }
+    input.log.warn('open payments sync: a connection another one replaces was not ended', { connectionId: input.connectionId, supersededById: holder, code: ended.code })
+  } catch (error) {
+    input.log.warn('open payments sync: a connection another one replaces was not ended', { connectionId: input.connectionId, message: error instanceof Error ? error.message : String(error) })
+  }
+  return false
+}
+
 export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOpenPaymentsSyncInput): Promise<TriggerSyncResult> {
   const { companyId, userId, connectionId, log } = input
   const now = input.now ?? Date.now()
@@ -517,7 +608,7 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
     window = incrementalWindow(connection, now, limits.maxDays)
   }
   const lookbackDays = Math.max(1, Math.round((new Date(`${window.toDate}T00:00:00Z`).getTime() - new Date(`${window.fromDate}T00:00:00Z`).getTime()) / DAY_MS))
-  const { data: sieImport, error: sieOverlapError } = await whereSieImportInPlace(
+  const { data: sieImport, error: sieOverlapError } = await whereMigrationImportInPlace(
     supabase
       .from('sie_imports')
       .select('id')
@@ -566,6 +657,9 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
     let returnedMax: string | null = null
     let truncated = false
     const ledgerAccounts: string[] = []
+    // The accounts whose window a mailed SIE file booked (imported-entries.ts):
+    // no migration, but its verifikat may book the rows read now.
+    const mailedLedgers: string[] = []
     const includeEnrichment = shouldAskForEnrichment(connection, input.unattended === true, now)
     let deadlineReached = false
     for (const account of readOrder) {
@@ -578,10 +672,17 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
       if (account.ledger_account && account.ledger_account !== bankRoute.ledgerAccount) {
         throw Object.assign(new Error('Bank account configuration changed before sync; reload the connection'), { code: 'PT409' })
       }
+      const accountFromDate = accountFrom.get(account.uid) ?? window.fromDate
+      const mailedOverlap = !sieOverlap && await mailedFileSyncOverlap(
+        supabase, companyId, [bankRoute.ledgerAccount], { fromDate: accountFromDate, toDate: window.toDate }, log)
+      if (mailedOverlap) mailedLedgers.push(bankRoute.ledgerAccount)
       const result = await syncOpenPaymentsAccount(supabase, {
         companyId, userId, connectionId, account, bankRoute, party: party.party as AisParty, bankName: connection.bank_name,
-        fromDate: accountFrom.get(account.uid) ?? window.fromDate, toDate: window.toDate, ingest: input.ingest, connect, now,
-        options: { ...(rawInsertOnly ? { rawInsertOnly: true } : {}), ...(sieOverlap ? { skipAutoCategorization: true } : {}) },
+        fromDate: accountFromDate, toDate: window.toDate, ingest: input.ingest, connect, now,
+        options: {
+          ...(rawInsertOnly ? { rawInsertOnly: true } : {}),
+          ...(sieOverlap || mailedOverlap ? { skipAutoCategorization: true } : {}),
+        },
         ...(includeEnrichment ? { includeEnrichment: true } : {}),
         onStored: (ids) => { storedByFailingAccount = ids },
       })
@@ -603,12 +704,13 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
         log.warn('open payments sync: the bank had more pages than the service read', { connectionId, accountUid: account.uid })
       }
     }
-    // History the books already hold (a completed SIE import over the window)
-    // is linked to its verifikat, never left as unhandled rows. A viewer
-    // cannot update transactions, so a viewer's sync never sweeps.
-    if (sieOverlap && imported > 0 && !rawInsertOnly) {
+    // History the books already hold (a completed SIE import over the window,
+    // or a mailed SIE file's verifikat on an account read) is linked to its
+    // verifikat, never left as unhandled rows. A viewer cannot update
+    // transactions, so a viewer's sync never sweeps.
+    if ((sieOverlap || mailedLedgers.length > 0) && imported > 0 && !rawInsertOnly) {
       await sweepAfterOverlappingSync(supabase, {
-        companyId, userId, connectionId, ledgerAccounts,
+        companyId, userId, connectionId, ledgerAccounts: sieOverlap ? ledgerAccounts : mailedLedgers,
         fromDate: window.fromDate, toDate: window.toDate, returnedMin, log,
       })
     }
@@ -648,6 +750,7 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
         ...(a.balance !== undefined ? { balance: a.balance } : {}),
         ...(a.available_balance !== undefined ? { available_balance: a.available_balance } : {}),
         ...(a.balance_updated_at !== undefined ? { balance_updated_at: a.balance_updated_at } : {}),
+        ...(a.balance_reference !== undefined ? { balance_reference: a.balance_reference } : {}),
         ...(a.dedup_scope ? { dedup_scope: a.dedup_scope } : {}),
       })),
       // A first import the bank had not finished stays owed: the rows that
@@ -684,6 +787,11 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
       window_enriched: windowEnriched,
     }
   } catch (error) {
+    const errorText = (value: unknown) => (value instanceof Error ? value.message : String(value))
+    // A hold not written only lets the next window read sooner: the sync has
+    // already failed and answers so.
+    const logHoldNotSet = (holdError: unknown, until: number) =>
+      log.warn('open payments sync: the hold after a failed read was not set', { connectionId, until: new Date(until).toISOString(), message: errorText(holdError) })
     // Rows stored before the failure are in the inbox: without the event,
     // matching and the forecast never see them, and the next read only finds
     // them as duplicates. announceSyncedTransactions never throws.
@@ -695,7 +803,19 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
     }
     if (isBankRoutingConflict(error)) {
       if (isBankRouteUnresolved(error)) {
-        await persistBankRouteNeedsConfiguration(supabase, { companyId, connectionId }).catch(() => {})
+        // Every account this connection reads bound to another active
+        // connection that reads it too: the same bank connected again under
+        // another name left this one behind. Saving its choice again, as the
+        // advice says, would move the accounts back, so the scheduled sync
+        // ends it instead, as the connection's owner, as the newer one's save
+        // would have (openPaymentsRowsTakenOver). A read a person or an agent
+        // asked for leaves that to it.
+        if (input.unattended === true && await endTakenOverConnection(supabase, { companyId, userId, connectionId, log }, connection)) {
+          return { ok: false, code: 'BANK_SYNC_NOT_ACTIVE', connection_id: connectionId, status: 'revoked' }
+        }
+        await persistBankRouteNeedsConfiguration(supabase, { companyId, connectionId }).catch((persistError: unknown) => {
+          log.warn('open payments sync: the routing conflict was not recorded on the connection', { connectionId, message: errorText(persistError) })
+        })
       }
       log.warn('open payments sync stopped on a routing change', { connectionId })
       return { ok: false, code: 'BANK_SYNC_FAILED', connection_id: connectionId }
@@ -704,11 +824,11 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
     let status = connection.status
     // A person's read that took a hold over and failed puts the hold back:
     // the unattended budget it guards is still spent or still failing.
-    if (passHold && rateLimitedUntil !== null) await holdBankFeedLease(supabase, connectionId, rateLimitedUntil).catch(() => {})
+    if (passHold && rateLimitedUntil !== null) await holdBankFeedLease(supabase, connectionId, rateLimitedUntil).catch((holdError: unknown) => logHoldNotSet(holdError, rateLimitedUntil))
     if (failure.errorClass === 'rate_limited') {
       const cooldownMs = rateLimitCooldownMs((error as RateLimitedError).retryAfterSeconds)
       const until = now + cooldownMs
-      await holdBankFeedLease(supabase, connectionId, until).catch(() => {})
+      await holdBankFeedLease(supabase, connectionId, until).catch((holdError: unknown) => logHoldNotSet(holdError, until))
       await emitSyncFailed(connection, trigger, failure.errorClass, status, error, Math.round(cooldownMs / 1000))
       log.warn('open payments sync: the consent\'s daily read budget is spent', { connectionId, cooldownMs })
       return {
@@ -721,7 +841,7 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
     if (failure.errorClass === 'throttled') {
       const cooldownMs = throttleCooldownMs((error as BankThrottledError).retryAfterSeconds)
       const until = now + cooldownMs
-      await holdBankFeedLease(supabase, connectionId, until).catch(() => {})
+      await holdBankFeedLease(supabase, connectionId, until).catch((holdError: unknown) => logHoldNotSet(holdError, until))
       await emitSyncFailed(connection, trigger, failure.errorClass, status, error, Math.round(cooldownMs / 1000))
       log.info('open payments sync: the bank is busy, trying again shortly', { connectionId, cooldownMs })
       return {
@@ -737,7 +857,12 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
           ? consentRefusedMessage(error instanceof BankFeedError ? error.providerCode : null)
           : isUnknownToBank(error) ? UNKNOWN_TO_BANK_MESSAGE
             : failure.status === 'expired' ? CONSENT_EXPIRED_MESSAGE : SYNC_FAILED_MESSAGE,
-      }).catch(() => false)
+      }).catch((persistError: unknown) => {
+        // The connection keeps its status and the answer says so (status
+        // below); the next sync meets the same failure and records it then.
+        log.warn('open payments sync: the failure was not recorded on the connection', { connectionId, status: failure.status, message: errorText(persistError) })
+        return false
+      })
       if (persisted) status = failure.status
     }
     const logMeta = {
@@ -754,7 +879,7 @@ export async function runOpenPaymentsSync(supabase: SupabaseClient, input: RunOp
     // refusal) is not tried again in the next cron window: every attempt
     // counts against the consent's four reads a day (UNATTENDED_FAILURE_HOLD_MS).
     if (trigger === 'cron' && (failure.errorClass === 'bank_unavailable' || failure.errorClass === 'unknown')) {
-      await holdBankFeedLease(supabase, connectionId, now + UNATTENDED_FAILURE_HOLD_MS).catch(() => {})
+      await holdBankFeedLease(supabase, connectionId, now + UNATTENDED_FAILURE_HOLD_MS).catch((holdError: unknown) => logHoldNotSet(holdError, now + UNATTENDED_FAILURE_HOLD_MS))
     }
     await emitSyncFailed(connection, trigger, failure.errorClass, status, error)
     return { ok: false, code: failure.code, connection_id: connectionId, status }

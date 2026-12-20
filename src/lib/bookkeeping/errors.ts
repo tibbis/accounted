@@ -67,6 +67,7 @@ export const CUTOFF_CARRY_CORRECTION_REFUSED = 'CUTOFF_CARRY_CORRECTION_REFUSED'
 export const OPENING_BALANCE_CORRECTION_OWN_FLOW = 'OPENING_BALANCE_CORRECTION_OWN_FLOW' as const
 export const SALARY_RUN_CORRECTION_OWN_FLOW = 'SALARY_RUN_CORRECTION_OWN_FLOW' as const
 export const DEPRECIATION_CORRECTION_OWN_FLOW = 'DEPRECIATION_CORRECTION_OWN_FLOW' as const
+export const K3_TRANSITION_CORRECTION_OWN_FLOW = 'K3_TRANSITION_CORRECTION_OWN_FLOW' as const
 export const IMPORT_VAT_WITHOUT_BASE = 'IMPORT_VAT_WITHOUT_BASE' as const
 export const CORRECTION_BANK_ACCOUNT_CHANGED = 'CORRECTION_BANK_ACCOUNT_CHANGED' as const
 export const UNATTENDED_COMMIT_LIMIT_EXCEEDED = 'UNATTENDED_COMMIT_LIMIT_EXCEEDED' as const
@@ -1054,6 +1055,24 @@ export class DepreciationCorrectionOwnFlowError extends Error {
 }
 
 /**
+ * A rättelse (a storno and a corrected or redated verifikat: correctEntry,
+ * recordateEntry) of the verifikat a booked transition to K3 was posted with,
+ * while its year is open. The storno reverses the verifikat, which opens the
+ * transition again, and the corrected verifikat books its adjustment as an
+ * ordinary verifikat the transition does not name: booked again under
+ * Bokslut, the transition would be posted twice. Återför opens it, and it is
+ * booked again (lib/core/bookkeeping/own-correction-flow.ts).
+ */
+export class K3TransitionCorrectionOwnFlowError extends Error {
+  readonly code = K3_TRANSITION_CORRECTION_OWN_FLOW
+  constructor(public readonly journalEntryId: string) {
+    // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
+    super('The voucher posts the transition to K3: reverse it and post the transition again under Year-end')
+    this.name = 'K3TransitionCorrectionOwnFlowError'
+  }
+}
+
+/**
  * A rättelse that would leave importmoms (rutor 60-62) in the verifikat with
  * no beskattningsunderlag in ruta 50 (#94), the shape the booking doors refuse
  * too (#83, lib/bookkeeping/import-vat-base.ts). The message is the Swedish
@@ -1238,27 +1257,38 @@ export class MonthlyRevaluationCorrectionRefusedError extends Error {
  * A storno of half of a month end's currency revaluation pair that the
  * monthly revaluation could not follow by booking the month again, so the
  * pair would stay broken: dated another day than the half's own
- * (`own_date_only`), or of the återföring while its revaluation stands on a
- * month end that takes no write (`month_end_locked`). Behind a lock the pair
- * stands whole and nets to zero across the month end. Only the revaluation on
- * the balansdag, as the year-end close runs it, stornoes a half left alone on
- * another day, the balansdag (reverseEntry's monthEndPairRepair). Nothing is
- * written.
+ * (`own_date_only`), of the återföring while its revaluation stands on a
+ * month end that takes no write (`month_end_locked`), or of either half while
+ * the year's own revaluation stands on or after it
+ * (`year_revaluation_stands`), which would leave the other half beside that
+ * valuation. Behind a lock the pair stands whole and nets to zero across the
+ * month end. Only the revaluation on the balansdag, as the year-end close
+ * runs it, stornoes a half left alone on another day, the balansdag
+ * (reverseEntry's monthEndPairRepair), and once it is posted a half waits for
+ * its storno, as a reopened year makes. Nothing is written.
  */
 export class MonthlyRevaluationStornoRefusedError extends Error {
   readonly code = FX_MONTHLY_REVALUATION_STORNO_REFUSED
   constructor(
     public readonly journalEntryId: string,
-    public readonly reason: 'own_date_only' | 'month_end_locked',
+    public readonly reason: 'own_date_only' | 'month_end_locked' | 'year_revaluation_stands',
     public readonly entryDate: string,
-    /** The storno date asked for (own_date_only), or the month end that takes no write (month_end_locked). */
+    /**
+     * The storno date asked for (own_date_only), the month end that takes no
+     * write (month_end_locked), or the date of the year's own revaluation
+     * that stands (year_revaluation_stands).
+     */
     public readonly date: string,
+    /** year_revaluation_stands: the year's own revaluation, to be stornoed first. */
+    public readonly yearRevaluationId?: string,
   ) {
     // No å, ä or ö (see MonthlyRevaluationPostedInPairError).
     super(
       reason === 'own_date_only'
         ? `A month end currency revaluation or the entry that turns it back, dated ${entryDate}, is reversed only on that date, not ${date}`
-        : `The entry dated ${entryDate} turns back a month end currency revaluation on ${date}, which takes no write: the pair stands whole`,
+        : reason === 'month_end_locked'
+          ? `The entry dated ${entryDate} turns back a month end currency revaluation on ${date}, which takes no write: the pair stands whole`
+          : `The entry dated ${entryDate} is half of a month end currency revaluation pair, and the year's own currency revaluation of ${date} stands after it: reverse that revaluation first`,
     )
     this.name = 'MonthlyRevaluationStornoRefusedError'
   }
@@ -1270,7 +1300,11 @@ export function monthlyRevaluationStornoRefusedDetails(err: MonthlyRevaluationSt
     journal_entry_id: err.journalEntryId,
     reason: err.reason,
     entry_date: err.entryDate,
-    ...(err.reason === 'own_date_only' ? { storno_date: err.date } : { month_end: err.date }),
+    ...(err.reason === 'own_date_only'
+      ? { storno_date: err.date }
+      : err.reason === 'month_end_locked'
+        ? { month_end: err.date }
+        : { year_revaluation_date: err.date, year_revaluation_id: err.yearRevaluationId ?? null }),
   }
 }
 
@@ -1359,10 +1393,12 @@ export type BookkeepingOperation =
   | 'get_next_voucher_number'
   | 'peek_next_voucher_number'
   | 'resolve_account_ids'
+  | 'resolve_voucher_series'
   | 'create_draft_entry'
   | 'create_entry_lines'
   | 'cancel_draft_entry'
   | 'commit_entry'
+  | 'fetch_committed_entry'
   | 'commit_asset_disposal'
   | 'fetch_asset_disposal_entry'
   | 'commit_asset_depreciation'
@@ -1396,6 +1432,9 @@ export type BookkeepingOperation =
   // The register that names a verifikat, and whether its own correction flow
   // can act (lib/core/bookkeeping/own-correction-flow.ts).
   | 'load_correction_register'
+  // The bank rows a verifikat books and their accounts, before its rättelse
+  // (lib/core/bookkeeping/correction-bank-leg.ts).
+  | 'load_correction_bank_rows'
   | 'replace_opening_balance'
   | 'create_corrected_entry'
   | 'create_corrected_lines'
@@ -1420,6 +1459,13 @@ export type BookkeepingOperation =
   // link to the draft could not be written, so nothing was posted.
   | 'record_business_event'
   | 'link_business_event'
+  // Reads before a write whose failure is not "not found" (engine.ts): the
+  // open period for a date, the period an entry names, the draft an edit
+  // loads and the verifikat a storno reverses.
+  | 'find_fiscal_period'
+  | 'load_fiscal_period'
+  | 'load_draft_entry'
+  | 'load_reversal_original'
 
 export class BookkeepingDatabaseError extends Error {
   readonly code:
@@ -1621,6 +1667,7 @@ export function isBookkeepingError(err: unknown): boolean {
     err instanceof OpeningBalanceCorrectionOwnFlowError ||
     err instanceof SalaryRunCorrectionOwnFlowError ||
     err instanceof DepreciationCorrectionOwnFlowError ||
+    err instanceof K3TransitionCorrectionOwnFlowError ||
     err instanceof ImportVatWithoutBaseError ||
     err instanceof CorrectionBankAccountChangedError ||
     err instanceof DimensionValidationError ||
@@ -2111,6 +2158,13 @@ export function bookkeepingErrorResponse(err: unknown): NextResponse | null {
   if (err instanceof DepreciationCorrectionOwnFlowError) {
     return NextResponse.json(
       { error: { code: err.code, message: err.message, details: { assetId: err.assetId } } },
+      { status: 409 }
+    )
+  }
+
+  if (err instanceof K3TransitionCorrectionOwnFlowError) {
+    return NextResponse.json(
+      { error: { code: err.code, message: err.message, details: { journal_entry_id: err.journalEntryId } } },
       { status: 409 }
     )
   }

@@ -5,6 +5,7 @@ import { isEntityType, ownerSettlementAccount } from '@/lib/company/entity-type'
 import { useTranslations } from 'next-intl'
 import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
+import dynamic from 'next/dynamic'
 import {
   ArrowUpTrayIcon,
   ChevronLeftIcon,
@@ -20,6 +21,7 @@ import {
 } from '@/components/icons'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
+import { Textarea } from '@/components/ui/textarea'
 import { Label } from '@/components/ui/label'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -49,6 +51,9 @@ import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
 import InboxDocumentPicker, { type AvailableInboxDoc } from '@/components/bookkeeping/InboxDocumentPicker'
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import LineDimensionFields from '@/components/dimensions/LineDimensionFields'
+import { FriskvardAllowanceNote } from '@/components/expenses/FriskvardAllowanceNote'
+import { EmployeeExpenseReportsPanel } from '@/components/expenses/EmployeeExpenseReportsPanel'
+import { ExpenseSubmittersPanel } from '@/components/expenses/ExpenseSubmittersPanel'
 import { useAccounts, useBookingTemplates, useCompanySettings, useEmployees } from '@/lib/reference-data/hooks'
 import type { BookingTemplateWithUsage } from '@/lib/reference-data/fetchers'
 import { TemplateForm } from '@/components/settings/TemplateForm'
@@ -62,14 +67,16 @@ import { useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import { formatAmountInput } from '@/lib/money'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
+import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
 import { ACCOUNT_NUMBER_RE } from '@/lib/invariants'
 import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { formatCurrency, formatDate, formatAmount, formatRowAmount } from '@/lib/utils'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { ATTEST_COMMENT_MAX } from '@/lib/supplier-invoices/attest-policy'
 import { postDocumentForm, uploadViaSignedUrl } from '@/lib/documents/direct-upload'
 import { expenseClaimantKey, outstandingByClaimant as groupOutstandingByClaimant } from '@/lib/expenses/expense-payout-candidates'
-import { lastOwnerClaimantName } from '@/lib/expenses/payer'
+import { lastOwnerClaimantName, takesExpenseSubmitters } from '@/lib/expenses/payer'
 import { claimExpenseAccount, receiptCostSplit } from '@/lib/expenses/receipt-rows'
 import { readingRowsPerRate, type PartialReading } from '@/lib/supplier-invoices/reading-rate-rows'
 import {
@@ -82,6 +89,9 @@ import { exceedsHostedUploadLimit } from '@/lib/documents/upload-size'
 import { INBOX_UPLOAD_ACCEPT } from '@/lib/documents/upload-types'
 import { CURRENCIES, type BookingTemplateLibrary } from '@/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+
+// The bank payment dialog and the payments client it uses load when it opens.
+const PayExpensesViaBankDialog = dynamic(() => import('@/components/expenses/PayExpensesViaBankDialog'), { ssr: false })
 
 interface ExpenseClaim {
   id: string
@@ -97,13 +107,31 @@ interface ExpenseClaim {
   liability_account: string
   status: 'registered' | 'paid'
   created_at: string
-  /** Registered and on no payslip: the server's answer (lib/salary/expense-claim-payout-state.ts). */
+  /** Registered, on no payslip and in no bank payment: the server's answer (lib/salary/expense-claim-payout-state.ts). */
   awaits_payout: boolean
   /** The salary run that repays the claim, while it is registered and on a payslip. */
   salary_run: { salary_run_id: string; payment_date: string } | null
+  /**
+   * The bank payment that holds the claim, while it is registered and in one;
+   * executed: the bank has paid and the debit has not booked the claim yet.
+   */
+  bank_payment?: { payment_order_id: string; requested_execution_date: string; status: string; claim_ids?: string[] } | null
   journal_entry_id: string | null
   document: { id: string; file_name: string | null } | null
   batch: { id: string; payout_date: string } | null
+  /**
+   * Where its attest stands for the signed-in user, where the attest policy
+   * attests utlägg (lib/supplier-invoices/expense-claim-attest.ts); null or
+   * left out: it needs none.
+   */
+  attest?: {
+    status: 'waiting' | 'attested' | 'rejected'
+    can_approve: boolean
+    can_reject: boolean
+    blocked: boolean
+    approvals_needed: number
+    rejection_comment: string | null
+  } | null
 }
 
 interface InboxOption {
@@ -197,6 +225,8 @@ export default function ExpenseClaimsPage() {
   const [inboxOptions, setInboxOptions] = useState<InboxOption[]>([])
   const [inboxLoaded, setInboxLoaded] = useState(false)
   const [payoutBatches, setPayoutBatches] = useState<PayoutBatch[]>([])
+  // A failed read of the booked payouts is not "none booked": the list says so, with a retry.
+  const [payoutsFailed, setPayoutsFailed] = useState(false)
   const [loading, setLoading] = useState(true)
   const [loadError, setLoadError] = useState(false)
   const [statusFilter, setStatusFilter] = useState<'all' | 'registered' | 'paid'>('all')
@@ -205,8 +235,16 @@ export default function ExpenseClaimsPage() {
   const [creating, setCreating] = useState(false)
   const [step, setStep] = useState<1 | 2>(1)
   const [paying, setPaying] = useState(false)
+  const [payingViaBank, setPayingViaBank] = useState(false)
+  /** Whether the company pays through the bank from Accounted; null until read, false when it cannot be read. */
+  const [bankPaymentsAvailable, setBankPaymentsAvailable] = useState<boolean | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [deleting, setDeleting] = useState<ExpenseClaim | null>(null)
+  /** Släpp: the claim whose executed bank payment an owner or admin lets its claims go. */
+  const [releasing, setReleasing] = useState<ExpenseClaim | null>(null)
+  /** Neka: the claim whose attest the user rejects, with the comment the registrant reads. */
+  const [rejecting, setRejecting] = useState<ExpenseClaim | null>(null)
+  const [rejectComment, setRejectComment] = useState('')
 
   // Create form
   const [description, setDescription] = useState('')
@@ -322,9 +360,12 @@ export default function ExpenseClaimsPage() {
 
   const loadPayouts = useCallback(() => {
     fetch('/api/expense-claims/payouts')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json) => setPayoutBatches(json?.data ?? []))
-      .catch(() => {})
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`payouts read failed: ${res.status}`))))
+      .then((json) => {
+        setPayoutBatches(json?.data ?? [])
+        setPayoutsFailed(false)
+      })
+      .catch(() => setPayoutsFailed(true))
   }, [])
 
   useEffect(() => {
@@ -368,13 +409,37 @@ export default function ExpenseClaimsPage() {
   const selectedTotal = selectedClaims.reduce((sum, c) => sum + c.amount_sek, 0)
   const selectionValid =
     selectedClaims.length > 0 &&
-    new Set(selectedClaims.map(expenseClaimantKey)).size === 1 &&
-    new Set(selectedClaims.map((c) => c.liability_account)).size === 1
+    new Set(selectedClaims.map(expenseClaimantKey)).size === 1
+  // An employee's claims can be paid through the bank, to the account on the
+  // employee card; an owner has no card (lib/expenses/bank-payment.ts). A
+  // claim that waits for its attest is not paid through the bank.
+  const selectionPaysViaBank =
+    selectionValid && selectedClaims.every((c) => c.employee_id !== null && (!c.attest || c.attest.status === 'attested'))
+
+  useEffect(() => {
+    if (!canWrite) return
+    let cancelled = false
+    fetch('/api/payments/availability')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json) => {
+        if (!cancelled) setBankPaymentsAvailable(json?.data?.available === true)
+      })
+      .catch(() => {
+        // Without an answer Betala via banken stays away; Betala ut still books a payout.
+        if (!cancelled) setBankPaymentsAvailable(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [canWrite])
 
   // Entity type drives the owner liability account (AB creditor vs enskild
   // firma egen insättning); the server resolves the same way and is the
   // authority. Outside a provider we fall back to AB's 2893.
-  const entityType = useCompanyOptional()?.company?.entity_type ?? null
+  const companyContext = useCompanyOptional()
+  const entityType = companyContext?.company?.entity_type ?? null
+  // Only an owner or admin releases the claims of an executed bank payment (the route requires it too).
+  const isAdmin = companyContext?.role === 'owner' || companyContext?.role === 'admin'
   const ownerLiability = isEntityType(entityType) ? ownerSettlementAccount(entityType, 'contribution') : '2893'
   const liabilityAccount = claimant === OWNER_VALUE ? ownerLiability : '2820'
   const parsedAmount = parseFloat(amount) || 0
@@ -602,7 +667,7 @@ export default function ExpenseClaimsPage() {
           if (aiRequestKey.current !== key) return
           setAiSuggestedIds(json?.data?.template_ids ?? [])
         })
-        .catch(() => {})
+        .catch(() => {}) // a suggestion only: on a failure the picker offers its plain list
         .finally(() => {
           if (aiRequestKey.current === key) setAiPending(false)
         })
@@ -1032,6 +1097,11 @@ export default function ExpenseClaimsPage() {
           description: getErrorMessage(result, { statusCode: res.status }),
           variant: 'destructive',
         })
+        // The claim was saved: it is in the list, to be taken out there, and never sent again from here.
+        if (result?.error?.code === 'EXPENSE_CLAIM_KEPT_UNREAD') {
+          resetCreate()
+          await load()
+        }
       }
     } catch {
       toast({ title: t('create_failed'), variant: 'destructive' })
@@ -1059,6 +1129,59 @@ export default function ExpenseClaimsPage() {
       }
     } catch {
       toast({ title: t('delete_failed'), variant: 'destructive' })
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleAttest(claim: ExpenseClaim, decision: 'approved' | 'rejected', comment?: string) {
+    setSubmitting(true)
+    try {
+      const res = await fetch(`/api/expense-claims/${claim.id}/attest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision, comment: comment?.trim() || null }),
+      })
+      if (res.ok) {
+        toast({ title: t(decision === 'approved' ? 'attest_approved' : 'attest_rejected') })
+        setRejecting(null)
+        setRejectComment('')
+        await load()
+      } else {
+        const result = await res.json().catch(() => null)
+        toast({
+          title: t('attest_failed'),
+          description: getErrorMessage(result, { statusCode: res.status }),
+          variant: 'destructive',
+        })
+      }
+    } catch {
+      toast({ title: t('attest_failed'), variant: 'destructive' })
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  async function handleRelease() {
+    const payment = releasing?.bank_payment
+    if (!payment) return
+    setSubmitting(true)
+    try {
+      const res = await fetch(`/api/payments/orders/${payment.payment_order_id}/release-claims`, { method: 'POST' })
+      if (res.ok) {
+        toast({ title: t('released') })
+        setReleasing(null)
+        await load()
+      } else {
+        const result = await res.json().catch(() => null)
+        toast({
+          title: t('release_failed'),
+          description: getErrorMessage(result, { statusCode: res.status }),
+          variant: 'destructive',
+        })
+      }
+    } catch {
+      toast({ title: t('release_failed'), variant: 'destructive' })
     } finally {
       setSubmitting(false)
     }
@@ -1124,6 +1247,8 @@ export default function ExpenseClaimsPage() {
         }
       />
 
+      <EmployeeExpenseReportsPanel canWrite={canWrite} onDecided={() => void load()} />
+
       {outstandingByClaimant.length > 0 && (
         <div className="flex flex-wrap gap-x-8 gap-y-2 text-sm">
           {outstandingByClaimant.map(({ key, claimant_name: name, total_sek: sum }) => (
@@ -1174,6 +1299,11 @@ export default function ExpenseClaimsPage() {
             onClick={() => setPaying(true)}
           >
             {t('payout_action', { count: selected.size, total: formatCurrency(selectedTotal) })}
+          </Button>
+        )}
+        {canWrite && bankPaymentsAvailable && selectionPaysViaBank && (
+          <Button size="toolbar" variant="outline" onClick={() => setPayingViaBank(true)}>
+            {t('pay_via_bank_action')}
           </Button>
         )}
       </div>
@@ -1287,6 +1417,33 @@ export default function ExpenseClaimsPage() {
                     >
                       {t('status_on_salary_run', { date: formatDate(c.salary_run.payment_date) })}
                     </Link>
+                  ) : c.bank_payment ? (
+                    <>
+                      <Link
+                        href="/payments"
+                        className={`${QUIET_LINK_CLASS} whitespace-nowrap tabular-nums`}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        {t(c.bank_payment.status === 'executed' ? 'status_bank_paid_unbooked' : 'status_in_bank_payment', {
+                          date: formatDate(c.bank_payment.requested_execution_date),
+                        })}
+                      </Link>
+                      {/* The bank has paid and its debit has not booked the
+                          claims: an owner or admin may let them go, to book
+                          the payout another way. */}
+                      {c.bank_payment.status === 'executed' && isAdmin && (
+                        <button
+                          type="button"
+                          className={`${QUIET_LINK_CLASS} ml-2`}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setReleasing(c)
+                          }}
+                        >
+                          {t('release_action')}
+                        </button>
+                      )}
+                    </>
                   ) : (
                     <span className="text-xs text-muted-foreground">{t(`status_${c.status}`)}</span>
                   )}
@@ -1294,6 +1451,54 @@ export default function ExpenseClaimsPage() {
                     <span className="ml-2 text-xs text-muted-foreground tabular-nums">
                       {formatDate(c.batch.payout_date)}
                     </span>
+                  )}
+                  {/* Attest, where the policy attests utlägg, of a claim that
+                      awaits its payout: waiting and rejected are exceptions,
+                      attested reads as muted text. A claim already on a
+                      payslip or in a bank payment is past the gate. */}
+                  {/* ph-no-capture: the title carries the Neka's comment, and
+                      a recording keeps attributes as they are. */}
+                  {c.attest && c.awaits_payout && (
+                    <span
+                      className={`ph-no-capture ml-2 whitespace-nowrap text-xs ${c.attest.status === 'attested' ? 'text-muted-foreground' : c.attest.status === 'rejected' ? 'text-destructive' : 'text-attn'}`}
+                      title={c.attest.rejection_comment ?? undefined}
+                    >
+                      {t(
+                        c.attest.status === 'attested'
+                          ? 'attest_status_attested'
+                          : c.attest.status === 'rejected'
+                            ? 'attest_status_rejected'
+                            : c.attest.blocked
+                              ? 'attest_status_blocked'
+                              : 'attest_status_waiting',
+                      )}
+                    </span>
+                  )}
+                  {c.awaits_payout && c.attest?.can_approve && (
+                    <button
+                      type="button"
+                      className={`${QUIET_LINK_CLASS} ml-2`}
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleAttest(c, 'approved')
+                      }}
+                    >
+                      {t('attest_approve')}
+                    </button>
+                  )}
+                  {c.awaits_payout && c.attest?.can_reject && (
+                    <button
+                      type="button"
+                      className={`${QUIET_LINK_CLASS} ml-2`}
+                      disabled={submitting}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setRejecting(c)
+                      }}
+                    >
+                      {t('attest_reject')}
+                    </button>
                   )}
                 </td>
                 {/* One-line rows (convention 4): the original-currency amount
@@ -1326,9 +1531,18 @@ export default function ExpenseClaimsPage() {
 
       {/* Booked payouts: each row is one bank transfer (skuld -> likvidkonto),
           so the list doubles as the transfer checklist after booking. */}
+      {payoutsFailed && payoutBatches.length === 0 && (
+        <div className="space-y-2 pt-4">
+          <h2 className="text-sm font-medium text-muted-foreground">{t('payouts_heading')}</h2>
+          <AttnLine action={{ label: tCommon('retry'), onClick: loadPayouts }}>{tCommon('refresh_failed')}</AttnLine>
+        </div>
+      )}
       {payoutBatches.length > 0 && (
         <div className="space-y-2 pt-4">
           <h2 className="text-sm font-medium text-muted-foreground">{t('payouts_heading')}</h2>
+          {payoutsFailed && (
+            <AttnLine action={{ label: tCommon('retry'), onClick: loadPayouts }}>{tCommon('refresh_failed')}</AttnLine>
+          )}
           <div className="-mx-2 overflow-x-auto">
           <table className="w-full border-collapse text-[13px]">
             <thead>
@@ -1366,6 +1580,8 @@ export default function ExpenseClaimsPage() {
           </div>
         </div>
       )}
+
+      {takesExpenseSubmitters(entityType) && <ExpenseSubmittersPanel canWrite={canWrite} />}
 
       {/* Create dialog: step 1 receipt + details, step 2 verifikat review. */}
       <Dialog open={creating} onOpenChange={(open) => !open && !submitting && resetCreate()}>
@@ -2001,6 +2217,13 @@ export default function ExpenseClaimsPage() {
                 </tbody>
               </table>
               </div>
+              <FriskvardAllowanceNote
+                employeeId={claimant === OWNER_VALUE ? null : claimant}
+                employeeName={claimantDisplay}
+                expenseAccount={claimExpenseAccount(editorRows, expenseAccount)}
+                expenseDate={expenseDate}
+                amountSek={isLedgerCurrency(currency) ? parsedAmount : null}
+              />
               <p className="text-xs text-muted-foreground">
                 {t('preview_summary', {
                   name: claimantDisplay,
@@ -2135,6 +2358,87 @@ export default function ExpenseClaimsPage() {
         </DialogContent>
       </Dialog>
 
+      {/* Neka: the attest of a claim, with the comment the registrant reads */}
+      <Dialog
+        open={!!rejecting}
+        onOpenChange={(open) => {
+          if (!open && !submitting) {
+            setRejecting(null)
+            setRejectComment('')
+          }
+        }}
+      >
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>{t('attest_reject_title')}</DialogTitle>
+            {/* data-ph-mask: the claim's description is user data. */}
+            <DialogDescription data-ph-mask="">
+              {rejecting &&
+                t('attest_reject_help', {
+                  description: rejecting.description,
+                  total: formatCurrency(rejecting.amount_sek),
+                })}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2">
+            <Label htmlFor="ec_reject_comment">{t('attest_reject_comment')}</Label>
+            <Textarea
+              id="ec_reject_comment"
+              value={rejectComment}
+              maxLength={ATTEST_COMMENT_MAX}
+              onChange={(e) => setRejectComment(e.target.value)}
+              rows={3}
+            />
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setRejecting(null)
+                setRejectComment('')
+              }}
+              disabled={submitting}
+            >
+              {t('form_cancel')}
+            </Button>
+            <Button
+              type="button"
+              variant="destructive"
+              onClick={() => rejecting && handleAttest(rejecting, 'rejected', rejectComment)}
+              loading={submitting}
+            >
+              {t('attest_reject_confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Släpp: an executed bank payment lets its claims go */}
+      <Dialog open={!!releasing} onOpenChange={(open) => !open && !submitting && setReleasing(null)}>
+        <DialogContent size="confirm">
+          <DialogHeader>
+            <DialogTitle>{t('release_title')}</DialogTitle>
+            <DialogDescription>
+              {releasing?.bank_payment &&
+                t('release_help', {
+                  count: releasing.bank_payment.claim_ids?.length || 1,
+                  name: releasing.claimant_name,
+                  date: formatDate(releasing.bank_payment.requested_execution_date),
+                })}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button type="button" variant="outline" onClick={() => setReleasing(null)} disabled={submitting}>
+              {t('form_cancel')}
+            </Button>
+            <Button type="button" variant="destructive" onClick={handleRelease} loading={submitting}>
+              {t('release_confirm')}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       {/* Payout dialog */}
       <Dialog open={paying} onOpenChange={(open) => !open && !submitting && setPaying(false)}>
         <DialogContent size="confirm">
@@ -2189,6 +2493,23 @@ export default function ExpenseClaimsPage() {
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Betala via banken: one bank payment of the picked claims, approved
+          and signed under Betalningar. Mounted only while open, so each
+          opening gets its own idempotency key. */}
+      {payingViaBank && selectionPaysViaBank && (
+        <PayExpensesViaBankDialog
+          open={payingViaBank}
+          onOpenChange={setPayingViaBank}
+          onCreated={() => {
+            setSelected(new Set())
+            void load()
+          }}
+          claimIds={selectedClaims.map((c) => c.id)}
+          claimantName={selectedClaims[0]?.claimant_name ?? ''}
+          total={selectedTotal}
+        />
+      )}
     </div>
   )
 }

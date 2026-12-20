@@ -1,7 +1,7 @@
 'use client'
 
 import { useLocale, useTranslations } from 'next-intl'
-import { useState, useSyncExternalStore } from 'react'
+import { useRef, useState, useSyncExternalStore } from 'react'
 import {
   ArrowUpRightIcon,
   BuildingOfficeIcon,
@@ -30,11 +30,11 @@ import type { PickerCompany } from '@/components/settings/CompanyPickerList'
 import { KeyCompaniesDialog } from '@/components/settings/KeyCompaniesDialog'
 import { KeyLimitDialog, keyLimitOf } from '@/components/settings/KeyLimitDialog'
 import { useCompanyOptional } from '@/contexts/CompanyContext'
-import { grantedScopeGroups, groupLabelKey, scopeLabelKey, scopeVerb } from '@/components/settings/scope-labels'
+import { grantedScopeGroups, groupLabelKey, missingScopeGroups, scopeCoverage, scopeLabelKey, scopeVerb } from '@/components/settings/scope-labels'
 import { AI_CLIENTS } from '@/lib/onboarding/ai-clients'
 import { claudeConnectorLink } from '@/lib/onboarding/checklist'
 import { getBranding } from '@/lib/branding/service'
-import { ALL_SCOPES } from '@/lib/auth/scope-catalog'
+import type { ApiKeyScope } from '@/lib/auth/scope-catalog'
 import { STALE_AFTER_DAYS, connectionKind, isStaleConnection, sharedNames, type ConnectionKind } from '@/lib/settings/mcp-connections'
 import { cn, formatCurrency, formatDateLong } from '@/lib/utils'
 
@@ -118,32 +118,55 @@ function ClientMark({ kind, size = 'md' }: { kind: ConnectionKind | ConnectTarge
 }
 
 /**
- * What a connection may do, behind its "5 behörigheter": each group it holds
- * scopes in with the verbs ("Fakturor: läs, skriv"), then how to change them.
+ * What a connection may do, behind its "5/37 behörigheter": each group it
+ * holds scopes in with the verbs ("Fakturor: läs, skriv"), then what it lacks
+ * in the same form, then how to change them. The missing list is how a key
+ * made before a scope existed shows that it has fallen behind the catalogue.
  * A key's scopes are fixed at creation (PATCH /api/settings/api-keys/[id]
  * does not take them, so the separation-of-duties check that runs on POST
  * cannot be bypassed): other permissions mean a new key or a new sign-in.
- * With every scope held the summary already says it all and only the hint
- * remains. Exported for its render test.
+ * With every scope, or none, the summary already says it all and only the
+ * hint remains. Exported for its render test.
  */
 export function PermissionDetail({ scopes, source }: { scopes: readonly string[]; source?: ApiKeyRow['source'] }) {
   const t = useTranslations('settings_api_keys')
   const locale = useLocale()
-  const groups = scopes.length === ALL_SCOPES.length ? [] : grantedScopeGroups(scopes)
+  const missing = missingScopeGroups(scopes)
+  const { held } = scopeCoverage(scopes)
+  const partial = held > 0 && missing.length > 0
+  const verbs = (list: readonly ApiKeyScope[]) =>
+    list.map((scope) => scopeVerb(t(scopeLabelKey(scope))).toLocaleLowerCase(locale)).join(', ')
+  const groups = partial ? grantedScopeGroups(scopes) : []
   return (
     <div className="space-y-2">
       {groups.length > 0 && (
         <ul className="space-y-1">
-          {groups.map(({ group, scopes: held }) => (
+          {groups.map(({ group, scopes: granted }) => (
             <li key={group.domain}>
               {t(groupLabelKey(group))}
               <span className="text-muted-foreground">
                 {': '}
-                {held.map((scope) => scopeVerb(t(scopeLabelKey(scope))).toLocaleLowerCase(locale)).join(', ')}
+                {verbs(granted)}
               </span>
             </li>
           ))}
         </ul>
+      )}
+      {partial && (
+        <div className="space-y-1">
+          <p className="font-medium">{t('permissions_missing')}</p>
+          <ul className="space-y-1">
+            {missing.map(({ group, scopes: lacking }) => (
+              <li key={group.domain}>
+                {t(groupLabelKey(group))}
+                <span className="text-muted-foreground">
+                  {': '}
+                  {verbs(lacking)}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </div>
       )}
       <p className="text-xs text-muted-foreground">
         {t(source === 'signin' ? 'permissions_change_signin' : 'permissions_change_key')}
@@ -153,23 +176,61 @@ export function PermissionDetail({ scopes, source }: { scopes: readonly string[]
 }
 
 /**
- * A connection row's permission count, with PermissionDetail in a tooltip.
- * The count alone did not say which permissions a key has. Focusable, so the
- * tooltip opens from the keyboard too (Radix opens it on focus).
+ * Scrolls a tooltip's overflowing detail with the keys pressed on its
+ * trigger. The focus has to stay on the trigger (Radix closes a tooltip
+ * when its trigger loses focus, and nothing inside one can take it), so
+ * without this a keyboard user could not reach the part of a long detail
+ * below the screen's edge. Arrows move a line, Page Up and Down a screenful,
+ * Home and End to either end. Returns whether the key went to the detail:
+ * a detail that fits, or any other key, leaves the key to the page.
+ * Exported for its test.
+ */
+export function scrollDetailByKey(
+  detail: Pick<HTMLElement, 'scrollTop' | 'scrollHeight' | 'clientHeight'> | null,
+  key: string,
+): boolean {
+  if (!detail || detail.scrollHeight <= detail.clientHeight) return false
+  const line = 40
+  const page = Math.max(line, detail.clientHeight - line)
+  const end = detail.scrollHeight - detail.clientHeight
+  const to: Record<string, number> = {
+    ArrowDown: detail.scrollTop + line,
+    ArrowUp: detail.scrollTop - line,
+    PageDown: detail.scrollTop + page,
+    PageUp: detail.scrollTop - page,
+    Home: 0,
+    End: end,
+  }
+  if (!(key in to)) return false
+  detail.scrollTop = Math.min(end, Math.max(0, to[key]))
+  return true
+}
+
+/**
+ * A connection row's permission count out of the catalogue's ("36/37
+ * behörigheter"), with PermissionDetail in a tooltip. The count alone did
+ * not say which permissions a key has, nor that new ones exist that it
+ * lacks. Focusable, so the tooltip opens from the keyboard too (Radix opens
+ * it on focus), and its keys scroll a detail taller than the room below.
  */
 function PermissionSummary({ scopes, source }: { scopes: readonly string[]; source?: ApiKeyRow['source'] }) {
   const t = useTranslations('settings_api_keys')
+  const detailRef = useRef<HTMLDivElement>(null)
+  const { held, total } = scopeCoverage(scopes)
   const summary =
-    scopes.length === ALL_SCOPES.length
+    held === total
       ? t('all_permissions')
-      : scopes.length === 0
+      : held === 0
         ? t('no_permissions')
-        : t('permissions_count', { count: scopes.length })
+        : t('permissions_count', { count: held, total })
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span
           tabIndex={0}
+          onKeyDown={(event) => {
+            if (scrollDetailByKey(detailRef.current, event.key)) event.preventDefault()
+          }}
           // The span truncates itself (not its column), so the column does
           // not clip the focus ring.
           className="inline-block max-w-full cursor-help truncate rounded-sm align-top underline decoration-dotted decoration-foreground/25 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -177,7 +238,10 @@ function PermissionSummary({ scopes, source }: { scopes: readonly string[]; sour
           {summary}
         </span>
       </TooltipTrigger>
-      <TooltipContent side="bottom" align="start" className="max-w-xs">
+      {/* With what a key lacks listed too, a narrow key's detail runs past a
+          short screen: it scrolls inside the room the screen has, by pointer
+          or by the trigger's keys. */}
+      <TooltipContent ref={detailRef} side="bottom" align="start" className="max-h-[var(--radix-tooltip-content-available-height)] max-w-xs overflow-y-auto">
         <PermissionDetail scopes={scopes} source={source} />
       </TooltipContent>
     </Tooltip>
@@ -283,6 +347,23 @@ export function McpConnectionsPanel({
 
   // The names more than one row is shown with: those rows cannot be told apart by the name.
   const shared = sharedNames(keys.map(rowName))
+
+  // Which columns a connection row shows, from the list's own width, not the
+  // viewport's: the settings content shares the screen with the nav and a
+  // docked assistant, and at a viewport breakpoint the columns left the name
+  // no room, so it ran into the column beside it. A column shows from the
+  // width at which its cap, the columns shown before it and the parts every
+  // row has (238px: padding 8, mark 24, the name's margin 12, last used
+  // 12 + 78, the button 12 + 92) still leave the name 212px: "MCP-klient",
+  // its quiet text (SHARED_NAME_TEXT_BUDGET) and a badge squeezed to its
+  // padding. Caps with their 12px margin: limit 148, companies 156,
+  // permissions 124, sign-in or key prefix 140. The least telling go first:
+  // with the company control the sign-in column never shows in settings (at
+  // most 880px wide); without it, its room goes to the columns after it.
+  // Below 450px no column is left to give way and the name has what remains.
+  const columnAt = hasCompanyPicker
+    ? { limit: '@min-[600px]:inline-flex', companies: '@min-[760px]:inline-flex', perms: '@min-[880px]:block', via: '@min-[1020px]:block' }
+    : { limit: '@min-[600px]:inline-flex', companies: '', perms: '@min-[730px]:block', via: '@min-[870px]:block' }
 
   async function disconnect(key: ApiKeyRow) {
     const isSignin = key.source === 'signin'
@@ -453,7 +534,11 @@ export function McpConnectionsPanel({
       )}
       {keys.length > 0 && (
         <SettingsGroup wide label={t('connections_title')}>
-          <ul className="pt-2">
+          {/* One grid for the whole list, each row a subgrid of it, so a
+              column lines up down the list whichever cells a row has (a
+              colleague's key has no company control). A column is as wide
+              as its widest cell, up to its cap; the name takes the rest. */}
+          <ul className="@container grid grid-cols-[auto_minmax(0,1fr)_auto_auto_auto_auto_auto_auto] pt-2">
             {keys.map((key) => {
               const kind = connectionKind(key)
               const limit = keyLimitOf(key)
@@ -461,13 +546,34 @@ export function McpConnectionsPanel({
               const since = shared.has(rowName(key)) ? t('shared_name_since', { date: formatDateLong(key.created_at, locale) }) : null
               // Beside that text, what can be cut gives way first: the text holds the date.
               const yields = since ? 'shrink-[100]' : 'shrink'
+              const companiesLabel = [
+                key.company_ids && key.company_ids.length > 0
+                  ? t('companies_some', { selected: key.company_ids.length, total: companies.length })
+                  : t('companies_all'),
+                key.read_only_company_ids && key.read_only_company_ids.length > 0
+                  ? t('companies_read_only', { count: key.read_only_company_ids.length })
+                  : null,
+              ]
+                .filter((part): part is string => part !== null)
+                .join(' · ')
+              const limitLabel = limit === null ? t('limit_none') : t('limit_some', { amount: formatCurrency(limit) })
               return (
-                <li key={key.id} className="flex items-center gap-3 border-b-hairline px-1 py-2">
-                  <ClientMark kind={kind} />
-                  <span className="flex min-w-0 flex-1 items-center gap-2 text-[13px]">
+                <li key={key.id} className="col-span-full grid grid-cols-subgrid items-center border-b-hairline px-1 py-2">
+                  <span className="col-start-1 inline-grid">
+                    <ClientMark kind={kind} />
+                  </span>
+                  {/* overflow-hidden: however narrow, the name never paints over the next column. */}
+                  <span className="col-start-2 ml-3 flex min-w-0 items-center gap-2 overflow-hidden text-[13px]">
                     {/* A client's name is a word or two and must stay whole; a
-                        hand-made key's name can be long and truncates. */}
-                    <span className={cn('truncate', kind !== 'key' ? 'shrink-0' : since && 'shrink-[100]')}>{rowName(key)}</span>
+                        hand-made key's name and a partner's (up to 80
+                        characters) can be long and truncate, a partner's with
+                        the whole name in its title. */}
+                    <span
+                      title={kind === 'partner' ? rowName(key) : undefined}
+                      className={cn('truncate', kind !== 'key' && kind !== 'partner' ? 'shrink-0' : since && 'shrink-[100]')}
+                    >
+                      {rowName(key)}
+                    </span>
                     {key.mode === 'test' && (
                       <Badge variant="secondary" className="shrink-0 px-1.5 py-0 text-xs font-normal">
                         {t('badge_test')}
@@ -490,24 +596,27 @@ export function McpConnectionsPanel({
                         {t('badge_service_account', { name: key.service_account.name })}
                       </Badge>
                     )}
-                    {/* The viewer's own row says who connected it in the title; a colleague's row says it in its badge. */}
+                    {/* The viewer's own row says who connected it in the title; a colleague's row says it in its badge.
+                        Flex shrinks in proportion, so at a plain shrink it lost its last digit beside a badge that
+                        still had room to give: it shrinks only once the badge is down to its padding, which from
+                        450px of list width never happens (columnAt), and then ends in an ellipsis. */}
                     {since && (
                       <span
-                        className="min-w-0 truncate text-xs text-muted-foreground"
+                        className="min-w-0 shrink-[0.001] truncate text-xs text-muted-foreground"
                         title={key.is_own !== false ? t('shared_name_since_you', { date: formatDateLong(key.created_at, locale) }) : since}
                       >
                         {since}
                       </span>
                     )}
                   </span>
-                  <span className="hidden w-40 shrink-0 truncate text-xs text-muted-foreground md:block">
+                  <span className={cn('col-start-3 ml-3 hidden max-w-32 truncate text-xs text-muted-foreground', columnAt.via)}>
                     {kind === 'key' ? (
                       <span className="font-mono">{key.key_prefix}...</span>
                     ) : (
                       t('via_signin')
                     )}
                   </span>
-                  <span className="hidden w-28 shrink-0 text-xs text-muted-foreground lg:block">
+                  <span className={cn('col-start-4 ml-3 hidden max-w-28 text-xs text-muted-foreground', columnAt.perms)}>
                     <PermissionSummary scopes={key.scopes ?? []} source={key.source} />
                   </span>
                   {/* Only the key's owner may change its companies (the
@@ -517,23 +626,14 @@ export function McpConnectionsPanel({
                   {hasCompanyPicker && key.is_own && (
                     <Button
                       variant="ghost"
-                      className="hidden shrink-0 text-xs font-normal text-muted-foreground md:inline-flex"
+                      className={cn('col-start-5 ml-3 hidden max-w-36 text-xs font-normal text-muted-foreground', columnAt.companies)}
                       disabled={!canWrite}
-                      title={lockedTitle}
+                      title={lockedTitle ?? companiesLabel}
                       onClick={() => setEditingCompanies(key)}
                       aria-label={t('companies_edit', { name: rowName(key) })}
                     >
                       <BuildingOfficeIcon className="h-3.5 w-3.5" />
-                      {[
-                        key.company_ids && key.company_ids.length > 0
-                          ? t('companies_some', { selected: key.company_ids.length, total: companies.length })
-                          : t('companies_all'),
-                        key.read_only_company_ids && key.read_only_company_ids.length > 0
-                          ? t('companies_read_only', { count: key.read_only_company_ids.length })
-                          : null,
-                      ]
-                        .filter((part): part is string => part !== null)
-                        .join(' · ')}
+                      <span className="truncate">{companiesLabel}</span>
                     </Button>
                   )}
                   {/* The largest amount the key may post on its own; above it
@@ -543,21 +643,21 @@ export function McpConnectionsPanel({
                   {canSetLimit && (
                     <Button
                       variant="ghost"
-                      className="ph-no-capture hidden shrink-0 text-xs font-normal tabular-nums text-muted-foreground md:inline-flex"
+                      className={cn('ph-no-capture col-start-6 ml-3 hidden max-w-[8.5rem] text-xs font-normal tabular-nums text-muted-foreground', columnAt.limit)}
                       disabled={!canWrite}
-                      title={lockedTitle}
+                      title={lockedTitle ?? limitLabel}
                       onClick={() => setEditingLimit(key)}
                       aria-label={t('limit_edit', { name: rowName(key) })}
                     >
-                      {limit === null ? t('limit_none') : t('limit_some', { amount: formatCurrency(limit) })}
+                      <span className="truncate">{limitLabel}</span>
                     </Button>
                   )}
-                  <span className="w-28 shrink-0 text-right text-xs tabular-nums text-muted-foreground">
+                  <span className="col-start-7 ml-3 whitespace-nowrap text-right text-xs tabular-nums text-muted-foreground">
                     {key.last_used_at ? formatDateLong(key.last_used_at, locale) : t('never_used')}
                   </span>
                   <Button
                     variant="ghost"
-                    className="shrink-0 text-muted-foreground hover:text-destructive"
+                    className="col-start-8 ml-3 text-muted-foreground hover:text-destructive"
                     disabled={!canWrite}
                     title={lockedTitle}
                     onClick={() => disconnect(key)}

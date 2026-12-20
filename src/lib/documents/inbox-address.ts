@@ -1,4 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { createLogger } from '@/lib/logger'
+
+const log = createLogger('documents/inbox-address')
 
 /**
  * The company's document inbox address: mail sent or forwarded here becomes
@@ -30,10 +33,14 @@ export async function resolveInboxAddress(
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle()
+    if (error) throw error
     const localPart = (data as { local_part?: string } | null)?.local_part
-    if (error || !localPart) return null
+    if (!localPart) return null
     return `${localPart}@${domain}`
-  } catch {
+  } catch (err) {
+    // Null, as the docstring says, so the read it rides along with still
+    // answers; logged, as null then means "not read", not "no inbox".
+    log.warn('inbox address not read', { companyId, error: err instanceof Error ? err.message : String(err) })
     return null
   }
 }

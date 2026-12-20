@@ -17,8 +17,12 @@
  * kept fresh by consumer-index.test.ts).
  */
 import { handleSupplierInvoiceRetroMatch } from '@/lib/invoices/supplier-invoice-handler'
+import { handleCustomerInvoiceRetroMatch } from '@/lib/invoices/customer-invoice-retro-match'
 import { unlearnOnCorrection, unlearnOnReversal } from '@/lib/bookkeeping/handlers/unlearn-on-reversal'
-import { moveTaxAccountRowsOnCorrection } from '@/lib/skatteverket/handlers/tax-row-follows-correction'
+import {
+  moveTaxAccountRowsOnCorrection,
+  releaseRuleLinksOnReversal,
+} from '@/lib/skatteverket/handlers/tax-row-follows-correction'
 import { cancelAccrualsOnOriginReversal } from '@/lib/bookkeeping/handlers/cancel-accruals-on-origin-reversal'
 import { WEBHOOKS_EVENT_CONSUMER } from '@/lib/composition/async-event-consumers'
 import { eventConsumer, type EventConsumer } from '@/lib/events/consumers'
@@ -31,6 +35,7 @@ import { followReceiptOnSupplierPayment } from '@/lib/events/handlers/inbox-comp
 import { PERSISTED_EVENT_TYPES, writeEventLog } from '@/lib/events/handlers/event-log-handler'
 import { detectorsByEventType, runEventDetectors } from '@/lib/suggestions/handler'
 import { handleSupplierInvoiceRegistered } from '@/lib/supplier-invoices/attest-notify'
+import { captureOutcome, entryOutcome, proposalOutcome } from '@/lib/analytics/outcome-events'
 
 const SUGGESTION_DETECTORS = detectorsByEventType()
 
@@ -43,6 +48,15 @@ export const EVENT_CONSUMERS: readonly EventConsumer[] = Object.freeze([
     eventTypes: ['supplier_invoice.registered', 'supplier_invoice.approved'],
     handle: (event) => handleSupplierInvoiceRetroMatch(event.payload),
   }),
+  // The customer side: a customer invoice that becomes matchable (sent, or a
+  // received self-billing invoice registered as sent) is matched against the
+  // income rows that arrived before it (a proposal; it never books).
+  eventConsumer({
+    id: 'customer-invoice-retro-match',
+    owner: 'invoicing',
+    eventTypes: ['invoice.created', 'invoice.sent'],
+    handle: (event) => handleCustomerInvoiceRetroMatch(event.payload),
+  }),
   // A reversed or corrected bank booking takes back the counterpart template it taught.
   eventConsumer({
     id: 'unlearn-on-reversal',
@@ -52,12 +66,15 @@ export const EVENT_CONSUMERS: readonly EventConsumer[] = Object.freeze([
       ? unlearnOnCorrection(event.payload)
       : unlearnOnReversal(event.payload),
   }),
-  // A tax account row follows the rättelse of the verifikat it names.
+  // A tax account row follows the rättelse of the verifikat it names, and a
+  // link the skattekonto sync made by itself ends with a reversed one.
   eventConsumer({
     id: 'tax-account-row-follows-correction',
     owner: 'skatteverket',
-    eventTypes: ['journal_entry.corrected'],
-    handle: (event) => moveTaxAccountRowsOnCorrection(event.payload),
+    eventTypes: ['journal_entry.reversed', 'journal_entry.corrected'],
+    handle: (event) => event.type === 'journal_entry.corrected'
+      ? moveTaxAccountRowsOnCorrection(event.payload)
+      : releaseRuleLinksOnReversal(event.payload),
   }),
   // A reversed verifikat cancels the manual periodiseringar it is the origin
   // of and stornoes the months they posted, as a credit does for an invoice.
@@ -139,6 +156,17 @@ export const EVENT_CONSUMERS: readonly EventConsumer[] = Object.freeze([
   // Suggestion detectors (lib/suggestions): the events that can call for a
   // package switch (an employee registered, a till or webshop connected)
   // stage it for a person to approve. Never an automatic change.
+  // The outcomes product analytics judges the work pages on (lib/analytics/outcome-events.ts):
+  // a verifikat posted, a proposal approved or rejected. Per company, kinds only; never blocks.
+  eventConsumer({
+    id: 'product-outcomes',
+    owner: 'platform',
+    eventTypes: ['journal_entry.committed', 'pending_operation.approved', 'pending_operation.rejected'],
+    handle: (event) => {
+      if (event.type === 'journal_entry.committed') captureOutcome(event.payload.companyId, entryOutcome(event.payload.entry))
+      else captureOutcome(event.payload.companyId, proposalOutcome(event.type === 'pending_operation.approved' ? 'approved' : 'rejected', event.payload))
+    },
+  }),
   eventConsumer({
     id: 'suggestion-detectors',
     owner: 'platform',

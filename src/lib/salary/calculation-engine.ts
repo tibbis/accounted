@@ -6,13 +6,14 @@ import { avgiftAgeTier } from './avgift-tier'
 import { TAX_FREE_REIMBURSEMENT_TYPES } from './account-mapping'
 import { resolveVacationPayRate } from './vacation-pay-rate'
 import { sammaloneVariablePay, settledWithSalary, variableVacationPaidWithSalary } from './variable-vacation-pay'
-import { roundOre, truncateToWholeKronor } from '@/lib/money'
+import { multiplyDivideOre, multiplyOre, roundOre, truncateToWholeKronor } from '@/lib/money'
 import type { SalaryCalculationPolicy } from './calculation-policy'
 import { groupOneOffBasesByRate, oneOffTaxForGroup, splitTaxableIncome, validateOneOffTaxLine } from './one-off-tax'
 import { isBenefitItemType, resolveTaxableBenefits } from './benefit-payments'
 import { degreeAdjustedMonthlySalary } from './work-schedule'
 import { isVaxaStodRefundMonth, VAXA_STOD_CONFIGURED_CAP_FROM, VAXA_STOD_REFUND_STEP_LABEL } from './vaxa-stod'
 import { computeExtraTax, type StatutoryTaxBranch } from './extra-tax'
+import { SPORTS_COMPENSATION_CATEGORY } from './sports-compensation'
 import type { SalaryLineItemType } from '@/types'
 import { isBaseSalaryDisplayLine, lineTypesWithRole } from './line-item-roles'
 
@@ -37,6 +38,12 @@ export interface SalaryCalculationInput {
   jamkningValidFrom: string | null
   jamkningValidTo: string | null
   fSkattStatus: string
+  /**
+   * Idrottsersättning below the year's limit (lib/salary/sports-compensation.ts):
+   * no skatteavdrag and no avgiftsunderlag. Read after F-skatt, which has its
+   * own rules. Omitted = false.
+   */
+  sportsCompensation?: boolean
   /**
    * Förhöjt skatteavdrag the employee asked for (lib/salary/extra-tax.ts):
    * whole kronor per run, or a requested total percentage of the taxable
@@ -82,6 +89,16 @@ export interface SalaryCalculationInput {
 
   /** Line items */
   lineItems: CalculationLineItem[]
+
+  /**
+   * The payslip's pay lines come finished from another system
+   * (lib/salary/external-pay-lines.ts). Step 1 is then the sum of the rows of
+   * the employee's own base type (Grundlön, or Timlön for hourly pay) instead
+   * of the monthly salary or timlön × hours, and Step 4b pays no
+   * semesterersättning of its own: a semesterersättning the employee is owed
+   * is a row among the lines. Omitted = false, the calculation as before.
+   */
+  payLinesAsGiven?: boolean
 
   /**
    * Öresavrundning (company_settings.salary_net_rounding): round the net
@@ -222,7 +239,7 @@ export interface AvgifterCalculation {
   basis: number
   // Never 'vaxa_stod': växa-stöd is a refund, not a sats (lib/salary/vaxa-stod.ts).
   // Rows stored before that keep the value in salary_run_employees.avgifter_category.
-  category: 'standard' | 'reduced_65plus' | 'youth' | 'exempt'
+  category: 'standard' | 'reduced_65plus' | 'youth' | 'exempt' | typeof SPORTS_COMPENSATION_CATEGORY
   /** The personnummer could not be decrypted: rate and category are a placeholder (SalaryCalculationResult). */
   personnummerUnreadable?: true
   steps: CalculationStep[]
@@ -233,6 +250,11 @@ export interface AvgifterCalculation {
 // ============================================================
 
 function r(x: number): number {
+  return roundOre(x)
+}
+
+/** A day or hour count shown with two decimals: a quantity, not money, so it stays off the öre helpers. */
+function roundQuantity(x: number): number {
   return Math.round(x * 100) / 100
 }
 
@@ -267,7 +289,7 @@ function absenceVacationBasisStep(input: SalaryCalculationInput): CalculationSte
   if (input.salaryType !== 'hourly') return null
   const hours = input.qualifyingAbsenceHours ?? 0
   const rate = input.hourlyRate || 0
-  const amount = roundOre(rate * hours)
+  const amount = multiplyOre(rate, hours)
   if (!(amount > 0)) return null
   return {
     label: 'Semesterlönegrundande frånvaro (Semesterlagen 16 b §)',
@@ -356,22 +378,36 @@ export function prorateBaseSalaryForPeriod(
   periodStart: string | undefined,
   periodEnd: string | undefined,
 ): number {
-  if (!periodStart || !periodEnd) return 1
-  if (!employmentStart) return 1
+  const { employed, total } = employedWorkdays(employmentStart, employmentEnd, periodStart, periodEnd)
+  return employed / total
+}
+
+/**
+ * The share prorateBaseSalaryForPeriod returns, as the two whole workday
+ * counts it divides, so a base can be priced as base × employed ÷ total on
+ * the exact decimals: the float quotient (3/22 is 0.13636363636363635, below
+ * the true ratio) can put an exact half öre on the wrong side.
+ */
+function employedWorkdays(
+  employmentStart: string | undefined,
+  employmentEnd: string | null | undefined,
+  periodStart: string | undefined,
+  periodEnd: string | undefined,
+): { employed: number; total: number } {
+  const whole = { employed: 1, total: 1 }
+  if (!periodStart || !periodEnd) return whole
+  if (!employmentStart) return whole
   const effectiveStart = maxDate(employmentStart, periodStart)
   const effectiveEnd = employmentEnd ? minDate(employmentEnd, periodEnd) : periodEnd
-  if (effectiveStart > effectiveEnd) return 0
+  if (effectiveStart > effectiveEnd) return { employed: 0, total: 1 }
   // Fast path: employment fully covers the period.
   if (employmentStart <= periodStart && (!employmentEnd || employmentEnd >= periodEnd)) {
-    return 1
+    return whole
   }
   const overlap = countWorkdaysInclusive(effectiveStart, effectiveEnd)
   const total = countWorkdaysInclusive(periodStart, periodEnd)
-  if (total === 0) return 1
-  const ratio = overlap / total
-  if (ratio < 0) return 0
-  if (ratio > 1) return 1
-  return ratio
+  if (total === 0) return whole
+  return { employed: Math.max(0, Math.min(overlap, total)), total }
 }
 
 type MonthlyBaseInput = Pick<
@@ -404,9 +440,10 @@ function prorateMonthlyBase(input: MonthlyBaseInput): MonthlyBaseResult {
   const full = degreeAdjustedMonthlySalary(input.monthlySalary, input.employmentDegree)
   const { periodStart, periodEnd, employmentStart, employmentEnd } = input
   if (input.calculationPolicy?.partial_month !== 'annual_calendar_days') {
-    const ratio = prorateBaseSalaryForPeriod(employmentStart, employmentEnd, periodStart, periodEnd)
+    const { employed, total } = employedWorkdays(employmentStart, employmentEnd, periodStart, periodEnd)
+    const ratio = employed / total
     const prorated = ratio < 1 && !!periodStart && !!periodEnd
-    return { baseSalary: prorated ? r(full * ratio) : full, prorated, ratio }
+    return { baseSalary: prorated ? multiplyDivideOre(full, employed, total) : full, prorated, ratio }
   }
   if (!periodStart || !periodEnd || !employmentStart) return { baseSalary: full, prorated: false, ratio: 1 }
   const start = maxDate(employmentStart, periodStart)
@@ -416,7 +453,7 @@ function prorateMonthlyBase(input: MonthlyBaseInput): MonthlyBaseResult {
   const days = Math.round((parseIsoDateUtc(end).getTime() - parseIsoDateUtc(start).getTime()) / DAY_MS) + 1
   const periodDays = Math.round((parseIsoDateUtc(periodEnd).getTime() - parseIsoDateUtc(periodStart).getTime()) / DAY_MS) + 1
   return {
-    baseSalary: r(r((full * 12) / 365) * days),
+    baseSalary: multiplyOre(multiplyDivideOre(full, 12, 365), days),
     prorated: true,
     ratio: days / periodDays,
     calendarDays: days,
@@ -460,7 +497,9 @@ export function calculateSalary(
   // The payslip's own Grundlön or Timlön row shows Step 1 and is never an
   // input: Step 1 prices the base from the pay type. A base-salary row of the
   // other type is pay on top (extra hours at timlön on a monthly payslip) and
-  // stays, a Step 2 addition (line-item-roles.ts, crm#1331).
+  // stays, a Step 2 addition (line-item-roles.ts, crm#1331). When the lines
+  // are given (payLinesAsGiven), those rows ARE Step 1: their sum is the base.
+  const ownBaseLines = given.lineItems.filter(li => isBaseSalaryDisplayLine(li.itemType, [given.salaryType]))
   const input: SalaryCalculationInput = {
     ...given,
     lineItems: given.lineItems.filter(li => !isBaseSalaryDisplayLine(li.itemType, [given.salaryType])),
@@ -469,7 +508,15 @@ export function calculateSalary(
 
   // ─── Step 1: Base salary ───
   let baseSalary: number
-  if (input.salaryType === 'monthly') {
+  if (input.payLinesAsGiven) {
+    baseSalary = roundOre(ownBaseLines.reduce((sum, li) => sum + li.amount, 0))
+    steps.push({
+      label: input.salaryType === 'monthly' ? 'Grundlön (lönerader)' : 'Grundlön (timavlönad, lönerader)',
+      formula: input.salaryType === 'monthly' ? 'summa rader Grundlön' : 'summa rader Timlön',
+      input: { count: ownBaseLines.length },
+      output: baseSalary,
+    })
+  } else if (input.salaryType === 'monthly') {
     const degreeAdjusted = degreeAdjustedMonthlySalary(input.monthlySalary, input.employmentDegree)
     const proration = prorateMonthlyBase(input)
     if (proration.prorated && input.periodStart && input.periodEnd) {
@@ -509,7 +556,7 @@ export function calculateSalary(
   } else {
     const hours = input.hoursWorked || 0
     const rate = input.hourlyRate || 0
-    baseSalary = r(rate * hours)
+    baseSalary = multiplyOre(rate, hours)
     steps.push({
       label: 'Grundlön (timavlönad)',
       formula: 'timlön × arbetade timmar',
@@ -586,11 +633,13 @@ export function calculateSalary(
   const absenceBasisStep = absenceVacationBasisStep(input)
   const absenceBasis = absenceBasisStep?.output ?? 0
   let vacationCompensation = 0
-  if (input.vacationRule === 'semesterersattning') {
+  // Given lines carry the semesterersättning the employee is owed as a row of
+  // their own (a Step 2 addition): paying it here too would pay it twice.
+  if (input.vacationRule === 'semesterersattning' && !input.payLinesAsGiven) {
     const rate = resolveVacationPayRate(input.vacationDaysPerYear, input.vacationPayRate)
     if (absenceBasisStep) steps.push(absenceBasisStep)
     const compensationBasis = r(baseSalary + vacationBasisAdditions(input.lineItems) + absenceBasis)
-    vacationCompensation = r(compensationBasis * rate)
+    vacationCompensation = multiplyOre(compensationBasis, rate)
     steps.push({
       label: `Semesterersättning (${fmtPct(rate)})`,
       formula: `semesterunderlag × ${fmtPct(rate)} (betalas ut, ingen avsättning)`,
@@ -679,6 +728,16 @@ export function calculateSalary(
     steps.push({
       label: 'Skatteavdrag (F-skatt)',
       formula: 'F-skattsedel: inget skatteavdrag görs',
+      input: {},
+      output: 0,
+    })
+  } else if (input.sportsCompensation) {
+    // Idrottsersättning below the year's limit: no withholding
+    taxBranch = 'sports_compensation'
+    taxWithheld = 0
+    steps.push({
+      label: 'Skatteavdrag (idrottsersättning)',
+      formula: 'idrottsersättning: inget skatteavdrag görs',
       input: {},
       output: 0,
     })
@@ -858,14 +917,17 @@ export function calculateSalary(
 
   // ─── Step 8: Employer contributions (avgifter) ───
   const avgifterCalc = calculateAvgifterRate(input, config, paymentYear)
-  const avgifterBasis = input.fSkattStatus === 'f_skatt' ? 0 : r(grossSalary + totalBenefits)
+  const avgifterBasis =
+    input.fSkattStatus === 'f_skatt' || avgifterCalc.category === SPORTS_COMPENSATION_CATEGORY
+      ? 0
+      : r(grossSalary + totalBenefits)
 
   // Salary cap for the youth rate: the reduced rate applies only up to the
   // cap, the standard rate on the rest.
   let avgifterAmount: number
   if (avgifterCalc.category === 'youth' && config.avgifterYouthSalaryCap && avgifterBasis > config.avgifterYouthSalaryCap) {
-    const reducedPart = r(config.avgifterYouthSalaryCap * avgifterCalc.rate)
-    const standardPart = r((avgifterBasis - config.avgifterYouthSalaryCap) * config.avgifterTotal)
+    const reducedPart = multiplyOre(config.avgifterYouthSalaryCap, avgifterCalc.rate)
+    const standardPart = multiplyOre(r(avgifterBasis - config.avgifterYouthSalaryCap), config.avgifterTotal)
     avgifterAmount = r(reducedPart + standardPart)
     steps.push(...avgifterCalc.steps)
     steps.push({
@@ -875,7 +937,7 @@ export function calculateSalary(
       output: avgifterAmount,
     })
   } else {
-    avgifterAmount = r(avgifterBasis * avgifterCalc.rate)
+    avgifterAmount = multiplyOre(avgifterBasis, avgifterCalc.rate)
     steps.push(...avgifterCalc.steps)
     steps.push({
       label: 'Arbetsgivaravgifter',
@@ -916,7 +978,7 @@ export function calculateSalary(
   } else if (input.vacationRule === 'procentregeln') {
     const rate = resolveVacationPayRate(input.vacationDaysPerYear, input.vacationPayRate)
     if (absenceBasisStep) steps.push(absenceBasisStep)
-    vacationAccrual = r(vacationBasis * rate)
+    vacationAccrual = multiplyOre(vacationBasis, rate)
     steps.push({
       label: `Semesteravsättning (procentregeln ${fmtPct(rate)})`,
       formula: `semesterunderlag × ${fmtPct(rate)}`,
@@ -954,7 +1016,7 @@ export function calculateSalary(
         monthly_base: baseSalary,
         semestertillagg_rate: input.semestertillaggRate,
         vacation_days_per_year: input.vacationDaysPerYear,
-        days_earned_this_month: r(daysEarnedThisMonth),
+        days_earned_this_month: roundQuantity(daysEarnedThisMonth),
       },
       output: vacationAccrual,
     })
@@ -995,7 +1057,7 @@ export function calculateSalary(
   }
 
   // ─── Step 10: Avgifter on vacation accrual ───
-  const vacationAccrualAvgifter = r(vacationAccrual * avgifterCalc.rate)
+  const vacationAccrualAvgifter = multiplyOre(vacationAccrual, avgifterCalc.rate)
   steps.push({
     label: 'Arbetsgivaravgifter på semesteravsättning',
     formula: `semesteravsättning × ${fmtPct(avgifterCalc.rate)}`,
@@ -1088,7 +1150,7 @@ function vaxaStodRefundNotice(
 
   const refundRate = Math.round((config.avgifterTotal - config.avgifterAlderspension) * 10000) / 10000
   const refundBasis = Math.min(avgifterBasis, cap)
-  const amount = r(refundBasis * refundRate)
+  const amount = multiplyOre(refundBasis, refundRate)
   return {
     refund: { amount },
     step: {
@@ -1124,6 +1186,16 @@ export function calculateAvgifterRate(
       output: null,
     })
     return { rate: 0, amount: 0, basis: 0, category: 'exempt', steps }
+  }
+
+  if (input.sportsCompensation) {
+    steps.push({
+      label: 'Avgiftskategori',
+      formula: 'Idrottsersättning: inga arbetsgivaravgifter',
+      input: {},
+      output: null,
+    })
+    return { rate: 0, amount: 0, basis: 0, category: SPORTS_COMPENSATION_CATEGORY, steps }
   }
 
   // Decrypt personnummer to calculate age

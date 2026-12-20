@@ -33,6 +33,10 @@ interface Props {
   onCreated: (invoiceId?: string) => void
   /** With an inbox item: the cost account of what was bought, on every line the reading gives that names no account of its own. */
   prefillAccount?: string | null
+  /** With an inbox item: a credit note registered on its own, its read amounts put below zero. */
+  asCredit?: boolean
+  /** Without an inbox item: a supplier chosen before the dialog opened (NewSupplierInvoiceForm's initialSupplierId). */
+  initialSupplierId?: string | null
 }
 
 // Width caps at the space left of a docked agent sheet so the form's right
@@ -85,6 +89,8 @@ export default function NewSupplierInvoiceDialog({
   settleWith = null,
   onCreated,
   prefillAccount = null,
+  asCredit = false,
+  initialSupplierId = null,
 }: Props) {
   const t = useTranslations('supplier_invoice_editor')
 
@@ -187,11 +193,13 @@ export default function NewSupplierInvoiceDialog({
             <div className="contents" {...editProps}>
               <NewSupplierInvoiceForm
                 // A new bank row is a new form: the payer starts from it.
-                key={`${inboxItemId ?? 'fresh'}:${settleWith?.transactionId ?? ''}`}
+                key={`${inboxItemId ?? 'fresh'}:${settleWith?.transactionId ?? ''}:${asCredit}`}
                 bare
                 inboxItemId={inboxItemId}
                 settleWith={settleWith}
                 prefillAccount={prefillAccount}
+                asCredit={asCredit}
+                initialSupplierId={initialSupplierId}
                 onCreated={onCreated}
                 onCancel={() => onOpenChange(false)}
                 onUnderlagDocument={setUploadedDocumentId}

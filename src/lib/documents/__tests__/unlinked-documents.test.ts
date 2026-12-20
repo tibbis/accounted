@@ -14,7 +14,7 @@ type Enqueue = (r: { data?: unknown; error?: unknown; count?: number | null }) =
 
 /** One empty result per referencing table, so nothing claims any candidate. */
 function enqueueNoReferences(enqueue: Enqueue) {
-  for (let i = 0; i < 10; i += 1) enqueue({ data: [] })
+  for (let i = 0; i < 11; i += 1) enqueue({ data: [] })
 }
 
 const doc = (id: string, overrides: Record<string, unknown> = {}) => ({
@@ -50,7 +50,7 @@ describe('fetchUnlinkedDocuments', () => {
   it('costs exactly one query when the company has no candidates', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: [] })
-    // Deliberately NOT enqueueing the ten reference lookups: if the early
+    // Deliberately NOT enqueueing the eleven reference lookups: if the early
     // return regressed, the mock would starve and this test would fail.
 
     const result = await fetchUnlinkedDocuments(supabase as never, 'company-1')
@@ -70,13 +70,13 @@ describe('fetchUnlinkedDocuments', () => {
     expect(result.capped).toBe(false)
   })
 
-  it('drops a candidate claimed by any one of the ten referencing tables', async () => {
+  it('drops a candidate claimed by any one of the eleven referencing tables', async () => {
     // Walk the tables one at a time: a document claimed only by the Nth table
     // must still be excluded, which is what catches a missing entry in the list.
-    for (let table = 0; table < 10; table += 1) {
+    for (let table = 0; table < 11; table += 1) {
       const { supabase, enqueue } = createQueuedMockSupabase()
       enqueue({ data: [doc('d-claimed'), doc('d-free')] })
-      for (let i = 0; i < 10; i += 1) {
+      for (let i = 0; i < 11; i += 1) {
         // Every referencing query selects its own column name, and the
         // implementation reads whichever key the row carries.
         enqueue({ data: i === table ? [{ document_id: 'd-claimed', document_attachment_id: 'd-claimed', xml_document_id: 'd-claimed', dokument_id: 'd-claimed', file_document_id: 'd-claimed' }] : [] })
@@ -86,6 +86,15 @@ describe('fetchUnlinkedDocuments', () => {
 
       expect(result.documents.map((d) => d.id), `table index ${table}`).toEqual(['d-free'])
     }
+  })
+
+  it("asks an employee's expense report only where it holds its receipt: one the company card paid is loose until it is in Underlag", async () => {
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: [doc('d-1')] })
+    enqueueNoReferences(enqueue)
+    await fetchUnlinkedDocuments(supabase as never, 'company-1')
+    expect(findCalls('employee_expense_reports', 'is')).toEqual([['decision_reason', null]])
+    expect(findCalls('invoice_inbox_items', 'is')).toEqual([])
   })
 
   it('reports capped when the candidate scan hits the limit', async () => {
@@ -101,8 +110,8 @@ describe('fetchUnlinkedDocuments', () => {
     expect(result.count).toBe(3)
   })
 
-  it('keeps the scan cap small enough that the ten .in() lookups stay valid URLs', () => {
-    // Each candidate id is echoed back through ten .in(column, ids) queries,
+  it('keeps the scan cap small enough that the eleven .in() lookups stay valid URLs', () => {
+    // Each candidate id is echoed back through eleven .in(column, ids) queries,
     // and a UUID costs ~38 bytes in a PostgREST query string. Past a few
     // hundred the URL exceeds what the gateway accepts, the lookups fail, and
     // the "claims nothing" fallback turns every candidate into a false

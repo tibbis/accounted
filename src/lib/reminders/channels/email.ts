@@ -1,4 +1,5 @@
 import type { EmailService } from '@/lib/email/service'
+import { sendOutcome } from '@/lib/email/send-outcome'
 import { ReminderChannelError, type ReminderChannel } from '../channel'
 
 /**
@@ -7,7 +8,7 @@ import { ReminderChannelError, type ReminderChannel } from '../channel'
  * false) left nothing behind. Anything else may have gone out, so it is
  * marked outcome unknown: a thrown send, a failure the service says may
  * have been sent (no answer, a server error after the provider took it),
- * and one from a service that cannot tell (SMTP says nothing either way).
+ * and one from a service that cannot tell.
  */
 export function createEmailReminderChannel(service: EmailService): ReminderChannel {
   return {
@@ -37,7 +38,7 @@ export function createEmailReminderChannel(service: EmailService): ReminderChann
         throw new ReminderChannelError('EMAIL_SEND_THREW', { outcomeUnknown: true, cause: error })
       }
       if (!result.success) {
-        throw new ReminderChannelError('EMAIL_SEND_FAILED', { outcomeUnknown: result.outcomeUnknown !== false, detail: result.error })
+        throw new ReminderChannelError('EMAIL_SEND_FAILED', { outcomeUnknown: sendOutcome(result) === 'unknown', detail: result.error })
       }
       return { provider: result.provider ?? 'unknown', providerMessageId: result.messageId ?? null }
     },

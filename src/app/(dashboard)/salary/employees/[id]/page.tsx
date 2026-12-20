@@ -2,6 +2,8 @@
 
 import { useState, useEffect, use } from 'react'
 import { useCompanySettings } from '@/lib/reference-data/hooks'
+import { useCompany } from '@/contexts/CompanyContext'
+import { paysSportsCompensation } from '@/lib/company/entity-type'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
@@ -30,6 +32,7 @@ import {
   semestertillaggRateFromPercentInput,
   semestertillaggRateToPercent,
   vacationDaysFromInput,
+  vacationPayRateBasis,
   vacationPayRateFromPercentInput,
   vacationPayRateToPercent,
 } from '@/lib/salary/vacation-pay-rate'
@@ -51,6 +54,7 @@ import SemestertillaggRateInput from '@/components/salary/SemestertillaggRateInp
 import { jamkningPatch } from '@/lib/salary/jamkning-patch'
 import { extraTaxPatch } from '@/lib/salary/extra-tax'
 import { clearableField } from '@/lib/salary/clearable-field'
+import { companyWorkplaceOf, workplaceEditPatch, workplaceModeOf, type WorkplaceMode } from '@/lib/salary/agi/workplace'
 import { SAMMALONEREGELN_KOLLEKTIVAVTAL_KEY, sammaloneregelnDegreeChange } from '@/lib/salary/employee-update-rules'
 import LineDimensionFields from '@/components/dimensions/LineDimensionFields'
 
@@ -105,8 +109,13 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   const { edited: editFormEdited, editProps: editFormProps } = useEditedSinceOpen()
   const [employmentType, setEmploymentType] = useState('employee')
   const [personnelCategory, setPersonnelCategory] = useState('tjansteman')
+  // The tjänsteställe answer for the arbetsgivardeklaration (fält 245 and 246).
+  const [workplaceMode, setWorkplaceMode] = useState<WorkplaceMode>('')
+  // Regionalt stöd: this employee works at a fast driftställe in a stödområde.
+  const [regionalSupport, setRegionalSupport] = useState(false)
   const [salaryType, setSalaryType] = useState('monthly')
   const [vacationRule, setVacationRule] = useState('procentregeln')
+  const payRateBasis = vacationPayRateBasis(vacationRule)
   // Controlled so the below-0,43 % warning follows the typed value. crm#1529
   const [semestertillaggInput, setSemestertillaggInput] = useState('')
   // The typed sysselsättningsgrad, watched so a change on a sammalöneregeln
@@ -122,7 +131,18 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   // employee's salary-cost lines at booking. The fields render only when
   // company_settings.dimensions_enabled: same UI gate as the voucher form.
   const { settings: companySettings } = useCompanySettings()
+  const { company } = useCompany()
   const dimensionsEnabled = companySettings?.dimensions_enabled === true
+  // The company's tjänsteställe (Inställningar, Löner): the answer for an
+  // employee without one of their own; null when it states none.
+  const companyWorkplace = companyWorkplaceOf(companySettings)
+  const companyWorkplaceText = companyWorkplace
+    ? t('form_workplace_company', { address: `${companyWorkplace.street}, ${companyWorkplace.city}` })
+    : null
+  // The stödområde tick says nothing until the company claims the avdrag, so
+  // it is shown only then, or where it is already set.
+  const showRegionalSupport =
+    companySettings?.salary_regional_support === true || employee?.regional_support === true
   const [dimensions, setDimensions] = useState<Record<string, string>>({})
 
   // The controlled form fields mirror the saved row. Called on load and again
@@ -132,6 +152,8 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   function syncFormState(data: EmployeeMasked) {
     setEmploymentType(data.employment_type)
     setPersonnelCategory(data.personnel_category || 'tjansteman')
+    setWorkplaceMode(workplaceModeOf(data))
+    setRegionalSupport(data.regional_support === true)
     setSalaryType(data.salary_type || 'monthly')
     setVacationRule(data.vacation_rule || 'procentregeln')
     setSemestertillaggInput(String(semestertillaggRateToPercent(data.semestertillagg_rate)))
@@ -234,6 +256,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
     const body: Record<string, unknown> = {
       first_name: form.get('first_name') as string,
       last_name: form.get('last_name') as string,
+      employee_number: clearableField(form.get('employee_number'), employee?.employee_number),
       employment_type: employmentType,
       // Shown (and sent) for employees only: owners and board members book on
       // their own accounts whatever it says, so a hidden field changes nothing.
@@ -254,6 +277,9 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
       salary_type: salaryType,
       f_skatt_status: tax?.f_skatt_status,
       is_sidoinkomst: tax?.is_sidoinkomst,
+      // Only when changed, like the stödområde tick below.
+      sports_compensation:
+        tax && tax.sports_compensation !== (employee?.sports_compensation === true) ? tax.sports_compensation : undefined,
       tax_table_number: tax?.tax_table_number ?? undefined,
       tax_column: tax?.tax_column ?? undefined,
       tax_municipality: tax?.tax_municipality || undefined,
@@ -276,13 +302,26 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
       address_line1: clearableField(form.get('address_line1'), employee?.address_line1),
       postal_code: clearableField(form.get('postal_code'), employee?.postal_code),
       city: clearableField(form.get('city'), employee?.city),
+      // Only the keys that changed: an unrelated save never writes the
+      // tjänsteställe columns.
+      ...workplaceEditPatch(
+        workplaceMode,
+        {
+          street: (form.get('workplace_street') as string | null) ?? '',
+          city: (form.get('workplace_city') as string | null) ?? '',
+          arbetsstallenummer: (form.get('arbetsstallenummer') as string | null) ?? '',
+        },
+        employee,
+      ),
+      // Likewise only when changed.
+      regional_support: regionalSupport !== (employee?.regional_support === true) ? regionalSupport : undefined,
       clearing_number: clearableField(normalizeBankNumber(clearing), employee?.clearing_number),
       bank_account_number: clearableField(normalizeBankNumber(account), employee?.bank_account_number),
       vacation_rule: vacationRule,
       // 0 is a real value (vacation_rule none); only an empty field is "unchanged".
       vacation_days_per_year: vacationDaysFromInput(form.get('vacation_days_per_year')) ?? undefined,
-      // Always sent: an empty field (or a rule that hides it) clears the
-      // kollektivavtal rate back to the statutory one.
+      // Always sent: an empty field (or the rule none, which hides it) clears
+      // the kollektivavtal rate back to the statutory one.
       vacation_pay_rate: vacationPayRateFromPercentInput(form.get('vacation_pay_rate')),
       // Sent only while the field is visible (sammalöneregeln, the one rule
       // that reads it); an empty field is the statutory 0,43 %. Hidden, the
@@ -526,6 +565,11 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
       </div>
 
       <DetailSection kicker={t('form_personal_info')}>
+        {employee.employee_number && (
+          <DefRow label={t('form_employee_number')}>
+            <span className="tabular-nums">{employee.employee_number}</span>
+          </DefRow>
+        )}
         <DefRow label={t('form_email')}>
           {employee.email ? (
             <a href={`mailto:${employee.email}`} className="hover:underline">
@@ -548,6 +592,25 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             <DefEmpty />
           )}
         </DefRow>
+        <DefRow label={t('form_workplace_mode')}>
+          {employee.workplace_several ? (
+            t('form_workplace_several')
+          ) : employee.workplace_street && employee.workplace_city ? (
+            `${employee.workplace_street}, ${employee.workplace_city}`
+          ) : (
+            (companyWorkplaceText ?? <DefEmpty />)
+          )}
+        </DefRow>
+        {employee.arbetsstallenummer != null && (
+          <DefRow label={t('form_arbetsstallenummer')}>
+            <span className="tabular-nums">{employee.arbetsstallenummer}</span>
+          </DefRow>
+        )}
+        {showRegionalSupport && (
+          <DefRow label={t('form_regional_support')}>
+            {employee.regional_support ? t('detail_yes') : t('detail_no')}
+          </DefRow>
+        )}
       </DetailSection>
 
       <DetailSection kicker={t('form_employment_salary')}>
@@ -614,7 +677,11 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
           )}
         </DefRow>
         {employee.vacation_pay_rate != null && (
-          <DefRow label={t('form_vacation_pay_rate')}>
+          <DefRow
+            label={vacationPayRateBasis(employee.vacation_rule) === 'variable_pay'
+              ? t('form_vacation_pay_rate_variable')
+              : t('form_vacation_pay_rate')}
+          >
             <span className="tabular-nums">{vacationPayRateToPercent(employee.vacation_pay_rate)} %</span>
           </DefRow>
         )}
@@ -646,6 +713,9 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
           {F_SKATT_LABELS[employee.f_skatt_status] ?? t('tax_status_not_verified')}
           {employee.is_sidoinkomst && (
             <span className="text-muted-foreground">{' · '}{t('tax_sidoinkomst_label')}</span>
+          )}
+          {employee.sports_compensation && employee.f_skatt_status !== 'f_skatt' && (
+            <span className="text-muted-foreground">{' · '}{t('tax_sports_label')}</span>
           )}
         </DefRow>
         <DefRow label={t('tax_municipality_label')}>{employee.tax_municipality || <DefEmpty />}</DefRow>
@@ -776,6 +846,18 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                       <Label htmlFor="last_name">{t('form_last_name')}<RequiredMark /></Label>
                       <Input id="last_name" name="last_name" defaultValue={employee.last_name} required disabled={!canWrite} />
                     </div>
+                    <div className="space-y-2 md:col-span-2">
+                      <Label htmlFor="employee_number">{t('form_employee_number')}</Label>
+                      <Input
+                        id="employee_number"
+                        name="employee_number"
+                        defaultValue={employee.employee_number ?? ''}
+                        maxLength={30}
+                        className="max-w-[200px]"
+                        disabled={!canWrite}
+                      />
+                      <p className="text-xs text-muted-foreground">{t('form_employee_number_hint')}</p>
+                    </div>
                     <div className="space-y-2">
                       <Label htmlFor="email">{t('form_email')}</Label>
                       <Input id="email" name="email" type="email" defaultValue={employee.email || ''} disabled={!canWrite} />
@@ -797,6 +879,75 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                       <Label htmlFor="city">{t('form_city')}</Label>
                       <Input id="city" name="city" defaultValue={employee.city || ''} disabled={!canWrite} />
                     </div>
+                  </div>
+                </section>
+
+                {/* Where the employee works, for the arbetsgivardeklaration (fält 245, 246 and 060): the employer's answer, never a guess. */}
+                <section className="space-y-4 py-4">
+                  <h3 className={SECTION_HEADER}>{t('form_workplace')}</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="space-y-2 md:col-span-2">
+                      <Label htmlFor="workplace_mode">{t('form_workplace_mode')}</Label>
+                      <Select
+                        value={workplaceMode || 'unanswered'}
+                        onValueChange={(value) => setWorkplaceMode(value === 'unanswered' ? '' : (value as WorkplaceMode))}
+                        disabled={!canWrite}
+                      >
+                        <SelectTrigger id="workplace_mode">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="unanswered">{companyWorkplaceText ?? t('form_workplace_unanswered')}</SelectItem>
+                          <SelectItem value="single">{t('form_workplace_single')}</SelectItem>
+                          <SelectItem value="several">{t('form_workplace_several')}</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <p className="text-xs text-muted-foreground">{t('form_workplace_hint')}</p>
+                    </div>
+                    {workplaceMode === 'single' && (
+                      <>
+                        <div className="space-y-2">
+                          <Label htmlFor="workplace_street">{t('form_workplace_street')}</Label>
+                          <Input id="workplace_street" name="workplace_street" defaultValue={employee.workplace_street ?? ''} maxLength={50} disabled={!canWrite} />
+                          <p className="text-xs text-muted-foreground">{t('form_workplace_street_hint')}</p>
+                        </div>
+                        <div className="space-y-2">
+                          <Label htmlFor="workplace_city">{t('form_workplace_city')}</Label>
+                          <Input id="workplace_city" name="workplace_city" defaultValue={employee.workplace_city ?? ''} maxLength={50} disabled={!canWrite} />
+                          <p className="text-xs text-muted-foreground">{t('form_workplace_city_hint')}</p>
+                        </div>
+                      </>
+                    )}
+                    <div className="space-y-2">
+                      <Label htmlFor="arbetsstallenummer">{t('form_arbetsstallenummer')}</Label>
+                      <Input
+                        id="arbetsstallenummer"
+                        name="arbetsstallenummer"
+                        type="number"
+                        min={0}
+                        max={99999}
+                        step={1}
+                        defaultValue={employee.arbetsstallenummer ?? ''}
+                        className="max-w-[160px] tabular-nums"
+                        disabled={!canWrite}
+                      />
+                      <p className="text-xs text-muted-foreground">{t('form_arbetsstallenummer_hint')}</p>
+                    </div>
+                    {showRegionalSupport && (
+                      <div className="flex items-start gap-2 md:col-span-2">
+                        <Checkbox
+                          id="regional_support"
+                          checked={regionalSupport}
+                          onCheckedChange={(checked) => setRegionalSupport(checked === true)}
+                          disabled={!canWrite}
+                          className="mt-0.5"
+                        />
+                        <div className="space-y-1">
+                          <Label htmlFor="regional_support">{t('form_regional_support')}</Label>
+                          <p className="text-xs text-muted-foreground">{t('form_regional_support_hint')}</p>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </section>
 
@@ -899,7 +1050,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                     {salaryType === 'monthly' ? (
                       <div className="space-y-2">
                         <Label htmlFor="monthly_salary">{t('form_monthly_salary')}<RequiredMark /></Label>
-                        <Input id="monthly_salary" name="monthly_salary" type="number" step="1" min="1" defaultValue={employee.monthly_salary || ''} required disabled={!canWrite} />
+                        <Input id="monthly_salary" name="monthly_salary" type="number" step="0.01" min="1" defaultValue={employee.monthly_salary || ''} required disabled={!canWrite} />
                       </div>
                     ) : (
                       <div className="space-y-2">
@@ -974,9 +1125,13 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                         {vacationRule === 'none' ? t('form_vacation_days_hint_none') : t('form_vacation_days_hint')}
                       </p>
                     </div>
-                    {(vacationRule === 'procentregeln' || vacationRule === 'semesterersattning') && (
-                      <div className="space-y-2">
-                        <Label htmlFor="vacation_pay_rate">{t('form_vacation_pay_rate')}</Label>
+                    {/* Keyed by what the rate is a percentage of: the stored rate fills the
+                        field only for the basis it was entered for. */}
+                    {payRateBasis && (
+                      <div key={payRateBasis} className="space-y-2">
+                        <Label htmlFor="vacation_pay_rate">
+                          {payRateBasis === 'variable_pay' ? t('form_vacation_pay_rate_variable') : t('form_vacation_pay_rate')}
+                        </Label>
                         <Input
                           id="vacation_pay_rate"
                           name="vacation_pay_rate"
@@ -985,10 +1140,14 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                           min="12"
                           max="30"
                           placeholder="12"
-                          defaultValue={vacationPayRateToPercent(employee.vacation_pay_rate)}
+                          defaultValue={payRateBasis === vacationPayRateBasis(employee.vacation_rule)
+                            ? vacationPayRateToPercent(employee.vacation_pay_rate)
+                            : ''}
                           disabled={!canWrite}
                         />
-                        <p className="text-xs text-muted-foreground">{t('form_vacation_pay_rate_hint')}</p>
+                        <p className="text-xs text-muted-foreground">
+                          {payRateBasis === 'variable_pay' ? t('form_vacation_pay_rate_variable_hint') : t('form_vacation_pay_rate_hint')}
+                        </p>
                       </div>
                     )}
                     {vacationRule === 'sammaloneregeln' && (
@@ -1021,12 +1180,14 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                   <h3 className={SECTION_HEADER}>{t('tax_title')}</h3>
                   <EmployeeTaxCard
                     personnummer={employee.personnummer_masked || ''}
+                    offersSportsCompensation={paysSportsCompensation(company?.entity_type)}
                     disabled={!canWrite}
                     onChange={setTax}
                     flat
                     initial={{
                       f_skatt_status: employee.f_skatt_status || 'a_skatt',
                       is_sidoinkomst: employee.is_sidoinkomst || false,
+                      sports_compensation: employee.sports_compensation === true,
                       tax_table_number: employee.tax_table_number ?? null,
                       tax_column: employee.tax_column ?? 1,
                       tax_municipality: employee.tax_municipality || '',

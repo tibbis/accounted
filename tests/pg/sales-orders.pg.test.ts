@@ -465,6 +465,30 @@ describe('hardening (20260902180000)', () => {
   })
 })
 
+describe('order confirmation time (20261213120000)', () => {
+  it('is null until a member sets it, on a completed order too, and never set by anyone else', async () => {
+    const { userId, orderId } = await seedOrderWithLine(2)
+    const stranger = await seedCompany()
+    await getPool().query(`UPDATE public.sales_orders SET status = 'completed', completed_at = now() WHERE id = $1`, [orderId])
+    const read = async () => {
+      const { rows } = await getPool().query<{ status: string; sent: boolean }>(
+        `SELECT status, confirmation_sent_at IS NOT NULL AS sent FROM public.sales_orders WHERE id = $1`,
+        [orderId],
+      )
+      return rows[0]
+    }
+    const stamp = `UPDATE public.sales_orders SET confirmation_sent_at = now() WHERE id = $1`
+    expect(await read()).toEqual({ status: 'completed', sent: false })
+
+    const foreign = await withUserContext(stranger.userId, (client) => client.query(stamp, [orderId]))
+    expect(foreign.rowCount).toBe(0)
+    expect(await read()).toEqual({ status: 'completed', sent: false })
+
+    const own = await withUserContext(userId, (client) => client.query(`${stamp} RETURNING status, confirmation_sent_at`, [orderId]))
+    expect(own.rows).toEqual([{ status: 'completed', confirmation_sent_at: expect.any(Date) }])
+  })
+})
+
 describe('dimension bags (20260928200200)', () => {
   // Every other producer column carries this CHECK; the kundorder tables
   // were born without it.
@@ -506,5 +530,48 @@ describe('dimension bags (20260928200200)', () => {
       [itemId],
     )
     expect(rows[0]).toEqual({ default_dimensions: { '6': 'P001' }, dimensions: { '1': 'KS01' } })
+  })
+})
+
+describe('vat_statement (20261220195340)', () => {
+  const SET = `UPDATE public.sales_orders SET vat_statement = $2::jsonb WHERE id = $1`
+  const exported = { vat_treatment: 'export', delivery_country: 'US' }
+
+  it('is null on an order saved without it, and holds what a document can state', async () => {
+    const { orderId } = await seedOrderWithLine(1)
+    const read = async () =>
+      (await getPool().query(`SELECT vat_statement FROM public.sales_orders WHERE id = $1`, [orderId])).rows[0].vat_statement
+    expect(await read()).toBeNull()
+
+    for (const statement of [
+      exported,
+      { vat_treatment: null, delivery_country: 'DE' },
+      { vat_treatment: 'reverse_charge_domestic', delivery_country: null },
+      { vat_treatment: null, delivery_country: null },
+    ]) {
+      await getPool().query(SET, [orderId, JSON.stringify(statement)])
+      expect(await read()).toEqual(statement)
+    }
+  })
+
+  it.each([
+    ['an unknown treatment', { vat_treatment: 'momsfri', delivery_country: null }],
+    ['a country that is no code', { vat_treatment: 'export', delivery_country: 'usa' }],
+    ['half the pair', { vat_treatment: 'export' }],
+    ['no object', ['export', 'US']],
+    ['a JSON null', null],
+  ])('refuses %s', async (_name, statement) => {
+    const { orderId } = await seedOrderWithLine(1)
+    await expect(getPool().query(SET, [orderId, JSON.stringify(statement)])).rejects.toThrow(
+      /sales_orders_vat_statement_check/,
+    )
+  })
+
+  it("is written by the company's own members only", async () => {
+    const { userId, orderId } = await seedOrderWithLine(1)
+    const stranger = await seedCompany()
+    const args = [orderId, JSON.stringify(exported)]
+    expect((await withUserContext(stranger.userId, (client) => client.query(SET, args))).rowCount).toBe(0)
+    expect((await withUserContext(userId, (client) => client.query(SET, args))).rowCount).toBe(1)
   })
 })

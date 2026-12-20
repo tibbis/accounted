@@ -12,14 +12,15 @@ are in SKILL.md and are not repeated per endpoint.
 **List documents in the archive, linked or not, newest upload first.**
 `scope:documents:read · risk:low · idempotent`
 
-Returns document metadata (file name, MIME type, size, SHA-256, version, upload source and time), what each document is (doc_type) and whether it is the underlag of a verifikat (linked, journal_entry_id). Filter by doc_type (a type such as supplier_invoice, a folder of Dokument such as agreements, or untyped), linked, journal_entry_id or upload date range (uploaded_from/uploaded_to, YYYY-MM-DD, UTC). Current versions only unless current_only=false. Cursor pagination: pass next_cursor back as cursor; null on the last page. Never returns file bytes or extracted text.
+Returns document metadata (file name, MIME type, size, SHA-256, version, upload source and time), what each document is (doc_type) and whether it is the underlag of a verifikat (linked, journal_entry_id). Filter by doc_type (a type such as supplier_invoice, a folder of Dokument such as agreements, or untyped), linked, journal_entry_id, fiscal_period_id (the underlag of the verifikat in one räkenskapsår) or upload date range (uploaded_from/uploaded_to, YYYY-MM-DD, UTC). Current versions only unless current_only=false. Cursor pagination: pass next_cursor back as cursor; null on the last page. Never returns file bytes or extracted text.
 
-**Use when:** You need the documents not yet attached to anything (linked=false) before matching receipts, the documents of one verifikat, every document of a kind (doc_type=agreements, doc_type=minutes.board), or an inventory for a period.
+**Use when:** You need the documents not yet attached to anything (linked=false) before matching receipts, the documents of one verifikat, the underlag of every verifikat in a fiscal year (fiscal_period_id), every document of a kind (doc_type=agreements, doc_type=minutes.board), or an inventory for a period.
 **Do not use for:** Downloading a file (GET /documents/{id}/download), reading its text (the Arkiv tools), or the inbox work queue with its extracted totals (GET /inbox-items).
 
 **Pitfalls:**
-- linked=false still includes documents pinned to a bank transaction or held by an inbox item: GET /documents/{id} shows what holds one.
+- linked=false still includes documents pinned to a bank transaction or held by an inbox item: GET /documents/{id} shows what holds one. It leaves out the receipt of an expense an employee sent in that waits for a decision under Utlägg.
 - Dates filter the upload time in UTC, not the invoice date on the document.
+- fiscal_period_id lists the documents whose verifikat (journal_entry_id) is in that period, whatever their upload date: an unlinked document is in no period, so with linked=false the list is empty. A verifikat's underlag uploaded after the year end is in its year. The document of a cancelled draft is in no period, as the draft is not in GET /journal-entries.
 - doc_type is a type, a folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other) or untyped; anything else is 400. A folder lists every type on its shelf: supplier_invoices is supplier_invoice and credit_note.
 - A type is a person's (PUT /documents/{id}/type, Dokument) or the reading's, which can be wrong: check the text (GET /documents/{id}?include=text) before acting on it.
 - The page is in data.documents with data.next_cursor; a cursor that no longer decodes starts from the first page.
@@ -30,6 +31,7 @@ Returns document metadata (file name, MIME type, size, SHA-256, version, upload 
 | `doc_type` | query | `"supplier_invoice" \| "receipt" \| "credit_note" \| "customer_invoice" \| "bank_statement" \| "tax_account_statement" \| "payslip" \| "agreement.lease" \| "agreement.loan" \| "agreement.rental" \| "agreement.insurance" \| "agreement.employment" \| "agreement.shareholder" \| "agreement.investment" \| "agreement.customer" \| "agreement.subscription" \| "agreement.other" \| "registration.bolagsverket" \| "filing.bolagsverket" \| "decision.skatteverket" \| "minutes.board" \| "minutes.agm" \| "share_register" \| "share_subscription_list" \| "annual_report" \| "other" \| "agreements" \| "authority" \| "corporate" \| "receipts" \| "supplier_invoices" \| "customer_invoices" \| "bank_statements" \| "payroll" \| "untyped"` | no | Only documents of this type (receipt, supplier_invoice, agreement.loan ...), of this folder (agreements, authority, corporate, receipts, supplier_invoices, customer_invoices, bank_statements, payroll, other), or with no type (untyped). Default: all. |
 | `linked` | query | `"true" \| "false"` | no | true = only documents linked to a verifikat, false = only unlinked ones. Default: both. |
 | `journal_entry_id` | query | `string` | no | Only the documents of this verifikat. |
+| `fiscal_period_id` | query | `string` | no | Only the underlag of verifikat in this fiscal period (räkenskapsår, id from GET /fiscal-periods). |
 | `uploaded_from` | query | `string` | no | Uploaded on or after this date (UTC). |
 | `uploaded_to` | query | `string` | no | Uploaded on or before this date (UTC). |
 | `current_only` | query | `"true" \| "false"` | no | false includes superseded versions. Default true. |
@@ -1163,7 +1165,7 @@ Example response `200`:
 **Register a supplier invoice from an inbox item, with its document as underlag.**
 `scope:suppliers:write · risk:medium · idempotent · dry-run`
 
-Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item's document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken's rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer. Stageable: `?stage=true` answers 202 with a pending operation (create_supplier_invoice_from_inbox, as the MCP tool stages it) and registers nothing until it is approved; the approval registers the lines as the staging dry run priced them.
+Registers a supplier invoice (status registered, next ankomstnummer) from the given lines, attaches the item's document as underlag and marks the item converted. A company that books on registration gets the registration verifikat at once (cost and 2641 against 2440, with periodisering and särskild löneskatt where the lines ask); a company that defers booking gets none until the invoice is booked. A non-SEK invoice without exchange_rate gets Riksbanken's rate for invoice_date. Idempotent. Dry-runnable: the preview computes the invoice without an ankomstnummer. Stageable: `?stage=true` answers 202 with a pending operation (create_supplier_invoice_from_inbox, as the MCP tool stages it) and registers nothing until it is approved; the approval registers the lines as the staging dry run priced them, and the pending operation then answers `supplier_invoice_id`, `inbox_item_id`, `registration_journal_entry_id` and `arrival_number` in `result`.
 
 **Use when:** An inbox item is a supplier invoice the company will pay later (leverantörsskuld).
 **Do not use for:** A receipt the company already paid (book it against the bank transaction), a purchase paid privately (POST /expense-claims), a supplier credit note (credit the invoice it references: POST /supplier-invoices/{id}/credit with inbox_item_id), or registering an invoice without an inbox item (POST /supplier-invoices).
@@ -1194,7 +1196,7 @@ Request body:
   invoice_date: string,
   due_date?: string,
   delivery_date?: string | "",
-  currency?: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD",
+  currency?: "SEK" | "EUR" | "USD" | "GBP" | "NOK" | "DKK" | "CHF" | "CAD" | "AUD",
   exchange_rate?: number,
   vat_treatment?: "standard_25" | "reduced_12" | "reduced_6" | "reverse_charge" | "export" | "exempt",
   reverse_charge?: boolean,
@@ -1662,12 +1664,13 @@ Example response `200`:
 **List the mails the company's inbox addresses received, newest first, with what became of each.**
 `scope:documents:read · risk:low · idempotent`
 
-The rows of the Inkomna mejl panel in the Inkorg: one per mail and inbox received in the last days (default 30, at most 365), at most 200, newest first. Each says what the mail became (outcome) and, per attachment, whether it was filed, a duplicate of a file already in the inbox, rejected, failed or ignored, with the inbox item it filed or joined. has_more is true when the window held more mails than were returned. No sender, subject or full address is kept.
+The rows of the Inkomna mejl panel in the Inkorg: one per mail and inbox received in the last days (default 30, at most 365), at most 200, newest first. Each says what the mail became (outcome) and, per attachment, whether it was filed, proposed (an SIE file that waits for approval), a duplicate of a file already in the inbox, rejected, failed or ignored, with the inbox item or proposal it became or joined. has_more is true when the window held more mails than were returned. No sender, subject or full address is kept.
 
 **Use when:** A mail sent to the inbox address does not show as an inbox item: check whether it arrived and what became of it.
 **Do not use for:** The inbox items themselves (GET /inbox-items) or the document archive (GET /documents).
 
 **Pitfalls:**
+- An SIE file that was proposed leaves no inbox item: its proposal is pending_operation_id. One the import would not take is rejected with the reason sie_refused, and its error row says why.
 - A mail whose attachments were all duplicates arrived but filed no new inbox item: its attachments name the existing item in inbox_item_id.
 - No row for a mail means it never reached Accounted (wrong address, or stopped before delivery), not that it was rejected: rejections are rows too.
 - One mail sent to two inboxes is two rows with the same email_id.
@@ -1683,7 +1686,7 @@ Response `200`:
   data: {
     days: number,
     has_more: boolean,
-    mails: { event_id: string, email_id: string, occurred_at: string, inbox_id: string | null, inbox_local_part: string | null, inbox_status: string | null, tags: string[], unknown_tag_count: number, kind_hint: string | null, tag_conflict: boolean, outcome: string, attachment_count: number, inbox_item_id: string | null, attachments: { attachment_id: string, outcome: string, inbox_item_id: string | null, reason: string | null, mime: string | null }[] }[]
+    mails: { event_id: string, email_id: string, occurred_at: string, inbox_id: string | null, inbox_local_part: string | null, inbox_status: string | null, tags: string[], unknown_tag_count: number, kind_hint: string | null, tag_conflict: boolean, outcome: string, attachment_count: number, inbox_item_id: string | null, attachments: { attachment_id: string, outcome: string, inbox_item_id: string | null, pending_operation_id: string | null, reason: string | null, mime: string | null }[] }[]
   },
   meta: {
     request_id: string,
@@ -1723,6 +1726,7 @@ Example response `200`:
             "attachment_id": "b41c…",
             "outcome": "duplicate",
             "inbox_item_id": "1b2c…",
+            "pending_operation_id": null,
             "reason": "duplicate_content",
             "mime": null
           }

@@ -1,15 +1,15 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createLogger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
-import { daysBetweenIso, todayIsoStockholm } from '@/lib/dates/iso'
+import { todayIsoStockholm } from '@/lib/dates/iso'
 import { getReconciliationStatus as getBankReconciliationStatus } from './bank-reconciliation'
 import { checkBankBalance } from './bank-balance-check'
 import { getSkattekontoReconciliationStatus } from './skattekonto-reconciliation'
 import {
   bankAccountKey,
+  isOutsideTruthStale,
   parseAccountKey,
   SKATTEKONTO_ACCOUNT_KEY,
-  STALE_AFTER_DAYS,
   type BridgeLine,
   type ReconciliationAccount,
   type ReconciliationStatus,
@@ -86,6 +86,7 @@ async function latestBankSyncAt(
   account: Pick<CashAccountRow, 'id' | 'bank_connection_id'>,
   connectionSyncedAt?: string | null,
 ): Promise<string | null> {
+  // read-error-ignored: only the account's "last synced" time on the status card; unread, it shows the connection's or none
   const { data } = await supabase
     .from('transactions')
     .select('created_at')
@@ -98,6 +99,7 @@ async function latestBankSyncAt(
 
   let lastSyncedAt = connectionSyncedAt ?? null
   if (connectionSyncedAt === undefined && account.bank_connection_id) {
+    // read-error-ignored: only the account's "last synced" time on the status card; unread, it shows the newest row's
     const { data: connection } = await supabase
       .from('bank_connections')
       .select('last_synced_at')
@@ -204,7 +206,7 @@ async function bankStatus(
     ),
     syncedAtRead ?? latestBankSyncAt(supabase, companyId, account, connectionSyncedAt),
   ])
-  const stale = !syncedAt || daysBetweenIso(syncedAt.slice(0, 10), today) > STALE_AFTER_DAYS
+  const stale = isOutsideTruthStale(syncedAt, today)
   // The bank-reported (booked) balance, mirrored from the last PSD2 balance
   // refresh. Point-in-time and dated by balance_updated_at, NOT by any
   // through-date a caller asks for. It therefore lives ONLY in the bank block
@@ -356,7 +358,7 @@ export async function listReconciliationAccounts(
       const connectionSyncedAt = a.bank_connection_id ? (syncedAtByConnection.get(a.bank_connection_id) ?? null) : null
       // One read of the sync time serves both the status and the row.
       const syncedAtRead = latestBankSyncAt(supabase, companyId, a, connectionSyncedAt)
-      syncedAtRead.catch(() => undefined)
+      syncedAtRead.catch(() => undefined) // awaited below, where a failure is handled
       if (withStatus) {
         try {
           status = await bankStatus(supabase, companyId, a, window, today, connectionSyncedAt, syncedAtRead)
@@ -373,7 +375,7 @@ export async function listReconciliationAccounts(
       } catch {
         syncedAt = null
       }
-      const stale = !syncedAt || daysBetweenIso(syncedAt.slice(0, 10), today) > STALE_AFTER_DAYS
+      const stale = isOutsideTruthStale(syncedAt, today)
       return {
         account_key: bankAccountKey(a.id),
         kind: 'bank',
@@ -404,8 +406,7 @@ export async function listReconciliationAccounts(
         account_number: s.account_number,
         name: 'Skattekonto',
         currency: 'SEK',
-        // Skatteverket's API terms forbid its logo: the row shows a monogram.
-        logo_url: null,
+        logo_url: '/logos/skatteverket_color.svg',
         source: {
           type: 'skatteverket_api',
           synced_at: s.skattekonto?.fetched_at ?? null,

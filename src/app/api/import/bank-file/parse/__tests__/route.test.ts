@@ -96,6 +96,27 @@ describe('POST /api/import/bank-file/parse (skattekonto redirect)', () => {
     expect(body.error.code).toBe('BANK_FILE_SKATTEKONTO_DETECTED')
   })
 
+  it('stops when the earlier import of the file cannot be read, instead of offering it as new', async () => {
+    enqueue({ data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } })
+    const response = await POST(makeFileRequest(SEB_BANK_CSV, 'seb.csv'), emptyParams)
+    expect(response.status).toBe(503)
+    expect((await response.json()).error.code).toBe('TRANSIENT_ERROR')
+  })
+
+  it('returns 400, not 500, when the body is not readable multipart', async () => {
+    const response = await POST(
+      new Request('http://localhost:3000/api/import/bank-file/parse', {
+        method: 'POST',
+        headers: { 'content-type': 'multipart/form-data' },
+        body: 'not a form',
+      }),
+      emptyParams,
+    )
+    const body = await response.json()
+    expect(response.status).toBe(400)
+    expect(body.error.code).toBe('REQUEST_FORM_UNREADABLE')
+  })
+
   it('honors an explicit format override as the escape hatch', async () => {
     enqueue({ data: null }) // no prior bank_file_imports row
     const response = await POST(

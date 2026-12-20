@@ -8,7 +8,7 @@ import { Button } from '@/components/ui/button'
 import { AttnLine } from '@/components/ui/attn-line'
 import { mapEntityType, mapPlannedLegalForm, mapSetupEntityType } from '@/lib/company-lookup/entity-type-map'
 import { ENTITY_TYPE_LABELS_SV } from '@/lib/company/entity-type'
-import type { EnrichmentCompanyRole } from '@/lib/company-lookup/types'
+import { engagementPositionLabel, pickEngagementHref, type AddableEngagement } from '@/lib/company-lookup/engagements'
 import { hourIn, useClockValue } from '@/lib/hooks/use-clock-value'
 import '@/components/onboarding/journey/journey.css'
 
@@ -28,7 +28,7 @@ import '@/components/onboarding/journey/journey.css'
 interface BankIdCompanyPickerProps {
   firstName: string | null
   /** Active engagements not yet in Accounted, in CompanyRoles order. */
-  roles: EnrichmentCompanyRole[]
+  roles: AddableEngagement[]
   enrichmentStale: boolean
   /** A pending invitation exists for this email but no invite token is at
    *  hand: point the user back to the link in the invitation email. */
@@ -43,14 +43,6 @@ function humanTicEntityType(t: string): string {
   if (t.toLowerCase().includes('handelsbolag') || t.toLowerCase() === 'hb') return 'Handelsbolag'
   if (t.toLowerCase().includes('kommanditbolag') || t.toLowerCase() === 'kb') return 'Kommanditbolag'
   return t
-}
-
-function positionLabel(role: EnrichmentCompanyRole): string {
-  const descs = role.positionDescriptions?.filter(Boolean)
-  if (descs && descs.length > 0) return descs.join(' · ')
-  const types = role.positionTypes?.filter(Boolean)
-  if (types && types.length > 0) return types.join(' · ')
-  return ''
 }
 
 export default function BankIdCompanyPicker({
@@ -86,8 +78,8 @@ export default function BankIdCompanyPicker({
   // TIC's opaque companyId, resolved server-side against this user's roles,
   // never by the registration number: a sole trader's carries the owner's
   // personnummer, and the URL lands in analytics and request logs.
-  function handleCreateFromTic(role: EnrichmentCompanyRole) {
-    router.push(`/onboarding?pick=${encodeURIComponent(String(role.companyId))}`)
+  function handleCreateFromTic(role: AddableEngagement) {
+    router.push(pickEngagementHref(role.companyId))
   }
 
   function onSearchEnter() {
@@ -132,7 +124,7 @@ export default function BankIdCompanyPicker({
       <div className="jny-rowlist" style={{ maxHeight: '52vh' }}>
         {filtered.map((role) => {
           const cleaned = role.companyRegistrationNumber.replace(/[\s-]/g, '')
-          const position = positionLabel(role)
+          const position = engagementPositionLabel(role)
           const entityLabel = humanTicEntityType(role.legalEntityType)
           const mappable = mapSetupEntityType(role.legalEntityType) !== null
           const metaParts = [entityLabel, position].filter(Boolean)

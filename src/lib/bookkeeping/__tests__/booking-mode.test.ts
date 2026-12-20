@@ -2,12 +2,14 @@ import { describe, it, expect } from 'vitest'
 import {
   booksInvoicesOnIssue,
   issueBooksDocument,
+  customerInvoiceBookingMoment,
   invoiceBookingMoment,
   supplierInvoiceBookingMoment,
   supplierInvoiceBooksOnRegistration,
   supplierInvoiceRegistrationDate,
   cashPartialBlockReason,
   cashProRataUnsupportedReason,
+  supplierRowsRefusal,
   creditNoteNeedsJournalEntry,
   creditBooksOriginalFirst,
   supplierCreditNoteNeedsJournalEntry,
@@ -50,6 +52,38 @@ describe('issueBooksDocument (crm#1202)', () => {
   it.each(['quote', 'proforma', 'delivery_note'])('never books a %s, even under faktureringsmetoden', (documentType) => {
     expect(issueBooksDocument({ document_type: documentType }, accrual)).toBe(false)
     expect(issueBooksDocument({ document_type: documentType }, null)).toBe(false)
+  })
+
+  it('books an EU sale at issue under kontantmetoden (customerInvoiceBookingMoment)', () => {
+    const cash = { accounting_method: 'cash' }
+    expect(issueBooksDocument({ document_type: 'invoice', vat_treatment: 'reverse_charge' }, cash)).toBe(true)
+    expect(issueBooksDocument({ document_type: 'invoice', vat_treatment: 'standard_25' }, cash)).toBe(false)
+    expect(issueBooksDocument({ document_type: 'quote', vat_treatment: 'reverse_charge' }, cash)).toBe(false)
+  })
+})
+
+// ML 2023:200 7 kap. 29 § (goods to another EU country: the invoice's period)
+// and 30 § (a service in the periodisk sammanställning: the period of its
+// beskattningsgrundande händelse), SFL 35 kap. 2 § (the sammanställning in the
+// same period): neither depends on the method, so kontantmetoden books an EU
+// sale at issue, the mirror of supplierInvoiceBookingMoment.
+describe('customerInvoiceBookingMoment (EUTRADE-04)', () => {
+  it('books an EU sale at issue under kontantmetoden', () => {
+    expect(customerInvoiceBookingMoment('payment', { vat_treatment: 'reverse_charge' })).toBe('issue')
+  })
+
+  it('keeps every other kontantmetoden sale at payment', () => {
+    for (const treatment of ['standard_25', 'reduced_12', 'reduced_6', 'reverse_charge_domestic', 'export', 'exempt', 'outside_scope']) {
+      expect(customerInvoiceBookingMoment('payment', { vat_treatment: treatment })).toBe('payment')
+    }
+    expect(customerInvoiceBookingMoment('payment', {})).toBe('payment')
+    expect(customerInvoiceBookingMoment('payment', { vat_treatment: null })).toBe('payment')
+  })
+
+  it('leaves faktureringsmetoden and deferred booking as they were', () => {
+    expect(customerInvoiceBookingMoment('issue', { vat_treatment: 'reverse_charge' })).toBe('issue')
+    expect(customerInvoiceBookingMoment('issue', { vat_treatment: 'standard_25' })).toBe('issue')
+    expect(customerInvoiceBookingMoment('manual', { vat_treatment: 'reverse_charge' })).toBe('manual')
   })
 })
 
@@ -208,6 +242,42 @@ describe('cashPartialBlockReason', () => {
     expect(cashPartialBlockReason({ ...base, priorPaidAmount: 0.004 })).toBeNull()
     expect(cashPartialBlockReason({ ...base, priorPaidAmount: null })).toBeNull()
     expect(cashPartialBlockReason({ ...base, priorPaidAmount: undefined })).toBeNull()
+  })
+})
+
+describe('supplierRowsRefusal', () => {
+  describe('the kontantmetoden payment', () => {
+    const refused = { code: 'SI_CASH_NO_ROWS', details: { reason: 'no_rows' } }
+    const cash = { verifikat: 'cash_payment', useCashEntry: true, ownLines: false } as const
+
+    it('refuses a generated cash entry for an invoice with no rows, or rows never read', () => {
+      expect(supplierRowsRefusal({ ...cash, items: [] })).toEqual(refused)
+      expect(supplierRowsRefusal({ ...cash, items: null })).toEqual(refused)
+      expect(supplierRowsRefusal({ ...cash, items: undefined })).toEqual(refused)
+    })
+
+    it('lets an invoice with rows through', () => {
+      expect(supplierRowsRefusal({ ...cash, items: [{}] })).toBeNull()
+    })
+
+    it('never refuses the person\'s own rows or a 2440 clearing', () => {
+      expect(supplierRowsRefusal({ ...cash, ownLines: true, items: [] })).toBeNull()
+      expect(supplierRowsRefusal({ ...cash, useCashEntry: false, items: [] })).toBeNull()
+    })
+  })
+
+  describe('the faktureringsmetoden registration', () => {
+    const refused = { code: 'SI_BOOK_NO_ROWS', details: { reason: 'no_rows' } }
+
+    it('refuses an invoice with no rows, or rows never read', () => {
+      expect(supplierRowsRefusal({ verifikat: 'registration', items: [] })).toEqual(refused)
+      expect(supplierRowsRefusal({ verifikat: 'registration', items: null })).toEqual(refused)
+      expect(supplierRowsRefusal({ verifikat: 'registration', items: undefined })).toEqual(refused)
+    })
+
+    it('lets an invoice with rows through', () => {
+      expect(supplierRowsRefusal({ verifikat: 'registration', items: [{}] })).toBeNull()
+    })
   })
 })
 

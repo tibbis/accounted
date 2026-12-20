@@ -15,6 +15,10 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { stockholmWallTimeToUtc, todayIsoStockholm } from '@/lib/dates/iso'
+import { isSelfHosted } from '@/lib/env/public-flags'
+import { consentCovers, readOpenConsents } from '@/lib/usage/consent'
+import { billedUsageKinds, unitPriceOreFor, USAGE_PRICES } from '@/lib/usage/kinds'
+import { readCompanyPays } from '@/lib/usage/paying'
 
 export type PeppolAccessStatus = 'requested' | 'enabled' | 'disabled'
 
@@ -41,9 +45,13 @@ export interface PeppolAccessRow {
   updated_at: string
 }
 
-/** Whether Peppol is part of the company's plan; a row read before the column exists is. */
+/**
+ * Whether Peppol is part of the company's plan; a row read before the column
+ * exists is. On a self-hosted installation it always is: the add-on is a
+ * charge on a subscription at Accounted, and a company there has none.
+ */
 export function peppolIncludedInPlan(row: Pick<PeppolAccessRow, 'included_in_plan'> | null | undefined): boolean {
-  return row?.included_in_plan !== false
+  return isSelfHosted() || row?.included_in_plan !== false
 }
 
 /**
@@ -60,7 +68,7 @@ export interface PeppolAccessSummary {
   remaining_sends: number | null
   requested_at: string | null
   enabled_at: string | null
-  /** Peppol is part of the plan, not the add-on; false for a company that has no row yet. */
+  /** Peppol is part of the plan, not the add-on; false for a hosted company that has no row yet. */
   included_in_plan: boolean
 }
 
@@ -134,7 +142,7 @@ export function summarizePeppolAccess(row: PeppolAccessRow | null, sentCount: nu
     remaining_sends: maxSends === null ? null : Math.max(0, maxSends - sentCount),
     requested_at: row?.requested_at ?? null,
     enabled_at: row?.enabled_at ?? null,
-    included_in_plan: row ? peppolIncludedInPlan(row) : false,
+    included_in_plan: row ? peppolIncludedInPlan(row) : isSelfHosted(),
   }
 }
 
@@ -157,14 +165,43 @@ export function peppolConnectionState(
   return access?.send_enabled ? 'sending' : 'off'
 }
 
+/**
+ * The hard monthly stop for a company on the standard cap once the charge for
+ * more is open: a guard against a runaway loop, not a price limit, like
+ * BANK_PAYMENTS_SAFETY_CEILING. A company that sends more has its own cap set
+ * by the operators.
+ */
+export const PEPPOL_SENDS_SAFETY_CEILING = 500
+
+/**
+ * The row with the cap that holds this month. The standard cap, what a month
+ * includes, gives way to PEPPOL_SENDS_SAFETY_CEILING once the charge for more
+ * is open for a company with a payer (usage_consents): the usage stop
+ * (lib/usage/gate.ts) passes the sends above it and the monthly close bills
+ * them. A cap the operators set to anything else holds whether the charge is
+ * open or not; to stop at the included amount again they close the charge,
+ * after the close on the 1st: it bills only a charge that is still open.
+ */
+export async function withMonthlyCap<T extends Pick<PeppolAccessRow, 'company_id' | 'max_sends' | 'included_in_plan'>>(
+  service: SupabaseClient,
+  row: T,
+): Promise<T> {
+  if (row.max_sends !== USAGE_PRICES.peppol_send.includedPerMonth || !billedUsageKinds().has('peppol_send')) return row
+  const price = unitPriceOreFor('peppol_send', { peppolInPlan: peppolIncludedInPlan(row) })
+  const consent = (await readOpenConsents(service, row.company_id)).get('peppol_send')
+  if (!consentCovers(consent, 'peppol_send', price)) return row
+  return (await readCompanyPays(service, row.company_id)) ? { ...row, max_sends: PEPPOL_SENDS_SAFETY_CEILING } : row
+}
+
 export async function getPeppolAccessSummary(args: {
   supabase: SupabaseClient
   service: SupabaseClient
   companyId: string
 }): Promise<PeppolAccessSummary> {
   const row = await getPeppolAccess(args.supabase, args.companyId)
-  const sent = row?.status === 'enabled' ? await countPeppolSends(args.service, args.companyId) : 0
-  return summarizePeppolAccess(row, sent)
+  if (row?.status !== 'enabled') return summarizePeppolAccess(row, 0)
+  const sent = await countPeppolSends(args.service, args.companyId)
+  return summarizePeppolAccess(await withMonthlyCap(args.service, row), sent)
 }
 
 export type PeppolSendPermission =
@@ -181,7 +218,7 @@ export async function checkPeppolSendPermission(args: {
     return { ok: false, code: 'PEPPOL_ACCESS_REQUIRED', summary: summarizePeppolAccess(row, 0) }
   }
   const sent = await countPeppolSends(args.service, args.companyId)
-  const summary = summarizePeppolAccess(row, sent)
+  const summary = summarizePeppolAccess(await withMonthlyCap(args.service, row), sent)
   if (summary.max_sends !== null && sent >= summary.max_sends) {
     return { ok: false, code: 'PEPPOL_SEND_LIMIT_REACHED', summary }
   }

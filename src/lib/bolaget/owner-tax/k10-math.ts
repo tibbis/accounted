@@ -11,7 +11,9 @@
  *                            holdings once their shares would exceed it
  *                            (57:11 a)
  *   lönebaserat utrymme    = 50 % x (owner's share x löneunderlag - 8 IBB),
- *                            at least 0, at most 50 x own cash pay; a share
+ *                            at least 0, at most 50 x the highest cash pay
+ *                            of the owner or a närstående (one person's
+ *                            pay, not the sum: 57:16 tredje stycket); a share
  *                            owned only part of the year before counts only
  *                            the pay paid from then (57:16 a); for two
  *                            delägare who are makar at the start of the
@@ -23,12 +25,17 @@
  *   gränsbelopp            = årets gränsbelopp + sparat utdelningsutrymme
  *                            (carried without uplift)
  *   utdelning within it    : 2/3 taxable in kapital (20 % effective)
- *   utdelning above it     : tjänst up to 90 IBB, kapital above that
+ *   utdelning above it     : tjänst up to the takbelopp (90 IBB), kapital
+ *                            above that; the takbelopp is for the owner and
+ *                            the närstående in the same närståendekrets
+ *                            together, per company and year (57:20 a), and
+ *                            is given here to each owner whole (k10.ts warns
+ *                            makar who together pass it)
  *   sparat utdelningsutrymme to next year = gränsbelopp - utdelning, at least 0
  *
  * We produce the underlag; the owner files K10 with their own declaration.
  */
-import { roundOre } from '@/lib/money'
+import { multiplyDivideOre, multiplyOre, roundOre } from '@/lib/money'
 import {
   BASIC_AMOUNT_IBB,
   COST_BASIS_THRESHOLD,
@@ -36,7 +43,7 @@ import {
   OWN_PAY_CAP_MULTIPLE,
   PAYROLL_DEDUCTION_IBB,
   PAYROLL_SHARE,
-  SERVICE_CEILING_IBB,
+  serviceCeiling,
   type K10Parameters,
 } from './k10-parameters'
 
@@ -66,7 +73,7 @@ export interface K10HoldingPayroll {
  */
 export function payrollShareOf(args: { shares: number; total_shares: number; payroll_base: number; periods?: readonly K10HoldingPayroll[] | null }): number {
   if (args.total_shares <= 0 || args.shares <= 0) return 0
-  if (!args.periods || args.periods.length === 0) return roundOre((Math.max(0, args.payroll_base) * args.shares) / args.total_shares)
+  if (!args.periods || args.periods.length === 0) return multiplyDivideOre(Math.max(0, args.payroll_base), args.shares, args.total_shares)
   return roundOre(args.periods.reduce((n, g) => n + Math.max(0, g.shares) * Math.max(0, g.payroll), 0) / args.total_shares)
 }
 
@@ -95,7 +102,11 @@ export interface K10Input {
   payroll_base: K10Figure
   /** The owner's shares by the day they were held from in the year before; absent: held all year. */
   payroll_by_holding?: readonly K10HoldingPayroll[] | null
-  /** The owner's and närståendes own cash pay in the year before (the 50 times cap). */
+  /**
+   * The highest cash pay the owner or a närstående had from the company in
+   * the year before: one person's pay, not the sum (the 50 times cap, 57:16
+   * tredje stycket).
+   */
   own_pay: K10Figure
   /** Makar at the start of the year: the lönebaserat utrymme is computed for both their shares together. */
   spouse?: K10Spouse | null
@@ -204,14 +215,14 @@ export function computeK10(input: K10Input): K10Result {
   const spouseShare = spouse ? roundOre(Math.max(0, spouse.payroll_share)) : 0
   const jointShare = roundOre(payrollOwnerShare + spouseShare)
   const jointBeforeCap = roundOre(Math.max(0, PAYROLL_SHARE * (jointShare - deduction)))
-  const beforeCap = spouse ? roundOre((jointBeforeCap * input.shares_at_start) / (input.shares_at_start + spouse.shares_at_start)) : jointBeforeCap
+  const beforeCap = spouse ? multiplyDivideOre(jointBeforeCap, input.shares_at_start, input.shares_at_start + spouse.shares_at_start) : jointBeforeCap
   const ownPay = roundOre(Math.max(0, input.own_pay.amount))
-  const cap = roundOre(OWN_PAY_CAP_MULTIPLE * ownPay)
+  const cap = multiplyOre(OWN_PAY_CAP_MULTIPLE, ownPay)
   const wageSpace = Math.min(beforeCap, cap)
 
   const costBasis = roundOre(Math.max(0, input.cost_basis.amount))
   const ratePct = roundOre(p.slr_percent + INTEREST_MARGIN_PP)
-  const interest = roundOre(Math.max(0, costBasis - COST_BASIS_THRESHOLD) * (ratePct / 100))
+  const interest = multiplyDivideOre(roundOre(Math.max(0, costBasis - COST_BASIS_THRESHOLD)), ratePct, 100)
 
   const annual = roundOre(basic + wageSpace + interest)
   const saved = roundOre(Math.max(0, input.saved_dividend_space.amount))
@@ -221,7 +232,7 @@ export function computeK10(input: K10Input): K10Result {
   const within = Math.min(dividend, total)
   const capitalTaxable = roundOre((within * 2) / 3)
   const above = roundOre(dividend - within)
-  const ceiling = SERVICE_CEILING_IBB * p.ibb_income_year
+  const ceiling = serviceCeiling(p)
   const service = Math.min(above, ceiling)
   const aboveCeiling = roundOre(above - service)
   const carried = roundOre(Math.max(0, total - dividend))
@@ -262,8 +273,8 @@ export function computeK10(input: K10Input): K10Result {
         ? `50 % av makarnas andel över avdraget (${kr(jointBeforeCap)} kr), lika per aktie: ${kr(input.shares_at_start)} av ${kr(input.shares_at_start + spouse.shares_at_start)} aktier`
         : '50 % av andelen över avdraget',
     ),
-    line('own_pay', `Egen kontant lön ${prior} (du och närstående)`, ownPay, input.own_pay.source, input.own_pay.detail_sv),
-    line('own_pay_cap', 'Spärr: 50 gånger egen lön', cap, 'computed', '50 x egen kontant lön'),
+    line('own_pay', `Högsta kontanta lön ${prior} hos dig eller en närstående`, ownPay, input.own_pay.source, input.own_pay.detail_sv),
+    line('own_pay_cap', 'Spärr: 50 gånger den högsta lönen', cap, 'computed', '50 x den högsta kontanta lönen, inte summan (57 kap. 16 § tredje stycket IL)'),
     line('wage_space', 'Lönebaserat utrymme', wageSpace, 'computed', 'Det lägsta av utrymmet och spärren'),
     line('cost_basis', 'Omkostnadsbelopp vid årets ingång', costBasis, input.cost_basis.source, input.cost_basis.detail_sv),
     line('cost_basis_threshold', 'Avdrag från omkostnadsbeloppet', COST_BASIS_THRESHOLD, 'rule', 'Räntan beräknas på belopp över 100 000 kr'),
@@ -275,7 +286,7 @@ export function computeK10(input: K10Input): K10Result {
     line('dividend', `Utdelning ${p.income_year}`, dividend, input.dividend.source, input.dividend.detail_sv),
     line('dividend_within_limit', 'Utdelning inom gränsbeloppet', within, 'computed', 'Beskattas i inkomstslaget kapital'),
     line('dividend_capital_taxable', 'Skattepliktig del i kapital (2/3)', capitalTaxable, 'computed', 'Två tredjedelar av utdelningen inom gränsbeloppet'),
-    line('dividend_service', 'Utdelning över gränsbeloppet, tjänst', service, 'computed', `Beskattas som tjänst, högst 90 inkomstbasbelopp ${p.income_year} (${kr(ceiling)} kr)`),
+    line('dividend_service', 'Utdelning över gränsbeloppet, tjänst', service, 'computed', `Beskattas som tjänst, högst 90 inkomstbasbelopp ${p.income_year} (${kr(ceiling)} kr) för dig och dina närstående tillsammans från bolaget (57 kap. 20 a § IL)`),
     line('dividend_above_ceiling', 'Utdelning över takbeloppet, kapital', aboveCeiling, 'computed', 'Beskattas i inkomstslaget kapital'),
     line('saved_space_carried_forward', `Sparat utdelningsutrymme till ${p.income_year + 1}`, carried, 'computed', 'Gränsbelopp - utdelning'),
   ]

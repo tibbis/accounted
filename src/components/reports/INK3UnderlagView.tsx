@@ -23,6 +23,7 @@ import { SegmentedControl } from '@/components/ui/segmented-control'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { AccountNumber } from '@/components/ui/account-number'
+import { IncomeTaxSkatteverketStatus } from '@/components/reports/IncomeTaxSkatteverketStatus'
 import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
 import { formatWholeKronor } from '@/components/reports/DeclarationRutaRow'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
@@ -31,6 +32,8 @@ import { ink3IsPercent, ink3Sections, ink3SignMark } from '@/lib/reports/ink3/pr
 import type {
   Ink3Field,
   Ink3FieldValue,
+  Ink3FirstPageField,
+  Ink3FirstPageGroup,
   Ink3Inputs,
   Ink3Treatment,
   Ink3Underlag,
@@ -39,9 +42,10 @@ import type {
 /**
  * The INK3 underlag for an ideell förening (#47): what goes in each ruta of
  * INK3R, INK3S and INK3SUF, the per-account treatment that builds the taxable
- * column, the allmännyttig statement, and an override per ruta. Nothing is
- * filed from here: the user types the figures into Skatteverket's e-tjänst
- * and signs the first page there. Ruta labels are Skatteverket's and stay
+ * column, the allmännyttig statement, and an override per ruta. The user
+ * types the figures into Skatteverket's e-tjänst and signs the first page
+ * there, or sends the return to Skatteverket from here where the company can
+ * (IncomeTaxSkatteverketStatus). Ruta labels are Skatteverket's and stay
  * Swedish in both locales.
  */
 
@@ -53,6 +57,38 @@ interface Draft {
   allmannyttig: boolean | null
   treatments: Record<string, Ink3Treatment>
   values: Record<string, string | boolean>
+  /** First-page rutor (1.3, 1.4, 1.7-1.15) as typed text. */
+  firstPage: Record<string, string>
+}
+
+/** What a value cell reads: an INK3 field, or a first-page ruta shaped like one. */
+type CellField = Pick<
+  Ink3Field,
+  'code' | 'ruta' | 'label' | 'datatyp' | 'value' | 'computed' | 'source' | 'overridable' | 'needsInput'
+> & { unit?: 'kr' | 'kWh' }
+
+const FIRST_PAGE_GROUPS: readonly Ink3FirstPageGroup[] = [
+  'inkomstskatt',
+  'sarskild_loneskatt',
+  'fastighetsavgift',
+  'fastighetsskatt',
+  'skattereduktion',
+]
+
+/** A first-page ruta as a value cell: keyed by its ruta, whole numbers not below zero. */
+function firstPageCell(field: Ink3FirstPageField): CellField {
+  return {
+    code: field.ruta,
+    ruta: field.ruta,
+    label: field.label,
+    datatyp: 'Numeriskt_B',
+    value: field.value,
+    computed: field.computed,
+    source: field.source,
+    overridable: field.overridable,
+    needsInput: false,
+    unit: field.unit,
+  }
 }
 
 type Statement = 'yes' | 'no' | 'unset'
@@ -62,7 +98,9 @@ function draftFromInputs(inputs: Ink3Inputs): Draft {
   for (const [code, value] of Object.entries(inputs.fieldOverrides)) {
     values[code] = typeof value === 'number' ? String(value) : value
   }
-  return { allmannyttig: inputs.allmannyttig, treatments: { ...inputs.accountTreatments }, values }
+  const firstPage: Record<string, string> = {}
+  for (const [ruta, value] of Object.entries(inputs.firstPage ?? {})) firstPage[ruta] = String(value)
+  return { allmannyttig: inputs.allmannyttig, treatments: { ...inputs.accountTreatments }, values, firstPage }
 }
 
 /** Whole kronor typed by a person: spaces allowed, no öre. */
@@ -88,12 +126,20 @@ function toBody(draft: Draft, fieldsByCode: ReadonlyMap<string, Ink3Field>) {
       else overrides[code] = amount
     }
   }
+  const firstPage: Record<string, number> = {}
+  for (const [ruta, value] of Object.entries(draft.firstPage)) {
+    if (value.trim() === '') continue
+    const amount = parseWholeKronor(value)
+    if (amount === null || amount < 0) invalid.push(ruta)
+    else firstPage[ruta] = amount
+  }
   return {
     invalid,
     body: {
       allmannyttig: draft.allmannyttig,
       account_treatments: draft.treatments,
       field_overrides: overrides,
+      first_page: firstPage,
     },
   }
 }
@@ -102,11 +148,19 @@ function statementOf(value: boolean | null): Statement {
   return value === null ? 'unset' : value ? 'yes' : 'no'
 }
 
-function amountText(value: Ink3FieldValue | null): string {
-  return typeof value === 'number' ? formatWholeKronor(value) : ''
+function amountText(value: Ink3FieldValue | null, unit: 'kr' | 'kWh' = 'kr'): string {
+  if (typeof value !== 'number') return ''
+  return unit === 'kWh' ? `${(Math.trunc(value) + 0).toLocaleString('sv-SE')} kWh` : formatWholeKronor(value)
 }
 
-export function INK3UnderlagView({ periodId }: { periodId: string }) {
+export function INK3UnderlagView({
+  periodId,
+  sendsReturn = false,
+}: {
+  periodId: string
+  /** The page can send the return to Skatteverket (incomeTaxApiAvailable). */
+  sendsReturn?: boolean
+}) {
   const t = useTranslations('ink3_underlag')
   const { canWrite, lockedTitle } = useViewerLock()
   const errorLocale = useLocale() as ErrorLocale
@@ -164,6 +218,16 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
       if (value === undefined) delete values[code]
       else values[code] = value
       return { ...current, values }
+    })
+  }
+
+  const setFirstPage = (ruta: string, value: string | boolean | undefined) => {
+    setDraft((current) => {
+      if (!current) return current
+      const firstPage = { ...current.firstPage }
+      if (typeof value === 'string') firstPage[ruta] = value
+      else delete firstPage[ruta]
+      return { ...current, firstPage }
     })
   }
 
@@ -231,6 +295,10 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
       />
     ) : null
 
+  // A bilaga the förening does not file keeps its figures on screen, marked.
+  const sectionTitle = (title: string, blankett: 'INK3R' | 'INK3S') =>
+    data.blanketter.includes(blankett) ? title : `${title} (${t('not_filed')})`
+
   return (
     <div className={`space-y-8 transition-opacity duration-150 ${loading ? 'opacity-60' : ''}`}>
       <ReportExportMenu
@@ -263,7 +331,9 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
         <div className="flex items-start gap-2">
           <InformationCircleIcon className="mt-1 h-4 w-4 shrink-0 text-muted-foreground" aria-hidden="true" />
           <p className="text-[13px] leading-6 text-muted-foreground">
+            {sendsReturn && `${t('filing_note_send')} `}
             {t('filing_note')}{' '}
+            {!sendsReturn && `${t('filing_note_nothing_sent')} `}
             <a
               href={FORENING_GUIDE_URL}
               target="_blank"
@@ -274,6 +344,9 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
             </a>
           </p>
         </div>
+        {!data.blanketter.includes('INK3R') && (
+          <p className="text-[13px] leading-6 text-foreground">{t('exempt_only_note')}</p>
+        )}
         {saveError && (
           <div role="alert" className="flex items-start gap-2 text-sm text-destructive">
             <ExclamationCircleIcon className="mt-1 h-4 w-4 shrink-0" />
@@ -281,6 +354,10 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
           </div>
         )}
       </div>
+
+      {/* What Skatteverket has registered for the year (Inkomstdeklaration
+          2-4 API): nothing renders while that API is off here. */}
+      <IncomeTaxSkatteverketStatus periodId={periodId} refreshKey={retryKey} unsaved={dirty} />
 
       <section className="space-y-2 px-1">
         <div className="flex flex-wrap items-center gap-3">
@@ -365,11 +442,47 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
         )}
       </Section>
 
-      <Section title={t('section_assets')}>
+      <Section title={t('section_first_page')}>
+        <p className="mb-3 text-xs leading-5 text-muted-foreground">{t('first_page_note')}</p>
+        <Table>
+          <TableBody>
+            {FIRST_PAGE_GROUPS.flatMap((group) => {
+              const rows = (data.firstPage ?? []).filter((f) => f.group === group)
+              if (rows.length === 0) return []
+              return [
+                <TableRow key={group} className="hover:bg-transparent">
+                  <TableCell colSpan={3} className="px-0 pb-1 pt-3 text-xs font-medium text-muted-foreground">
+                    {t(`first_page_group_${group}`)}
+                  </TableCell>
+                </TableRow>,
+                ...rows.map((field) => {
+                  const cell = firstPageCell(field)
+                  return (
+                    <TableRow key={field.ruta}>
+                      <TableCell className="w-14 px-0 py-2 font-mono text-xs text-muted-foreground">{field.ruta}</TableCell>
+                      <TableCell className="px-0 py-2">{field.label}</TableCell>
+                      <TableCell className="px-0 py-2 text-right">
+                        <ValueCell
+                          field={cell}
+                          draftValue={draft.firstPage[field.ruta]}
+                          invalid={invalidCodes.includes(field.ruta)}
+                          onChange={(value) => setFirstPage(field.ruta, value)}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  )
+                }),
+              ]
+            })}
+          </TableBody>
+        </Table>
+      </Section>
+
+      <Section title={sectionTitle(t('section_assets'), 'INK3R')}>
         <FieldTable fields={sections.assets} valueCell={valueCell} total={{ label: t('total_assets'), amount: data.totals.totalAssets }} />
       </Section>
 
-      <Section title={t('section_equity')}>
+      <Section title={sectionTitle(t('section_equity'), 'INK3R')}>
         <FieldTable
           fields={sections.equityLiabilities}
           valueCell={valueCell}
@@ -377,7 +490,7 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
         />
       </Section>
 
-      <Section title={t('section_income')}>
+      <Section title={sectionTitle(t('section_income'), 'INK3R')}>
         <p className="mb-3 text-xs leading-5 text-muted-foreground">{t('income_rows_note')}</p>
         <Table>
           <TableHeader>
@@ -417,7 +530,7 @@ export function INK3UnderlagView({ periodId }: { periodId: string }) {
         </Table>
       </Section>
 
-      <Section title={t('section_ink3s')}>
+      <Section title={sectionTitle(t('section_ink3s'), 'INK3S')}>
         <FieldTable fields={sections.ink3s} valueCell={valueCell} />
       </Section>
 
@@ -581,7 +694,7 @@ function ValueCell({
   invalid,
   onChange,
 }: {
-  field: Ink3Field
+  field: CellField
   draftValue: string | boolean | undefined
   invalid: boolean
   onChange: (value: string | boolean | undefined) => void
@@ -590,7 +703,7 @@ function ValueCell({
   const label = field.ruta ?? field.code
 
   if (!field.overridable) {
-    return <span className="tabular-nums">{amountText(field.value)}</span>
+    return <span className="tabular-nums">{amountText(field.value, field.unit)}</span>
   }
 
   if (field.datatyp === 'Str_X') {
@@ -631,7 +744,7 @@ function ValueCell({
   return (
     <span className="inline-flex items-center justify-end gap-1">
       {field.needsInput && <Badge variant="warning">{t('needs_input')}</Badge>}
-      <span className="tabular-nums">{amountText(field.value)}</span>
+      <span className="tabular-nums">{amountText(field.value, field.unit)}</span>
       <Button
         variant="ghost"
         size="icon"

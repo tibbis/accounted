@@ -14,15 +14,17 @@ import { DestructiveConfirmDialog } from '@/components/ui/destructive-confirm-di
 import useSWR from 'swr'
 import { BuildingLibraryIcon, CheckIcon, ChevronLeftIcon, ChevronRightIcon, InboxIcon, LightBulbIcon } from '@/components/icons'
 import JournalEntryForm from '@/components/bookkeeping/JournalEntryForm'
+import { useVoucherRun } from '@/components/bookkeeping/use-voucher-run'
 import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import { DOCUMENT_SPLIT_GRID, DocumentSplitDivider, useDocumentSplit } from '@/components/bookkeeping/DocumentSplit'
 import { BookingChecksLine, useFigurePointing } from '@/components/bookkeeping/BookingFigures'
 import { useDocumentReadingFigures, useDocumentRecord } from '@/components/bookkeeping/use-document-record'
 import DocumentUploadZone from '@/components/bookkeeping/DocumentUploadZone'
 import type { UploadedFile } from '@/components/bookkeeping/DocumentUploadZone'
+import { viewableUnderlag } from '@/components/bookkeeping/underlag-pane'
 import InboxDocumentPicker, { type AvailableInboxDoc } from '@/components/bookkeeping/InboxDocumentPicker'
 import { useHeldUnderlag } from '@/components/transactions/use-held-underlag'
-import { bankRowInitialLines } from '@/components/transactions/bank-row-lines'
+import { BANK_ROW_COUNTER_INDEX, bankRowInitialLines } from '@/components/transactions/bank-row-lines'
 import { HeldUnderlagRows } from '@/components/transactions/HeldUnderlagRows'
 import { resolveAccount } from '@/lib/cash-accounts/resolve-account'
 import { useCashAccounts } from '@/lib/reference-data/hooks'
@@ -30,10 +32,11 @@ import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { checkFigures, figureRegion, underlagFigures } from '@/lib/documents/extract/booking-figures'
 import { bookingChecks } from '@/lib/documents/extract/booking-checks'
 import { BOOKING_SCREEN_PATH, bookingScreenHref, bookingScreenOrigin } from '@/lib/bookkeeping/booking-screen'
-import { bookingWalk, toBookAmountLabel, toBookFilterOfBack, toBookScreenSubject, type ToBookRow } from '@/lib/bookkeeping/to-book'
+import { bookingWalk, bookingWalkOfBack, bookingWalkRows, toBookAmountLabel, toBookScreenSubject, type ToBookRow } from '@/lib/bookkeeping/to-book'
 import { focusKeyAction, focusPosition, neighbour } from '@/lib/inkorg/focus'
 import { isEditableTarget, isOverlayBlocking } from '@/lib/hooks/detail-pager-guards'
-import { categorizeBodyFor, type BookingProposal } from '@/lib/bookkeeping/proposal'
+import { categorizeBodyFor, statedAtShare, type BookingProposal } from '@/lib/bookkeeping/proposal'
+import { resolveSekAmountOrNull } from '@/lib/bookkeeping/currency-utils'
 import { rowProposal, type SuggestedTemplate } from '@/lib/transactions/category-suggestions'
 import { fetchProposalPreview } from '@/lib/hooks/use-proposal-preview'
 import { proposalLinesToFormLines, type ProposalLine } from '@/lib/bookkeeping/proposal-lines'
@@ -92,6 +95,7 @@ export function BookingScreen({ transaction, account, found, foundFailed = false
   const backHref = back ?? origin
   const backLabel = {
     '/att-bokfora': t('back_to_book'),
+    '/att-gora': t('back_to_inbox'),
     '/transactions': t('back_transactions'),
     '/bookkeeping': t('back_vouchers'),
     '/': t('back_home'),
@@ -101,9 +105,11 @@ export function BookingScreen({ transaction, account, found, foundFailed = false
     ? `${transaction.amount > 0 ? '+' : ''}${formatCurrency(transaction.amount, transaction.currency)}`
     : null
 
-  // Opened from Att bokföra: the screen steps through the list's bank rows
-  // (J, K, Esc) until the person types, and Bokför opens the next one.
-  const [touched, setTouched] = useState(false)
+  // Opened from Att bokföra or Bankrader: the screen steps through Att
+  // bokföra's bank rows (J, K, Esc) until the person types, and Bokför opens
+  // the next one. A row opened with an account or a proposal already picked
+  // (Bankrader's picker) counts as typed in: a key must not drop that pick.
+  const [touched, setTouched] = useState(account !== null || picked)
   const walk = useBookingWalk(transaction && !transaction.journal_entry_id && canWrite ? transaction.id : null, back, backHref)
   const walking = walk.position !== null
   useEffect(() => {
@@ -127,8 +133,10 @@ export function BookingScreen({ transaction, account, found, foundFailed = false
   }, [walking, touched, walk.nextHref, walk.previousHref, backHref, router])
 
   return (
-    // A keystroke in the form is work the keys must not throw away.
-    <div className="space-y-6" onInputCapture={() => setTouched(true)}>
+    // A keystroke in the form is work the keys must not throw away. onInput,
+    // never onInputCapture: that renders before the field's own onChange, and
+    // React then puts the field's old value back (the first character is lost).
+    <div className="space-y-6" onInput={() => setTouched(true)}>
       <PageHeader
         title={t('title')}
         parent={{ label: backLabel, href: backHref }}
@@ -193,7 +201,7 @@ export function BookingScreen({ transaction, account, found, foundFailed = false
           onDone={walk.afterBooked}
         />
       ) : (
-        <VoucherBooking onDone={() => router.push(backHref)} />
+        <VoucherBooking />
       )}
     </div>
   )
@@ -201,16 +209,28 @@ export function BookingScreen({ transaction, account, found, foundFailed = false
 
 /**
  * Where the screen is in Att bokföra's list, when it was opened from there
- * (the return address names the list and its filter): the position, the rows
- * before and after it, and where Bokför leads (the next row, else the one
- * before, else back to the list). The rows are the list's own read, shared
- * through its cache. Opened from anywhere else, there is nothing to step to.
+ * (the return address names the list and its view) or from Bankrader (the
+ * list's rows under Alla; the way back stays Bankrader): the position, the
+ * rows before and after it, and where Bokför leads (the next row, else the
+ * one before, else back to the page it was opened from). The rows are the
+ * list's own read, shared through its cache. A row that is not among them
+ * (booked, ignored, one Att bokföra opens elsewhere) has nothing to step to,
+ * and neither has a screen opened from anywhere else (bookingWalkOfBack).
  */
 function useBookingWalk(transactionId: string | null, back: string | null, backHref: string) {
   const router = useRouter()
-  const filter = toBookFilterOfBack(back)
-  const { rows, refreshBankRows } = useToBookRows({ enabled: filter !== null && transactionId !== null, cachedOnly: true })
-  const walk = useMemo(() => (filter ? bookingWalk(rows, filter) : []), [rows, filter])
+  const source = useMemo(() => bookingWalkOfBack(back), [back])
+  const fromBankRows = source?.from === 'bank_rows'
+  const read = useToBookRows({ enabled: source !== null && transactionId !== null, cachedOnly: true, walkOnly: fromBankRows })
+  const { refreshBankRows } = read
+  // Opened from Bankrader, the rows are read as the screen opens (its doors
+  // drop the cached read), and the walk is built only from rows read while
+  // every read that decides where a row opens had answered: the last such
+  // rows are kept while the rows are read again after a booking.
+  const [lastSettled, setLastSettled] = useState<readonly ToBookRow[] | null>(null)
+  if (fromBankRows && read.settled && lastSettled !== read.rows) setLastSettled(read.rows)
+  const rows = source ? bookingWalkRows(source.from, read, lastSettled) : read.rows
+  const walk = useMemo(() => (source ? bookingWalk(rows, source.view) : []), [rows, source])
   const position = focusPosition(walk, transactionId)
   const previousId = position && transactionId ? neighbour(walk, transactionId, -1) : null
   const nextId = position && transactionId ? neighbour(walk, transactionId, 1) : null
@@ -404,7 +424,9 @@ function TransactionBooking({
     setBusy(true)
     setApplyError(null)
     try {
-      const lines = await fetchProposalPreview({ transaction_id: transaction.id, booking: categorizeBodyFor(chosen) })
+      // A refund's share is stated on the row as it is now (statedAtShare).
+      const sek = resolveSekAmountOrNull(transaction.amount, transaction.amount_sek, transaction.currency, transaction.exchange_rate)
+      const lines = await fetchProposalPreview({ transaction_id: transaction.id, booking: categorizeBodyFor(statedAtShare(chosen, transaction.amount, sek)) })
       // Begun while the lines were read: what the person did stays.
       if (filled && personStarted.current) return
       if (lines.length > 0) setUsed({ proposal: chosen, lines, filled })
@@ -636,6 +658,7 @@ function TransactionBooking({
                         })
                       : bankRowInitialLines(transaction, bankAccountName ?? t('bank_line_description'), bankAccount, account)
                   }
+                  chosenAccountRow={!used && account ? BANK_ROW_COUNTER_INDEX : undefined}
                   initialDate={transaction.date}
                   initialDescription={transaction.description}
                   submitUrl={`/api/transactions/${transaction.id}/book`}
@@ -681,14 +704,17 @@ function TransactionBooking({
   )
 }
 
-function VoucherBooking({ onDone }: { onDone: () => void }) {
+/** A new verifikat without a bank row: after each one the screen stays, on a blank one (useVoucherRun). */
+function VoucherBooking() {
   const t = useTranslations('booking_screen')
-  // The form keeps its own upload zone and links the files after posting
-  // (as in NewJournalEntryDialog); the screen shows the first one beside it
-  // and lets a file dropped anywhere on it reach that zone.
+  const { round, previous, next } = useVoucherRun()
+  // The form keeps its own upload zone and inbox picks and links them after
+  // posting (as in NewJournalEntryDialog); the screen shows the first one
+  // beside it and lets a file dropped anywhere on it reach that zone.
   const dropSurfaceRef = useRef<HTMLDivElement>(null)
   const [uploadedFiles, setUploadedFiles] = useState<UploadedFile[]>([])
-  const shown = uploadedFiles.find((f) => f.status === 'uploaded' && f.id)
+  const [pickedInboxDocs, setPickedInboxDocs] = useState<AvailableInboxDoc[]>([])
+  const shown = viewableUnderlag(uploadedFiles, pickedInboxDocs)[0]
   const record = useDocumentRecord(shown?.id ?? null)
   const reading = useDocumentReadingFigures(shown?.id ?? null)
   const figures = useMemo(() => checkFigures(reading, underlagFigures(record)), [reading, record])
@@ -708,7 +734,7 @@ function VoucherBooking({ onDone }: { onDone: () => void }) {
           shown?.id ? (
             <DocumentViewerPane
               documentId={shown.id}
-              mime={shown.file.type || null}
+              mime={shown.mime}
               fileName={shown.fileName}
               className={VIEWER_CLASS}
               highlight={figureRegion(record, pointing.figure)}
@@ -718,10 +744,14 @@ function VoucherBooking({ onDone }: { onDone: () => void }) {
         kontering={
           <div {...pointing.handlers}>
             <JournalEntryForm
+              key={round}
               bare
               onPage
-              onEntryCreated={() => onDone()}
+              suggestDate
+              previousVoucher={previous}
+              onCreated={next}
               onUploadedFilesChange={setUploadedFiles}
+              onPickedInboxDocsChange={setPickedInboxDocs}
               uploadDropSurfaceRef={dropSurfaceRef}
               beforeActions={(draft) => <BookingChecksLine checks={bookingChecks(draft, figures)} />}
             />

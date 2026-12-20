@@ -43,6 +43,8 @@ export interface ExtensionDefinition {
   dataPattern: ExtensionDataPattern
   readsCoreTables?: string[]
   hasOwnData?: boolean
+  /** It has a page of its own, /e/<sector>/<slug> (the manifest's `workspace`). */
+  hasWorkspace?: boolean
   quickAction?: QuickActionDefinition
   /** Notice shown when enabling: e.g. external subscription requirement */
   subscriptionNotice?: string
@@ -124,6 +126,7 @@ export interface ExtensionLogger {
 
 /** Settings accessor for extension-scoped key-value data */
 export interface ExtensionSettings {
+  /** The stored value, or null for a key never set. Throws when the read fails. */
   get<T>(key?: string): Promise<T | null>
   set<T>(key: string, value: T): Promise<void>
   /**

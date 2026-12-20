@@ -1,12 +1,13 @@
 'use client'
 
 import type Link from 'next/link'
-import type { LinkProps } from 'next/link'
+import { useLinkStatus, type LinkProps } from 'next/link'
 import { usePathname, useRouter } from 'next/navigation'
 import { useTransition, type ComponentProps } from 'react'
 import { IntentLink } from '@/components/ui/intent-link'
 import { announceNavClick } from './nav-click'
 import { isCurrentPageHref, shouldWarmNavRoute } from './nav-prefetch'
+import { menuAddress } from '@/lib/navigation/hem-address'
 
 type Props = Omit<ComponentProps<typeof Link>, 'prefetch'> & { href: LinkProps['href'] }
 
@@ -34,12 +35,18 @@ type Props = Omit<ComponentProps<typeof Link>, 'prefetch'> & { href: LinkProps['
  * from the server (isCurrentPageHref): the router would otherwise serve it
  * from its cache and nothing would change. While that refresh runs the link
  * carries `data-refreshing` and `aria-busy`, so a caller can show that the tap
- * landed. A refresh keeps what the page holds in its own state, so every
- * plain click is also told to the page it leads to while that page is
- * showing (nav-click.ts). Modified clicks (new tab, etc.) and string-less
- * hrefs keep the browser's and Link's own behaviour.
+ * landed. A click that leads to another page holds a `data-nav-pending` mark
+ * inside the link until that page is there (NavLinkPending). The rail, the
+ * area sidebar and the phone tab bar dim the row on either
+ * (NAV_LINK_BUSY_CLASS in nav-row-class.ts). Hem's row leads to Hem's own
+ * address, not to '/', which opens the person's start page (menuAddress). A refresh keeps what the page
+ * holds in its own state, so every plain click is also told to the page it
+ * leads to while that page is showing (nav-click.ts). Modified clicks (new
+ * tab, etc.) and string-less hrefs keep the browser's and Link's own
+ * behaviour.
  */
-export function NavLink({ href, onClick, children, ...rest }: Props) {
+export function NavLink({ href: row, onClick, children, ...rest }: Props) {
+  const href = typeof row === 'string' ? menuAddress(row) : row
   const router = useRouter()
   const pathname = usePathname()
   const [refreshing, startRefresh] = useTransition()
@@ -65,6 +72,17 @@ export function NavLink({ href, onClick, children, ...rest }: Props) {
       {...rest}
     >
       {children}
+      <NavLinkPending />
     </IntentLink>
   )
+}
+
+/**
+ * Rendered inside the link, because useLinkStatus reads the Link above it: a
+ * hidden mark while a click on this link waits for the next page. Hidden, it
+ * takes no room in the row; the row's class reads it with :has().
+ */
+function NavLinkPending() {
+  const { pending } = useLinkStatus()
+  return pending ? <span data-nav-pending="" hidden /> : null
 }

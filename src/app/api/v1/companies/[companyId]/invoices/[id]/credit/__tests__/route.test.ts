@@ -19,6 +19,17 @@ beforeAll(() => {
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||= 'test-anon-key'
 })
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({ unlinkedVerifikatRefusal: vi.fn(async () => null) }))
+
+// The restore of an unbooked draft asks the books on the service role first:
+// here they hold no verifikat for the invoice.
+vi.mock('@/lib/supabase/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/supabase/server')>()),
+  createServiceClient: () => noBooks.supabase,
+}))
+const noBooks = createRowsMockSupabase({ journal_entries: [] })
+
 vi.mock('@/lib/auth/api-keys', async () => {
   const actual = await vi.importActual<typeof import('@/lib/auth/api-keys')>('@/lib/auth/api-keys')
   return {
@@ -63,7 +74,7 @@ import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-key
 import { buildCreditNoteFields } from '@/lib/invoices/build-credit-note'
 import { buildCreditNoteItem } from '@/lib/invoices/build-credit-note-item'
 import { POST as creditInvoice } from '../route'
-import { createTableMockSupabase } from '@/tests/helpers'
+import { createRowsMockSupabase, createTableMockSupabase } from '@/tests/helpers'
 import type { Invoice, InvoiceItem } from '@/types'
 
 const mockValidate = validateApiKey as ReturnType<typeof vi.fn>
@@ -200,9 +211,15 @@ function oreOriginal(oreRounding: boolean) {
 }
 
 /** The table mock for a credit that goes through, in query order. */
-function creditSupabase(original: Original, accountingMethod = 'accrual', companyOreRounding?: boolean) {
+function creditSupabase(
+  original: Original,
+  accountingMethod = 'accrual',
+  companyOreRounding?: boolean,
+  extraTables: Record<string, unknown> = {},
+) {
   const draft = draftOf(original)
   return createTableMockSupabase({
+    ...extraTables,
     company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
     invoices: [
       { data: original }, // the original
@@ -381,6 +398,61 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
     expect(byAccount['1510']).toMatchObject({ credit_amount: 8750 })
   })
 
+  it('warns that Skatteverket must be told when the ROT payout was already decided (lag 2009:194 13 §, SKV 4533)', async () => {
+    const { supabase } = creditSupabase(ROT_ORIGINAL, 'accrual', undefined, {
+      rot_rut_payout_request_items: { data: [{ decided_amount: 3750, request: { status: 'paid' } }] },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(makeRequest(url()), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(201)
+    const body = await res.json()
+    expect(body.data.warnings).toEqual([
+      expect.objectContaining({ code: 'CREDIT_NOTE_NOT_DELIVERED' }),
+      expect.objectContaining({ code: 'ROT_RUT_PAYOUT_DECIDED', message: expect.stringContaining('SKV 4533') }),
+    ])
+  })
+
+  it('says a begäran whose file is not uploaded can be cancelled, and gives no repayment form', async () => {
+    const { supabase } = creditSupabase(ROT_ORIGINAL, 'accrual', undefined, {
+      rot_rut_payout_request_items: { data: [{ decided_amount: null, request: { status: 'generated' } }] },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(makeRequest(url()), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(201)
+    const body = await res.json()
+    expect(body.data.warnings).toEqual([
+      expect.objectContaining({ code: 'CREDIT_NOTE_NOT_DELIVERED' }),
+      expect.objectContaining({ code: 'ROT_RUT_PAYOUT_NOT_UPLOADED' }),
+    ])
+  })
+
+  it('adds nothing for a ROT invoice no begäran carries', async () => {
+    const { supabase } = creditSupabase(ROT_ORIGINAL, 'accrual', undefined, {
+      rot_rut_payout_request_items: { data: [] },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(makeRequest(url()), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(201)
+    const body = await res.json()
+    expect(body.data.warnings).toEqual([expect.objectContaining({ code: 'CREDIT_NOTE_NOT_DELIVERED' })])
+  })
+
+  it('never reads the begäran items for an invoice without a deduction', async () => {
+    const { supabase, calls } = creditSupabase(ORIGINAL_SENT_INVOICE)
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await creditInvoice(makeRequest(url()), detailParams(COMPANY_ID, INVOICE_ID))
+
+    expect(res.status).toBe(201)
+    expect(calls.some((c) => c.table === 'rot_rut_payout_request_items')).toBe(false)
+  })
+
   it('numbers the credit note of a self-billed original after its external number', async () => {
     const selfBilled: Original = { ...ORIGINAL_SENT_INVOICE, invoice_number: null, external_invoice_number: 'SB-77' }
     const { supabase, calls } = creditSupabase(selfBilled)
@@ -444,10 +516,10 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
       expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
       expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
       expect(body.error.message).toBe(
-        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.',
+        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
       )
       expect(body.error.message_en).toBe(
-        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again.',
+        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
       )
       expect(body.error.recovery_hint).toContain('gnubok_create_fiscal_period')
       expect(writes(calls)).toEqual([])
@@ -666,7 +738,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
 
   describe('a partial credit on a day no fiscal year covers', () => {
     const noYearSv =
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen.'
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
 
     beforeEach(() => {
       vi.useFakeTimers({ toFake: ['Date'] })

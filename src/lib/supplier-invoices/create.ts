@@ -45,9 +45,13 @@ import { suggestExpenseBalanceAccount } from '@/lib/bookkeeping/accruals/account
 import { isSlpPensionAccount } from '@/lib/bookkeeping/slp-lines'
 import { AccountsNotInChartError, isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { supplierInvoiceBooksOnRegistration, supplierInvoiceRegistrationDate } from '@/lib/bookkeeping/booking-mode'
+import { fiscalPeriodForPreview } from '@/lib/bookkeeping/booking-period'
+import type { FiscalYearRange } from '@/lib/bookkeeping/suggest-fiscal-period'
+import { fiscalYearToOpen } from '@/lib/bookkeeping/next-fiscal-year'
 import { sellerVatIsCost } from '@/lib/bookkeeping/vat-registration'
 import { supplierInvoiceStornoBusinessEvent } from '@/lib/bookkeeping/supplier-invoice-business-events'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { readOrphanOutcome } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { postingPort } from '@/lib/posting/port'
 import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 import { readDuplicateNumberHolder } from '@/lib/supplier-invoices/duplicate-lookup'
@@ -57,7 +61,7 @@ import {
   supplierInvoiceSekAmounts,
 } from '@/lib/currency/supplier-invoice-rate'
 import { netVat } from '@/lib/bookkeeping/gross-split'
-import { roundOre, sumOre } from '@/lib/money'
+import { multiplyOre, roundOre, sumOre } from '@/lib/money'
 import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
 import {
   defaultVatRateForTreatment,
@@ -103,6 +107,7 @@ import { resultAccounts } from '@/lib/suggestion-log/inbox-classify'
 import { recordSupplierInvoicePaymentRow } from '@/lib/invoices/supplier-invoice-payment-row'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import { refuseWhenPairBooked } from '@/lib/operations/inbox-pair-guard'
+import { insertWithArrivalNumber } from '@/lib/supplier-invoices/arrival-number'
 import { resolveSupplierInvoiceDueDate } from '@/lib/supplier-invoices/due-date'
 import { invoiceDefaultDimensions } from '@/lib/suppliers/default-dimensions'
 import { buildSelfBillingSnapshot, type SelfBillingSnapshot } from '@/lib/supplier-invoices/self-billing/snapshot'
@@ -110,6 +115,7 @@ import {
   archiveSelfBillingDocument,
   SELF_BILL_DOCUMENT_ARCHIVE_FAILED_WARNING,
 } from '@/lib/supplier-invoices/self-billing/archive'
+import { balanceAccountLineWarning } from '@/lib/supplier-invoices/balance-account-lines'
 
 export type CreateSupplierInvoiceInput = z.infer<typeof CreateSupplierInvoiceSchema>
 
@@ -203,6 +209,8 @@ export interface CreateSupplierInvoicePreview {
 
 export interface SupplierInvoicePreviewVerifikat {
   entry_date: string
+  /** The räkenskapsår the registration opens, when the date is in the one after the latest. */
+  opens_fiscal_year?: FiscalYearRange
   lines: Array<{
     account_number: string
     debit_amount: number
@@ -237,6 +245,8 @@ export type CreateSupplierInvoiceResult =
        * the preview: the v1 dry run answers the preview as it always did.
        */
       selfBillingSnapshot: SelfBillingSnapshot | null
+      /** What the registration would warn about from its lines alone (a line on a balance sheet account). */
+      warnings: SupplierInvoiceWarning[]
     }
   | CreatedSupplierInvoice
   | CreateSupplierInvoiceFailure
@@ -518,7 +528,8 @@ export async function createSupplierInvoice(
       .eq('id', body.inbox_item_id)
       .eq('company_id', companyId)
       .maybeSingle()
-    if (itemError || !item) {
+    if (itemError) return { ok: false, code: 'SI_CREATE_FAILED', error: itemError, details: { step: 'inbox_item_lookup' } }
+    if (!item) {
       return invalid('inbox_item_not_found')
     }
     if (itemStage(withDocumentHold(item as DocumentHoldRow)) === 'booked') {
@@ -564,7 +575,8 @@ export async function createSupplierInvoice(
     .eq('id', body.supplier_id)
     .eq('company_id', companyId)
     .maybeSingle()
-  if (supplierError || !supplier || supplier.archived_at) {
+  if (supplierError) return { ok: false, code: 'SI_CREATE_FAILED', error: supplierError, details: { step: 'supplier_lookup' } }
+  if (!supplier || supplier.archived_at) {
     return { ok: false, code: 'SUPPLIER_NOT_FOUND' }
   }
   // The bag the request sent ({} included), else the supplier's default
@@ -657,7 +669,7 @@ export async function createSupplierInvoice(
     const vatRate = item.vat_rate ?? (vatRegistered ? defaultVatRateForTreatment(vatTreatment) : 0)
     const lineTotal = item.amount != null
       ? roundOre(item.amount)
-      : roundOre((item.quantity ?? 1) * (item.unit_price ?? 0))
+      : multiplyOre(item.quantity ?? 1, item.unit_price ?? 0)
     // A manual VAT override (partial deduction, foreign-currency rounding,
     // supplier-side POS rounding) wins; the other lines get their share of
     // the document's VAT per rate below (allocateDocumentVat).
@@ -824,11 +836,12 @@ export async function createSupplierInvoice(
   // AB → 2893 (skuld till aktieägare), EF → 2018 (egen insättning).
   let entityType: EntityType | null = null
   if (paidPrivately) {
-    const { data: company } = await supabase
+    const { data: company, error: companyError } = await supabase
       .from('companies')
       .select('entity_type')
       .eq('id', companyId)
       .single()
+    if (companyError) return { ok: false, code: 'SI_CREATE_FAILED', error: companyError, details: { step: 'entity_type' } }
     if (!company?.entity_type) {
       return {
         ok: false,
@@ -840,12 +853,13 @@ export async function createSupplierInvoice(
     if (body.employee_id) {
       // Checked before the arrival-number sequence is touched: a claim the
       // service would refuse must not burn an ankomstnummer.
-      const { data: employee } = await supabase
+      const { data: employee, error: employeeError } = await supabase
         .from('employees')
         .select('id')
         .eq('id', body.employee_id)
         .eq('company_id', companyId)
         .maybeSingle()
+      if (employeeError) return { ok: false, code: 'SI_CREATE_FAILED', error: employeeError, details: { step: 'employee' } }
       if (!employee) return { ok: false, code: 'EMPLOYEE_NOT_FOUND' }
     }
   }
@@ -871,6 +885,8 @@ export async function createSupplierInvoice(
     vat_amount_sek: vatAmountSek,
     total_sek: totalSek,
   } = supplierInvoiceSekAmounts(fx.rate, { subtotal, vatAmount, total })
+  // A line on a balance sheet account a purchase rarely lands on (2893, 1930).
+  const lineWarning = balanceAccountLineWarning(items)
 
   if (dryRun) {
     // The verifikat the commit would post, from the commit's own builders,
@@ -945,6 +961,7 @@ export async function createSupplierInvoice(
         verifikat: verifikat.verifikat,
       },
       selfBillingSnapshot,
+      warnings: lineWarning ? [lineWarning] : [],
     }
   }
 
@@ -969,20 +986,6 @@ export async function createSupplierInvoice(
     }
   }
 
-  const { data: arrivalNum, error: arrivalError } = await supabase
-    .rpc('get_next_arrival_number', { p_company_id: companyId })
-  if (arrivalError || arrivalNum == null) {
-    log.error('arrival number generation failed', (arrivalError as Error) ?? new Error('null arrival_number'))
-    return {
-      ok: false,
-      code: 'SI_CREATE_FAILED',
-      details: {
-        reason: arrivalError ? getUserErrorMessage(arrivalError) : 'no arrival number',
-        step: 'arrival_number',
-      },
-    }
-  }
-
   // Representation (BAS 6070-6079): ingående moms is deductible on a base of
   // at most 300 SEK excl. moms per person and occasion (ML 2023:200 13 kap.
   // 24-25 §§; 300 is the base, not the deduction), and a meal lost its
@@ -992,6 +995,7 @@ export async function createSupplierInvoice(
   const warnings: SupplierInvoiceWarning[] = []
   // Only an invoice someone will pay: a privately paid one is settled here.
   if (payeeAssessment.alert && !paidPrivately) warnings.push(payeeAlertWarning(payeeAssessment.alert))
+  if (lineWarning) warnings.push(lineWarning)
   if (!reverseCharge && items.some((i) => /^607\d$/.test(i.account_number) && i.vat_amount > 0)) {
     warnings.push({
       code: 'REPRESENTATION_VAT_CAP',
@@ -1009,14 +1013,14 @@ export async function createSupplierInvoice(
     })
   }
 
-  const { data: invoice, error: invoiceError } = await supabase
+  const inserted = await insertWithArrivalNumber(supabase, companyId, (arrivalNumber) => supabase
     .from('supplier_invoices')
     .insert({
       user_id: userId,
       company_id: companyId,
       supplier_id: body.supplier_id,
       document_id: documentId,
-      arrival_number: arrivalNum,
+      arrival_number: arrivalNumber,
       // A self-billing invoice's number is drawn from the series by the
       // insert trigger (assign_self_billing_number), never supplied.
       supplier_invoice_number: selfBilled ? null : body.supplier_invoice_number,
@@ -1064,7 +1068,23 @@ export async function createSupplierInvoice(
       default_dimensions: defaultDimensions,
     })
     .select()
-    .single()
+    .single(),
+  // A self-billing invoice gets its number from the insert, so nothing but its
+  // draft tells the same request sent twice from two invoices: without one the
+  // refusal stands, and no second document is issued.
+  async () => !selfBilled || options.selfBillingDraftId !== undefined)
+  if (!inserted.drawn) {
+    log.error('arrival number generation failed', (inserted.error as Error | null) ?? new Error('null arrival_number'))
+    return {
+      ok: false,
+      code: 'SI_CREATE_FAILED',
+      details: {
+        reason: inserted.error ? getUserErrorMessage(inserted.error) : 'no arrival number',
+        step: 'arrival_number',
+      },
+    }
+  }
+  const { data: invoice, error: invoiceError } = inserted
 
   if (invoiceError || !invoice) {
     return duplicateOrInsertFailure(ctx, body, invoiceError)
@@ -1145,7 +1165,7 @@ export async function createSupplierInvoice(
       }
     }
 
-    if (!claimResult.ok) {
+    if (!('claim' in claimResult)) {
       if (claimResult.code === 'LINK_WRITE_FAILED') {
         // The verifikat is posted and immutable: deleting the invoice now
         // would orphan it. Keep both rows and surface the desync loudly.
@@ -1195,6 +1215,19 @@ export async function createSupplierInvoice(
         log.error('privately paid invoice: payment row not written', new Error(recorded.error), { invoiceId })
       }
     }
+    if (!claimResult.ok) {
+      // Invoice, claim and verifikat all stand, tied to each other above;
+      // only the underlag is not theirs. Never "could not be created", which
+      // invites a second one.
+      log.error('expense claim posted but its inbox item was not settled', new Error(claimResult.detail ?? claimResult.code), {
+        invoiceId,
+      })
+      return {
+        ok: false,
+        code: 'VOUCHER_POSTED_NOT_LINKED',
+        details: { journal_entry_id: claim.journal_entry_id, supplier_invoice_id: invoiceId, step: 'expense_claim' },
+      }
+    }
     if (inboxItem) {
       // registerExpenseClaim stamped created_journal_entry_id (which marks
       // the item processed); the invoice link is ours.
@@ -1234,7 +1267,14 @@ export async function createSupplierInvoice(
       }
       entryId = journalEntry.id
     } catch (err) {
-      await undoFailedRegistration(ctx, invoiceId, registrationDate, 'registration_journal_entry')
+      const undone = await undoFailedRegistration(ctx, invoiceId, registrationDate, 'registration_journal_entry')
+      if (documentId && copyUnderlag && (undone === 'unread' || undone === 'standing')) {
+        await copyUnderlagForKeptInvoice(ctx, documentId, invoiceId)
+      }
+      if (undone === 'unread') {
+        log.error('registration failed and could not be undone; the invoice is kept', err as Error, { invoiceId })
+        return { ok: false, code: 'SI_CREATE_KEPT_UNBOOKED', details: { supplier_invoice_id: invoiceId } }
+      }
       if (isBookkeepingError(err)) return { ok: false, code: 'SI_CREATE_FAILED', error: err }
       log.error('failed to create registration journal entry', err as Error, { invoiceId })
       return {
@@ -1257,7 +1297,7 @@ export async function createSupplierInvoice(
         invoiceId,
         journalEntryId: entryId,
       })
-      await undoFailedRegistration(ctx, invoiceId, registrationDate, 'registration_journal_entry_link', entryId)
+      await undoFailedRegistration(ctx, invoiceId, registrationDate, 'registration_journal_entry_link', { knownEntryId: entryId })
       return { ok: false, code: 'SI_CREATE_FAILED', details: { step: 'registration_journal_entry_link' } }
     }
     registrationJournalEntryId = entryId
@@ -1387,7 +1427,8 @@ export async function createSupplierInvoice(
       passed('already_booked'),
       ...(documentId ? [passed('document_reuse')] : []),
       ...(booksOnRegistration || paidPrivately ? [passed('period_lock')] : []),
-      payeeWarning ? warned('payee_alert', payeeWarning.code) : passed('payee_alert'),
+      // Neither an alert nor a card that may be filled in: the two could not be compared, so no check is recorded.
+      ...(payeeWarning ? [warned('payee_alert', payeeWarning.code)] : payeeAssessment.alert || payeeAssessment.backfill ? [passed('payee_alert')] : []),
       ...(warnings.some((w) => w.code === 'REPRESENTATION_VAT_CAP') ? [warned('representation_vat_cap', 'REPRESENTATION_VAT_CAP')] : []),
     ]
     await recordInboxDecision(supabase, extractionSnapshot, {
@@ -1487,6 +1528,8 @@ function privatelyPaidClaimFailure(
   if (failure.code === 'INBOX_ITEM_PAIR_BOOKED') {
     return { ok: false, code: 'INBOX_ITEM_PAIR_ALREADY_BOOKED', details: { reason: failure.detail ?? failure.code } }
   }
+  // The claim is kept, and says itself how it is finished. Its verifikat names the claim, never this invoice.
+  if (failure.code === 'KEPT_UNREAD') return { ok: false, code: 'EXPENSE_CLAIM_KEPT_UNREAD', details: { expense_claim_id: failure.claimId } }
   if (failure.code === 'INVALID_LINES') {
     return invalid('expense_claim_lines_invalid', { detail: failure.detail ?? null })
   }
@@ -1527,6 +1570,7 @@ export async function previewRegistrationVerifikat(
 ): Promise<{ ok: true; verifikat: SupplierInvoicePreviewVerifikat | null } | CreateSupplierInvoiceFailure> {
   const { supabase, companyId } = ctx
   let entryDate: string
+  let fiscalPeriodId: string
   let lines: CreateJournalEntryLineInput[]
   const step = args.paidPrivately ? 'expense_claim' : 'registration_journal_entry'
   try {
@@ -1550,6 +1594,7 @@ export async function previewRegistrationVerifikat(
       const planned = await planExpenseClaim(supabase, companyId, input, { dryRun: true })
       if (!planned.ok) return privatelyPaidClaimFailure(planned, args.body.invoice_date)
       entryDate = input.expense_date
+      fiscalPeriodId = planned.plan.fiscalPeriodId
       lines = planned.plan.lines
     } else if (args.booksOnRegistration) {
       const input = await buildSupplierInvoiceRegistrationEntryInput(
@@ -1559,11 +1604,13 @@ export async function previewRegistrationVerifikat(
         args.items as unknown as SupplierInvoiceItem[],
         args.supplierType,
         args.supplierName,
+        fiscalPeriodForPreview,
       )
       if (!input) {
         return { ok: false, code: 'SI_CREATE_NO_FISCAL_PERIOD', details: { invoice_date: args.body.invoice_date } }
       }
       entryDate = input.entry_date
+      fiscalPeriodId = input.fiscal_period_id
       lines = input.lines
     } else {
       return { ok: true, verifikat: null }
@@ -1583,10 +1630,12 @@ export async function previewRegistrationVerifikat(
     return { ok: false, code: 'SI_CREATE_FAILED', error: new AccountsNotInChartError(unresolvable) }
   }
 
+  const opensYear = fiscalPeriodId ? null : await fiscalYearToOpen(supabase, companyId, entryDate)
   return {
     ok: true,
     verifikat: {
       entry_date: entryDate,
+      ...(opensYear ? { opens_fiscal_year: opensYear } : {}),
       lines: lines.map((l) => ({
         account_number: l.account_number,
         debit_amount: l.debit_amount,
@@ -1645,6 +1694,28 @@ async function duplicateOrInsertFailure(
   }
 }
 
+/**
+ * The own copy of a released underlag for an invoice that undoFailedRegistration
+ * kept. The original stays on the credited verifikat, so without the copy
+ * neither Bokför nor the nightly sweep has a document to put on the new one.
+ * Best effort: the registration has failed already, and the answer is about that.
+ */
+export async function copyUnderlagForKeptInvoice(
+  ctx: CreateSupplierInvoiceContext,
+  sourceDocumentId: string,
+  supplierInvoiceId: string,
+): Promise<void> {
+  try {
+    await copyReleasedUnderlag(ctx.supabase, ctx.companyId, ctx.userId, { sourceDocumentId, supplierInvoiceId, journalEntryId: null })
+  } catch (err) {
+    ctx.log.warn('kept supplier invoice got no copy of its released underlag', {
+      documentId: sourceDocumentId,
+      invoiceId: supplierInvoiceId,
+      error: err instanceof Error ? err.message : String(err),
+    })
+  }
+}
+
 /** Remove an invoice that never reached the books (no verifikat exists). */
 async function hardDeleteSupplierInvoice(
   supabase: SupabaseClient,
@@ -1674,20 +1745,27 @@ async function hardDeleteSupplierInvoice(
  * was booked and the row is removed. The earlier copies guessed in opposite
  * directions: one always deleted (orphaning a posted verifikat), the other
  * always soft-marked without a storno (leaving a live verifikat behind a
- * `reversed` invoice).
+ * `reversed` invoice). The answer says what became of the invoice: 'unread'
+ * when the books could not be asked, so it is kept as it was written and the
+ * caller says so, and 'standing' when the storno failed, or the invoice could
+ * not be marked after it, so it is kept for whoever reconciles the two.
  */
-async function undoFailedRegistration(
+export async function undoFailedRegistration(
   ctx: CreateSupplierInvoiceContext,
   invoiceId: string,
   /** The registration verifikat's own date: the storno is dated on it. */
   registrationDate: string,
   reason: string,
-  knownEntryId?: string,
-): Promise<void> {
+  options: {
+    knownEntryId?: string
+    /** How the caller takes the unbooked invoice out again, when more than its row is undone. */
+    remove?: () => Promise<void>
+  } = {},
+): Promise<'removed' | 'reversed' | 'standing' | 'unread'> {
   const { supabase, companyId, userId, log } = ctx
-  let entryId = knownEntryId ?? null
+  let entryId = options.knownEntryId ?? null
   if (!entryId) {
-    const { data: posted } = await supabase
+    const { data: posted, error: postedError } = await supabase
       .from('journal_entries')
       .select('id')
       .eq('company_id', companyId)
@@ -1696,12 +1774,24 @@ async function undoFailedRegistration(
       .eq('status', 'posted')
       .limit(1)
       .maybeSingle()
+    if (postedError) {
+      // Whether the verifikat reached the books is not known. Deleting the
+      // invoice could leave a posted verifikat with no invoice behind it, so
+      // the row stays: Bokför finds a standing verifikat or books one, and a
+      // delete is refused while one stands.
+      log.error('registration entry lookup failed during rollback, invoice kept', postedError, {
+        invoiceId,
+        rollbackReason: reason,
+      })
+      return 'unread'
+    }
     entryId = (posted?.id as string | undefined) ?? null
   }
 
   if (!entryId) {
-    await hardDeleteSupplierInvoice(supabase, companyId, invoiceId, log, reason)
-    return
+    if (options.remove) await options.remove()
+    else await hardDeleteSupplierInvoice(supabase, companyId, invoiceId, log, reason)
+    return 'removed'
   }
 
   try {
@@ -1717,19 +1807,24 @@ async function undoFailedRegistration(
       role: 'reversal',
     })
   } catch (err) {
-    // The verifikat is still live. Marking the invoice `reversed` now would
-    // hide a booked registration behind a retired invoice, so the invoice
-    // stays as it is and points at its verifikat for whoever reconciles it.
-    log.error('storno of the registration entry failed, manual reconciliation required', err as Error, {
-      invoiceId,
-      journalEntryId: entryId,
-    })
-    await supabase
-      .from('supplier_invoices')
-      .update({ registration_journal_entry_id: entryId })
-      .eq('id', invoiceId)
-      .eq('company_id', companyId)
-    return
+    // The storno can land and its answer be lost: then the verifikat is
+    // reversed, and the invoice is retired below as after any storno.
+    if ((await readOrphanOutcome(supabase, companyId, entryId)) === 'stands') {
+      // The verifikat is still live. Marking the invoice `reversed` now would
+      // hide a booked registration behind a retired invoice, so the invoice
+      // stays as it is and points at its verifikat for whoever reconciles it.
+      log.error('storno of the registration entry failed, manual reconciliation required', err as Error, {
+        invoiceId,
+        journalEntryId: entryId,
+      })
+      await supabase
+        .from('supplier_invoices')
+        .update({ registration_journal_entry_id: entryId })
+        .eq('id', invoiceId)
+        .eq('company_id', companyId)
+      return 'standing'
+    }
+    log.warn('storno of the registration entry landed although it threw', { invoiceId, journalEntryId: entryId })
   }
   const { error } = await supabase
     .from('supplier_invoices')
@@ -1741,7 +1836,8 @@ async function undoFailedRegistration(
       invoiceId,
       rollbackReason: reason,
     })
-  } else {
-    log.warn('supplier invoice rolled back (status=reversed)', { invoiceId, rollbackReason: reason })
+    return 'standing'
   }
+  log.warn('supplier invoice rolled back (status=reversed)', { invoiceId, rollbackReason: reason })
+  return 'reversed'
 }

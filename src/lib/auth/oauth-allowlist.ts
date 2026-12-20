@@ -263,6 +263,7 @@ export function builtInOnwardOrigins(uri: string): readonly string[] {
   try {
     return BUILT_IN_ONWARD_ORIGINS[new URL(uri).origin] ?? []
   } catch {
+    // No onward origin is named: form-action stays as narrow as it is.
     return []
   }
 }
@@ -279,9 +280,16 @@ export function builtInOnwardOrigins(uri: string): readonly string[] {
  * navigation the page starts itself is not a form submission, so form-action
  * does not apply to it or to its hops. The code still goes only to the
  * allowlisted callback.
+ *
+ * Copilot Studio's callback is the same case. Naming the regional consent
+ * servers above was not enough: in Edge, Allow issued a code with a 303 and
+ * the code was never redeemed (no token request followed, seen in production
+ * 2026-12-10), so a hop past the ones named stops the chain. Microsoft does
+ * not publish the chain, so the page navigates instead.
  */
 export function builtInCallbackNeedsNavigationPage(uri: string): boolean {
-  return builtInRedirectProvider(uri) === 'gemini'
+  const provider = builtInRedirectProvider(uri)
+  return provider === 'gemini' || provider === 'copilot'
 }
 
 export type RedirectUriResolution =
@@ -373,6 +381,7 @@ export async function resolveRedirectUri(
   try {
     client = supabase ?? createServiceClientNoCookies()
   } catch {
+    // Fails closed, as the comment above says: no client, no allowed URI.
     return { allowed: false }
   }
 

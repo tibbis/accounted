@@ -41,7 +41,7 @@ import {
 } from '../sectors'
 
 describe('extension definitions', () => {
-  it('should have 18 total extensions', () => {
+  it('should have 19 total extensions', () => {
     expect(getAllExtensions().length).toBe(19)
   })
 

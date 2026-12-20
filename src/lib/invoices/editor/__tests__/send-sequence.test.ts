@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest'
 import {
   buildSendBody,
   buildSendStepBody,
+  finalizeUnnumbered,
   persistAndSend,
   type SendSequenceInput,
 } from '@/lib/invoices/editor/send-sequence'
@@ -447,6 +448,16 @@ describe('persistAndSend: kontantfaktura, paid at issue (crm#1281)', () => {
     expect(result).toMatchObject({ ok: true, invoiceId: 'inv-1', receiptFailed: true })
   })
 
+  it('a receipt with no clear answer from the mail provider is unclear, not failed', async () => {
+    const { fetchImpl } = stubFetch([
+      { json: { data: { id: 'inv-1', invoice_number: '1043' } } },
+      { json: { success: true, status: 'paid' } },
+      { status: 502, json: { error: { code: 'INVOICE_PAYMENT_CONFIRMATION_UNCONFIRMED' } } },
+    ])
+    const result = await persistAndSend(input({ paidAtIssue: paid }), fetchImpl)
+    expect(result).toMatchObject({ ok: true, invoiceId: 'inv-1', receiptFailed: false, receiptUnclear: true })
+  })
+
   it('stops at the issue when the payment cannot be booked (the draft stays)', async () => {
     const refusal = { error: { code: 'INVOICE_PAID_NO_FISCAL_PERIOD' } }
     const { fetchImpl, calls } = stubFetch([
@@ -459,3 +470,34 @@ describe('persistAndSend: kontantfaktura, paid at issue (crm#1281)', () => {
   })
 })
 
+describe('finalizeUnnumbered: the create step the editor and the invoice page share', () => {
+  it('finalizes an unnumbered faktura and hands back its number', async () => {
+    const { fetchImpl, calls } = stubFetch([{ json: { data: { invoice_number: '1043' } } }])
+    const result = await finalizeUnnumbered({ invoiceId: 'inv-9', invoiceNumber: null, documentType: 'invoice' }, fetchImpl)
+    expect(calls.map((c) => [c.method, c.url])).toEqual([['POST', '/api/invoices/inv-9/finalize']])
+    expect(result).toEqual({ ok: true, invoiceNumber: '1043' })
+  })
+
+  it('asks nothing of a numbered faktura or another document type', async () => {
+    const { fetchImpl, calls } = stubFetch([])
+    expect(await finalizeUnnumbered({ invoiceId: 'inv-9', invoiceNumber: '1043', documentType: 'invoice' }, fetchImpl)).toEqual({
+      ok: true,
+      invoiceNumber: '1043',
+    })
+    expect(await finalizeUnnumbered({ invoiceId: 'inv-9', invoiceNumber: null, documentType: 'quote' }, fetchImpl)).toEqual({
+      ok: true,
+      invoiceNumber: null,
+    })
+    expect(calls).toHaveLength(0)
+  })
+
+  it('reports a refusal with its status and body', async () => {
+    const refusal = { error: { code: 'INVOICE_FINALIZE_NOT_DRAFT' } }
+    const { fetchImpl } = stubFetch([{ status: 409, json: refusal }])
+    expect(await finalizeUnnumbered({ invoiceId: 'inv-9', invoiceNumber: null, documentType: 'invoice' }, fetchImpl)).toEqual({
+      ok: false,
+      status: 409,
+      error: refusal,
+    })
+  })
+})

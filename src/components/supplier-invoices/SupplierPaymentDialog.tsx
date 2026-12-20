@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
@@ -8,6 +8,7 @@ import { Skeleton } from '@/components/ui/skeleton'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { submitOnEnter } from '@/components/ui/dialog-keyboard'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import { useToast } from '@/components/ui/use-toast'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
@@ -20,11 +21,13 @@ import { SIGNED_BANK_PAYMENT_WARNING } from '@/lib/payments/orders/bank-held-cod
 import { PaymentPreviewLinesCard, usePaymentPreviewEditor } from '@/components/bookkeeping/PaymentPreviewLinesCard'
 import type { LineDimensions } from '@/components/bookkeeping/payment-line-dimensions'
 import type { PaymentPreviewLine } from '@/components/bookkeeping/payment-preview-lines'
-import { useAccounts, usePaymentBankLedger } from '@/lib/reference-data/hooks'
+import { useAccounts } from '@/lib/reference-data/hooks'
+import { useSupplierPaymentAccount } from '@/components/supplier-invoices/use-supplier-payment-account'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { formatAmount, formatCurrency, formatDate } from '@/lib/utils'
 import { formatAmountInput, parseAmountInput } from '@/lib/money'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { isSupplierPaymentAccount } from '@/lib/invoices/supplier-payment-account'
 import type { SupplierInvoice } from '@/types'
 
 interface MarkPaidPreview {
@@ -69,6 +72,11 @@ interface SupplierPaymentDialogProps {
    * code is offered.
    */
   bankAppQr?: BankAppQr | null
+  /**
+   * A posted verifikat that already books the payment (the invoice's "Betald
+   * enligt A123?"): the dialog opens on Befintlig verifikation with it picked.
+   */
+  linkTo?: { journalEntryId: string; label: string } | null
 }
 
 /**
@@ -86,25 +94,35 @@ export function SupplierPaymentDialog({
   defaultPaymentAccount,
   onPaid,
   bankAppQr: pageBankAppQr = null,
+  linkTo = null,
 }: SupplierPaymentDialogProps) {
   const router = useRouter()
   const { toast } = useToast()
   const t = useTranslations('supplier_invoice_detail')
   const tMatch = useTranslations('tx_invoice_match')
-  const [payTab, setPayTab] = useState<'new' | 'existing'>('new')
+  const [payTab, setPayTab] = useState<'new' | 'existing'>(linkTo ? 'existing' : 'new')
+  // Opened again for a verifikat to link: on Befintlig verifikation.
+  useEffect(() => {
+    if (open && linkTo) setPayTab('existing')
+  }, [open, linkTo])
   const [payAmount, setPayAmount] = useState(() => formatAmountInput(invoice.remaining_amount))
   // Foreign-currency invoice: the SEK that left the account. Empty means the
   // SEK the preview shows (paid_sek), i.e. no kursdifferens.
   const [paySek, setPaySek] = useState('')
   const [paymentDate, setPaymentDate] = useState(() => todayIsoStockholm())
   // The last-used account, then whatever the person picks; else the primary.
-  const paymentLedger = usePaymentBankLedger()
-  const [pickedAccount, setPaymentAccount] = useState(defaultPaymentAccount || null)
+  const { remembered: rememberedAccount, ledger: paymentLedger } = useSupplierPaymentAccount(defaultPaymentAccount)
+  const [pickedAccount, setPaymentAccount] = useState(rememberedAccount)
   const paymentAccount = pickedAccount ?? paymentLedger
   const [isProcessing, setIsProcessing] = useState(false)
   const [duplicateCandidates, setDuplicateCandidates] = useState<DuplicateCandidate[] | null>(null)
-  // Chart of accounts for the payment account, from the session cache.
+  // Chart of accounts for the payment account, from the session cache: the
+  // balance-sheet accounts the server takes as one.
   const { accounts, isLoading: areAccountsLoading } = useAccounts()
+  const paymentAccounts = useMemo(
+    () => accounts.filter((account) => isSupplierPaymentAccount(account.account_number)),
+    [accounts],
+  )
   const [markPaidPreview, setMarkPaidPreview] = useState<MarkPaidPreview | null>(null)
   const [markPaidPreviewFailed, setMarkPaidPreviewFailed] = useState(false)
   // The refusal the preview returned (its Swedish message and code), shown in
@@ -144,7 +162,7 @@ export function SupplierPaymentDialog({
     setPayAmount(formatAmountInput(invoice.remaining_amount))
     setPaySek('')
     setPaymentDate(todayIsoStockholm())
-    if (defaultPaymentAccount) setPaymentAccount(defaultPaymentAccount)
+    if (rememberedAccount) setPaymentAccount(rememberedAccount)
   } else if (!open && wasOpen) {
     setWasOpen(false)
     setPayTab('new')
@@ -266,7 +284,11 @@ export function SupplierPaymentDialog({
   return (
     <>
       <Dialog open={open} onOpenChange={onOpenChange}>
-        <DialogContent>
+        <DialogContent
+          onKeyDown={(e) =>
+            submitOnEnter(e, () => void handleMarkPaid(false), payTab === 'new' && !isProcessing && editor.validation.isValid)
+          }
+        >
           <DialogHeader>
             <DialogTitle>{t('pay_dialog_title')}</DialogTitle>
           </DialogHeader>
@@ -342,7 +364,7 @@ export function SupplierPaymentDialog({
                   ) : (
                     <AccountCombobox
                       value={paymentAccount}
-                      accounts={accounts}
+                      accounts={paymentAccounts}
                       onChange={setPaymentAccount}
                     />
                   )}
@@ -373,7 +395,7 @@ export function SupplierPaymentDialog({
                         <p className="text-sm text-muted-foreground">
                           {markPaidPreviewError?.message ?? tMatch('booking_unavailable')}
                         </p>
-                        {markPaidPreviewError?.code === 'SI_PAID_SEK_UNRESOLVED' && (
+                        {(markPaidPreviewError?.code === 'SI_PAID_SEK_UNRESOLVED' || markPaidPreviewError?.code === 'SI_CASH_NO_ROWS') && (
                           <Button variant="outline" onClick={() => setPayTab('existing')}>
                             {t('preview_use_existing_voucher')}
                           </Button>
@@ -403,6 +425,7 @@ export function SupplierPaymentDialog({
                 mode="supplier_invoice"
                 invoiceId={invoice.id}
                 invoiceCurrency={invoice.currency}
+                preselect={linkTo}
                 onLinked={() => {
                   onOpenChange(false)
                   setPayTab('new')

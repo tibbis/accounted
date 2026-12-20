@@ -1,12 +1,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   findCompanyTokenUser,
-  hasOmbudReadAccess,
+  findCompanyTokenUserOrThrow,
+  hasOmbudReadAccessOrThrow,
   keepRowsOfCurrentMembers,
 } from '@/extensions/general/skatteverket/lib/resolve-auth'
 import { createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { isSkatteverketEnabled } from '@/lib/skatteverket/enabled'
+import { createLogger } from '@/lib/logger'
 import { isSkvSessionRefreshable } from '@/lib/skatteverket/session-lifetime'
+
+const log = createLogger('mcp-server/skv-connection-health')
 
 /**
  * Can THIS caller file (momsdeklaration, AGI) right now? Filing runs on the
@@ -46,11 +50,13 @@ export const SKV_NEEDS_RECONSENT_MESSAGE =
  * briefing said active (another member's session) while validate and submit
  * refused on the caller's own long-expired one (crm#1263).
  *
- * null = no connection at all (or the integration is off). Best-effort: a
- * lookup failure also answers null, never a thrown tool call.
+ * null = no connection at all (or the integration is off). A failed lookup
+ * throws: null would tell the agent there is no connection and send the user
+ * to connect one again. The briefing catches it and says the status is
+ * unknown; gnubok_connect_skatteverket fails as a tool call.
  *
  * The system-before-user priority mirrors resolveReadAuth
- * (skatteverket/lib/resolve-auth.ts) through the same hasOmbudReadAccess;
+ * (skatteverket/lib/resolve-auth.ts) through the same grant check (hasOmbudReadAccessOrThrow);
  * not reused whole because callers need token metadata (createdAt, reconsent
  * status) that resolveReadAuth deliberately collapses into an auth result.
  */
@@ -59,31 +65,27 @@ export async function getSkvConnectionHealth(
   companyId: string,
   userId?: string,
 ): Promise<SkvConnectionHealth | null> {
-  try {
-    if (!isSkatteverketEnabled()) return null
-    let health: SkvConnectionHealth
-    if (await hasOmbudReadAccess(companyId)) {
-      health = { status: 'active', source: 'system' }
-    } else {
-      const token = await findCompanyTokenUser(supabase, companyId)
-      if (!token) return null
-      health = token.needsReconsent
-        ? {
-            status: 'needs_reconsent',
-            source: 'user',
-            connected_at: token.createdAt,
-            message: SKV_NEEDS_RECONSENT_MESSAGE,
-          }
-        : { status: 'active', source: 'user', connected_at: token.createdAt }
-    }
-    if (userId) {
-      const filing = await getSkvFilingReadiness(supabase, companyId, userId)
-      if (filing) health.filing = filing
-    }
-    return health
-  } catch {
-    return null
+  if (!isSkatteverketEnabled()) return null
+  let health: SkvConnectionHealth
+  if (await hasOmbudReadAccessOrThrow(companyId)) {
+    health = { status: 'active', source: 'system' }
+  } else {
+    const token = await findCompanyTokenUserOrThrow(supabase, companyId)
+    if (!token) return null
+    health = token.needsReconsent
+      ? {
+          status: 'needs_reconsent',
+          source: 'user',
+          connected_at: token.createdAt,
+          message: SKV_NEEDS_RECONSENT_MESSAGE,
+        }
+      : { status: 'active', source: 'user', connected_at: token.createdAt }
   }
+  if (userId) {
+    const filing = await getSkvFilingReadiness(supabase, companyId, userId)
+    if (filing) health.filing = filing
+  }
+  return health
 }
 
 interface FilingTokenRow {
@@ -185,7 +187,11 @@ export async function getSkvFilingReadiness(
       own_session: ownSession,
       message: filingMessage(ownSession, other ? { name: holderName } : null),
     }
-  } catch {
+  } catch (err) {
+    log.warn('filing readiness could not be read; the filing line is left out', {
+      companyId,
+      error: err instanceof Error ? err.message : String(err),
+    })
     return null
   }
 }
@@ -193,19 +199,22 @@ export async function getSkvFilingReadiness(
 /** The member's preferred name (profiles.full_name); null when unknown. */
 async function memberName(supabase: SupabaseClient, memberId: string): Promise<string | null> {
   try {
+    // read-error-ignored: the member's name only labels the message; it then says "another member"
     const { data } = await supabase.from('profiles').select('full_name').eq('id', memberId).maybeSingle()
     const name = ((data as { full_name: string | null } | null)?.full_name ?? '').trim()
     return name || null
   } catch {
+    // The name only labels the message, which then says "another member".
     return null
   }
 }
 
 /**
  * Why a Skatteverket READ found no live session, and the next step: the
- * refusal of gnubok_vat_declaration_status and gnubok_agi_status, which
- * answered Skatteverket's bare "Sessionen har gått ut" (167 times in 30
- * days) with no next step. A read runs on the caller's own BankID login
+ * refusal where Skatteverket's bare "Sessionen har gått ut" (167 times in 30
+ * days) gave no next step. gnubok_vat_declaration_status and gnubok_agi_status
+ * answer from Accounted's own record instead and say the first half of it
+ * (skvReadSessionState). A read runs on the caller's own BankID login
  * when they have one, else on the newest other member's (resolveUserReadAuth
  * picks with findCompanyTokenUser, as here), the AGI receipt read included
  * (crm#1263). So the message says "your own" only when it was, and names the
@@ -218,19 +227,39 @@ export async function skvReadSessionMessage(
 ): Promise<string> {
   const next =
     ' Next step: give the user the connect_url from gnubok_connect_skatteverket so they sign in with BankID. Do not retry until the user confirms.'
+  return `${await skvReadSessionState(supabase, companyId, userId)}${next}`
+}
+
+/**
+ * The `next` of a status answered from Accounted's own record because no login
+ * could read Skatteverket. The record often settles the question, so the login
+ * is offered, not demanded.
+ */
+export const SKV_READ_NEXT = {
+  description:
+    "For Skatteverket's own answer a person signs in with BankID: call gnubok_connect_skatteverket for the connect_url and give it to the user. Do not ask for the status again until they confirm.",
+  tool: 'gnubok_connect_skatteverket',
+} as const
+
+/** skvReadSessionMessage without the next step: only whose session, and why it cannot read. */
+export async function skvReadSessionState(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+): Promise<string> {
   // A lookup failure answers null too, so that branch never claims nobody connected.
   const token = await findCompanyTokenUser(supabase, companyId, { preferUserId: userId })
   if (!token) {
-    return `No live Skatteverket session serves this company's reads: no member's BankID login is connected, or it could not be read.${next}`
+    return `No live Skatteverket session serves this company's reads: no member's BankID login is connected, or it could not be read.`
   }
   const lapsed = 'and its session is no longer valid (personal logins expire by design, so this is normal)'
   if (token.userId === userId) {
-    return `This read uses your own Skatteverket BankID login for this company, ${lapsed}.${next}`
+    return `This read uses your own Skatteverket BankID login for this company, ${lapsed}.`
   }
   const name = await memberName(supabase, token.userId)
   return (
     `This read uses the company's Skatteverket connection made by ${name ? `${name}, another member of the company` : 'another member of the company'}, ` +
-    `${lapsed}. Any member's own BankID login serves the company's reads.${next}`
+    `${lapsed}. Any member's own BankID login serves the company's reads.`
   )
 }
 

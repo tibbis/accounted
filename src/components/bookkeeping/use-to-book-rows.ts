@@ -2,8 +2,7 @@
 
 import { useMemo } from 'react'
 import useSWR from 'swr'
-import { itemHeadline, queueFor, type InkorgItem } from '@/lib/inkorg/items'
-import { resolveInboxKind } from '@/lib/documents/inbox-kind'
+import type { InkorgItem } from '@/lib/inkorg/items'
 import { isOpenSkattekontoRow, skattekontoRowsInBooks } from '@/lib/skatteverket/skattekonto-open-rows'
 import {
   isSkattekontoLedgerAccount,
@@ -16,12 +15,11 @@ import {
   readAllToBookBankRows,
   type ToBookBankPage,
   type ToBookBankRow,
-  type ToBookDocument,
   type ToBookRow,
   type ToBookSuggestionSources,
 } from '@/lib/bookkeeping/to-book'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
-import { findSalaryRunPayouts } from '@/lib/transactions/salary-run-payouts'
+import { findSalaryRunPayouts, salaryRunHref } from '@/lib/transactions/salary-run-payouts'
 import { createClient } from '@/lib/supabase/client'
 import { useCompany } from '@/contexts/CompanyContext'
 import { useCashAccounts } from '@/lib/reference-data/hooks'
@@ -43,17 +41,11 @@ import { DEFAULT_SETTLEMENT_ACCOUNT } from '@/lib/reconciliation/cash-account-sc
 import type { SettlementCashAccount } from '@/lib/reconciliation/suggestion-checks'
 import { readInSlices } from '@/lib/supabase/read-in-slices'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { pairsOnBankRow } from '@/lib/documents/inbox-bank-match'
+import { TO_BOOK_CACHE_PREFIX } from './to-book-cache'
+import { readInboxItems, toBookDocuments } from './to-book-documents'
 
-/**
- * The inbox rows, as Inkommande reads them (components/inkorg/use-inkorg-data.ts):
- * scope=inbox reads every item and answers the ones still in the inbox, so an
- * old open document is never cut off behind newer booked ones.
- */
-const INBOX_ITEMS_URL = '/api/extensions/ext/invoice-inbox/items?scope=inbox'
-
-const BANK_ROWS_KEY = 'to-book:bank-rows'
-const DOCUMENTS_KEY = 'to-book:documents'
+const BANK_ROWS_KEY = `${TO_BOOK_CACHE_PREFIX}bank-rows`
+const DOCUMENTS_KEY = `${TO_BOOK_CACHE_PREFIX}documents`
 
 /** The open bank rows, every page of them: the read Bankrader's Att bokföra tab makes (open_bank_rows). */
 async function readBankRows(): Promise<ToBookBankRow[]> {
@@ -69,43 +61,13 @@ async function readBankRows(): Promise<ToBookBankRow[]> {
   })
 }
 
-/**
- * The documents Inkommande asks a person about, in its Behöver dig queue. A
- * company without the inbox (no extension, no capability) has none: the
- * list then holds the bank rows only.
- */
-async function readDocuments(): Promise<ToBookDocument[]> {
-  const res = await fetch(INBOX_ITEMS_URL)
-  if (res.status === 402 || res.status === 403 || res.status === 404) return []
-  if (!res.ok) throw new Error(`HTTP ${res.status}`)
-  const json = (await res.json()) as { data?: { items?: InkorgItem[] } }
-  // Only items with a file: one that arrived without one (a failed intake)
-  // has nothing to book, and is removed or read again in Inkommande. The same
-  // documents Hem's Att bokföra row counts (countInboxDocuments).
-  return queueFor(json.data?.items ?? [], { kind: 'need' })
-    .filter((item) => !item.matched_transaction_id && item.document_id !== null)
-    .map((item) => {
-      const head = itemHeadline(item)
-      return {
-        id: item.id,
-        name: head.name ?? item.email_from?.trim() ?? '',
-        date: head.documentDate ?? item.created_at.slice(0, 10),
-        amount: head.amount,
-        currency: head.amount == null ? null : head.currency,
-        // A proposal on the amount alone (mojlig) is never held on its bank
-        // row, where Bokför takes the document along: the document keeps a
-        // row of its own and is confirmed in Inkommande (pairsOnBankRow).
-        bankMatchTransactionId: item.bank_match && pairsOnBankRow(item.bank_match.evidence_level) ? item.bank_match.transaction_id : null,
-        kind: resolveInboxKind({ kind_hint: item.kind_hint ?? null, extracted_data: item.extracted_data }),
-      }
-    })
-}
-
-const SUGGESTIONS_KEY = 'to-book:suggestions'
-const LEDGER_EXPLAINED_KEY = 'to-book:ledger-explained'
+const SUGGESTIONS_KEY = `${TO_BOOK_CACHE_PREFIX}suggestions`
+const LEDGER_EXPLAINED_KEY = `${TO_BOOK_CACHE_PREFIX}ledger-explained`
 const NO_SUGGESTIONS: ToBookSuggestionSources = {}
 const NO_ROWS_EXPLAINED: ReadonlySet<string> = new Set()
 const NO_READY_MATCHES: ReadyMatch[] = []
+const NO_ITEMS: readonly InkorgItem[] = []
+const NO_BANK_ROWS: readonly ToBookBankRow[] = []
 
 /** What the suggestions read answers: the match each row shows, and the counterparts behind the pointers. */
 interface ToBookSuggestionRead {
@@ -224,7 +186,9 @@ async function readSuggestions(companyId: string, rows: readonly ToBookBankRow[]
     // Only a row with a cash account: the match names the bank account (as on Bankrader).
     if (payout && row.cash_account_id) salaryRuns.set(row.id, { journalEntryId: payout.journal_entry_id, period: payout.period })
   }
-  return { found: { invoices, supplierInvoices, rotRut, expensePayouts, salary: salaryRuns, vouchers }, counterparts }
+  const salaryToBook = new Map<string, { href: string; period: string }>()
+  for (const [id, run] of salary?.to_book ?? []) salaryToBook.set(id, { href: salaryRunHref(run), period: run.period })
+  return { found: { invoices, supplierInvoices, rotRut, expensePayouts, salary: salaryRuns, salaryToBook, vouchers }, counterparts }
 }
 
 /**
@@ -245,7 +209,7 @@ async function readLedgerExplained(): Promise<ReadonlySet<string>> {
   return explained ?? NO_ROWS_EXPLAINED
 }
 
-const READY_CHECKS_KEY = 'to-book:ready-checks'
+const READY_CHECKS_KEY = `${TO_BOOK_CACHE_PREFIX}ready-checks`
 
 /**
  * The questions the single-row doors ask before they confirm, read for the
@@ -317,7 +281,7 @@ export interface ToBookSkattekonto {
   account: SkattekontoLedgerAccount
 }
 
-const SKATTEKONTO_KEY = 'to-book:skattekonto'
+const SKATTEKONTO_KEY = `${TO_BOOK_CACHE_PREFIX}skattekonto`
 const NO_SKATTEKONTO: ToBookSkattekonto = { rows: [], account: SKATTEKONTO_ACCOUNT_DEFAULT }
 
 /**
@@ -347,6 +311,10 @@ async function readSkattekonto(): Promise<ToBookSkattekonto> {
 
 export interface ToBookRowsRead {
   rows: ToBookRow[]
+  /** The open bank rows as read, behind the bank rows of `rows`. */
+  bankRows: readonly ToBookBankRow[]
+  /** The inbox's items as read, behind the document rows of `rows` (the documents still being read included). */
+  inboxItems: readonly InkorgItem[]
   /** The skattekonto events behind the skattekonto rows. */
   skattekonto: ToBookSkattekonto
   loading: boolean
@@ -357,6 +325,8 @@ export interface ToBookRowsRead {
   refreshBankRows: () => Promise<unknown>
   /** Read the skattekonto events again, after one was booked, linked or ignored. */
   refreshSkattekonto: () => Promise<unknown>
+  /** Read the inbox's items again, after one left the Inkorg. */
+  refreshDocuments: () => Promise<unknown>
   /**
    * The open bank rows whose proposed match is ready to confirm as it stands
    * (lib/transactions/ready-matches.ts), newest first. Empty until the
@@ -365,6 +335,13 @@ export interface ToBookRowsRead {
   readyMatches: ReadyMatch[]
   /** The checks behind the ready-made matches are still being read. */
   readyPending: boolean
+  /**
+   * Every read that decides where a bank row opens has answered for the rows
+   * as they stand: the rows, the documents found for them, the rows'
+   * suggestions and the ledger's own answer. False while one of them is
+   * read, after the rows or the documents failed, and when nothing is read.
+   */
+  settled: boolean
 }
 
 /** Read only when nothing is cached: the booking screen steps through rows the list already read. */
@@ -374,14 +351,22 @@ const CACHED_ONLY = { revalidateIfStale: false, revalidateOnFocus: false, revali
  * Att bokföra's rows (lib/bookkeeping/to-book.ts), read once and shared: the
  * list and the booking screen it opens read the same cache, so stepping to
  * the next row needs no new read (`cachedOnly`; the screen reads the bank
- * rows again after a booking). `enabled: false` reads nothing.
+ * rows again after a booking). Opened from Bankrader, whose doors drop the
+ * cached read (to-book-cache.ts), the screen reads the rows itself, and
+ * only what decides where a bank row opens (`walkOnly`): the bank rows, the
+ * documents, the suggestions and the ledger's answer, without the skattekonto
+ * events and the ready-made matches' checks. `enabled: false` reads nothing.
  */
-export function useToBookRows({ enabled = true, cachedOnly = false }: { enabled?: boolean; cachedOnly?: boolean } = {}): ToBookRowsRead {
+export function useToBookRows({
+  enabled = true,
+  cachedOnly = false,
+  walkOnly = false,
+}: { enabled?: boolean; cachedOnly?: boolean; walkOnly?: boolean } = {}): ToBookRowsRead {
   const options = cachedOnly ? CACHED_ONLY : undefined
   const companyId = useCompany().company?.id ?? null
   const bank = useSWR(enabled ? BANK_ROWS_KEY : null, readBankRows, options)
-  const docs = useSWR(enabled ? DOCUMENTS_KEY : null, readDocuments, options)
-  const skv = useSWR(enabled ? SKATTEKONTO_KEY : null, readSkattekonto, options)
+  const docs = useSWR(enabled ? DOCUMENTS_KEY : null, readInboxItems, options)
+  const skv = useSWR(enabled && !walkOnly ? SKATTEKONTO_KEY : null, readSkattekonto, options)
   // The suggestions belong to the bank rows they were read for: read again when those change.
   const bankRows = bank.data
   const signature = useMemo(() => (bankRows ? rowsSignature(bankRows) : null), [bankRows])
@@ -392,26 +377,28 @@ export function useToBookRows({ enabled = true, cachedOnly = false }: { enabled?
   )
   const explained = useSWR(enabled ? LEDGER_EXPLAINED_KEY : null, readLedgerExplained, options)
   const skattekonto = skv.data ?? NO_SKATTEKONTO
+  const inboxItems = docs.data ?? NO_ITEMS
+  const documents = useMemo(() => toBookDocuments(inboxItems), [inboxItems])
   const found = suggested.data?.found ?? NO_SUGGESTIONS
   const ledger = explained.data ?? NO_ROWS_EXPLAINED
   const rows = useMemo(
     () =>
       buildToBookRows(
         bankRows ?? [],
-        docs.data ?? [],
+        documents,
         skattekonto.rows.map((r) => ({ id: r.id, date: r.transaktionsdatum, text: r.transaktionstext, amount: r.belopp_skatteverket })),
         { ...found, ledger },
       ),
-    [bankRows, docs.data, skattekonto.rows, found, ledger],
+    [bankRows, documents, skattekonto.rows, found, ledger],
   )
   // The ready-made matches: selected on what the suggestions read answered,
   // then the single-row doors' own questions, read for the selected rows only.
   const readySelection = useMemo(
     () =>
-      suggested.data && bankRows
+      !walkOnly && suggested.data && bankRows
         ? selectReadyMatches(bankRows, { ...suggested.data.found, ledger }, suggested.data.counterparts)
         : null,
-    [bankRows, suggested.data, ledger],
+    [walkOnly, bankRows, suggested.data, ledger],
   )
   const readySignature = readySelection ? matchesSignature(readySelection.ready) : ''
   // Which bank account a verifikat is confirmed on comes from the cash
@@ -435,16 +422,29 @@ export function useToBookRows({ enabled = true, cachedOnly = false }: { enabled?
   // suggestions of the rows it shows (never for the ledger's own answer,
   // which is the slow one and arrives on the rows when it comes).
   const suggestionsPending = Boolean(companyId && bankRows && bankRows.length > 0 && !suggested.data && !suggested.error)
+  const settled =
+    enabled &&
+    bankRows !== undefined &&
+    !bank.error &&
+    docs.data !== undefined &&
+    !docs.error &&
+    explained.data !== undefined &&
+    (bankRows.length === 0 || suggested.data !== undefined)
   return {
     rows,
+    bankRows: bankRows ?? NO_BANK_ROWS,
+    inboxItems,
     skattekonto,
     loading:
-      enabled && ((!bank.data && !bank.error) || (!docs.data && !docs.error) || (!skv.data && !skv.error) || suggestionsPending),
+      enabled &&
+      ((!bank.data && !bank.error) || (!docs.data && !docs.error) || (!walkOnly && !skv.data && !skv.error) || suggestionsPending),
     failed: Boolean(bank.error || docs.error || skv.error),
     retry: () => Promise.all([bank.mutate(), docs.mutate(), skv.mutate(), suggested.mutate(), explained.mutate()]),
     refreshBankRows: () => Promise.all([bank.mutate(), explained.mutate()]),
     refreshSkattekonto: () => skv.mutate(),
+    refreshDocuments: () => docs.mutate(),
     readyMatches,
     readyPending,
+    settled,
   }
 }

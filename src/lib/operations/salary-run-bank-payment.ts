@@ -83,6 +83,7 @@ export const salaryRunsPrepareBankPayment = defineOperation({
       'SALARY_RUN_BANK_PAYMENT_NOTHING_TO_PAY: every employee with a payout already has a bank payment.',
       'PAYMENTS_UNAVAILABLE: bank payments are not switched on for the company. PAYMENT_ORDERS_ACCOUNT_NOT_PAYABLE: the account cannot pay (details.reason).',
       'execution_date may not be in the past; a day that is no banking day moves to the next one (warnings date_moved).',
+      'PAYMENT_DATE_TOO_FAR_AHEAD: the day is more than twelve months ahead, which the bank refuses; details.latest_execution_date is the last day it takes.',
     ],
     example: {
       request: { salary_run_id: RUN_EXAMPLE_ID, cash_account_id: '41b0…' },
@@ -107,12 +108,13 @@ export const salaryRunsPrepareBankPayment = defineOperation({
       .describe('The company bank account to pay from (cash_account_id from gnubok_get_payments_availability, payable true).'),
     execution_date: isoDateSchema
       .optional()
-      .describe('YYYY-MM-DD the bank pays; defaults to the banking day before payday. Never in the past.'),
+      .describe('YYYY-MM-DD the bank pays; defaults to the banking day before payday. Never in the past, and at most twelve months ahead.'),
   }),
   output: Output,
   errorCodes: [
     'PAYMENTS_UNAVAILABLE',
     'PAYMENT_ORDERS_ACCOUNT_NOT_PAYABLE',
+    'PAYMENT_DATE_TOO_FAR_AHEAD',
     'SALARY_RUN_NOT_FOUND',
     'SALARY_RUN_BANK_PAYMENT_NOT_READY',
     'SALARY_RUN_BANK_PAYMENT_CONFIRMATION_REQUIRED',
@@ -147,8 +149,10 @@ export const salaryRunsPrepareBankPayment = defineOperation({
       extras: (_input, preview) => ({
         next: {
           description:
-            'After approval the payments wait as drafts on Betalningar: a person approves them and signs with BankID (gnubok_get_payments_signing_link).',
-          tool: 'gnubok_get_payments_signing_link',
+            'After approval the payments wait as drafts on Betalningar: stage gnubok_approve_payment_orders for the payments to accounts ' +
+            'paid salary before, and gnubok_request_payment_approval for the rest, one proposal per account, which only a person approves (with their own BankID ' +
+            'through its link, or on Betalningar). Then a person signs with BankID (gnubok_request_payment_signature).',
+          tool: 'gnubok_approve_payment_orders',
         },
         // Shown to the person on the proposal (compliance_warning), in
         // Swedish as every note there, and to the agent in the staging answer.

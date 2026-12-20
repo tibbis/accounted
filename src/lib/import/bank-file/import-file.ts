@@ -39,7 +39,8 @@ import { recordBankFileArrival } from './arrival'
 import { dominantCurrency } from './currency-summary'
 import { toRawTransaction } from './parser'
 import type { BankFileAccountIdentity, BankFileFormatId, BankFileParseIssue, ParsedBankTransaction } from './types'
-import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { whereMigrationImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { mailedFileSyncOverlap } from '@/lib/bookkeeping/imported-entries'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { BankFileCurrencyAccounts } from './currency-accounts'
 
@@ -471,9 +472,9 @@ export async function importBankFile(
     }
     const importId = importRecord.id as string
 
-    let sieOverlap: { id: string } | null = null
+    let sieOverlap = false
     if (dateFrom) {
-      const { data } = await whereSieImportInPlace(
+      const { data, error: sieError } = await whereMigrationImportInPlace(
         supabase
           .from('sie_imports')
           .select('id')
@@ -482,7 +483,14 @@ export async function importBankFile(
         .gte('fiscal_year_end', dateFrom)
         .limit(1)
         .maybeSingle()
-      sieOverlap = data ?? null
+      // The import record is written by now, so a failed read does not stop
+      // the import: it counts as an overlap, as the mailed-file check does,
+      // so no row is auto-categorized beside a verifikat that may book it.
+      if (sieError) log.warn('sie_imports overlap read failed: treating the window as covered', { importId, error: sieError.message })
+      // A mailed SIE file is no migration, but its verifikat on the file's
+      // accounts in its dates may book these rows (imported-entries.ts).
+      sieOverlap = Boolean(data) || Boolean(sieError) || (dateTo !== undefined && await mailedFileSyncOverlap(
+        supabase, companyId, groups.map((group) => group.ledger), { fromDate: dateFrom, toDate: dateTo }, log))
     }
 
     // One ingest per ledger: ingest binds a batch to one account. Each row

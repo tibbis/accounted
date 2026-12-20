@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
-import { BuildingLibraryIcon } from '@/components/icons'
 import { useBranding } from '@/lib/branding/brand-context'
 import { useFormat } from '@/lib/hooks/use-format'
 import { useOAuthPopup } from '@/lib/hooks/use-oauth-popup'
@@ -39,7 +38,7 @@ export function SkvStep({ ctx }: { ctx: BooksCtx }) {
   const tOmbud = useTranslations('skatteverket_ombud')
   const errorLocale = useLocale() as ErrorLocale
   const { appName } = useBranding()
-  const { state, dispatch, flags, findings, loadFindings, landedError } = ctx
+  const { state, dispatch, flags, findings, loadFindings, landedError, leaveTo } = ctx
   const phase = state.skvPhase
   const [saldo, setSaldo] = useState<number | null>(null)
   const [attn, setAttn] = useState<string | null>(landedError)
@@ -130,7 +129,7 @@ export function SkvStep({ ctx }: { ctx: BooksCtx }) {
         const json = (await res.json()) as { data: { saldoSkatteverket: number } | null }
         if (json.data) setSaldo(json.data.saldoSkatteverket)
       })
-      .catch(() => {})
+      .catch(() => {}) // no saldo read: the step shows without the balance
     at(1500, () => dispatch({ type: 'SKV_PHASE', phase: 'done' }))
   }, [at, dispatch, loadFindings, stopWatch])
 
@@ -158,7 +157,7 @@ export function SkvStep({ ctx }: { ctx: BooksCtx }) {
           const json = (await res.json()) as { data: { saldoSkatteverket: number } | null }
           if (json.data) setSaldo(json.data.saldoSkatteverket)
         })
-        .catch(() => {})
+        .catch(() => {}) // no saldo read: the step shows without the balance
     }
   }, [phase, findings?.skv.connected, dispatch])
 
@@ -288,7 +287,8 @@ export function SkvStep({ ctx }: { ctx: BooksCtx }) {
             >
               {!flags.sourcesFlow && (
                 <span className="pmark" aria-hidden="true">
-                  <BuildingLibraryIcon className="h-4 w-4" />
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img src="/logos/skatteverket.svg" alt="" />
                 </span>
               )}
               <span className="jny-bankid-txt">
@@ -305,7 +305,6 @@ export function SkvStep({ ctx }: { ctx: BooksCtx }) {
         <SkvHandshake
           phase={phase}
           holdText={holdText}
-          mark={sourcesFlow ? 'tax' : 'authority'}
           leftLabel={appName}
           rightLabel={t('station_skv')}
         />
@@ -317,6 +316,7 @@ export function SkvStep({ ctx }: { ctx: BooksCtx }) {
           ledger={inBooks === false ? null : (findings?.skv.ledgerSkattekonto ?? null)}
           account={findings?.skv.skattekontoAccount ?? '1630'}
           next={findings?.skv.nextDeadlines[0] ?? null}
+          onOpen={leaveTo}
         />
       ) : null}
       {phase === 'done' && inBooks !== null ? (
@@ -335,7 +335,7 @@ export function SkvStep({ ctx }: { ctx: BooksCtx }) {
       ) : null}
       <div className="jny-qactions">
         {phase === 'done' ? (
-          <Button size="lg" onClick={() => dispatch({ type: 'TO_DONE' })}>
+          <Button size="lg" onClick={() => dispatch({ type: 'AFTER_SKV' })}>
             {t('to_done')}
           </Button>
         ) : open ? (
@@ -359,12 +359,15 @@ function SkvSaldo({
   ledger,
   account,
   next,
+  onOpen,
 }: {
   saldo: number | null
   ledger: number | null
   /** The skattekonto account the ledger figure is on: 1630, or 2012. */
   account: string
   next: { type: string; dueDate: string } | null
+  /** Follows the link out of the act (BooksCtx.leaveTo). */
+  onOpen: (href: string) => void
 }) {
   const t = useTranslations('books')
   const { locale, formatDateLong } = useFormat()
@@ -382,7 +385,16 @@ function SkvSaldo({
       )}
       {saldo !== null && ledger !== null ? (
         differs ? (
-          <a href="/skattekonto" className="skv-line is-attn">{t('skv_diff_short', { ledger: fmtKr(ledger, locale), account })}</a>
+          <a
+            href="/skattekonto"
+            className="skv-line is-attn"
+            onClick={(event) => {
+              event.preventDefault()
+              onOpen('/skattekonto')
+            }}
+          >
+            {t('skv_diff_short', { ledger: fmtKr(ledger, locale), account })}
+          </a>
         ) : (
           <p className="skv-line">{t('skv_reconciled_short')}</p>
         )

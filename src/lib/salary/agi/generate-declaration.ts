@@ -26,6 +26,7 @@
  *     companies ≤ 40 MSEK turnover)
  */
 
+import { dbError } from '@/lib/errors/db-error'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { z } from 'zod'
 import {
@@ -53,6 +54,7 @@ import {
 import { eventBus } from '@/lib/events'
 import { roundOre, truncateToWholeKronor } from '@/lib/money'
 import { declaredAvgifterForRun, isFSkattStatus } from '../declared-avgifter'
+import { SPORTS_COMPENSATION_AVGIFT_ERROR, SPORTS_COMPENSATION_CATEGORY } from '../sports-compensation'
 import { regionalSupportForRun } from '../regional-support'
 import { agiFiledForRun } from '../agi-submission-state'
 import type { Logger } from '@/lib/logger'
@@ -70,6 +72,7 @@ import { addMonthsIso, previousMonthEndIso } from '@/lib/dates/iso'
 import { isSalaryExtraRunsEnabled } from '@/lib/env/salary-extra-runs-switch'
 import { runPeriodLabelSv, sameDeclaredRates } from '../extra-runs'
 import { regionalSupportEnabled } from '../regional-support'
+import { agiWorkplaceFields, companyWorkplaceOf, type WorkplaceAddress } from './workplace'
 
 // Strict runtime validation of the joined salary_run_employees row. Without
 // this, columns added by recent migrations (removed_from_agi,
@@ -84,6 +87,12 @@ const EmployeeJoinSchema = z
     f_skatt_status: z.string(),
     monthly_salary: z.number().nullable().optional(),
     housing_benefit_type: z.enum(['smahus', 'ej_smahus']).nullable().optional(),
+    // Where the employee works (lib/salary/agi/workplace.ts); absent before
+    // the columns' migration.
+    workplace_street: z.string().nullable().optional(),
+    workplace_city: z.string().nullable().optional(),
+    workplace_several: z.boolean().nullable().optional(),
+    arbetsstallenummer: z.number().nullable().optional(),
   })
   .passthrough()
 
@@ -216,9 +225,14 @@ function isFSkattRow(sre: SalaryRunEmployeeRow): boolean {
  * Skatteverket charged avgifter on it. A partial override (above 0) has no
  * field it could be declared in: the save refuses it, and a row stored
  * before that is refused here (hasPartialAvgiftUnderlag, #91).
+ *
+ * The same for a payslip calculated as idrottsersättning
+ * (lib/salary/sports-compensation.ts): the category is frozen on the row, so
+ * the month is declared as it was calculated, whatever the tick says today.
  */
 function declaresNoAvgiftUnderlag(sre: SalaryRunEmployeeRow): boolean {
-  return !isFSkattRow(sre) && sre.avgifter_basis_override === 0
+  if (isFSkattRow(sre)) return false
+  return sre.avgifter_basis_override === 0 || sre.avgifter_category === SPORTS_COMPENSATION_CATEGORY
 }
 
 /**
@@ -662,33 +676,52 @@ type AgiCompanyIdentity = Omit<AGICompanyData, 'periodYear' | 'periodMonth'>
  * Reads the employer identity and kontaktperson the AGI files with: one
  * reader for generation and for the staging pre-check, so the check can
  * neither pass a company generation refuses nor refuse one it accepts
- * (crm#1435). Null when the company row is missing.
+ * (crm#1435). Null when the company row is missing. With the company's
+ * tjänsteställe for employees without an answer of their own
+ * (lib/salary/agi/workplace.ts), null when it has stated none.
  */
 async function readAgiCompanyIdentity(
   supabase: SupabaseClient,
   companyId: string,
   userId: string,
   userEmail: string | null,
-): Promise<AgiCompanyIdentity | null> {
-  const { data: company } = await supabase
+): Promise<(AgiCompanyIdentity & { companyWorkplace: WorkplaceAddress | null }) | null> {
+  // An unread company is not a missing one: it would pass the staging
+  // pre-check and answer "company not found" for a moment's failure.
+  const { data: company, error: companyError } = await supabase
     .from('companies')
     .select('name, org_number, entity_type')
     .eq('id', companyId)
-    .single()
+    .maybeSingle()
+  if (companyError) throw dbError(companyError, 'AGI company')
 
   if (!company) return null
 
-  const { data: settings } = await supabase
+  // With the company's tjänsteställe (agi_workplace_street, agi_workplace_city).
+  // A database without those columns yet (42703, migration 20261211152913) is
+  // read without them: the company has stated none.
+  let settingsRead = await supabase
     .from('company_settings')
-    .select('company_name, org_number, entity_type, phone, email, tax_contact_name, tax_contact_phone, tax_contact_email')
+    .select('company_name, org_number, entity_type, phone, email, tax_contact_name, tax_contact_phone, tax_contact_email, agi_workplace_street, agi_workplace_city')
     .eq('company_id', companyId)
     .single()
+  if ((settingsRead.error as { code?: string } | null)?.code === '42703') {
+    settingsRead = await supabase
+      .from('company_settings')
+      .select('company_name, org_number, entity_type, phone, email, tax_contact_name, tax_contact_phone, tax_contact_email')
+      .eq('company_id', companyId)
+      .single()
+  }
+  const settings = settingsRead.data
 
-  const { data: profile } = await supabase
+  // The kontaktperson the declaration files with falls back on the profile:
+  // an unread profile would file another contact.
+  const { data: profile, error: profileError } = await supabase
     .from('profiles')
     .select('full_name, email')
     .eq('id', userId)
-    .single()
+    .maybeSingle()
+  if (profileError) throw dbError(profileError, 'AGI kontaktperson')
 
   // Employer name on the arbetsgivardeklaration follows the current company
   // name (company_settings.company_name), not the frozen onboarding companies.name.
@@ -704,6 +737,7 @@ async function readAgiCompanyIdentity(
     contactName: (settings?.tax_contact_name?.trim() || profile?.full_name || companyName || '').trim(),
     contactPhone: (settings?.tax_contact_phone?.trim() || settings?.phone || '').trim(),
     contactEmail: (settings?.tax_contact_email?.trim() || settings?.email || profile?.email || userEmail || '').trim(),
+    companyWorkplace: companyWorkplaceOf(settings),
   }
 }
 
@@ -753,14 +787,30 @@ async function buildRunDeclarationRows(
   companyId: string,
   run: AgiSourceRun,
   agiPeriod: AgiReportingPeriod,
+  /** The company's tjänsteställe for employees without an answer of their own; null when none is stated. */
+  companyWorkplace: WorkplaceAddress | null,
 ): Promise<RunDeclarationRows> {
   // 3. Roster + line items + per-day absence.
-  const { data: runEmployees } = await supabase
+  // With where each employee works (fält 245, 246 and 060,
+  // lib/salary/agi/workplace.ts). A database without those columns yet
+  // (42703, migration 20261211104417) is read without them: nothing is
+  // answered, and the individuppgifter leave the fields out, as before.
+  const withWorkplace = await supabase
     .from('salary_run_employees')
     .select(
-      '*, employee:employees(personnummer, specification_number, f_skatt_status, monthly_salary, housing_benefit_type), line_items:salary_line_items(*)',
+      '*, employee:employees(personnummer, specification_number, f_skatt_status, monthly_salary, housing_benefit_type, workplace_street, workplace_city, workplace_several, arbetsstallenummer), line_items:salary_line_items(*)',
     )
     .eq('salary_run_id', run.id)
+  const { data: runEmployees, error: rosterError } =
+    (withWorkplace.error as { code?: string } | null)?.code === '42703'
+      ? await supabase
+          .from('salary_run_employees')
+          .select(
+            '*, employee:employees(personnummer, specification_number, f_skatt_status, monthly_salary, housing_benefit_type), line_items:salary_line_items(*)',
+          )
+          .eq('salary_run_id', run.id)
+      : withWorkplace
+  if (rosterError) throw dbError(rosterError, 'AGI roster')
 
   // An empty roster is valid: a registered employer must file a
   // nolldeklaration (HU-only, no individuppgifter) for months without payroll.
@@ -877,6 +927,16 @@ async function buildRunDeclarationRows(
     }
     return parsed.data
   })
+  // The roster read has no order: Postgres returns the rows as its plan
+  // meets them, and the individuppgifter follow the rows into the XML and the
+  // snapshot. Ordered by FK570 instead (one per employee of the company, the
+  // same on every correction), so the same run always gives the same
+  // declaration (storedDeclarationMatches).
+  parsedRows.sort(
+    (a, b) =>
+      (a.employee?.specification_number ?? 0) - (b.employee?.specification_number ?? 0) ||
+      a.employee_id.localeCompare(b.employee_id),
+  )
 
   // The förmånsvärde Skatteverket gets is the value AFTER what the employee
   // paid for the benefit, the same value the engine taxed
@@ -960,9 +1020,11 @@ async function buildRunDeclarationRows(
         details: {
           missing_fields: ['avgifter_amount_override'],
           message:
-            `${who}: avgiftsunderlaget är justerat till 0 kr men arbetsgivaravgiften inte. ` +
-            'Ett underlag på 0 kr redovisas som ersättning som inte är underlag för socialavgifter (ruta 131-134), ' +
-            'så sätt även arbetsgivaravgiften till 0 kr i avancerat läge, eller rensa justeringen.',
+            sre.avgifter_category === SPORTS_COMPENSATION_CATEGORY
+              ? `${who}: ${SPORTS_COMPENSATION_AVGIFT_ERROR}`
+              : `${who}: avgiftsunderlaget är justerat till 0 kr men arbetsgivaravgiften inte. ` +
+                'Ett underlag på 0 kr redovisas som ersättning som inte är underlag för socialavgifter (ruta 131-134), ' +
+                'så sätt även arbetsgivaravgiften till 0 kr i avancerat läge, eller rensa justeringen.',
         },
       }
     }
@@ -1074,6 +1136,7 @@ async function buildRunDeclarationRows(
         parentalDays:
           (sre.parental_days ?? 0) > 0 ? (sre.parental_days ?? 0) : undefined,
         absenceEvents: absenceEvents && absenceEvents.length > 0 ? absenceEvents : undefined,
+        workplace: agiWorkplaceFields(emp, companyWorkplace),
       }
     },
   )
@@ -1083,11 +1146,13 @@ async function buildRunDeclarationRows(
     // something; a tax-free traktamente alone is reported, as FK051). This yields a clean
     // HU-only nolldeklaration for a full nollkörning, and omits zero-paid
     // employees in a mixed run. Borttag (removed) tombstones are always kept.
+    // A negative tax is kept too: generateAGIXml refuses it (FK001 cannot be
+    // negative), where dropping it would leave it in FK497 with no IU.
     .filter(
       (e) =>
         e.removed === true ||
         (e.grossSalary ?? 0) > 0 ||
-        (e.taxWithheld ?? 0) > 0 ||
+        (e.taxWithheld ?? 0) !== 0 ||
         e.benefitCar !== undefined ||
         (e.benefitFuel ?? 0) > 0 ||
         e.benefitOther !== undefined ||
@@ -1103,6 +1168,17 @@ async function buildRunDeclarationRows(
   return { ok: true, parsedRows, employeeData }
 }
 
+const AGI_RUN_UNREAD = 'agiRunUnread'
+
+/**
+ * The salary run itself could not be read: thrown before anything is
+ * written, with the read's SQLSTATE (dbError). An approval keeps its
+ * proposal pending on it.
+ */
+export function isAgiRunReadFailure(err: unknown): boolean {
+  return typeof err === 'object' && err !== null && (err as Record<string, unknown>)[AGI_RUN_UNREAD] === true
+}
+
 export async function generateAgiDeclaration(
   args: GenerateAgiDeclarationArgs,
 ): Promise<GenerateAgiDeclarationResult> {
@@ -1115,9 +1191,10 @@ export async function generateAgiDeclaration(
     .select('*')
     .eq('id', salaryRunId)
     .eq('company_id', companyId)
-    .single()
+    .maybeSingle()
 
-  if (runError || !run) {
+  if (runError && runError.code !== '22P02') throw Object.assign(dbError(runError, 'AGI salary run'), { [AGI_RUN_UNREAD]: true })
+  if (!run) {
     return { ok: false, code: 'SALARY_RUN_NOT_FOUND' }
   }
   if (!AGI_ELIGIBLE_RUN_STATUSES.includes((run.status as typeof AGI_ELIGIBLE_RUN_STATUSES[number]))) {
@@ -1139,12 +1216,13 @@ export async function generateAgiDeclaration(
   }
 
   // 3. Roster + line items + per-day absence, mapped to individuppgifter.
+  const { companyWorkplace, ...identityFields } = identity
   const companyData: AGICompanyData = {
-    ...identity,
+    ...identityFields,
     periodYear: agiPeriod.periodYear,
     periodMonth: agiPeriod.periodMonth,
   }
-  const own = await buildRunDeclarationRows(supabase, companyId, run as AgiSourceRun, agiPeriod)
+  const own = await buildRunDeclarationRows(supabase, companyId, run as AgiSourceRun, agiPeriod, companyWorkplace)
   if (!own.ok) return own
   let { parsedRows, employeeData } = own
 
@@ -1162,7 +1240,7 @@ export async function generateAgiDeclaration(
     for (const other of month.others) {
       let rows: RunDeclarationRows
       try {
-        rows = await buildRunDeclarationRows(supabase, companyId, other, agiPeriod)
+        rows = await buildRunDeclarationRows(supabase, companyId, other, agiPeriod, companyWorkplace)
       } catch (err) {
         // A malformed row on another run of the month refuses like one on
         // this run would be named, not as a server error.

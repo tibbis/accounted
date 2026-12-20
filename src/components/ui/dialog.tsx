@@ -5,7 +5,9 @@ import * as DialogPrimitive from "@radix-ui/react-dialog"
 import { useTranslations } from "next-intl"
 import { XMarkIcon } from '@/components/icons'
 import { Button } from "@/components/ui/button"
+import { focusPastHelpTrigger } from "@/components/ui/dialog-keyboard"
 import { useKeyboardFit } from "@/components/ui/visual-viewport"
+import { useMovablePanel, type Movable } from "@/components/ui/movable-panel"
 import { cn } from "@/lib/utils"
 
 const Dialog = DialogPrimitive.Root
@@ -46,7 +48,17 @@ const DIALOG_WIDTH = {
 
 export type DialogSize = keyof typeof DIALOG_WIDTH
 
-type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & { size?: DialogSize }
+type DialogContentProps = React.ComponentPropsWithoutRef<typeof DialogPrimitive.Content> & {
+  size?: DialogSize
+  /**
+   * Leave the opening focus to Radix (the first tabbable, a help "?"
+   * included): for a dialog whose opening must not change, such as a step of
+   * the onboarding journey.
+   */
+  radixOpeningFocus?: boolean
+  /** Moved by its header from sm up (components/ui/movable-panel.ts). */
+  movable?: Movable
+}
 
 const DialogContent = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
@@ -70,13 +82,25 @@ DialogContent.displayName = DialogPrimitive.Content.displayName
 const DialogPanel = React.forwardRef<
   React.ElementRef<typeof DialogPrimitive.Content>,
   DialogContentProps
->(({ className, children, onInteractOutside, size = "form", style, ...props }, ref) => {
+>(({ className, children, onInteractOutside, onOpenAutoFocus, onPointerDown, radixOpeningFocus = false, size = "form", style: givenStyle, movable, ...props }, ref) => {
+  const { place, style: moved, onPointerDown: startMove } = useMovablePanel(movable)
+  const style = moved ? { ...givenStyle, ...moved } : givenStyle
   const fit = useKeyboardFit(style)
   return (
     <DialogPrimitive.Content
       ref={ref}
       style={fit.style}
       data-keyboard-fit={fit.fitted ? "" : undefined}
+      // Radix focuses the first tabbable on open, which in a dialog with a
+      // help "?" after its title (convention 7) is the "?": when a field
+      // follows it, the focus starts in the field instead (never on an
+      // action). A dialog that picks its own opening focus (prevents the
+      // event) keeps it, and so does one that asks for Radix's
+      // (radixOpeningFocus).
+      onOpenAutoFocus={(event) => {
+        onOpenAutoFocus?.(event)
+        if (!event.defaultPrevented && !radixOpeningFocus) focusPastHelpTrigger(event)
+      }}
       // Companion overlays (AccountCombobox's dropdown, HelpPopover panels)
       // are portaled to document.body so this content's overflow-y-auto can
       // never clip them. DOM-wise that puts them OUTSIDE the dialog, so Radix
@@ -90,6 +114,10 @@ const DialogPanel = React.forwardRef<
         if (target instanceof Element && target.closest('[data-dialog-companion], [data-agent-ui]')) {
           event.preventDefault()
         }
+      }}
+      onPointerDown={(event) => {
+        onPointerDown?.(event)
+        if (!event.defaultPrevented) startMove(event)
       }}
       className={cn(
         // grid-cols-[minmax(0,1fr)]: the implicit auto track sizes to the widest
@@ -118,10 +146,13 @@ const DialogPanel = React.forwardRef<
         // its own.
         "fixed left-[calc((100vw-var(--agent-sheet-w,0px))/2)] top-[calc(var(--dialog-viewport-top,0px)+1rem)] sm:top-[calc(var(--dialog-viewport-top,0px)+72px)] z-50 grid grid-cols-[minmax(0,1fr)] w-[calc(100vw-1rem)] translate-x-[-50%] gap-5 rounded-xl bg-popover px-5 pb-5 pt-5 text-popover-foreground shadow-float max-h-[calc(var(--dialog-viewport-height,100dvh)-2rem)] sm:max-h-[calc(var(--dialog-viewport-height,100dvh)-112px)] overflow-y-auto scrollbar-visible data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-98 data-[state=open]:zoom-in-98 data-[state=open]:slide-in-from-bottom-2 data-[state=closed]:slide-out-to-bottom-2 data-[state=open]:duration-300 data-[state=open]:ease-emphasized",
         DIALOG_WIDTH[size],
+        // The header is the handle, from the width the move works at.
+        movable && "sm:[&_[data-dialog-header]]:cursor-grab sm:[&_[data-dialog-header]]:select-none sm:[&_[data-dialog-header]]:touch-none",
         className
       )}
       {...props}
     >
+      {movable && <span ref={place} hidden />}
       {children}
       <DialogCloseButton />
     </DialogPrimitive.Content>
@@ -275,6 +306,8 @@ const DialogHeader = ({
   ...props
 }: React.HTMLAttributes<HTMLDivElement>) => (
   <div
+    // The handle of a movable dialog (components/ui/movable-panel.ts).
+    data-dialog-header=""
     // pr-8 keeps a long title clear of the corner X.
     className={cn("flex flex-col gap-0.5 pr-8 text-left", className)}
     {...props}

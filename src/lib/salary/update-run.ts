@@ -19,7 +19,8 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { ISO_DATE_RE } from '@/lib/invariants'
-import { invalidateRunCalculation } from './invalidate-calculation'
+import { invalidateRunCalculation, invalidateRunCalculationAgain } from './invalidate-calculation'
+import { clearsOpenRuns } from './open-run'
 import { isSalaryExtraRunsEnabled } from '@/lib/env/salary-extra-runs-switch'
 import { findRosterClashes, readSiblingRuns, rosterClashDetails } from './extra-runs'
 
@@ -237,7 +238,7 @@ export async function updateDraftSalaryRun(
   // Optimistic lock on status='draft': a concurrent :calculate flipping the
   // run to review between the read above and this write must fail the write,
   // not let a frozen field slip through (same guard as the v1 PATCH).
-  const { data: updated, error: updError } = await supabase
+  const write = supabase
     .from('salary_runs')
     .update(changes)
     .eq('id', args.salaryRunId)
@@ -245,6 +246,7 @@ export async function updateDraftSalaryRun(
     .eq('status', 'draft')
     .select(selectColumns(args.columns))
     .maybeSingle()
+  const { data: updated, error: updError } = await (changes.payment_date !== undefined ? clearsOpenRuns(write) : write)
 
   if (updError) {
     return { ok: false, code: 'INTERNAL_ERROR', details: { message: updError.message } }
@@ -255,6 +257,9 @@ export async function updateDraftSalaryRun(
       code: 'SALARY_RUN_PATCH_NOT_DRAFT',
       details: { reason: 'race' },
     }
+  }
+  if (changes.payment_date !== undefined) {
+    await invalidateRunCalculationAgain(supabase, args.companyId, { salaryRunId: args.salaryRunId })
   }
 
   const after = updated as unknown as typeof row

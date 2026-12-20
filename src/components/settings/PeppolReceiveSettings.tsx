@@ -14,12 +14,15 @@ import {
   SettingsRowEnd,
   SettingsRowNote,
 } from '@/components/settings/SettingsRows'
+import { useCompany } from '@/contexts/CompanyContext'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { getErrorEntry, loadErrorTexts } from '@/lib/errors/structured-errors'
 import { peppolReceivingOn } from '@/lib/invoices/peppol-access'
 import { isSelfHosted } from '@/lib/env/public-flags'
 import { formatCurrency } from '@/lib/utils'
+import { ConnectDialogSlot, useConnectDialog, type ConnectStep } from '@/components/connect/use-connect-dialog'
+import { peppolOrderReceiving } from '@/lib/invoices/peppol-order-receiving'
 import { useLocale } from 'next-intl'
 
 interface PeppolRegistrationView {
@@ -58,7 +61,7 @@ interface PeppolSettingsPayload {
   access: PeppolAccessView
   /** No Peppol yet and no paid plan: it switches on by itself once the company pays. */
   plan_required: boolean
-  /** No Peppol yet, not part of the plan, and the add-on not open: it switches on once support opens it. */
+  /** No Peppol yet, not part of the plan, and the add-on not open: an owner or an admin of a company with a payer opens it with the order, else support does. */
   addon_required: boolean
   /** The add-on's price, from the server's price registry. */
   addon: { monthly_ore: number; sends_included_per_month: number; send_price_ore: number }
@@ -87,8 +90,13 @@ function registryText(code: string, locale: UiLocale): string | null {
 /**
  * E-invoicing via Peppol for one company. Peppol is an add-on to the paid
  * plans, except for a company that had it before the add-on existed, where
- * it is part of the plan: a company orders it here, support opens the
- * add-on, and Peppol switches on by itself once the company also pays. The
+ * it is part of the plan: a company orders it here, at the price the row
+ * states, and the order carries that price. When an owner or an admin of a
+ * company with a payer orders, the add-on opens at that price and Peppol is
+ * on at once; an order that still waits for the add-on (made by another
+ * member, by an agent, or before the company paid) is opened the same way
+ * from this row. Otherwise support opens the add-on, and Peppol switches on
+ * by itself once the company also pays. The
  * first row is that access; receiving is the company's own choice, and its
  * switch publishes the company's 0007:orgnr through the Access Point.
  */
@@ -97,11 +105,16 @@ export function PeppolReceiveSettings() {
   const locale = useLocale()
   const { toast } = useToast()
   const { canWrite } = useCanWrite()
+  const { role } = useCompany()
+  // Accepting the add-on's price for the company is an owner's or an admin's; the server holds the same rule.
+  const canOpenAddon = role === 'owner' || role === 'admin'
   const [state, setState] = useState<PeppolSettingsPayload | null>(null)
   const [loadFailed, setLoadFailed] = useState(false)
   const [isSaving, setIsSaving] = useState(false)
   const [isRequesting, setIsRequesting] = useState(false)
   const [wantsReceiving, setWantsReceiving] = useState(false)
+  // Beställ Peppol says what ordering means first; the order is placed from the dialog.
+  const orderDialog = useConnectDialog()
 
   const load = useCallback(async () => {
     try {
@@ -166,38 +179,50 @@ export function PeppolReceiveSettings() {
     && registration.status !== 'deregistered'
     && (retryRepeatsWithdrawal ? transportAvailable : receivingAvailable && !participantBlocked && !receivingBlocked)
 
-  const requestAccess = useCallback(async () => {
+  /** Orders Peppol. From the connect dialog (`inDialog`) a refusal is said in its footer instead of a toast. */
+  const requestAccess = useCallback(async (inDialog = false): Promise<ConnectStep> => {
     setIsRequesting(true)
     try {
       const response = await fetch('/api/settings/peppol/access', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ wants_receiving: wantsReceiving }),
+        // The add-on's price as this page states it: the add-on opens at it or not at all.
+        body: JSON.stringify({ wants_receiving: wantsReceiving, addon_monthly_ore: state?.addon.monthly_ore }),
       })
       const body = await response.json().catch(() => null) as {
-        data?: { plan_required?: boolean; addon_required?: boolean }
+        data?: { plan_required?: boolean; addon_required?: boolean; addon_price_changed?: { monthly_ore: number } }
         error?: { code?: string; message?: string; message_en?: string }
       } | null
       if (!response.ok) throw body?.error ?? new Error()
-      toast(body?.data?.plan_required
+      toast(body?.data?.addon_price_changed
+        ? {
+            title: t('request_addon_price_changed_title'),
+            description: t('request_addon_price_changed_description', { price: formatCurrency(body.data.addon_price_changed.monthly_ore / 100) }),
+          }
+        : body?.data?.plan_required
         ? {
             title: t('request_plan_required_title'),
             description: body.data.addon_required ? t('request_plan_required_addon_description') : t('request_plan_required_description'),
           }
         : body?.data?.addon_required
-          ? { title: t('request_addon_title'), description: t('request_addon_description') }
+          // Asked, not opened: a member is told who can open it; an owner or an admin whose order did not open it waits for us.
+          ? { title: t('request_addon_title'), description: canOpenAddon ? t('request_addon_description') : t('request_addon_member_description') }
           : { title: t('request_sent_title'), description: t('request_sent_description') })
       await load()
+      return 'done'
     } catch (error) {
+      const description = getUserErrorMessage(error, { locale: localeKey })
+      if (inDialog) return { text: description }
       toast({
         title: t('request_failed_title'),
-        description: getUserErrorMessage(error, { locale: localeKey }),
+        description,
         variant: 'destructive',
       })
+      return 'done'
     } finally {
       setIsRequesting(false)
     }
-  }, [load, localeKey, t, toast, wantsReceiving])
+  }, [canOpenAddon, load, localeKey, state?.addon.monthly_ore, t, toast, wantsReceiving])
 
   const toggleReceiving = useCallback(async (next: boolean) => {
     setIsSaving(true)
@@ -234,9 +259,12 @@ export function PeppolReceiveSettings() {
         return receivingBlocked ? t('access_enabled_send') : t('access_enabled_send_only')
       case 'requested':
         if (planRequired || participantBlocked) return null
-        return addonRequired ? t('access_requested_addon') : t('access_requested')
+        if (!addonRequired) return t('access_requested')
+        return canOpenAddon ? t('access_requested_addon_open', addonPrice) : t('access_requested_addon')
       case 'disabled': return t('access_disabled')
-      default: return planRequired ? null : t('access_none', addonPrice)
+      default:
+        if (planRequired) return null
+        return access.included_in_plan ? t('access_none_included') : t('access_none', addonPrice)
     }
   })()
   // What Peppol costs once it is on as the add-on; nothing when it is part of the plan.
@@ -299,6 +327,22 @@ export function PeppolReceiveSettings() {
           {state !== null && transportAvailable && participantBlocked && access?.status !== 'enabled' && (
             <SettingsRowNote className="block min-w-0">{eligibilityText}</SettingsRowNote>
           )}
+          {/* An order that waits for the add-on, at a company that pays: an
+              owner or an admin opens it here, at the price the line states. */}
+          {state !== null && transportAvailable && !participantBlocked && access?.status === 'requested' && addonRequired && !planRequired && canOpenAddon && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+              <Button
+                type="button"
+                variant="outline"
+                className="ml-auto"
+                onClick={() => void requestAccess()}
+                loading={isRequesting}
+                disabled={isRequesting || !canWrite}
+              >
+                {t('addon_open_button', { price: addonPrice.price })}
+              </Button>
+            </div>
+          )}
           {/* A row the operators switched off is not asked for again here:
               the plan would switch it straight back on. */}
           {state !== null && transportAvailable && !participantBlocked && access?.status === 'none' && (
@@ -319,11 +363,17 @@ export function PeppolReceiveSettings() {
                 type="button"
                 variant="outline"
                 className="ml-auto"
-                onClick={() => void requestAccess()}
+                onClick={orderDialog.ask}
                 disabled={isRequesting || !canWrite}
               >
-                {isRequesting ? t('request_sending') : t('request_button')}
+                {t('request_button')}
               </Button>
+              <ConnectDialogSlot
+                dialog={orderDialog}
+                service="peppol"
+                receiving={peppolOrderReceiving({ receivingBlocked, receivingSupported: !!state?.receiving_supported, wantsReceiving })}
+                onContinue={() => requestAccess(true)}
+              />
             </div>
           )}
         </div>

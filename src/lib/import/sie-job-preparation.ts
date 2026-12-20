@@ -1,15 +1,16 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { CreateJournalEntryInput } from '@/types'
+import type { CreateJournalEntryInput, EntityType } from '@/types'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { ORE_ROUNDING_ACCOUNT, roundOre } from '@/lib/money'
 import { buildSIEAccountRows } from './account-sync'
 import { mappingsToMap } from './account-mapper'
 import { collectSIEDimensionUsage } from './sie-dimensions'
 import { buildSIEMigrationAdjustmentEntry, buildSIEOpeningBalanceEntry, prepareSIEVouchers, resolveAccumulatingDimensions, resultClosingMovementsOf, seriesNumberedInOrder, validateIBBalance,
-  type SIEPendingNumberGaps } from './sie-import'
+  SIE_ADJUSTED_SKIP_REASONS, sieBookedBalances, type SIEPendingNumberGaps } from './sie-import'
 import { getEffectiveObjectOpeningBalances, getEffectiveOpeningBalances, hasOpeningBalanceVoucherCandidate, parseSIEFile,
   selectObjectOpeningBalances, type ObjectOpeningBalanceSource } from './sie-parser'
 import { dimensionBagKey } from '@/lib/bookkeeping/dimension-carry'
+import { isResultClosingDay } from '@/lib/bookkeeping/result-closing-day'
 import { dimensionValueSnapshot, emitDimensionValuesCreated, type DimensionValueRow } from '@/lib/dimensions/value-events'
 import { validateEntryDimensions } from '@/lib/bookkeeping/dimension-resolver'
 import { DimensionValidationError } from '@/lib/bookkeeping/dimension-errors'
@@ -57,8 +58,10 @@ interface PreparationTotals {
 export interface SIEAppendCounts { present:number; possibleDuplicatesSkipped:number; possibleDuplicatesIncluded:number }
 
 export async function sieJobRPC<T = unknown>(supabase: SupabaseClient, job: SIEJob, name: string, args: Record<string, unknown> = {}): Promise<T> {
-  if (Buffer.byteLength(JSON.stringify(args), 'utf8') > SIE_LIMITS.chunkBytes) {
-    throw new SIEJobValidationError(`Importsteget ${name} överskrider gränsen på 1 MB. Dela upp filens metadata och försök igen.`)
+  // A saved chunk may be one voucher of voucherBytes, plus the arguments around it.
+  const [maxBytes,limit] = name === 'save_sie_import_chunk' ? [SIE_LIMITS.voucherBytes+1024,'8 MB'] : [SIE_LIMITS.chunkBytes,'1 MB']
+  if (Buffer.byteLength(JSON.stringify(args), 'utf8') > maxBytes) {
+    throw new SIEJobValidationError(`Importsteget ${name} överskrider gränsen på ${limit}. Dela upp filens metadata och försök igen.`)
   }
   const { data, error } = await supabase.rpc(name, { p_company_id: job.company_id, p_import_id: job.id,
     p_worker_id: job.worker_id, p_attempt: job.job_attempt, ...args })
@@ -112,7 +115,8 @@ function reviveVoucher(value: SIEVoucher): SIEVoucher {
  * Source voucher groups per read. The read runs between the worker's last
  * lease renewal and complete_sie_import_job, which needs the 2-minute lease
  * still alive: a 150 000-voucher year has about 750 groups, one request each
- * before. Twenty groups of at most 1 MiB keep a response bounded.
+ * before. Twenty groups of at most 1 MiB, or one voucher each when larger,
+ * keep a response bounded.
  */
 const SOURCE_GROUPS_PER_READ = 20
 
@@ -223,13 +227,14 @@ async function snapshotSource(supabase: SupabaseClient, job: SIEJob, deadline: n
   return snapshot
 }
 
-async function createMetadata(supabase: SupabaseClient, job: SIEJob, snapshot: Snapshot, deadline: number, differenceAccount: string): Promise<boolean> {
+async function createMetadata(supabase: SupabaseClient, job: SIEJob, snapshot: Snapshot, deadline: number, entityType: EntityType): Promise<boolean> {
   const input = jobInput(job)
   // The öresutjämning account (BAS 3740) takes the migration adjustment's öre;
   // the difference account takes the IB imbalance. Both must exist in the
   // chart before the entries post.
-  const extras = [ORE_ROUNDING_ACCOUNT,differenceAccount].map(number => ({ sourceAccount:number,targetAccount:number,sourceName:'',targetName:'',confidence:1,matchType:'exact' as const,isOverride:false }))
-  const rows = buildSIEAccountRows(job.company_id,job.user_id,[...extras,...input.mappings])
+  const extras = [ORE_ROUNDING_ACCOUNT,resultClosingAccounts(entityType).closing].map(number => ({ sourceAccount:number,targetAccount:number,sourceName:'',targetName:'',confidence:1,matchType:'exact' as const,isOverride:false }))
+  // An account outside BAS keeps the file's #SRU code, so the INK2 can file it.
+  const rows = buildSIEAccountRows(job.company_id,job.user_id,[...extras,...input.mappings],{accounts:snapshot.parsed.accounts,entityType})
   for (let n = Number(job.manifest.accountsThrough ?? 0); n < rows.length; n += 100) {
     if (Date.now() > deadline) return false
     await applyMetadata(supabase,job,'accounts',SIE_CHECKPOINTS.accounts+n/100,rows.slice(n,n+100))
@@ -331,7 +336,7 @@ export function toPrepared(input: CreateJournalEntryInput, job: Pick<SIEJob,'id'
  * - the dimension registry refuses a tag. The job writers insert bags
  *   without the engine's registry check, so it is run here, app-side, and
  *   the job books what the direct path books (createOpeningBalanceEntry);
- * - the split IB exceeds one job entry's 2 000 lines / 1 MB, which
+ * - the split IB exceeds one job entry's 20 000 lines / 8 MB, which
  *   chunkSIEEntries would refuse and fail the whole job.
  */
 export async function prepareSIEOpeningBalance(
@@ -369,13 +374,13 @@ export async function prepareSIEJob(supabase: SupabaseClient, job: SIEJob, deadl
   const accountMap = mappingsToMap(input.mappings)
   validateSIEReportingMappings(snapshot.parsed,accountMap,input.options)
   // The IB difference lands on the form's result-closing account (2099 AB,
-  // 2010 EF, 2069 ideell förening): resolved at most once per preparation,
-  // only when the chart extras or the IB entry need it, and sealed in the
-  // manifest so finalize names the account that was actually used.
-  let resolvedDifferenceAccount: Promise<string> | null = null
-  const differenceAccount = () => (resolvedDifferenceAccount ??= resolveCompanyEntityType(supabase,job.company_id)
-    .then(form => resultClosingAccounts(form).closing))
-  if (!job.manifest.metadataComplete && !await createMetadata(supabase,job,snapshot,deadline,await differenceAccount())) return false
+  // 2010 EF, 2069 ideell förening). The form is resolved at most once per
+  // preparation, only when the chart step or the IB entry needs it; the
+  // account is sealed in the manifest so finalize names the one actually used.
+  let resolvedEntityType: Promise<EntityType> | null = null
+  const entityType = () => (resolvedEntityType ??= resolveCompanyEntityType(supabase,job.company_id))
+  const differenceAccount = () => entityType().then(form => resultClosingAccounts(form).closing)
+  if (!job.manifest.metadataComplete && !await createMetadata(supabase,job,snapshot,deadline,await entityType())) return false
   const accountIds = await jobAccountIds(supabase,job)
   const totals: PreparationTotals = job.manifest.preparationTotals as PreparationTotals ?? {
     entries:0,movements:[],skippedSample:[],skippedCounts:{empty:0,unbalanced:0,unmapped:0,singleLine:0,total:0},
@@ -427,9 +432,9 @@ export async function prepareSIEJob(supabase: SupabaseClient, job: SIEJob, deadl
     summary.movements = [...movements]
     // The resultatavslut among this group's vouchers, for the migration
     // adjustment's #RES comparison (resultClosingMovementsOf). The form's
-    // account is only resolved when a voucher falls on the year's last day.
+    // account is only resolved when a voucher falls on a day a closing can.
     const yearEnd = snapshot.parsed.stats.fiscalYearEnd ?? job.fiscal_year_end
-    if (entries.some(entry => entry.date === yearEnd)) {
+    if (entries.some(entry => isResultClosingDay(entry.date,yearEnd))) {
       const closing = resultClosingMovementsOf(entries,yearEnd,await differenceAccount())
       const recorded = new Map(totals.resultClosingMovements ?? [])
       for (const [account,amount] of closing) recorded.set(account,roundOre((recorded.get(account) ?? 0)+amount))
@@ -451,7 +456,7 @@ export async function prepareSIEJob(supabase: SupabaseClient, job: SIEJob, deadl
         skipped.reason === 'single_line' ? 'singleLine' : 'empty'
       totals.skippedCounts[key]++
     }
-    const adjustment = [...totals.skippedSample,...summary.skipped.filter(s=>['unbalanced','unmapped','single_line'].includes(s.reason))]
+    const adjustment = [...totals.skippedSample,...summary.skipped.filter(s=>SIE_ADJUSTED_SKIP_REASONS.has(s.reason))]
     // The complete list remains in immutable group checkpoints. Retain only
     // boundary references needed in the generated voucher's description.
     totals.skippedSample = adjustment.length > 8 ? [adjustment[0],...adjustment.slice().sort((a,b)=>a.date.localeCompare(b.date)).slice(0,1),
@@ -475,8 +480,7 @@ export async function prepareSIEJob(supabase: SupabaseClient, job: SIEJob, deadl
   assertSIEReportingAccounts(movements.keys())
   // Use the globally resolved IB set from the sealed parse, including the
   // explicit absence of IB when a source voucher represents it instead.
-  const parsed = {...snapshot.parsed,openingBalances:job.manifest.effectiveOpeningBalances as ParsedSIEFile['openingBalances']}
-  if (!snapshot.hasCurrentYearIb) parsed.closingBalances = parsed.closingBalances.filter(b => b.yearIndex !== -1)
+  const parsed = sieBookedBalances(snapshot.parsed,job.manifest.effectiveOpeningBalances as ParsedSIEFile['openingBalances'],snapshot.hasCurrentYearIb)
   const finalEntries: SIEPreparedEntry[] = []
   // Every voucher group is prepared: sourceOrdinal is the first ordinal past them.
   const finalOrdinals = sieFinalOrdinals(sourceOrdinal)

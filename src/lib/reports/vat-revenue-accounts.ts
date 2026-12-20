@@ -1,16 +1,35 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
-import { ACCOUNT_TO_BOX, BOX_LABELS, isDeclarationVatAccount, vmbSoldGoodsAccount, type MomsBox } from '@/lib/vat/moms-box-mapping'
+import { ACCOUNT_TO_BOX, BOX_LABELS, isDeclarationVatAccount, isRevenueAccountReadByNumber, vmbBasRate, vmbSalesAccountOf, vmbSoldGoodsAccount, type MomsBox } from '@/lib/vat/moms-box-mapping'
 import { isAccountVatBox, isVatBoxAccount, vatBoxRutaMapping } from '@/lib/vat/account-vat-box'
 import {
   defaultRateForVatTreatment,
   isAccountVatTreatment,
+  isVatTreatmentAllowedForAccountClass,
   NOT_DOMESTIC_SALE,
   resolveVatTreatmentRuta,
   type AccountVatRutaMapping,
 } from '@/lib/vat/account-vat-treatment'
+import type { VmbMarginGroup, VmbRate } from './vat-vmb-forenklad'
 
 const TAXABLE_RATES = [0.25, 0.12, 0.06]
+
+/**
+ * What a class 3 account's momskod says about its revenue: true for momsfri
+ * ('exempt', ruta 42), false for every other revenue momskod (25/12/6 %,
+ * export, omvänd moms, VMB, OSS, trepartshandel, uttag, frivillig uthyrning:
+ * all momspliktig verksamhet), and null when the value is no revenue momskod,
+ * so the account's number decides. The NE-bilaga splits R1 and R2 by it, the
+ * same column this file reads for the momsdeklaration. Ruta 42 also takes some
+ * income of a momspliktig verksamhet without utgående moms (bidrag,
+ * försäkringsersättningar); an account coded momsfri for those lands on R2,
+ * which SKV 282 utgåva 9 allows ("kan du även redovisa intäkter i din
+ * momspliktiga verksamhet i R2 om någon utgående moms inte ska redovisas").
+ */
+export function revenueMomskodIsMomsfri(treatment: string | null | undefined): boolean | null {
+  if (!isAccountVatTreatment(treatment) || !isVatTreatmentAllowedForAccountClass(treatment, 3)) return null
+  return treatment === 'exempt'
+}
 export const RUTA_05_EXCLUDED_ACCOUNTS = new Set([
   '3211', '3212', '3220', '3913',
 ])
@@ -82,6 +101,19 @@ export function resolveEffectiveVatRate(row: VatAccountClassificationRow): numbe
 export function isUnclassifiedRevenueAccount(row: VatAccountClassificationRow): boolean {
   if (accountClassOf(row) !== 3 || isAccountVatTreatment(row.default_vat_treatment)) return false
   return resolveEffectiveVatRate(row) === null
+}
+
+/**
+ * Whether a class 3 account needs a momskod before the declaration can read
+ * it: no momskod, no momssats (configured, or inferred from its number and
+ * name), not summed by its number and not an account without omsättning. The
+ * account's half of revenueAccountsWithoutRuta, which adds the period's
+ * balance: the same resolution fetchDynamicVatAccounts runs, for a caller
+ * that holds the kontoplan and no period (the import's mapping step, the
+ * import result of the books act).
+ */
+export function revenueAccountNeedsVatCode(row: VatAccountClassificationRow): boolean {
+  return isUnclassifiedRevenueAccount(row) && !isRevenueAccountReadByNumber(row.account_number)
 }
 
 /**
@@ -172,17 +204,28 @@ export async function fetchDynamicVatAccounts(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<DynamicVatAccounts> {
-  const rows = await fetchAllRows<DynamicVatAccountRow>(
+  return dynamicVatAccountsFromRows(await fetchDynamicVatAccountRows(supabase, companyId))
+}
+
+/**
+ * The kontoplan rows fetchDynamicVatAccounts classifies, for a caller that
+ * classifies the kontoplan as a change it judges will leave it (an SIE
+ * import's reviewed momskoder).
+ */
+export async function fetchDynamicVatAccountRows(
+  supabase: SupabaseClient,
+  companyId: string,
+): Promise<DynamicVatAccountRow[]> {
+  return fetchAllRows<DynamicVatAccountRow>(
     ({ from, to }) => supabase.from('chart_of_accounts')
       .select('account_number, account_name, account_class, default_vat_rate, default_vat_treatment, vat_box')
       .eq('company_id', companyId)
       // Class 2 rides along for the 26xx momsruta override (vat_box); every
-      // other class-2 row is dropped in the loop below.
+      // other class-2 row is dropped in dynamicVatAccountsFromRows.
       .in('account_class', [2, 3, 4, 5, 6])
       .order('account_number', { ascending: true })
       .range(from, to),
   )
-  return dynamicVatAccountsFromRows(rows)
 }
 
 /**
@@ -277,4 +320,27 @@ function addVmbSoldGoodsAccounts(result: DynamicVatAccounts): void {
     result.mappingByAccount.set(soldGoods, { box: 'ruta07', side: 'credit' })
     result.accounts.push(soldGoods)
   }
+}
+
+/**
+ * Each ruta 07 account's margin group under förenklad vinstmarginalbeskattning
+ * (./vat-vmb-forenklad.ts): margins are set off, and an excess carried, only
+ * within one momssats (ML 2023:200 20 kap. 14 and 15 §§). The momssats set on
+ * the account (`statedRate`) counts, else the one BAS names it by (vmbBasRate,
+ * 3211: 25 %), else the account is a group of its own. A sold-goods account
+ * (4211) joins the group of the sales account it is costed for.
+ */
+export function vmbMarginGroups(
+  ruta07Accounts: readonly string[],
+  statedRate: (account: string) => VmbRate | null,
+): Map<string, VmbMarginGroup> {
+  const groupOf = (salesAccount: string): VmbMarginGroup => {
+    const rate = statedRate(salesAccount) ?? vmbBasRate(salesAccount)
+    return rate === null
+      ? { key: `konto:${salesAccount}`, rate: null }
+      : { key: `sats:${Math.round(rate * 100)}`, rate }
+  }
+  const groups = new Map<string, VmbMarginGroup>()
+  for (const account of ruta07Accounts) groups.set(account, groupOf(vmbSalesAccountOf(account) ?? account))
+  return groups
 }

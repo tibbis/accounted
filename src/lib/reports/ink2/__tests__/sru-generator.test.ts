@@ -60,6 +60,12 @@ function makeDeclaration(overrides?: Partial<INK2Declaration>): INK2Declaration 
       '7754': 0,
       '7654': 0,
       '7673': 0,
+      '7755': 0,
+      '7656': 0,
+      '7658': 0,
+      '7757': 0,
+      '7758': 0,
+      '7660': 0,
       '7763': 0,
       '7671': 0,
       '7672': 0,
@@ -75,7 +81,11 @@ function makeDeclaration(overrides?: Partial<INK2Declaration>): INK2Declaration 
       operatingResult: 305000,
       aretsResultat: 302000,
     },
+    resultWithOre: 302000,
+    resultNotInEquity: 0,
     arsredovisningUpplysningar: { uppdragstagare: null, revision: null },
+    confirmedFigures: [],
+    shareSales: { sales: [], figures: [], lossNotDeducted: 0 },
     companyInfo: {
       companyName: 'Test AB',
       entityType: 'aktiebolag',
@@ -459,3 +469,73 @@ function extractBlock(content: string, blockPrefix: string): string {
   const match = content.match(regex)
   return match ? match[0] : ''
 }
+
+describe('INK2 SRU Generator: 1.16 Underlag för skattereduktion gåva (1581)', () => {
+  const gava = (confirmed: number | null) => ({
+    code: '1581' as const,
+    blankett: 'INK2' as const,
+    ruta: '1.16',
+    label: 'Underlag för skattereduktion gåva',
+    guidance: '',
+    proposal: null,
+    accounts: [],
+    assets: [],
+    withoutPlan: [],
+    confirmed,
+  })
+  const year2026 = (confirmed: number | null) => {
+    const base = makeDeclaration({ confirmedFigures: [gava(confirmed)] })
+    return {
+      ...base,
+      fiscalYear: { ...base.fiscalYear, start: '2026-01-01', end: '2026-12-31' },
+      ink2: { ...base.ink2, '7011': '20260101', '7012': '20261231' },
+      ink2s: { ...base.ink2s, '7011': '20260101', '7012': '20261231' },
+      ink2r: { ...base.ink2r, '7011': '20260101', '7012': '20261231' },
+    } as INK2Declaration
+  }
+
+  it('writes the saved amount on the first page, in the 2026P4 edition', () => {
+    const sru = generateSRUSubmission(year2026(25_000)).blanketterSru
+    expect(extractBlock(sru, 'INK2-')).toContain('#UPPGIFT 1581 25000')
+    expect(extractBlock(sru, 'INK2S')).not.toContain('1581')
+  })
+
+  it('writes nothing for no amount or 0', () => {
+    for (const confirmed of [null, 0]) {
+      expect(generateSRUSubmission(year2026(confirmed)).blanketterSru).not.toContain('#UPPGIFT 1581')
+    }
+  })
+})
+
+describe('INK2 SRU Generator: sales of shares (4.7 and 4.8 a/c)', () => {
+  it('writes 4.7 a, b, e, f and 4.8 a, c on INK2S in the form\'s order, between 4.6d and 4.9', () => {
+    const base = makeDeclaration()
+    const sru = generateSRUSubmission(
+      makeDeclaration({
+        ink2s: {
+          ...base.ink2s,
+          '7673': 1_000,
+          '7755': 30_000,
+          '7656': 200_000,
+          '7658': 30_000,
+          '7757': 30_000,
+          '7758': 5_000,
+          '7660': 1_000,
+          '7666': 2_000,
+        },
+      }),
+    ).blanketterSru
+    const ink2s = sru.slice(sru.indexOf('#BLANKETT INK2S-'))
+    const codes = [...ink2s.matchAll(/#UPPGIFT (\d+) /g)].map((m) => m[1])
+    expect(codes.filter((code) => ['7673', '7755', '7656', '7658', '7757', '7758', '7660', '7666'].includes(code))).toEqual([
+      '7673', '7755', '7656', '7658', '7757', '7758', '7660', '7666',
+    ])
+    expect(ink2s).toContain('#UPPGIFT 7656 200000')
+  })
+
+  it('writes none of them at 0', () => {
+    const sru = generateSRUSubmission(makeDeclaration()).blanketterSru
+    expect(sru).not.toMatch(/#UPPGIFT (7755|7656|7658|7757|7758|7660) /)
+  })
+})
+

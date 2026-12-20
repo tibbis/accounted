@@ -2,7 +2,12 @@
 
 import { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import SIEJobProgress from '@/components/import/SIEJobProgress'
+import SIEBatchFiles, { type SIEBatchProgress } from '@/components/import/SIEBatchFiles'
+import { mergeSIEBatchMappings, planSIEBatch, sieBatchIssues, sieBatchNextFileRefusal, sieBatchPreview, sieBatchYearOpenedOff, type SIEBatchFile, type SIEBatchRefusal } from '@/lib/import/sie-batch'
+import { resultTransferAccounts } from '@/lib/import/sie-result-transfer-shape'
+import { useUnsavedChanges } from '@/lib/hooks/use-unsaved-changes'
 import { ImportWizardRail } from '@/components/import/ImportWizardRail'
+import { useInitialFile } from '@/components/import/use-initial-file'
 import { useOpenPaymentsAvailability } from '@/components/bank-feed/use-open-payments-availability'
 import { uploadSIEFile } from '@/lib/import/sie-job-client'
 import { describeImportResponseFailure, formatImportFailure } from '@/lib/import/import-failure'
@@ -10,6 +15,7 @@ import { legacyNotices, type ImportNotice } from '@/lib/import/notices'
 import { parseCsvDataEntity, type CsvDataEntity } from '@/lib/import/register-import-link'
 import { fetchAccounts } from '@/lib/reference-data/fetchers'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
+import Link from 'next/link'
 import { useSearchParams, useRouter } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
@@ -18,23 +24,12 @@ import { HelpPopover } from '@/components/ui/help-popover'
 import { AttnLine } from '@/components/ui/attn-line'
 import { SegmentedControl } from '@/components/ui/segmented-control'
 import { EmptyState } from '@/components/ui/empty-state'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import {
-  ArrowDownTrayIcon,
   ArrowLeftIcon,
-  ArrowUpTrayIcon,
   BuildingLibraryIcon,
-  ChevronRightIcon,
   CreditCardIcon,
   ShoppingBagIcon,
   ShoppingCartIcon,
@@ -44,8 +39,7 @@ import { cn, formatDate } from '@/lib/utils'
 import { LIST_BLEED_CLASS } from '@/components/ui/dry-table-classes'
 import { createClient } from '@/lib/supabase/client'
 import { fetchSessionUser } from '@/lib/auth/session-client'
-import { useCompany, useCapability } from '@/contexts/CompanyContext'
-import { CAPABILITY } from '@/lib/entitlements/keys'
+import { useCompany } from '@/contexts/CompanyContext'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { getSettingsPanel } from '@/lib/extensions/settings-panel-registry'
 
@@ -62,7 +56,7 @@ import type { BankFileExecuteOptions } from '@/components/import/BankFileConfirm
 import type { FileAccountMatch } from '@/lib/cash-accounts/file-account'
 import { isCardCashAccount } from '@/lib/cash-accounts/card-ledger'
 import { cardStatementPrintsPurchasesAsPlus, flipCardStatementSigns } from '@/lib/import/bank-file/card-statement'
-import { useCashAccounts } from '@/lib/reference-data/hooks'
+import { useCashAccounts, useCompanySettings } from '@/lib/reference-data/hooks'
 import { Label } from '@/components/ui/label'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import type { SkattekontoFileParseResult } from '@/lib/import/skattekonto-file/types'
@@ -81,6 +75,7 @@ import {
   applyVatTreatmentReviewAll,
   enrichChangedAccountMappingWithVat,
   enrichAccountMappingsWithVat,
+  vatReviewForRegistration,
 } from '@/lib/import/account-vat-treatment'
 import {
   applySourceChartCsv,
@@ -93,12 +88,11 @@ import type { TheaterModel } from '@/lib/import/theater-model'
 import type { BASAccount } from '@/types'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import dynamic from 'next/dynamic'
-import { FiscalYearSelector } from '@/components/common/FiscalYearSelector'
-import { FullArchiveDialog } from '@/components/import/FullArchiveDialog'
-import CloudBackupCard from '@/extensions/general/cloud-backup/components/CloudBackupCard'
-import { useViewerLock, ViewerLock } from '@/components/ui/viewer-lock'
+import { ImportDropZone, type ImportDropTarget } from '@/components/import/ImportDropZone'
+import { ImportRow, LogoChip } from '@/components/import/ImportRow'
+import { MIGRATION_PROVIDERS } from '@/lib/providers/catalog'
+import { useViewerLock } from '@/components/ui/viewer-lock'
 import BankSyncStatusChip from '@/components/transactions/BankSyncStatusChip'
-import { useExportDownload } from '@/lib/hooks/use-export-download'
 
 const MigrationWizard = dynamic(
   () => import('@/components/extensions/general/ArcimMigrationWorkspace'),
@@ -130,6 +124,7 @@ const BankFileConfirmStep = dynamic(() => import('@/components/import/BankFileCo
 const BankFileResultStep = dynamic(() => import('@/components/import/BankFileResultStep'), { loading: ImportStepLoading })
 const BankDepositSpecStep = dynamic(() => import('@/components/import/BankDepositSpecStep'), { loading: ImportStepLoading })
 const KustomSettlementImport = dynamic(() => import('@/components/import/KustomSettlementImport'), { loading: ImportStepLoading })
+const ApiOrderStoresPanel = dynamic(() => import('@/components/orders/ApiOrderStoresPanel'), { loading: ImportStepLoading })
 const OpeningBalanceUploadStep = dynamic(() => import('@/components/import/OpeningBalanceUploadStep'), { loading: ImportStepLoading })
 const OpeningBalanceColumnMappingStep = dynamic(() => import('@/components/import/OpeningBalanceColumnMappingStep'), { loading: ImportStepLoading })
 const OpeningBalanceEditStep = dynamic(() => import('@/components/import/OpeningBalanceEditStep'), { loading: ImportStepLoading })
@@ -170,8 +165,15 @@ const BANK_STEP_LABELS: Record<BankFileStep, string> = {
   result: 'Resultat',
 }
 
-function BankFileImportWizard({ onBack }: { onBack: () => void }) {
+function BankFileImportWizard({ onBack, initialFile, onInitialFileTaken }: {
+  onBack: () => void
+  /** A file the import page's drop zone handed over: read as if dropped here. */
+  initialFile?: File | null
+  /** Called once initialFile is being read. */
+  onInitialFileTaken?: () => void
+}) {
   const { toast } = useToast()
+  const t = useTranslations('import')
   const tTx = useTranslations('transactions')
   const { company } = useCompany()
   const wizardSearch = useSearchParams()
@@ -181,7 +183,7 @@ function BankFileImportWizard({ onBack }: { onBack: () => void }) {
   // because a card statement's sign is flipped before the preview
   // (lib/import/bank-file/card-statement.ts). ?account=<card id> preselects
   // it (the add-card dialog lands here).
-  const { cashAccounts } = useCashAccounts({ enabledOnly: true })
+  const { cashAccounts, isLoading: cashAccountsLoading } = useCashAccounts({ enabledOnly: true })
   const cards = useMemo(() => cashAccounts.filter(isCardCashAccount), [cashAccounts])
   const [cardTargetId, setCardTargetId] = useState<string | null>(() => wizardSearch.get('account'))
   const cardTarget = useMemo(() => cards.find((card) => card.id === cardTargetId) ?? null, [cards, cardTargetId])
@@ -415,6 +417,17 @@ function BankFileImportWizard({ onBack }: { onBack: () => void }) {
     }
   }, [toast, checkDuplicates, cardTarget, checkCardStatement])
 
+  // A file handed over by the import page's drop zone. A company with cards
+  // says what the file is for first: a card statement's signs are flipped
+  // before the preview, so the target stands before the file is read.
+  const [heldFile, setHeldFile] = useState<File | null>(null)
+  const hasCards = cards.length > 0
+  const readInitialFile = useCallback((file: File) => {
+    if (hasCards) setHeldFile(file)
+    else void handleFileSelect(file)
+  }, [hasCards, handleFileSelect])
+  useInitialFile(initialFile, readInitialFile, { ready: !cashAccountsLoading, onTaken: onInitialFileTaken })
+
   const handleColumnMappingConfirm = useCallback(async (mapping: GenericCSVColumnMapping) => {
     // Re-parse with mapping via the generic CSV parser
     const { parseGenericCSV } = await import('@/lib/import/bank-file/formats/generic-csv')
@@ -545,7 +558,20 @@ function BankFileImportWizard({ onBack }: { onBack: () => void }) {
         </div>
       )}
 
-      {bankStep === 'upload' && !depositSpecFile && (
+      {bankStep === 'upload' && !depositSpecFile && heldFile && (
+        <div>
+          <Button
+            onClick={() => {
+              setHeldFile(null)
+              void handleFileSelect(heldFile)
+            }}
+          >
+            <span data-ph-mask="">{t('bank_read_held_file', { name: heldFile.name })}</span>
+          </Button>
+        </div>
+      )}
+
+      {bankStep === 'upload' && !depositSpecFile && !heldFile && (
         <BankFileUploadStep
           onFileSelect={handleFileSelect}
           isLoading={bankIsLoading}
@@ -629,7 +655,13 @@ const SKATTEKONTO_STEP_LABELS: Record<SkattekontoFileStep, string> = {
   result: 'Resultat',
 }
 
-function SkattekontoImportWizard({ onBack }: { onBack: () => void }) {
+function SkattekontoImportWizard({ onBack, initialFile, onInitialFileTaken }: {
+  onBack: () => void
+  /** A file the import page's drop zone handed over: read as if dropped here. */
+  initialFile?: File | null
+  /** Called once initialFile is being read. */
+  onInitialFileTaken?: () => void
+}) {
   const { toast } = useToast()
   const t = useTranslations('import')
 
@@ -684,6 +716,8 @@ function SkattekontoImportWizard({ onBack }: { onBack: () => void }) {
     },
     [t],
   )
+
+  useInitialFile(initialFile, handleFileSelect, { onTaken: onInitialFileTaken })
 
   const handleExecute = useCallback(async () => {
     if (!parseResult) return
@@ -784,6 +818,24 @@ function SkattekontoImportWizard({ onBack }: { onBack: () => void }) {
 // SIE Import Wizard (unchanged, extracted into component)
 // ============================================================
 
+/** The parse route's refusal body, as far as the wizard reads it. */
+type ParseRefusalBody = { error?: { code?: string; details?: { importId?: string; errors?: string[]; warnings?: string[] } } }
+
+/** Why the picked files cannot be imported together, naming the file. */
+function batchRefusalText(batchT: ReturnType<typeof useTranslations<'import.sie_batch'>>, refusal: SIEBatchRefusal): string {
+  switch (refusal.reason) {
+    case 'no_fiscal_year': return batchT('refused_no_fiscal_year', { filename: refusal.filename })
+    case 'fiscal_year_refused': return batchT('refused_fiscal_year', { filename: refusal.filename, message: refusal.message })
+    case 'existing_import': return batchT('refused_existing_import', { filename: refusal.filename })
+    case 'overlapping_years': return batchT('refused_overlapping_years', { first: refusal.filenames[0], second: refusal.filenames[1] })
+    case 'missing_year': return batchT('refused_missing_year', { first: refusal.filenames[0], second: refusal.filenames[1],
+      from: formatDate(refusal.from), to: formatDate(refusal.to) })
+    case 'different_organisations': return batchT('refused_different_organisations', { first: refusal.filenames[0], second: refusal.filenames[1] })
+    case 'opening_balance_differs': return batchT('refused_opening_balance', { filename: refusal.filename })
+    case 'not_carried_forward': return batchT('refused_not_carried_forward', { filename: refusal.filename })
+  }
+}
+
 function SIEImportWizard({
   onBack,
   onOpenManualOpeningBalances,
@@ -807,7 +859,7 @@ function SIEImportWizard({
   const [step, setStep] = useState<ImportWizardStep>('upload')
   const [isLoading, setIsLoading] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [errorType, setErrorType] = useState<'duplicate' | 'duplicate_period' | 'validation' | 'parse' | 'network' | undefined>()
+  const [errorType, setErrorType] = useState<'duplicate' | 'duplicate_period' | 'validation' | 'parse' | 'network' | 'batch' | undefined>()
   const [validationErrors, setValidationErrors] = useState<string[]>([])
   const [validationWarnings, setValidationWarnings] = useState<string[]>([])
   const [duplicateImportId, setDuplicateImportId] = useState<string | null>(null)
@@ -840,6 +892,31 @@ function SIEImportWizard({
   const [seriesMap,setSeriesMap] = useState<Record<string,string>>({})
   const [appendPlan,setAppendPlan] = useState<SIEAppendPlan | null>(null)
   const [storagePath,setStoragePath] = useState<string|null>(null)
+  // Several files picked at once (sie-batch.ts): the files oldest first, and
+  // how far their import has come. The first file is the lead: the state
+  // above (file, storagePath, preview) is its, and drives the one review.
+  const [batch,setBatch] = useState<SIEBatchFile[]|null>(null)
+  const [batchProgress,setBatchProgress] = useState<SIEBatchProgress|null>(null)
+  const [batchResults,setBatchResults] = useState<ImportResult[]>([])
+  // What the review decided, sent again with every later file.
+  const batchSubmission = useRef<{ mappings: string; options: string }|null>(null)
+  // A run belongs to the wizard that started it: leaving the wizard or
+  // starting over ends it, and a later file still being read is not sent.
+  const batchRun = useRef(0)
+  useEffect(() => { const run = batchRun; return () => { run.current++ } }, [])
+  // The jobs whose completion moved the run on: a job reported completed
+  // again (its poll started over) never starts the next file twice.
+  const batchHandledJobs = useRef(new Set<string>())
+  // A file of the batch is on its way to the server: closing the tab now
+  // leaves it and the files after it unsent.
+  const [batchSending,setBatchSending] = useState(false)
+  // The legal form's omföring accounts: the one difference a later year may
+  // open on without its own review (sieBatchNextFileRefusal).
+  const { company: activeCompany } = useCompany()
+  const { settings: companySettings } = useCompanySettings()
+  const vatRegistered = companySettings?.vat_registered
+  const resultAccounts = useMemo(() => activeCompany ? resultTransferAccounts(activeCompany.entity_type) : null, [activeCompany])
+  const batchT = useTranslations('import.sie_batch')
   const flowT = useTranslations('import.sie_flow')
   const locale = useLocale() === 'en' ? 'en' : 'sv'
   const stepLabel = (s: ImportWizardStep) => flowT(`step_${s}`)
@@ -858,8 +935,11 @@ function SIEImportWizard({
   )
   const leavesOutUnused = onlyUsedAccounts && unusedSourceAccounts.size > 0
   const effectiveMappings = useMemo(
-    () => (leavesOutUnused ? mappings.filter((m) => !unusedSourceAccounts.has(m.sourceAccount)) : mappings),
-    [leavesOutUnused, mappings, unusedSourceAccounts],
+    () => vatReviewForRegistration(
+      leavesOutUnused ? mappings.filter((m) => !unusedSourceAccounts.has(m.sourceAccount)) : mappings,
+      vatRegistered,
+    ),
+    [leavesOutUnused, mappings, unusedSourceAccounts, vatRegistered],
   )
   const effectivePreview = useMemo(() => {
     if (!preview || !leavesOutUnused) return preview
@@ -884,8 +964,78 @@ function SIEImportWizard({
     : ['upload', 'preview', 'review', 'result']
 
 
-  const handleFileSelect = useCallback(async (selectedFile: File) => {
+  // One file to the archive and through the parse route.
+  const readSIEUpload = useCallback(async (selectedFile: File) => {
+    const uploadedPath = await uploadSIEFile(selectedFile)
+    const formData = new FormData()
+    formData.append('storagePath',uploadedPath)
+    formData.append('filename',selectedFile.name)
+    const res = await fetch('/api/import/sie/parse', {
+      method: 'POST',
+      body: formData,
+    })
+    return { ok: res.ok, data: await res.json(), storagePath: uploadedPath }
+  }, [])
+
+  // The parse route's refusal, on the upload step. A file of several is
+  // named; an earlier import of it is named only, since replacing it is that
+  // file's own import.
+  const showParseRefusal = useCallback((data: ParseRefusalBody, filename: string | null) => {
+    const code = data?.error?.code
+    const reason = getErrorMessage(data, { locale })
+    const message = filename ? `${filename}: ${reason}` : reason
+    const details = data?.error?.details ?? {}
+    if (code === 'SIE_DUPLICATE_FILE' || code === 'SIE_DUPLICATE_PERIOD') {
+      const isPeriod = code === 'SIE_DUPLICATE_PERIOD'
+      setErrorType(isPeriod ? 'duplicate_period' : 'duplicate')
+      setError(message)
+      if (details.importId && !filename) {
+        setDuplicateImportId(details.importId)
+      }
+      toast({
+        title: isPeriod ? flowT('duplicate_period_title') : flowT('duplicate_file_title'),
+        description: message,
+        variant: 'destructive',
+      })
+    } else if (code === 'SIE_PARSE_VALIDATION_FAILED') {
+      setErrorType('validation')
+      setError(message)
+      setValidationErrors(details.errors || [])
+      setValidationWarnings(details.warnings || [])
+      toast({
+        title: flowT('validation_title'),
+        description: flowT('validation_description', { count: (details.errors || []).length }),
+        variant: 'destructive',
+      })
+    } else {
+      setErrorType('parse')
+      setError(message)
+      toast({ title: flowT('parse_failed_title'), description: message, variant: 'destructive' })
+    }
+  }, [toast, flowT, locale])
+
+  const showReadFailure = useCallback((err: unknown) => {
+    const isNetworkError = err instanceof TypeError && (err.message === 'Failed to fetch' || err.message.includes('NetworkError'))
+    const message = isNetworkError
+      ? flowT('network_error')
+      : getErrorMessage(err, { locale })
+    setErrorType(isNetworkError ? 'network' : 'parse')
+    setError(message)
+    toast({ title: isNetworkError ? flowT('network_error_title') : flowT('error_title'), description: message, variant: 'destructive' })
+  }, [toast, flowT, locale])
+
+  // What the year already holds, and what to do with it, belong to the file
+  // just read. Kept for the next file, they went with another year: a file
+  // without an import was sent as a replacement of the one picked before it.
+  const resetExistingYear = useCallback((mode: ExistingYearMode = 'append') => {
+    setDuplicateImportId(null); setExistingYearMode(mode); setAppendOnly(false)
+    setIncludePossibleDuplicates(false); setSeriesMap({}); setAppendPlan(null)
+  }, [])
+
+  const handleFileSelect = useCallback(async (selectedFile: File, existingYear?: ExistingYearMode) => {
     setFile(selectedFile)
+    resetExistingYear(existingYear)
+    setBatch(null)
     setError(null)
     setErrorType(undefined)
     setValidationErrors([])
@@ -893,54 +1043,11 @@ function SIEImportWizard({
     setIsLoading(true)
 
     try {
-      const formData = new FormData()
-      const uploadedPath = await uploadSIEFile(selectedFile)
+      const { ok, data, storagePath: uploadedPath } = await readSIEUpload(selectedFile)
       setStoragePath(uploadedPath)
-      formData.append('storagePath',uploadedPath)
-      formData.append('filename',selectedFile.name)
 
-      const res = await fetch('/api/import/sie/parse', {
-        method: 'POST',
-        body: formData,
-      })
-
-      const data = await res.json()
-
-      if (!res.ok) {
-        const code = data?.error?.code as string | undefined
-        const message = getErrorMessage(data, { locale })
-        const details = (data?.error?.details ?? {}) as {
-          importId?: string
-          errors?: string[]
-          warnings?: string[]
-        }
-        if (code === 'SIE_DUPLICATE_FILE' || code === 'SIE_DUPLICATE_PERIOD') {
-          const isPeriod = code === 'SIE_DUPLICATE_PERIOD'
-          setErrorType(isPeriod ? 'duplicate_period' : 'duplicate')
-          setError(message)
-          if (details.importId) {
-            setDuplicateImportId(details.importId)
-          }
-          toast({
-            title: isPeriod ? flowT('duplicate_period_title') : flowT('duplicate_file_title'),
-            description: message,
-            variant: 'destructive',
-          })
-        } else if (code === 'SIE_PARSE_VALIDATION_FAILED') {
-          setErrorType('validation')
-          setError(message)
-          setValidationErrors(details.errors || [])
-          setValidationWarnings(details.warnings || [])
-          toast({
-            title: flowT('validation_title'),
-            description: flowT('validation_description', { count: (details.errors || []).length }),
-            variant: 'destructive',
-          })
-        } else {
-          setErrorType('parse')
-          setError(message)
-          toast({ title: flowT('parse_failed_title'), description: message, variant: 'destructive' })
-        }
+      if (!ok) {
+        showParseRefusal(data, null)
         return
       }
 
@@ -962,7 +1069,7 @@ function SIEImportWizard({
       setIssues(data.parsed.issues)
       setSieAccounts(data.parsed.accounts)
 
-      const accounts = await fetchAccounts(false).catch(() => null)
+      const accounts = await fetchAccounts(false).catch(() => null) // null: the chart could not be read; the error below says so
       if (!accounts) {
         const message = flowT('chart_load_failed')
         setErrorType('parse')
@@ -989,17 +1096,86 @@ function SIEImportWizard({
         }),
       })
     } catch (err) {
-      const isNetworkError = err instanceof TypeError && (err.message === 'Failed to fetch' || err.message.includes('NetworkError'))
-      const message = isNetworkError
-        ? flowT('network_error')
-        : getErrorMessage(err, { locale })
-      setErrorType(isNetworkError ? 'network' : 'parse')
-      setError(message)
-      toast({ title: isNetworkError ? flowT('network_error_title') : flowT('error_title'), description: message, variant: 'destructive' })
+      showReadFailure(err)
     } finally {
       setIsLoading(false)
     }
-  }, [toast, flowT, locale])
+  }, [toast, flowT, readSIEUpload, resetExistingYear, showParseRefusal, showReadFailure])
+
+  // Several files at once: a company's fiscal years, read one after another,
+  // then reviewed once and imported oldest first (sie-batch.ts).
+  const handleFilesSelect = useCallback(async (selected: File[]) => {
+    if (selected.length === 1) {
+      await handleFileSelect(selected[0])
+      return
+    }
+    setFile(null)
+    resetExistingYear()
+    setBatch(null)
+    setError(null)
+    setErrorType(undefined)
+    setValidationErrors([])
+    setValidationWarnings([])
+    setIsLoading(true)
+
+    try {
+      const read: { file: File; batchFile: SIEBatchFile }[] = []
+      for (const selectedFile of selected) {
+        const { ok, data, storagePath: uploadedPath } = await readSIEUpload(selectedFile)
+        if (!ok) {
+          showParseRefusal(data, selectedFile.name)
+          return
+        }
+        read.push({ file: selectedFile, batchFile: {
+          filename: selectedFile.name,
+          storagePath: uploadedPath,
+          preview: data.preview,
+          mappings: data.mappings,
+          issues: data.parsed.issues,
+          existingImportId: data.existingImport?.id ?? null,
+        } })
+      }
+      const plan = planSIEBatch(read.map((r) => r.batchFile))
+      if (plan.refusal) {
+        const message = batchRefusalText(batchT, plan.refusal)
+        setErrorType('batch')
+        setError(message)
+        toast({ title: batchT('refused_title'), description: message, variant: 'destructive' })
+        return
+      }
+
+      const accounts = await fetchAccounts(false).catch(() => null) // null is answered below: chart_load_failed
+      if (!accounts) {
+        const message = flowT('chart_load_failed')
+        setErrorType('parse')
+        setError(message)
+        toast({ title: flowT('error_title'), description: message, variant: 'destructive' })
+        return
+      }
+      const lead = plan.ordered[0]
+      const merged = enrichAccountMappingsWithVat(mergeSIEBatchMappings(plan.ordered), accounts)
+      setBatch(plan.ordered)
+      setFile(read.find((r) => r.batchFile === lead)!.file)
+      setStoragePath(lead.storagePath)
+      setPreview(sieBatchPreview(plan.ordered, merged, new Set(accounts.map((a) => a.account_number))))
+      setIssues(sieBatchIssues(plan.ordered))
+      setBasAccounts(accounts)
+      setMappings(merged)
+      sourceChartPick.current++
+      setSourceChart(null)
+
+      setStep('preview')
+
+      toast({
+        title: batchT('parsed_title', { count: plan.ordered.length }),
+        description: batchT('parsed_description'),
+      })
+    } catch (err) {
+      showReadFailure(err)
+    } finally {
+      setIsLoading(false)
+    }
+  }, [toast, flowT, batchT, handleFileSelect, readSIEUpload, resetExistingYear, showParseRefusal, showReadFailure])
 
   // Back from the manual opening balances (crm#1374): without this the file
   // was dropped and the year kept only its IB. Read again, the vouchers now
@@ -1022,10 +1198,7 @@ function SIEImportWizard({
   },[showJob, locale])
 
   const handleReplace = useCallback(async (_importId:string) => {
-    setExistingYearMode('replace')
-    setDuplicateImportId(null)
-    setError(null)
-    if (file) await handleFileSelect(file)
+    if (file) await handleFileSelect(file, 'replace')
   },[file,handleFileSelect])
 
   const handleMappingChange = useCallback((sourceAccount: string, targetAccount: string, targetName: string) => {
@@ -1067,8 +1240,8 @@ function SIEImportWizard({
   }, [])
 
   const handleConfirmAllVatTreatments = useCallback(() => {
-    setMappings((prev) => applyVatTreatmentReviewAll(prev))
-  }, [])
+    setMappings((prev) => applyVatTreatmentReviewAll(prev, vatRegistered))
+  }, [vatRegistered])
 
   // The source system's chart export, when the user has one. SIE4 carries no
   // momskoder, so without it the mapping step can only guess from the account
@@ -1191,7 +1364,7 @@ function SIEImportWizard({
       // New accounts exist now: refresh every cached chart (pickers app-wide)
       // and re-read the full chart for the VAT review below.
       await invalidateReferenceData('ref:accounts')
-      const accounts = await fetchAccounts(false).catch(() => null)
+      const accounts = await fetchAccounts(false).catch(() => null) // null: the chart could not be read; the toast below says so
       if (!accounts) {
         toast({ title: flowT('create_accounts_failed'), description: flowT('chart_load_failed'), variant: 'destructive' })
         return
@@ -1241,6 +1414,10 @@ function SIEImportWizard({
 
   const handleExecuteImport = useCallback(async (options: ImportExecuteOptions) => {
     if (!file) { setError(flowT('no_file')); return }
+    // A later year of a batch with no fiscal year in Accounted would be
+    // refused only after the years before it are booked.
+    const yearToCreate = !options.createFiscalPeriod ? batch?.slice(1).find((f) => f.preview.fiscalYear?.verdict === 'create') : undefined
+    if (yearToCreate) { setError(batchT('needs_fiscal_year', { filename: yearToCreate.filename })); return }
     if (!storagePath) {
       const message = flowT('reupload_required')
       setError(message)
@@ -1255,15 +1432,18 @@ function SIEImportWizard({
       const formData = new FormData()
       formData.append('storagePath',storagePath)
       formData.append('filename',file.name)
-      formData.append('mappings', JSON.stringify(effectiveMappings))
+      const submittedMappings = JSON.stringify(effectiveMappings)
+      formData.append('mappings', submittedMappings)
       const mode: ExistingYearMode = duplicateImportId ? existingYearMode : 'block'
-      formData.append('options', JSON.stringify({...options,onExistingPeriod:mode,
+      if (batch) setBatchSending(true)
+      const submittedOptions = JSON.stringify({...options,onExistingPeriod:mode,
         supersedesImportId:mode === 'replace' ? duplicateImportId : undefined,
         // An append books what its plan showed: series-less vouchers under B,
         // moved by the plan's series map, so the review step's series stays out (crm#1751).
         ...(mode === 'append' ? { voucherSeries: undefined, includePossibleDuplicates,
           ...(Object.keys(seriesMap).length ? { seriesMap } : {}) } : {}),
-        ...(leavesOutUnused ? { onlyUsedAccounts: true } : {})}))
+        ...(leavesOutUnused ? { onlyUsedAccounts: true } : {})})
+      formData.append('options', submittedOptions)
 
       const res = await fetch('/api/import/sie/execute', { method: 'POST', body: formData })
       const data = await res.json()
@@ -1279,6 +1459,17 @@ function SIEImportWizard({
         toast({ title: flowT('import_aborted'), description: failure.message, variant: 'destructive' })
         return
       }
+      // A batch's later files go with the same answers (sie-batch.ts): a
+      // batch never holds a year with an import, so every one is a 'block'.
+      // Its jobs stay out of the URL: the page remounts this wizard on a new
+      // ?job=, which would drop the files still to come.
+      if (batch) {
+        batchSubmission.current = { mappings: submittedMappings, options: submittedOptions }
+        setBatchProgress({ imported: [], stopped: false, reason: null })
+        setBatchResults([])
+        setJobId(data.data.importId)
+        return
+      }
       showJob(data.data.importId)
     } catch (err) {
       const isNetworkError = err instanceof TypeError && (err.message === 'Failed to fetch' || err.message.includes('NetworkError'))
@@ -1289,31 +1480,118 @@ function SIEImportWizard({
       toast({ title: flowT('import_aborted'), description: msg, variant: 'destructive' })
     } finally {
       setIsLoading(false)
+      setBatchSending(false)
     }
-  }, [file, effectiveMappings, leavesOutUnused, storagePath, existingYearMode, includePossibleDuplicates, seriesMap, duplicateImportId, showJob, toast, flowT, locale])
+  }, [file, batch, batchT, effectiveMappings, leavesOutUnused, storagePath, existingYearMode, includePossibleDuplicates, seriesMap, duplicateImportId, showJob, toast, flowT, locale])
+
+  // The next file of a batch, with the answers the review gave the first.
+  // Read again first, now that the year before it is in the books, its
+  // opening balance measured through the review's mappings: what a one-file
+  // import would show and ask about before booking stops the run
+  // (sieBatchNextFileRefusal). Answers the job's id, why it did not start
+  // (`unsure` when the request may have reached the server), or that the run
+  // ended meanwhile (`run` is no longer the wizard's): then nothing is sent.
+  const submitBatchFile = useCallback(async (next: SIEBatchFile, run: number):
+    Promise<{ importId: string } | { reason: string; unsure?: boolean } | { cancelled: true }> => {
+    const submission = batchSubmission.current
+    if (!submission) return { reason: flowT('reupload_required') }
+    let sent = false
+    try {
+      const parseForm = new FormData()
+      parseForm.append('storagePath', next.storagePath)
+      parseForm.append('filename', next.filename)
+      parseForm.append('mappings', submission.mappings)
+      const parsedRes = await fetch('/api/import/sie/parse', { method: 'POST', body: parseForm })
+      const parsedBody = await parsedRes.json()
+      if (run !== batchRun.current) return { cancelled: true }
+      if (!parsedRes.ok) return { reason: `${next.filename}: ${getErrorMessage(parsedBody, { locale })}` }
+      const refusal = sieBatchNextFileRefusal({ filename: next.filename, preview: parsedBody.preview,
+        existingImportId: parsedBody.existingImport?.id ?? null }, resultAccounts)
+      if (refusal) return { reason: batchRefusalText(batchT, refusal) }
+
+      const formData = new FormData()
+      formData.append('storagePath', next.storagePath)
+      formData.append('filename', next.filename)
+      formData.append('mappings', submission.mappings)
+      formData.append('options', submission.options)
+      sent = true
+      const res = await fetch('/api/import/sie/execute', { method: 'POST', body: formData })
+      const data = await res.json()
+      if (!res.ok) {
+        noteActiveCompanyChanged(data?.error?.code)
+        return { reason: formatImportFailure(describeImportResponseFailure({ status: res.status, body: data })) }
+      }
+      return { importId: data.data.importId }
+    } catch (err) {
+      const isNetworkError = err instanceof TypeError && (err.message === 'Failed to fetch' || err.message.includes('NetworkError'))
+      return { reason: isNetworkError ? flowT('connection_lost') : getErrorMessage(err, { locale }), unsure: sent }
+    }
+  }, [flowT, batchT, locale, resultAccounts])
 
   const goToStep = (targetStep: ImportWizardStep) => { setStep(targetStep); setError(null); setValidationErrors([]); setValidationWarnings([]) }
   const goBack = () => { const i = sieSteps.indexOf(step); if (i > 0) setStep(sieSteps[i - 1]) }
 
   const handleNewImport = () => {
-    showJob(null); setExistingYearMode('append'); setAppendOnly(false); setIncludePossibleDuplicates(false)
-    setSeriesMap({}); setAppendPlan(null); setStoragePath(null)
+    setBatch(null); setBatchProgress(null); setBatchResults([]); batchSubmission.current = null
+    batchRun.current++; batchHandledJobs.current = new Set(); setBatchSending(false)
+    showJob(null); resetExistingYear(); setStoragePath(null)
     setStep('upload'); setFile(null); setParsed(null); setMappings([])
     setPreview(null); setIssues([]); setImportResult(null); setError(null); setErrorType(undefined)
-    setValidationErrors([]); setValidationWarnings([]); setDuplicateImportId(null)
+    setValidationErrors([]); setValidationWarnings([])
     setSieAccounts([]); setIsCreatingAccounts(false); setTheaterModel(null); setOnlyUsedAccounts(false)
     sourceChartPick.current++; setSourceChart(null)
   }
 
-  const handleJobCompleted = useCallback((result:ImportResult) => {
-    setImportResult(result);setStep('result');setJobId(null)
+  const handleJobCompleted = useCallback(async (result:ImportResult) => {
     void invalidateReferenceData(['ref:accounts','ref:fiscal-periods'])
+    if (batch && batchProgress && !batchProgress.stopped) {
+      if (jobId && batchHandledJobs.current.has(jobId)) return
+      if (jobId) batchHandledJobs.current.add(jobId)
+      const run = batchRun.current
+      // The year is in the books, so the next one is admitted on top of it
+      // and carries it forward (the job's prior_activity).
+      const imported = [...batchProgress.imported, result.journalEntriesCreated ?? 0]
+      setBatchResults((prev) => [...prev, result])
+      const next = batch[imported.length]
+      if (next && sieBatchYearOpenedOff(result)) {
+        setBatchProgress({ imported, stopped: true,
+          reason: batchT('stopped_opening_balance', { filename: batch[imported.length - 1].filename }) })
+      } else if (next) {
+        setBatchProgress({ imported, stopped: false, reason: null })
+        setBatchSending(true)
+        const started = await submitBatchFile(next, run)
+        setBatchSending(false)
+        if ('cancelled' in started) return
+        if ('importId' in started) { setJobId(started.importId); return }
+        setBatchProgress({ imported, stopped: true, reason: started.reason, unsure: started.unsure })
+      } else {
+        setBatchProgress({ imported, stopped: false, reason: null })
+      }
+    }
+    setImportResult(result);setStep('result');setJobId(null)
+  },[batch, batchProgress, batchT, jobId, submitBatchFile])
+  // A failed job of a batch: the files after it are not started.
+  const handleJobFailed = useCallback(() => {
+    setBatchProgress((prev) => prev && !prev.stopped ? { ...prev, stopped: true } : prev)
   },[])
+  // A job whose state can no longer be read: the run stops, and that year's
+  // own outcome is unknown here (the job's screen says to reload).
+  const handleJobLost = useCallback(() => {
+    setBatchProgress((prev) => prev && !prev.stopped ? { ...prev, stopped: true, unsure: true } : prev)
+  },[])
+  // Closing the tab ends the run: the job running finishes on the server,
+  // the files after it are never sent. So it warns while a file is on its
+  // way or files wait behind the one running.
+  useUnsavedChanges(Boolean(batch && batchProgress?.stopped !== true && (batchSending
+    || (jobId && batchProgress && batchProgress.imported.length < batch.length - 1))))
   // A running job has no steps to show; the back crumb stays.
   if (jobId) return (
     <div className="space-y-6">
       <ImportWizardRail steps={[]} current={null} label={stepLabel} onBack={onBack} />
-      <SIEJobProgress key={jobId} importId={jobId} onCompleted={handleJobCompleted} onUndone={handleNewImport}/>
+      {batch && batchProgress && <SIEBatchFiles files={batch} progress={batchProgress} />}
+      <SIEJobProgress key={jobId} importId={jobId} onCompleted={handleJobCompleted} onUndone={handleNewImport}
+        onFailed={batch ? handleJobFailed : undefined} onLost={batch ? handleJobLost : undefined}
+        onNewImport={batch ? handleNewImport : undefined}/>
     </div>
   )
 
@@ -1321,21 +1599,23 @@ function SIEImportWizard({
     <div className="space-y-6">
       <ImportWizardRail steps={sieSteps} current={step} label={stepLabel} onBack={onBack} />
 
-      {step === 'upload' && <SIEUploadStep onFileSelect={handleFileSelect} isLoading={isLoading} error={error} errorType={errorType} validationErrors={validationErrors} validationWarnings={validationWarnings} duplicateImportId={duplicateImportId} onReplace={handleReplace} isReplacing={isReplacing} />}
+      {/* A batch's files over its one review; the manual IB detour below hands back one file, so a batch does not offer it. */}
+      {batch && step !== 'upload' && <SIEBatchFiles files={batch} progress={step === 'result' ? batchProgress : null} />}
+      {step === 'upload' && <SIEUploadStep onFileSelect={handleFileSelect} onFilesSelect={handleFilesSelect} isLoading={isLoading} error={error} errorType={errorType} validationErrors={validationErrors} validationWarnings={validationWarnings} duplicateImportId={duplicateImportId} onReplace={handleReplace} isReplacing={isReplacing} />}
       {step === 'preview' && effectivePreview && (
         <SIEPreviewStep preview={effectivePreview} issues={issues} missingAccounts={missingAccounts}
           onlyUsedAccounts={unusedSourceAccounts.size > 0 ? { on: onlyUsedAccounts, onChange: setOnlyUsedAccounts,
             unused: unusedSourceAccounts.size, own: preview?.unusedOwnAccounts?.length ?? 0, total: mappings.length } : undefined}
           onCreateAccounts={handleCreateAccounts} isCreatingAccounts={isCreatingAccounts}
           onContinue={() => goToStep(showMappingStep ? 'mapping' : 'review')} onBack={goBack}
-          onOpenManualOpeningBalances={onOpenManualOpeningBalances ? () => onOpenManualOpeningBalances(file) : undefined} />
+          onOpenManualOpeningBalances={onOpenManualOpeningBalances && !batch ? () => onOpenManualOpeningBalances(file) : undefined} />
       )}
       {step === 'mapping' && (
         <AccountMappingStep mappings={effectiveMappings} basAccounts={basAccounts}
           onMappingChange={handleMappingChange} onVatTreatmentChange={handleVatTreatmentChange}
           onConfirmAllVatTreatments={handleConfirmAllVatTreatments}
           onSourceChartSelected={handleSourceChartSelected} sourceChart={sourceChart}
-          onContinue={confirmVatReview} onBack={goBack} />
+          vatRegistered={vatRegistered} onContinue={confirmVatReview} onBack={goBack} />
       )}
       {duplicateImportId && (step === 'mapping' || step === 'review') && (
         <SIEExistingYearChoice mode={existingYearMode} onModeChange={setExistingYearMode} appendOnly={appendOnly}
@@ -1350,9 +1630,26 @@ function SIEImportWizard({
           blocked={Boolean(duplicateImportId) && existingYearMode === 'append' && (!appendPlan || appendPlan.refusal !== null)}
           replacingImportId={duplicateImportId && existingYearMode === 'replace' ? duplicateImportId : null} />
       )}
+      {step === 'result' && importResult && batch && batchResults.length > 1 && (
+        // Each year's outcome, oldest first: what one import noticed is not
+        // lost behind the last one's. The actions stand once, under the last.
+        batchResults.slice(0, -1).map((result, index) => (
+          <section key={result.importId ?? index} className="space-y-3" aria-label={batch[index].filename}>
+            <h2 className="text-base font-medium">
+              {batchT('result_heading', { filename: batch[index].filename, start: formatDate(batch[index].preview.fiscalYearStart!), end: formatDate(batch[index].preview.fiscalYearEnd!) })}
+            </h2>
+            <ImportResultStep result={result} onNewImport={handleNewImport} actions={false} />
+          </section>
+        ))
+      )}
+      {step === 'result' && importResult && batch && batchResults.length > 1 && (
+        <h2 className="text-base font-medium">
+          {batchT('result_heading', { filename: batch[batchResults.length - 1].filename, start: formatDate(batch[batchResults.length - 1].preview.fiscalYearStart!), end: formatDate(batch[batchResults.length - 1].preview.fiscalYearEnd!) })}
+        </h2>
+      )}
       {step === 'result' && importResult && (
         <ImportResultStep result={importResult} onNewImport={handleNewImport} onUndo={handleUndo}
-          preview={preview} theaterModel={theaterModel} />
+          preview={batch ? null : preview} theaterModel={theaterModel} />
       )}
     </div>
   )
@@ -1372,11 +1669,15 @@ const OB_STEP_LABELS: Record<OpeningBalanceStep, string> = {
   result: 'Resultat',
 }
 
-function OpeningBalanceFlow({ onBack, entityPicker, onResumeSieImport }: {
+function OpeningBalanceFlow({ onBack, entityPicker, onResumeSieImport, initialFile, onInitialFileTaken }: {
   onBack: () => void
   entityPicker: React.ReactNode
   /** Set when the user came here from a SIE preview: back to that file once the IB is booked. */
   onResumeSieImport?: () => void
+  /** A file the import page's drop zone handed over: read as if dropped here. */
+  initialFile?: File | null
+  /** Called once initialFile is being read. */
+  onInitialFileTaken?: () => void
 }) {
   const { toast } = useToast()
   const { dialogProps, confirm } = useDestructiveConfirm()
@@ -1455,6 +1756,8 @@ function OpeningBalanceFlow({ onBack, entityPicker, onResumeSieImport }: {
       setObIsLoading(false)
     }
   }, [toast])
+
+  useInitialFile(initialFile, handleFileSelect, { onTaken: onInitialFileTaken })
 
   const handleColumnMappingConfirm = useCallback(async (columns: DetectedColumns) => {
     if (!obFile) return
@@ -1630,34 +1933,37 @@ function OpeningBalanceFlow({ onBack, entityPicker, onResumeSieImport }: {
 // CSV/Excel Data Import Wizard, entity selector + sub-flow
 // ============================================================
 
-const ENTITY_OPTIONS: { value: CsvDataEntity; label: string }[] = [
-  { value: 'opening_balance', label: 'Ingående balanser' },
-  { value: 'customers', label: 'Kunder' },
-  { value: 'suppliers', label: 'Leverantörer' },
-  { value: 'articles', label: 'Artiklar' },
-]
+// Labels in import.csv_data_entity, in the order the picker shows them.
+const ENTITY_OPTIONS: readonly CsvDataEntity[] = ['opening_balance', 'customers', 'suppliers', 'articles', 'employees']
 
 function CSVDataImportWizard({
   initialEntity,
   onBack,
   onResumeSieImport,
+  initialFile,
+  onInitialFileTaken,
 }: {
   initialEntity: CsvDataEntity | null
   onBack: () => void
   onResumeSieImport?: () => void
+  /** A file the import page's drop zone handed over: read as if dropped here. */
+  initialFile?: File | null
+  /** Called once initialFile is being read. */
+  onInitialFileTaken?: () => void
 }) {
   // Opens on "Ingående balanser" unless a register page deep-linked a tab
   // (/import?mode=csv_data&entity=customers, see register-import-link.ts).
   const [entity, setEntity] = useState<CsvDataEntity>(initialEntity ?? 'opening_balance')
+  const tEntity = useTranslations('import.csv_data_entity')
 
   // The register picker sits under the flow's rail, so the back crumb stays
   // the first thing on the row like in every other wizard.
   const entityPicker = (
       <div className="flex flex-wrap gap-3">
-        {ENTITY_OPTIONS.map((opt) => {
-          const selected = entity === opt.value
+        {ENTITY_OPTIONS.map((value) => {
+          const selected = entity === value
           return (
-            <div key={opt.value} className="relative">
+            <div key={value} className="relative">
               {selected && (
                 <svg
                   aria-hidden
@@ -1680,7 +1986,7 @@ function CSVDataImportWizard({
               )}
               <button
                 type="button"
-                onClick={() => setEntity(opt.value)}
+                onClick={() => setEntity(value)}
                 aria-pressed={selected}
                 className={cn(
                   'relative h-9 rounded-lg px-4 text-sm font-medium transition-colors bg-control shadow-raised',
@@ -1689,7 +1995,7 @@ function CSVDataImportWizard({
                     : 'bg-card text-foreground hover:ring-1 hover:ring-foreground/30 hover:bg-secondary/60',
                 )}
               >
-                {opt.label}
+                {tEntity(value)}
               </button>
             </div>
           )
@@ -1698,9 +2004,11 @@ function CSVDataImportWizard({
   )
 
   return entity === 'opening_balance' ? (
-    <OpeningBalanceFlow key="ob-flow" onBack={onBack} entityPicker={entityPicker} onResumeSieImport={onResumeSieImport} />
+    <OpeningBalanceFlow key="ob-flow" onBack={onBack} entityPicker={entityPicker} onResumeSieImport={onResumeSieImport}
+      initialFile={initialFile} onInitialFileTaken={onInitialFileTaken} />
   ) : (
-    <RegisterImportFlow key={entity} entity={entity} onBack={onBack} entityPicker={entityPicker} />
+    <RegisterImportFlow key={entity} entity={entity} onBack={onBack} entityPicker={entityPicker}
+      initialFile={initialFile} onInitialFileTaken={onInitialFileTaken} />
   )
 }
 
@@ -1726,14 +2034,17 @@ const WooCommercePanel = getSettingsPanel('woocommerce')
 // And for the Shopify order feed: same category as the WooCommerce feed above.
 const ShopifyPanel = getSettingsPanel('shopify')
 
+// And for the Nyehandel order feed: same category as the Shopify feed above.
+const NyehandelPanel = getSettingsPanel('nyehandel')
+
 // And for the Zettle purchase feed: same category as the Shopify feed above.
 const ZettlePanel = getSettingsPanel('zettle')
 
 // ============================================================
-// Import Page with Selection Cards
+// Import Page: one drop zone, the move, the history
 // ============================================================
 
-type ImportMode = null | 'psd2' | 'stripe' | 'woocommerce' | 'shopify' | 'zettle' | 'kustom' | 'bank' | 'skattekonto' | 'sie' | 'underlag' | 'csv_data' | 'migration'
+type ImportMode = null | 'psd2' | 'stripe' | 'woocommerce' | 'shopify' | 'nyehandel' | 'zettle' | 'kustom' | 'api' | 'bank' | 'skattekonto' | 'sie' | 'underlag' | 'csv_data' | 'migration'
 
 // Query params the URL sync effect turns into an open mode (and its
 // preselects). "Tillbaka till val" removes them.
@@ -1745,53 +2056,88 @@ type ImportHistoryKind = 'sie' | 'bank' | 'register'
 // step rail; every other mode gets the plain back button.
 const WIZARD_MODES: ReadonlySet<ImportMode> = new Set<ImportMode>(['bank', 'skattekonto', 'sie', 'underlag', 'csv_data'])
 
+// The file imports, each opened on its own first step by its name: for the
+// person who has no file in hand yet (what a bank's export is called, which
+// columns a register needs) and for the one import that reads a folder.
+const FILE_IMPORTS = [
+  { mode: 'sie', title: 'sie_title' },
+  { mode: 'bank', title: 'bankfile_title' },
+  { mode: 'csv_data', title: 'csv_data_title' },
+  { mode: 'skattekonto', title: 'skattekonto_title' },
+  { mode: 'underlag', title: 'underlag_title' },
+  { mode: 'kustom', title: 'kustom_title' },
+] as const
+
+// The systems with a shortcut on the move row, and their marks. A system
+// without an entry (WINT) is reached through "Annat system": whether it is
+// offered is the server's to say, and the migration's own picker asks it.
+const MOVE_SHORTCUT_MARKS: Partial<Record<string, string>> = {
+  fortnox: '/logos/fortnox.svg',
+  visma: '/logos/visma.jpeg',
+  bokio: '/logos/bokio.png',
+  bjornlunden: '/logos/bjornlunden.png',
+  briox: '/logos/Briox_logo.png',
+}
+const MOVE_SHORTCUTS = MIGRATION_PROVIDERS.filter((provider) => provider.id in MOVE_SHORTCUT_MARKS)
+
+// The export rows had these fragments while they lived on this page.
+const EXPORT_FRAGMENTS = ['#sie-export', '#full-archive', '#cloud-backup']
+
 export default function ImportPage() {
-  const { isSandbox, role } = useCompany()
+  const { isSandbox, company } = useCompany()
+  const companyId = company?.id ?? null
   const { canWrite, lockedTitle } = useViewerLock()
   const [mode, setMode] = useState<ImportMode>(null)
+  // A store whose own system sends its orders over the API has no connection
+  // to open, so its row is listed once the company has such an order: there
+  // its accounts per payment method and country are set. A failed read
+  // leaves the row out; /import?mode=api still opens it.
+  const [hasApiOrders, setHasApiOrders] = useState(false)
+  useEffect(() => {
+    if (!companyId) return
+    let cancelled = false
+    createClient()
+      .from('webshop_orders')
+      .select('id')
+      .eq('company_id', companyId)
+      .eq('platform', 'api')
+      .limit(1)
+      .then(({ data }) => {
+        if (!cancelled) setHasApiOrders((data ?? []).length > 0)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [companyId])
   const [initialProvider, setInitialProvider] = useState<string | null>(null)
   const [initialCsvEntity, setInitialCsvEntity] = useState<CsvDataEntity | null>(null)
+  // The file the drop zone took, on its way to the import that reads it.
+  const [droppedFile, setDroppedFile] = useState<File | null>(null)
   // The SIE file previewed when the user left for the manual opening balances
   // (#2082), and the same file once they come back to finish its import.
   const [manualIbSieFile, setManualIbSieFile] = useState<File | null>(null)
   const [resumeSieFile, setResumeSieFile] = useState<File | null>(null)
-  const clearResumeSieFile = useCallback(() => setResumeSieFile(null), [])
+  const clearHandedFile = useCallback(() => {
+    setResumeSieFile(null)
+    setDroppedFile(null)
+  }, [])
   const searchParams = useSearchParams()
-  // The tab the address names is there from the first paint: set in an effect
-  // the import choices were drawn and then replaced by the export rows.
-  const [view, setView] = useState<'import' | 'export'>(
-    searchParams.get('view') === 'export' && searchParams.get('history') !== 'sie' ? 'export' : 'import'
-  )
-  const [sieDialogOpen, setSieDialogOpen] = useState(false)
-  const [archiveDialogOpen, setArchiveDialogOpen] = useState(false)
-  const [cloudOpen, setCloudOpen] = useState(false)
-  // One "Importhistorik" row; the history type is picked inside it.
-  const [historyOpen, setHistoryOpen] = useState(false)
   const [historyKind, setHistoryKind] = useState<ImportHistoryKind>('sie')
   const [userId, setUserId] = useState('')
-  const [exportPeriodId, setExportPeriodId] = useState<string | null>(null)
-  const [exportExcludeClosing, setExportExcludeClosing] = useState(true)
-  // Off by default: UTF-8 is the deliberate default (2026-08-08); CP437 is for
-  // older desktop programs that read #FORMAT PC8 literally.
-  const [exportCp437, setExportCp437] = useState(false)
-  const sieDownload = useExportDownload()
   const t = useTranslations('import')
   const tCommon = useTranslations('common')
   // The top bar says what the menu row says (design.md convention 2).
   const tNav = useTranslations('nav')
   const router = useRouter()
-  const hasCloudBackup = ENABLED_EXTENSION_IDS.has('cloud-backup')
-  const hasBankSync = useCapability(CAPABILITY.bank_sync)
 
-
-  // Sync mode + view from URL search params (reacts to client-side navigation changes)
+  // Sync mode from URL search params (reacts to client-side navigation changes)
   useEffect(() => {
     // External imports (provider migration, PSD2 bank connection) need live
     // third-party credentials, so their deep links are ignored in the sandbox.
     // Manual file-import modes (bank file, CSV/Excel, SIE) stay reachable.
     const allowedModes = isSandbox
-      ? ['kustom', 'bank', 'skattekonto', 'sie', 'underlag', 'csv_data']
-      : ['psd2', 'stripe', 'woocommerce', 'shopify', 'zettle', 'kustom', 'bank', 'skattekonto', 'sie', 'underlag', 'csv_data', 'migration']
+      ? ['kustom', 'api', 'bank', 'skattekonto', 'sie', 'underlag', 'csv_data']
+      : ['psd2', 'stripe', 'woocommerce', 'shopify', 'nyehandel', 'zettle', 'kustom', 'api', 'bank', 'skattekonto', 'sie', 'underlag', 'csv_data', 'migration']
     // A read-only member gets no import wizard from a deep link.
     if (!canWrite) {
       // stays on the choices
@@ -1814,19 +2160,11 @@ export default function ImportPage() {
         modeParam === 'csv_data' ? parseCsvDataEntity(searchParams.get('entity')) : null
       )
     }
-    const viewParam = searchParams.get('view')
-    if (viewParam === 'export' || viewParam === 'import') {
-      setView(viewParam)
-    }
     // Deep link from surfaces where a bad import is discovered (e.g. the
-    // voucher list): /import?history=sie lands directly on the fold-open
-    // SIE import history so "Ångra import" is one click away.
+    // voucher list): /import?history=sie lands on the SIE import history so
+    // "Ångra import" is one click away.
     if (searchParams.get('history') === 'sie') {
-      setView('import')
-      setHistoryOpen(true)
       setHistoryKind('sie')
-      // The history table renders below ~8 import rows: scroll it into view
-      // (same pattern as the #cloud-backup hash deep link below).
       setTimeout(() => {
         document
           .getElementById('sie-import-history')
@@ -1835,26 +2173,15 @@ export default function ImportPage() {
     }
   }, [isSandbox, searchParams, canWrite])
 
-  // Hash-based deep links: all live on the export tab; #sie-export opens
-  // the SIE dialog, #full-archive opens the archive download dialog, and
-  // #cloud-backup expands the cloud panel and scrolls to it.
+  // The export rows are a page of their own, /export. An address from before
+  // (a sent backup alert, a bookmark) still lands on the row it names: a
+  // fragment never reaches the server, so this is the one place that can read
+  // it. ?view=export is redirected in next.config.ts.
   useEffect(() => {
     if (typeof window === 'undefined') return
-    const hash = window.location.hash
-    if (hash === '#sie-export') {
-      setView('export')
-      setSieDialogOpen(true)
-    } else if (hash === '#full-archive') {
-      setView('export')
-      setArchiveDialogOpen(true)
-    } else if (hash === '#cloud-backup') {
-      setView('export')
-      setCloudOpen(true)
-      setTimeout(() => {
-        document.querySelector(hash)?.scrollIntoView({ block: 'start', behavior: 'smooth' })
-      }, 80)
-    }
-  }, [])
+    const fragment = window.location.hash
+    if (EXPORT_FRAGMENTS.includes(fragment)) router.replace(`/export${window.location.search}${fragment}`)
+  }, [router])
 
   const backToChoices = () => {
     setMode(null)
@@ -1865,9 +2192,9 @@ export default function ImportPage() {
     setInitialCsvEntity(null)
     setManualIbSieFile(null)
     setResumeSieFile(null)
+    setDroppedFile(null)
     // A deep link also left the mode in the URL. Drop it, or the next
-    // URL change (the Exportera tab's router.replace keeps every
-    // param) re-runs the sync effect above and reopens the mode.
+    // URL change re-runs the sync effect above and reopens the mode.
     const params = new URLSearchParams(searchParams.toString())
     if (DEEP_LINK_MODE_PARAMS.some((key) => params.has(key))) {
       DEEP_LINK_MODE_PARAMS.forEach((key) => params.delete(key))
@@ -1876,14 +2203,19 @@ export default function ImportPage() {
     }
   }
 
-  const handleViewChange = (next: 'import' | 'export') => {
-    setView(next)
-    const params = new URLSearchParams(searchParams.toString())
-    if (next === 'export') params.set('view', 'export')
-    else params.delete('view')
-    const qs = params.toString()
-    router.replace(qs ? `/import?${qs}` : '/import', { scroll: false })
+  // The drop zone chose the import: it opens with the file in hand.
+  const openFromDrop = useCallback((target: ImportDropTarget, file: File | null) => {
+    setDroppedFile(file)
+    setInitialCsvEntity(target.mode === 'csv_data' ? target.entity : null)
+    setMode(target.mode)
+  }, [])
+
+  // The move opens on the chosen system's connect step, or on the picker.
+  const openMigration = (provider: string | null) => {
+    setInitialProvider(provider)
+    setMode('migration')
   }
+
   // Where Open Payments reads the company's bank, connecting it is Koppla
   // bank on the bank settings page (crm#1363): the PSD2 choice goes there
   // rather than to the earlier provider's bank list.
@@ -1907,15 +2239,12 @@ export default function ImportPage() {
   const hasBankingExtension = ENABLED_EXTENSION_IDS.has('enable-banking')
   const hasMigrationExtension = ENABLED_EXTENSION_IDS.has('arcim-migration')
   const hasStripeExtension = ENABLED_EXTENSION_IDS.has('stripe')
-  // Stripe is enabled everywhere (hosted + self-hosted); only the sandbox blocks it.
-  const stripeDisabled = isSandbox
   const hasWooCommerceExtension = ENABLED_EXTENSION_IDS.has('woocommerce')
-  // Same doctrine as Stripe: external credentials never leave the sandbox.
-  const woocommerceDisabled = isSandbox
   const hasShopifyExtension = ENABLED_EXTENSION_IDS.has('shopify')
-  const shopifyDisabled = isSandbox
+  const hasNyehandelExtension = ENABLED_EXTENSION_IDS.has('nyehandel')
   const hasZettleExtension = ENABLED_EXTENSION_IDS.has('zettle')
-  const zettleDisabled = isSandbox
+  // The move needs the old system's live credentials, which never enter the sandbox.
+  const moveDisabled = !canWrite || isSandbox
 
   return (
     <div className="space-y-8">
@@ -1932,284 +2261,123 @@ export default function ImportPage() {
       {mode === null && (
         <>
           {isSandbox && <AttnLine>{t('sandbox_disabled')}</AttnLine>}
+          {hasMigrationExtension && <MigratedDeductionCard />}
 
-          {/* Importera / Exportera as separate tabs (house seg), like before */}
-          <SegmentedControl
-            value={view}
-            onChange={handleViewChange}
-            options={[
-              { value: 'import', label: t('tab_import') },
-              { value: 'export', label: t('tab_export') },
-            ]}
-          />
-
-          {view === 'import' ? (
-            <div>
-              {hasMigrationExtension && <MigratedDeductionCard className="mb-8" />}
-              <div className="stagger-enter">
-                {hasBankingExtension && (
-                  <ImportRow
-                    title={t('psd2_title')}
-                    action={tCommon('open')}
-                    sub={t('psd2_description')}
-                    chip={
-                      hasBankSync ? (
-                        <span className="text-xs text-muted-foreground">{t('psd2_recommended')}</span>
-                      ) : (
-                        <span className="rounded-md bg-secondary px-2 py-0.5 text-xs font-medium leading-none text-muted-foreground">
-                          {t('psd2_requires_subscription')}
-                        </span>
-                      )
-                    }
-                    chips={<LogoChip src="/logos/enable-banking-icon.png" name="Enable Banking" mono />}
-                    disabled={!canWrite || isSandbox}
-                    lockTitle={lockedTitle}
-                    onClick={() => setMode('psd2')}
-                  />
-                )}
-                {hasStripeExtension && (
-                  <ImportRow
-                    title={t('stripe_title')}
-                    action={tCommon('open')}
-                    sub={t('stripe_description')}
-                    chips={<LogoChip src="/logos/stripeicon.jpeg" name="Stripe" />}
-                    disabled={!canWrite || stripeDisabled}
-                    lockTitle={lockedTitle}
-                    onClick={() => setMode('stripe')}
-                  />
-                )}
-                {hasWooCommerceExtension && (
-                  <ImportRow
-                    title={t('woocommerce_title')}
-                    action={tCommon('open')}
-                    sub={t('woocommerce_description')}
-                    chips={<LogoChip src="/logos/woocommerce.svg" name="WooCommerce" />}
-                    disabled={!canWrite || woocommerceDisabled}
-                    lockTitle={lockedTitle}
-                    onClick={() => setMode('woocommerce')}
-                  />
-                )}
-                {hasShopifyExtension && (
-                  <ImportRow
-                    title={t('shopify_title')}
-                    action={tCommon('open')}
-                    sub={t('shopify_description')}
-                    chips={<LogoChip src="/logos/shopify.svg" name="Shopify" />}
-                    disabled={!canWrite || shopifyDisabled}
-                    lockTitle={lockedTitle}
-                    onClick={() => setMode('shopify')}
-                  />
-                )}
-                {hasZettleExtension && (
-                  <ImportRow
-                    title={t('zettle_title')}
-                    action={tCommon('open')}
-                    sub={t('zettle_description')}
-                    chips={<LogoChip src="/logos/zettle.svg" name="Zettle" />}
-                    disabled={!canWrite || zettleDisabled}
-                    lockTitle={lockedTitle}
-                    onClick={() => setMode('zettle')}
-                  />
-                )}
-                {/* A file, not a connection: no extension, no credentials, so
-                    the sandbox keeps it like the other file imports. */}
-                <ImportRow
-                  title={t('kustom_title')}
-                  action={t('tab_import')} icon="upload"
-                  sub={t('kustom_description')}
-                  disabled={!canWrite}
-                  lockTitle={lockedTitle}
-                  onClick={() => setMode('kustom')}
-                />
-                {hasMigrationExtension && (
-                  <ImportRow
-                    title={t('migration_title')}
-                    action={tCommon('open')}
-                    sub={t('migration_description')}
-                    chips={
-                      <>
-                        <LogoChip src="/logos/fortnox.svg" name="Fortnox" />
-                        <LogoChip name="Visma" />
-                        <LogoChip src="/logos/bokio.png" name="Bokio" />
-                        <LogoChip src="/logos/bjornlunden.png" name="Björn Lundén" />
-                        <LogoChip src="/logos/Briox_logo.png" name="Briox" />
-                        <LogoChip src="/logos/wint.png" name="WINT" />
-                      </>
-                    }
-                    disabled={!canWrite || isSandbox}
-                    lockTitle={lockedTitle}
-                    onClick={() => setMode('migration')}
-                  />
-                )}
-                <ImportRow
-                  title={t('bankfile_title')}
-                  action={t('tab_import')} icon="upload"
-                  sub={t('bankfile_description')}
-                  disabled={!canWrite}
-                  lockTitle={lockedTitle}
-                  onClick={() => setMode('bank')}
-                />
-                <ImportRow
-                  title={t('skattekonto_title')}
-                  action={t('tab_import')} icon="upload"
-                  sub={t('skattekonto_description')}
-                  disabled={!canWrite}
-                  lockTitle={lockedTitle}
-                  onClick={() => setMode('skattekonto')}
-                />
-                <ImportRow
-                  title={t('csv_data_title')}
-                  action={t('tab_import')} icon="upload"
-                  sub={t('csv_data_description')}
-                  disabled={!canWrite}
-                  lockTitle={lockedTitle}
-                  onClick={() => setMode('csv_data')}
-                />
-                <ImportRow
-                  title={t('sie_title')}
-                  action={t('tab_import')} icon="upload"
-                  sub={t('sie_description')}
-                  disabled={!canWrite}
-                  lockTitle={lockedTitle}
-                  onClick={() => setMode('sie')}
-                />
-                {/* Optional follow-up to a SIE import, never a step inside it:
-                    the receipts usually arrive later and from another export. */}
-                <ImportRow
-                  title={t('underlag_title')}
-                  action={t('tab_import')} icon="upload"
-                  sub={t('underlag_description')}
-                  disabled={!canWrite}
-                  lockTitle={lockedTitle}
-                  onClick={() => setMode('underlag')}
-                />
-                <ImportRow
-                  title={t('history_title')}
-                  action={tCommon('open')}
-                  sub={t('history_description')}
-                  expanded={historyOpen}
-                  onClick={() => setHistoryOpen((v) => !v)}
-                />
-              </div>
-              {historyOpen && (
-                <div className="mt-6 space-y-4 scroll-mt-24" id="sie-import-history">
-                  <SegmentedControl<ImportHistoryKind>
-                    value={historyKind}
-                    onChange={setHistoryKind}
-                    aria-label={t('history_title')}
-                    options={[
-                      { value: 'sie', label: t('history_kind_sie') },
-                      { value: 'bank', label: t('history_kind_bank') },
-                      { value: 'register', label: t('history_kind_register') },
-                    ]}
-                  />
-                  {historyKind === 'sie' && <SIEImportHistory />}
-                  {historyKind === 'bank' && <BankFileImportHistory />}
-                  {historyKind === 'register' && <RegisterImportHistory />}
-                </div>
-              )}
-            </div>
-          ) : (
-            <div>
-              <div className="stagger-enter">
-                <ImportRow
-                  id="sie-export"
-                  title={t('export_sie_title')}
-                  action={t('tab_export')} icon="download"
-                  sub={t('export_sie_description')}
-                  onClick={() => setSieDialogOpen(true)}
-                />
-                {/* The full-archive route is owner/admin-only (double-checked
-                    server-side), so the row hides for members and viewers
-                    instead of offering a download that can only 403. */}
-                {(role === 'owner' || role === 'admin') && (
-                  <ImportRow
-                    id="full-archive"
-                    title={t('export_archive_title')}
-                    action={t('tab_export')} icon="download"
-                    sub={t('export_archive_description')}
-                    onClick={() => setArchiveDialogOpen(true)}
-                  />
-                )}
-                {hasCloudBackup && (
-                  <ImportRow
-                    title={t('cloud_row_title')}
-                    action={tCommon('open')}
-                    sub={t('cloud_row_description')}
-                    expanded={cloudOpen}
-                    onClick={() => setCloudOpen((v) => !v)}
-                  />
-                )}
-              </div>
-              {hasCloudBackup && cloudOpen && (
-                <div id="cloud-backup" className="mt-6 scroll-mt-24">
-                  <ViewerLock><CloudBackupCard /></ViewerLock>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Full archive (SIE + reports + all documents) as the same kind of
-              small centered dialog as the SIE export below. */}
-          <FullArchiveDialog open={archiveDialogOpen} onOpenChange={setArchiveDialogOpen} />
-
-          {/* SIE export as a small centered dialog (concept overlay convention) */}
-          <Dialog open={sieDialogOpen} onOpenChange={setSieDialogOpen}>
-            <DialogContent size="confirm">
-              <DialogHeader>
-                <DialogTitle className="text-lg">
-                  {t('export_sie_title')}
-                </DialogTitle>
-                <DialogDescription className="text-[13px] leading-relaxed">
-                  {t('export_sie_dialog_description')}
-                </DialogDescription>
-              </DialogHeader>
-              <div className="space-y-4">
-                <FiscalYearSelector
-                  value={exportPeriodId}
-                  onChange={setExportPeriodId}
-                  includeAllOption={false}
-                  hideFuturePeriods
-                  label={t('export_sie_period_label')}
-                />
-                <label className="flex cursor-pointer items-start gap-2 text-sm text-muted-foreground">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 h-4 w-4 rounded-sm border-border"
-                    checked={exportExcludeClosing}
-                    onChange={(e) => setExportExcludeClosing(e.target.checked)}
-                  />
-                  <span>{t('export_sie_exclude_closing_label')}</span>
-                </label>
-                <label className="flex cursor-pointer items-start gap-2 text-sm text-muted-foreground">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 h-4 w-4 rounded-sm border-border"
-                    checked={exportCp437}
-                    onChange={(e) => setExportCp437(e.target.checked)}
-                  />
-                  <span>{t('export_sie_cp437_label')}</span>
-                </label>
-              </div>
-              <DialogFooter>
+          {/* A file: dropped, it opens the import that reads it. */}
+          <div className="space-y-2">
+            <ImportDropZone disabled={!canWrite} lockTitle={lockedTitle} onOpen={openFromDrop} />
+            <div className="flex flex-wrap items-center gap-x-1 gap-y-1">
+              <span className="mr-1 text-xs font-medium text-muted-foreground">{t('file_imports_label')}</span>
+              {FILE_IMPORTS.map((entry) => (
                 <Button
-                  onClick={() => {
-                    if (exportPeriodId) {
-                      const params = new URLSearchParams({ period_id: exportPeriodId })
-                      if (exportExcludeClosing) params.set('exclude_closing', 'true')
-                      if (exportCp437) params.set('encoding', 'cp437')
-                      void sieDownload.download(`/api/reports/sie-export?${params.toString()}`, 'export.se')
-                    }
-                  }}
-                  disabled={!exportPeriodId}
-                  loading={sieDownload.pending}
+                  key={entry.mode}
+                  variant="ghost"
+                  disabled={!canWrite}
+                  title={canWrite ? undefined : lockedTitle}
+                  aria-label={`${t('tab_import')}: ${t(entry.title)}`}
+                  onClick={() => setMode(entry.mode)}
                 >
-                  {!sieDownload.pending && <ArrowDownTrayIcon className="h-4 w-4" />}
-                  {t('export_sie_button')}
+                  {t(entry.title)}
                 </Button>
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
+              ))}
+            </div>
+          </div>
+
+          <div>
+            {/* Another system: one press on the system itself opens its
+                connect step. A click on the row opens the picker of them all;
+                the buttons keep their own click, and "Annat system" is the
+                keyboard's way to the same picker. */}
+            {hasMigrationExtension && (
+              <div
+                className={cn(
+                  'flex min-h-11 flex-wrap items-center gap-x-3 gap-y-2 border-b-hairline py-2',
+                  LIST_BLEED_CLASS,
+                  'px-2 transition-colors duration-150',
+                  !moveDisabled && 'cursor-pointer hover:bg-secondary/35',
+                )}
+                onClick={moveDisabled ? undefined : () => openMigration(null)}
+                title={canWrite ? undefined : lockedTitle}
+              >
+                <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <span className="text-sm font-medium text-strong">{t('migration_title')}</span>
+                  <span className="min-w-0 text-sm text-muted-foreground">{t('migration_description')}</span>
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {MOVE_SHORTCUTS.map((provider) => {
+                    const mark = MOVE_SHORTCUT_MARKS[provider.id]
+                    return (
+                      <Button
+                        key={provider.id}
+                        variant="outline"
+                        disabled={moveDisabled}
+                        aria-label={`${t('migration_title')}: ${provider.name}`}
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          openMigration(provider.id)
+                        }}
+                      >
+                        {mark && <LogoChip src={mark} name={provider.name} />}
+                        {provider.name}
+                      </Button>
+                    )
+                  })}
+                  <Button
+                    variant="ghost"
+                    disabled={moveDisabled}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      openMigration(null)
+                    }}
+                  >
+                    {t('migration_other')}
+                  </Button>
+                </div>
+              </div>
+            )}
+            {/* Settings, not a connection: the orders arrive in API calls. */}
+            {hasApiOrders && (
+              <ImportRow
+                title={t('api_orders_title')}
+                action={tCommon('open')}
+                sub={t('api_orders_description')}
+                disabled={!canWrite}
+                lockTitle={lockedTitle}
+                onClick={() => setMode('api')}
+              />
+            )}
+            {/* What arrives on its own (bank, Stripe, a webshop) is set up
+                under Kopplingar: one line where five rows used to be. */}
+            <p className="pt-3 text-xs leading-5 text-muted-foreground">
+              {t.rich('connections_pointer', {
+                link: (chunks) => (
+                  <Link href="/settings/connections" className="text-foreground underline underline-offset-[3px]">
+                    {chunks}
+                  </Link>
+                ),
+              })}
+            </p>
+          </div>
+
+          {/* What was imported, with its undo on the row. */}
+          <section id="sie-import-history" className="scroll-mt-24 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <h2 className="text-[15px] font-medium leading-[22px] text-strong">{t('history_title')}</h2>
+              <SegmentedControl<ImportHistoryKind>
+                value={historyKind}
+                onChange={setHistoryKind}
+                aria-label={t('history_title')}
+                options={[
+                  { value: 'sie', label: t('history_kind_sie') },
+                  { value: 'bank', label: t('history_kind_bank') },
+                  { value: 'register', label: t('history_kind_register') },
+                ]}
+              />
+            </div>
+            {historyKind === 'sie' && <SIEImportHistory />}
+            {historyKind === 'bank' && <BankFileImportHistory />}
+            {historyKind === 'register' && <RegisterImportHistory />}
+          </section>
         </>
       )}
 
@@ -2269,6 +2437,17 @@ export default function ImportPage() {
           />
         )
       )}
+      {mode === 'nyehandel' && (
+        hasNyehandelExtension && NyehandelPanel ? (
+          <NyehandelPanel />
+        ) : (
+          <EmptyState
+            icon={ShoppingCartIcon}
+            title={t('nyehandel_not_enabled_title')}
+            description={t('nyehandel_not_enabled_description')}
+          />
+        )
+      )}
       {mode === 'zettle' && (
         hasZettleExtension && ZettlePanel ? (
           <ZettlePanel />
@@ -2280,16 +2459,22 @@ export default function ImportPage() {
           />
         )
       )}
-      {mode === 'kustom' && <KustomSettlementImport />}
-      {mode === 'bank' && <BankFileImportWizard onBack={backToChoices} />}
-      {mode === 'skattekonto' && <SkattekontoImportWizard onBack={backToChoices} />}
+      {mode === 'kustom' && <KustomSettlementImport initialFile={droppedFile} onInitialFileTaken={clearHandedFile} />}
+      {mode === 'api' && <ApiOrderStoresPanel />}
+      {mode === 'bank' && (
+        <BankFileImportWizard onBack={backToChoices} initialFile={droppedFile} onInitialFileTaken={clearHandedFile} />
+      )}
+      {mode === 'skattekonto' && (
+        <SkattekontoImportWizard onBack={backToChoices} initialFile={droppedFile} onInitialFileTaken={clearHandedFile} />
+      )}
       {/* The CSV/Excel wizard opens on "Ingående balanser" by default, which is
           exactly the manual path the SIE preview offers on an IB imbalance. */}
       {mode === 'sie' && <SIEImportWizard key={searchParams.get('job') ?? 'new'} onBack={backToChoices}
         onOpenManualOpeningBalances={(file) => { setManualIbSieFile(file); setMode('csv_data') }}
-        initialFile={resumeSieFile} onInitialFileTaken={clearResumeSieFile} />}
+        initialFile={resumeSieFile ?? droppedFile} onInitialFileTaken={clearHandedFile} />}
       {mode === 'underlag' && <UnderlagImportWizard onBack={backToChoices} />}
       {mode === 'csv_data' && <CSVDataImportWizard initialEntity={initialCsvEntity} onBack={backToChoices}
+        initialFile={droppedFile} onInitialFileTaken={clearHandedFile}
         onResumeSieImport={manualIbSieFile
           ? () => { setResumeSieFile(manualIbSieFile); setManualIbSieFile(null); setMode('sie') }
           : undefined} />}
@@ -2297,114 +2482,5 @@ export default function ImportPage() {
         <MigrationWizard userId={userId} initialProvider={initialProvider ?? undefined} />
       )}
     </div>
-  )
-}
-
-// Quiet action row (concept scene 32): borderless list row with title, muted
-// sub-line and a chevron; chips only for the recommended/gated exceptions.
-function ImportRow({
-  title,
-  sub,
-  chip,
-  chips,
-  disabled = false,
-  lockTitle,
-  expanded,
-  onClick,
-  id,
-  action,
-  icon,
-}: {
-  title: string
-  sub: string
-  chip?: React.ReactNode
-  /** Provider marks at the end of the line. */
-  chips?: React.ReactNode
-  disabled?: boolean
-  /** Hover text on a locked row (why it is locked). */
-  lockTitle?: string
-  /** For rows that fold a panel open below the list (history, cloud backup). */
-  expanded?: boolean
-  onClick: () => void
-  id?: string
-  /** The row's button: what it does ("Importera", "Exportera", "Öppna"). */
-  action: string
-  /** The symbol on the button: the upload arrow on a file import, the download arrow on an export. */
-  icon?: 'upload' | 'download'
-}) {
-  // One line per way in (canvas "Import och flytt"): the name, what it is in
-  // the muted ink, the provider marks, and the row's own button at the right
-  // end. A click anywhere on the row opens it. The handler sits on the row and
-  // the button has none: its click (pointer, Enter, Space) bubbles up, so the
-  // button stays the one keyboard stop and the action runs once. A disabled
-  // button lets clicks through (pointer-events-none), hence the row's guard.
-  return (
-    <div
-      id={id}
-      className={cn(
-        'group flex min-h-11 items-center gap-3 border-b-hairline py-1.5',
-        LIST_BLEED_CLASS,
-        'px-2 transition-colors duration-150',
-        !disabled && 'cursor-pointer hover:bg-secondary/35',
-      )}
-      onClick={disabled ? undefined : onClick}
-      title={disabled ? lockTitle : undefined}
-    >
-      <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-0.5">
-        <span className="flex items-center gap-2 text-sm font-medium text-strong">
-          {title}
-          {chip}
-        </span>
-        <span className="min-w-0 text-sm text-muted-foreground">{sub}</span>
-        {/* The marks stand at the line's right end, against the button, so
-            one mark or six sit in the same place on every row. */}
-        {chips && <span className="ml-auto flex flex-wrap items-center justify-end gap-2">{chips}</span>}
-      </div>
-      <Button
-        type="button"
-        variant={expanded === undefined ? 'outline' : 'ghost'}
-        className={cn(
-          'shrink-0',
-          expanded === undefined
-            ? 'group-hover:shadow-raised-hover'
-            : 'group-hover:bg-secondary/60 group-hover:text-foreground',
-        )}
-        disabled={disabled}
-        aria-expanded={expanded}
-        aria-label={`${action}: ${title}`}
-      >
-        {icon === 'upload' && <ArrowUpTrayIcon className="h-4 w-4" />}
-        {icon === 'download' && <ArrowDownTrayIcon className="h-4 w-4" />}
-        {action}
-        {expanded !== undefined && (
-          <ChevronRightIcon
-            className={cn('h-3.5 w-3.5 transition-transform duration-150', expanded && 'rotate-90')}
-            aria-hidden="true"
-          />
-        )}
-      </Button>
-    </div>
-  )
-}
-
-// Provider mark chip (same recipe as the pre-migration live page): tiny logo
-// on a quiet bordered chip, so integrations read as first-class brands.
-// `mono` is for light-on-transparent marks (Enable Banking): the marketing
-// site's grayscale+brightness treatment makes them read on a light ground,
-// with the inverse lift in dark mode.
-function LogoChip({ src, name, mono = false }: { src?: string; name: string; mono?: boolean }) {
-  // A provider's own mark at 16px with its name as the tooltip; a provider
-  // without a mark file is named in text.
-  if (!src) return <span className="text-xs font-medium text-muted-foreground">{name}</span>
-  return (
-    <img
-      src={src}
-      alt={name}
-      title={name}
-      className={cn(
-        'h-4 w-4 shrink-0 rounded-sm object-contain',
-        mono && 'opacity-90 [filter:grayscale(100%)_brightness(0.18)] dark:[filter:grayscale(100%)_brightness(1.5)]',
-      )}
-    />
   )
 }

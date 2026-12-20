@@ -11,6 +11,8 @@ import type { Logger } from '@/lib/logger'
 
 const mocks = vi.hoisted(() => ({
   signed: vi.fn(async (..._args: unknown[]): Promise<unknown> => null),
+  yearToOpen: vi.fn(async (..._args: unknown[]): Promise<unknown> => null),
+  openYear: vi.fn(async (..._args: unknown[]): Promise<boolean> => false),
   lock: vi.fn(async (..._args: unknown[]): Promise<Record<string, unknown>> => ({ locked: false })),
   duplicates: vi.fn(async (..._args: unknown[]): Promise<unknown[]> => []),
   bypass: vi.fn(async (..._args: unknown[]) => undefined),
@@ -35,6 +37,11 @@ vi.mock('@/lib/payments/orders/signed-payment', async (importOriginal) => ({
   findSignedBankPayment: (...args: unknown[]) => mocks.signed(...args),
 }))
 vi.mock('@/lib/api/v1/check-period-lock', () => ({ checkPeriodLock: (...args: unknown[]) => mocks.lock(...args) }))
+// The year a payment opens (booking-period.ts): none unless a test says.
+vi.mock('@/lib/bookkeeping/next-fiscal-year', () => ({
+  missingYearAt: (...args: unknown[]) => mocks.yearToOpen(...args),
+  openNextFiscalYear: (...args: unknown[]) => mocks.openYear(...args),
+}))
 vi.mock('@/lib/invoices/duplicate-payment-candidates', () => ({
   findDuplicatePaymentCandidatesForSupplierInvoice: (...args: unknown[]) => mocks.duplicates(...args),
 }))
@@ -68,6 +75,7 @@ vi.mock('@/lib/supplier-invoices/registration-first', () => ({
   bookRegistrationBeforeSettlement: (...args: unknown[]) => mocks.bookRegistration(...args),
 }))
 
+import { postingPort } from '@/lib/posting/port'
 import {
   bookSupplierSettlement,
   planSupplierSettlement,
@@ -113,11 +121,120 @@ async function planned(si: SettleableSupplierInvoice, input: SupplierSettlementI
 
 beforeEach(() => {
   vi.clearAllMocks()
+  mocks.lock.mockResolvedValue({ locked: false })
+  mocks.yearToOpen.mockResolvedValue(null)
+  mocks.openYear.mockResolvedValue(false)
   mocks.paymentEntry.mockResolvedValue({ id: 'je-pay' })
   mocks.cashEntry.mockResolvedValue({ id: 'je-cash' })
 })
 
 describe('planSupplierSettlement: what every door refuses', () => {
+  it('a resultatkonto as the payment account: 3740 would book the payment as income', async () => {
+    const { outcome, db } = await plan(invoice(), { paymentAccount: '3740', paymentDate: '2026-05-12' })
+
+    expect(outcome).toEqual({
+      ok: false,
+      code: 'SI_PAID_ACCOUNT_NOT_ALLOWED',
+      details: { payment_account: '3740' },
+    })
+    expect(db.supabase.from).not.toHaveBeenCalled()
+  })
+
+  it('refuses every class from 3 to 8, and a class-9 account', async () => {
+    for (const account of ['3001', '4010', '5410', '6570', '7010', '8410', '9000']) {
+      expect((await plan(invoice(), { paymentAccount: account, paymentDate: '2026-05-12' })).outcome).toMatchObject({
+        ok: false,
+        code: 'SI_PAID_ACCOUNT_NOT_ALLOWED',
+      })
+    }
+  })
+
+  it('refuses 2440 itself: crediting the debt it clears leaves it open on a paid invoice', async () => {
+    expect((await plan(invoice(), { paymentAccount: '2440', paymentDate: '2026-05-12' })).outcome).toMatchObject({
+      ok: false,
+      code: 'SI_PAID_ACCOUNT_NOT_ALLOWED',
+    })
+  })
+
+  it('refuses the balance-sheet accounts another flow keeps: kundfordringar, moms, årets resultat', async () => {
+    for (const account of ['1510', '2611', '2641', '2650', '2099', '2069']) {
+      expect((await plan(invoice(), { paymentAccount: account, paymentDate: '2026-05-12' })).outcome).toMatchObject({
+        ok: false,
+        code: 'SI_PAID_ACCOUNT_NOT_ALLOWED',
+      })
+    }
+  })
+
+  it('refuses a resultatkonto sent beside edited rows: the dashboard keeps it as the next default', async () => {
+    const { outcome, db } = await plan(invoice(), {
+      paymentAccount: '3740',
+      paymentDate: '2026-05-12',
+      lines: [
+        { account_number: '2440', debit_amount: 1000, credit_amount: 0 },
+        { account_number: '1930', debit_amount: 0, credit_amount: 1000 },
+      ],
+    })
+
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_PAID_ACCOUNT_NOT_ALLOWED' })
+    expect(db.supabase.from).not.toHaveBeenCalled()
+  })
+
+  it('takes any balance-sheet account: bank, the tax account, and a debt when someone else paid', async () => {
+    for (const account of ['1930', '1910', '1630', '1686', '2893', '2018', '2820', '2890']) {
+      const { outcome } = await plan(invoice(), { paymentAccount: account, paymentDate: '2026-05-12' })
+      expect(outcome).toMatchObject({ ok: true, plan: { paymentAccount: account } })
+    }
+  })
+
+  it('edited rows still name any account: an ackord settles 2440 against 3995', async () => {
+    const db = client()
+    db.enqueue({ data: { accounting_method: 'accrual', last_supplier_payment_account: '1931' } })
+    db.enqueue({ data: [{ account_number: '2440' }, { account_number: '3995' }] })
+    db.enqueue({ data: [{ id: 'fp-1' }] })
+
+    const outcome = await planSupplierSettlement(db.ctx, invoice(), {
+      paymentDate: '2026-05-12',
+      lines: [
+        { account_number: '2440', debit_amount: 1000, credit_amount: 0 },
+        { account_number: '3995', debit_amount: 0, credit_amount: 1000 },
+      ],
+    })
+
+    expect(outcome).toMatchObject({ ok: true, plan: { linesPeriodId: 'fp-1', newStatus: 'paid' } })
+  })
+
+  it('edited rows dated in the year after the latest one: the plan opens nothing, the payment is booked in the year it opens', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2027-01-05T10:00:00Z') })
+    const YEAR = { start: '2027-01-01', end: '2027-12-31' }
+    mocks.lock.mockResolvedValue({ locked: false, reason: 'no_fiscal_period' })
+    mocks.yearToOpen.mockResolvedValue(YEAR)
+    const db = client()
+    db.enqueue({ data: { accounting_method: 'accrual', last_supplier_payment_account: '1931' } })
+    db.enqueue({ data: [{ account_number: '2440' }, { account_number: '1930' }] })
+    db.enqueue({ data: [] }) // no year on the payment date
+    const input = {
+      paymentDate: '2027-01-04',
+      lines: [
+        { account_number: '2440', debit_amount: 1000, credit_amount: 0 },
+        { account_number: '1930', debit_amount: 0, credit_amount: 1000 },
+      ],
+    }
+
+    const outcome = await planSupplierSettlement(db.ctx, invoice(), input)
+
+    expect(outcome).toEqual({ ok: true, plan: expect.objectContaining({ linesPeriodId: '' }) })
+    expect(mocks.openYear).not.toHaveBeenCalled()
+    if (!outcome.ok) return
+    mocks.openYear.mockResolvedValue(true)
+    db.enqueue({ data: [] })
+    db.enqueue({ data: [{ id: 'fp-2027' }] }) // the year just opened
+    const post = vi.spyOn(postingPort, 'postJournalEntry').mockRejectedValue(new Error('stop here'))
+    await bookSupplierSettlement(db.ctx, outcome.plan, USER_ACTOR)
+    vi.useRealTimers()
+    expect(post.mock.calls[0][0].input).toMatchObject({ fiscal_period_id: 'fp-2027', entry_date: '2027-01-04' })
+    post.mockRestore()
+  })
+
   it('an amount above what is owed: 1500 on a remaining 1000 clears nothing', async () => {
     const { outcome, db } = await plan(invoice(), { amount: 1500, paymentDate: '2026-05-12' })
 
@@ -192,11 +309,57 @@ describe('planSupplierSettlement: what every door refuses', () => {
 
   it('kontantmetoden: a partial of a never-booked invoice, the cash entry books all of it', async () => {
     const { outcome } = await plan(
-      invoice({ registration_journal_entry_id: null, paid_amount: 0, total: 1000 }),
+      invoice({
+        registration_journal_entry_id: null, paid_amount: 0, total: 1000,
+        items: [{ id: 'item-1', account_number: '5410', line_total: 1000, vat_rate: 0, vat_amount: 0 }],
+      }),
       { amount: 400, paymentDate: '2026-05-12' },
       'cash',
     )
     expect(outcome).toMatchObject({ ok: false, code: 'SI_CASH_PARTIAL_UNSUPPORTED' })
+  })
+
+  // The cash entry books the purchase from the rows: with none it had no
+  // amounts, and the engine refused it only at posting.
+  it('kontantmetoden: a never-booked invoice without rows, the cash entry would book no amounts', async () => {
+    const { outcome } = await plan(
+      invoice({ registration_journal_entry_id: null, paid_amount: 0, total: 1000, items: [] }),
+      { paymentDate: '2026-05-12' },
+      'cash',
+    )
+    expect(outcome).toEqual({ ok: false, code: 'SI_CASH_NO_ROWS', details: { reason: 'no_rows' } })
+    expect(mocks.planRegistration).not.toHaveBeenCalled()
+    expect(mocks.cashEntry).not.toHaveBeenCalled()
+  })
+
+  it('kontantmetoden: a partial of an invoice without rows is told about the rows first, as the bank match tells it', async () => {
+    const { outcome } = await plan(
+      invoice({ registration_journal_entry_id: null, paid_amount: 0, total: 1000, items: [] }),
+      { amount: 400, paymentDate: '2026-05-12' },
+      'cash',
+    )
+    expect(outcome).toMatchObject({ ok: false, code: 'SI_CASH_NO_ROWS' })
+  })
+
+  it('kontantmetoden: edited rows pay a never-booked invoice without rows', async () => {
+    const db = client()
+    db.enqueue({ data: { accounting_method: 'cash', last_supplier_payment_account: '1931' } })
+    db.enqueue({ data: [{ account_number: '6540' }, { account_number: '1930' }] })
+    db.enqueue({ data: [{ id: 'fp-1' }] })
+
+    const outcome = await planSupplierSettlement(
+      db.ctx,
+      invoice({ registration_journal_entry_id: null, paid_amount: 0, total: 1000, remaining_amount: 1000, items: [] }),
+      {
+        paymentDate: '2026-05-12',
+        lines: [
+          { account_number: '6540', debit_amount: 1000, credit_amount: 0 },
+          { account_number: '1930', debit_amount: 0, credit_amount: 1000 },
+        ],
+      },
+    )
+
+    expect(outcome).toMatchObject({ ok: true, plan: { useCashEntry: true, newStatus: 'paid' } })
   })
 
   it('edited rows that do not balance', async () => {
@@ -343,6 +506,27 @@ describe('bookSupplierSettlement: one write path', () => {
     expect(mocks.clear).not.toHaveBeenCalled()
   })
 
+  it('an invoice moved to another supplier since the plan read it: the payment named the old one, so nothing of it stays', async () => {
+    const { db, book: run } = await book({ paymentDate: '2026-05-12' }, invoice({ supplier_id: 'supplier-old' }))
+
+    // The row, the compare-and-set that matches nothing, the invoice where it stands now, the row's delete.
+    const result = await run([{ data: { id: 'pay-1' } }, { data: [] }, { data: { supplier_id: 'supplier-new' } }, { data: null }])
+
+    expect(result).toEqual({
+      ok: false,
+      code: 'SI_SUPPLIER_CHANGED',
+      details: { supplier_id: 'supplier-new', planned_supplier_id: 'supplier-old' },
+    })
+    // The compare-and-set holds the supplier the payment verifikat names.
+    expect(db.findCalls('supplier_invoices', 'eq')).toContainEqual(['supplier_id', 'supplier-old'])
+    expect(mocks.cancel).toHaveBeenCalledWith(
+      expect.anything(), 'company-1', 'user-1', 'je-pay',
+      'Automatiskt makulerad: fakturan bytte leverantör medan betalningen bokades',
+    )
+    expect(db.findCalls('supplier_invoice_payments', 'delete')).toHaveLength(1)
+    expect(mocks.paidEvent).not.toHaveBeenCalled()
+  })
+
   it('a failed status update: the same way out', async () => {
     const { db, book: run } = await book()
 
@@ -423,7 +607,10 @@ describe('bookSupplierSettlement: one write path', () => {
   })
 
   it('kontantmetoden books the cash entry with the SEK that left the account', async () => {
-    const si = invoice({ registration_journal_entry_id: null, currency: 'USD', paid_amount: 0, total: 1000 })
+    const si = invoice({
+      registration_journal_entry_id: null, currency: 'USD', paid_amount: 0, total: 1000,
+      items: [{ id: 'item-1', account_number: '5410', line_total: 1000, vat_rate: 0, vat_amount: 0 }],
+    })
     const { outcome } = await plan(si, { paymentDate: '2026-05-12', amountSek: 9500 }, 'cash')
     if (!outcome.ok) throw new Error(outcome.code)
     const db = client()

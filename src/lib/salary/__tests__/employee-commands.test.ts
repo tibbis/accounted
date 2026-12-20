@@ -18,6 +18,8 @@ import { encryptPersonnummer } from '@/lib/salary/personnummer'
 import { eventBus } from '@/lib/events'
 import { EMPLOYEE_UPDATE_REQUEST_ONLY_KEYS } from '@/lib/salary/employee-update-rules'
 import { invalidateRunCalculation } from '@/lib/salary/invalidate-calculation'
+import { SPORTS_COMPENSATION_FORM_ERROR } from '@/lib/salary/sports-compensation'
+import { getCompanyEntityType } from '@/lib/company/context'
 
 vi.mock('@/lib/company/context', () => ({
   getCompanyEntityType: vi.fn().mockResolvedValue('aktiebolag'),
@@ -35,6 +37,7 @@ import {
 vi.mock('@/lib/salary/invalidate-calculation', async (original) => ({
   ...(await original<typeof import('@/lib/salary/invalidate-calculation')>()),
   invalidateRunCalculation: vi.fn(async () => null),
+  invalidateRunCalculationAgain: vi.fn(async () => undefined),
 }))
 
 const COMPANY_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
@@ -123,6 +126,32 @@ describe('writable columns', () => {
 describe('updateEmployee', () => {
   const args = (patch: Record<string, unknown>) => ({ companyId: COMPANY_ID, employeeId: EMPLOYEE_ID, patch })
 
+  it('switches idrottsersättning on in an ideell förening, and refuses it in any other form', async () => {
+    mock.enqueue({ data: STORED })
+    const refused = await updateEmployee(supabase, args({ sports_compensation: true }))
+    expect(refused).toMatchObject({
+      ok: false,
+      code: 'VALIDATION_ERROR',
+      details: { field: 'sports_compensation', message: SPORTS_COMPENSATION_FORM_ERROR },
+    })
+    expect(mock.findCall('employees', 'update')).toBeUndefined()
+
+    vi.mocked(getCompanyEntityType).mockResolvedValueOnce('ideell_forening')
+    mock.enqueue({ data: STORED })
+    mock.enqueue({ data: summaryRow(true) })
+    expect((await updateEmployee(supabase, args({ sports_compensation: true }))).ok).toBe(true)
+    expect(mock.findCall('employees', 'update')).toEqual([{ sports_compensation: true }])
+  })
+
+  it.each([{ sports_compensation: false }, { phone: '0701234567' }])(
+    'lets a ticked employee be unticked or edited whatever the form (%o)',
+    async (patch) => {
+      mock.enqueue({ data: { ...STORED, sports_compensation: true } })
+      mock.enqueue({ data: summaryRow(true) })
+      expect((await updateEmployee(supabase, args(patch))).ok).toBe(true)
+    },
+  )
+
   it('writes is_active true for an inactive employee: the reactivation reaches the row', async () => {
     mock.enqueue({ data: { ...STORED, is_active: false } }) // fetch existing
     mock.enqueue({ data: summaryRow(true) }) // update
@@ -207,6 +236,25 @@ describe('updateEmployee', () => {
 })
 
 describe('createEmployee', () => {
+  it('refuses idrottsersättning in a form that has no such rule, before the row exists', async () => {
+    const result = await createEmployee(supabase, {
+      companyId: COMPANY_ID,
+      userId: USER_ID,
+      input: {
+        first_name: 'Anna',
+        last_name: 'Andersson',
+        employment_start: '2024-01-15',
+        salary_type: 'monthly',
+        monthly_salary: 5000,
+        sports_compensation: true,
+        personnummer_encrypted: ENCRYPTED_PNR,
+        personnummer_last4: '0000',
+      },
+    })
+    expect(result).toMatchObject({ ok: false, code: 'VALIDATION_ERROR', details: { field: 'sports_compensation' } })
+    expect(mock.findCall('employees', 'insert')).toBeUndefined()
+  })
+
   it('ignores is_active: the row is inserted without the key, so the column default (active) applies', async () => {
     mock.enqueue({ data: summaryRow(true) }) // insert
 
@@ -294,7 +342,7 @@ describe('updateEmployee: a corrected monthly salary reaches draft runs (crm#133
     const result = await updateEmployee(supabase, args({ monthly_salary: 38000 }))
 
     expect(result.ok).toBe(true)
-    expect(mock.findCall('salary_run_employees', 'update')).toEqual([{ monthly_salary: 38000 }])
+    expect(mock.findCall('salary_run_employees', 'update')).toEqual([{ monthly_salary: 38000, calculation_breakdown: null }])
     // The calculation is cleared by the one step, before anything is written.
     expect(invalidateRunCalculation).toHaveBeenCalledWith(supabase, expect.anything(), { employeeId: expect.any(String) })
     // Only rows still on the old salary follow.
@@ -341,3 +389,92 @@ describe('updateEmployee: dry run and columns', () => {
   })
 })
 
+
+describe('employee number (anställningsnummer)', () => {
+  const OTHER_ID = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd'
+  const createInput = (employeeNumber: string) => ({
+    first_name: 'Anna',
+    last_name: 'Andersson',
+    employment_start: '2024-01-15',
+    salary_type: 'monthly',
+    monthly_salary: 35000,
+    employee_number: employeeNumber,
+    personnummer_encrypted: ENCRYPTED_PNR,
+    personnummer_last4: '0000',
+  })
+
+  it('creates an employee with a number nobody has, and writes it', async () => {
+    mock.enqueue({ data: [] }) // the company's numbered employees
+    mock.enqueue({ data: summaryRow(true) }) // insert
+
+    const result = await createEmployee(supabase, { companyId: COMPANY_ID, userId: USER_ID, input: createInput('A-1007') })
+
+    expect(result.ok).toBe(true)
+    const [inserted] = mock.findCall('employees', 'insert') as [Record<string, unknown>]
+    expect(inserted).toMatchObject({ employee_number: 'A-1007' })
+  })
+
+  it('refuses a number another employee has, whatever its case, before writing and on a dry run', async () => {
+    for (const dryRun of [false, true]) {
+      mock.enqueue({ data: [{ id: OTHER_ID, employee_number: 'a-1007' }] })
+      const result = await createEmployee(supabase, {
+        companyId: COMPANY_ID,
+        userId: USER_ID,
+        input: createInput('A-1007'),
+        dryRun,
+      })
+      expect(result).toEqual({
+        ok: false,
+        code: 'EMPLOYEE_NUMBER_TAKEN',
+        details: { field: 'employee_number', employee_number: 'A-1007', employee_id: OTHER_ID },
+      })
+    }
+    expect(mock.findCall('employees', 'insert')).toBeUndefined()
+    // The lookup is the company's.
+    expect(mock.findCalls('employees', 'eq')).toContainEqual(['company_id', COMPANY_ID])
+  })
+
+  it('answers EMPLOYEE_NUMBER_TAKEN when the unique index decides a race, and a personnummer index stays a personnummer', async () => {
+    mock.enqueue({ data: [] })
+    mock.enqueue({ error: { code: '23505', message: 'duplicate', constraint: 'employees_company_employee_number_key' } })
+    const taken = await createEmployee(supabase, { companyId: COMPANY_ID, userId: USER_ID, input: createInput('7') })
+    expect(taken).toMatchObject({ ok: false, code: 'EMPLOYEE_NUMBER_TAKEN', details: { field: 'employee_number' } })
+
+    mock.enqueue({ data: [] })
+    mock.enqueue({ error: { code: '23505', message: 'duplicate', constraint: 'employees_company_id_personnummer_key' } })
+    const duplicate = await createEmployee(supabase, { companyId: COMPANY_ID, userId: USER_ID, input: createInput('8') })
+    expect(duplicate).toMatchObject({ ok: false, code: 'EMPLOYEE_DUPLICATE_PERSONNUMMER' })
+  })
+
+  it('lets an employee keep or re-case their own number on update', async () => {
+    mock.enqueue({ data: { ...STORED, employee_number: 'a-1007' } }) // fetch existing
+    mock.enqueue({ data: [{ id: EMPLOYEE_ID, employee_number: 'a-1007' }] }) // lookup: only themselves
+    mock.enqueue({ data: summaryRow(true) }) // update
+
+    const result = await updateEmployee(supabase, { companyId: COMPANY_ID, employeeId: EMPLOYEE_ID, patch: { employee_number: 'A-1007' } })
+
+    expect(result.ok).toBe(true)
+    expect(mock.findCalls('employees', 'update')).toEqual([[{ employee_number: 'A-1007' }]])
+  })
+
+  it('refuses on update a number another employee has, and writes nothing', async () => {
+    mock.enqueue({ data: STORED })
+    mock.enqueue({ data: [{ id: OTHER_ID, employee_number: '1001' }] })
+
+    const result = await updateEmployee(supabase, { companyId: COMPANY_ID, employeeId: EMPLOYEE_ID, patch: { employee_number: '1001' } })
+
+    expect(result).toMatchObject({ ok: false, code: 'EMPLOYEE_NUMBER_TAKEN', details: { employee_id: OTHER_ID } })
+    expect(mock.findCall('employees', 'update')).toBeUndefined()
+  })
+
+  it('clears a number with null without looking anything up', async () => {
+    mock.enqueue({ data: { ...STORED, employee_number: '1001' } })
+    mock.enqueue({ data: summaryRow(true) })
+
+    const result = await updateEmployee(supabase, { companyId: COMPANY_ID, employeeId: EMPLOYEE_ID, patch: { employee_number: null } })
+
+    expect(result.ok).toBe(true)
+    expect(mock.findCalls('employees', 'update')).toEqual([[{ employee_number: null }]])
+    expect(mock.findCall('employees', 'not')).toBeUndefined()
+  })
+})

@@ -38,8 +38,10 @@ import { formatCurrency } from '@/lib/utils'
 import { roundOre, sumOre } from '@/lib/money'
 import type { EntityType } from '@/types'
 import { generateINK2Declaration } from '@/lib/reports/ink2/ink2-engine'
+import { loadShareSalesForTax, shareSaleContextFrom, type Ink2ShareSales } from '@/lib/reports/ink2/share-sales'
 import { priorYearDeficit, priorYearDeficitWarning } from '@/lib/reports/ink2/prior-year-deficit'
 import { schablonintaktForTaxYear } from '@/lib/reports/ink2/schablonintakt'
+import { isBolagsskattOn } from '@/lib/reports/ink2/corporate-tax'
 import {
   computePeriodiseringsfondUppraekning,
   hasFondReversal,
@@ -48,6 +50,7 @@ import {
   type PeriodiseringsfondUppraekning,
   type TaxYearSpan,
 } from '@/lib/reports/ink2/periodiseringsfond-uppraekning'
+import { requireFiscalPeriod } from '@/lib/bookkeeping/fiscal-period-row'
 
 /**
  * What every disposition's amount is computed from, read from the ledger.
@@ -60,11 +63,22 @@ export interface DispositionState {
   /** The year's result as the declaration reads it, posted dispositions in it. */
   result: YearResult
   taxAdjustments: TaxAdjustmentSnapshot
-  /** Bolagsskatt already on 8910 (this flow's and any manual posting). */
+  /** Bolagsskatt already on the year's tax accounts, isYearTaxAccount (this flow's and any manual posting). */
   bookedTax: number
   existingFonder: ExistingFond[]
   /** INK2S 4.9: book depreciation on fast egendom against its tax plan. */
   buildingTaxAdjustment: number
+  /**
+   * INK2S 4.7 and 4.8 a/c: how the year's share sales move the taxable
+   * result, as the declaration files them (lib/reports/ink2/share-sales).
+   * Absent for a form that does not file INK2.
+   */
+  shareSaleTaxEffect?: number
+  /** The share sales and their answers, for the step to ask the questions. */
+  shareSales?: Ink2ShareSales
+  /** Sales whose answer is missing: their booked result is taxed as it stands until answered. */
+  shareSalesUnanswered?: number
+  shareSaleWarnings?: string[]
   /** First day of the fiscal year: the 4.6d uppräkning rule reads it. */
   periodStart: string
   /** Last day of the fiscal year: with periodStart, the length the 4.6a schablonintäkt is adjusted for. */
@@ -87,6 +101,11 @@ export async function loadDispositionState(
     loadBuildingTaxAdjustment(supabase, companyId, period),
   ])
   const heldFonder = existingFonder.some((fond) => fond.opening_balance > 0)
+  // INK2S 4.7 and 4.8 a/c from the trial balance readYearResult read: journal
+  // lines are read only when a share-sale account moved.
+  const shares = form && usesInk2(form)
+    ? await loadShareSalesForTax(supabase, companyId, period, result.rows ?? [], shareSaleContextFrom(taxAdjustments))
+    : null
   return {
     fiscalPeriodId: period.id,
     fiscalYear: parseInt(period.period_end.slice(0, 4), 10),
@@ -95,6 +114,14 @@ export async function loadDispositionState(
     bookedTax,
     existingFonder,
     buildingTaxAdjustment: Math.trunc(buildingTax.net),
+    ...(shares
+      ? {
+          shareSaleTaxEffect: shares.taxEffect,
+          shareSales: shares.shareSales,
+          shareSalesUnanswered: shares.unanswered,
+          shareSaleWarnings: shares.warnings,
+        }
+      : {}),
     periodStart: period.period_start,
     periodEnd: period.period_end,
     taxYears: heldFonder ? await loadTaxYearSpans(supabase, companyId) : [],
@@ -218,6 +245,7 @@ export function avsattningDisposition(
     + (options.uppraekningAmount ?? 0)
     + taxAdjustments.nonDeductibleExpenses - taxAdjustments.nonTaxableIncome
     + state.buildingTaxAdjustment
+    + (state.shareSaleTaxEffect ?? 0)
     - (taxAdjustments.deficitCarryforward ?? 0)
   return proposeAvsattning({
     skattemassigtResultatBeforeAvsattning: base,
@@ -251,6 +279,8 @@ export function bolagsskattDisposition(
       uppraekningPeriodiseringsfond: options.uppraekningAmount ?? 0,
       // INK2S 4.9, the same figure the declaration files.
       other: state.buildingTaxAdjustment,
+      // INK2S 4.7 and 4.8 a/c, the same figure the declaration files.
+      shareSales: state.shareSaleTaxEffect ?? 0,
     },
   })
 }
@@ -268,6 +298,18 @@ export async function bolagsskattOnLedger(
 ): Promise<number> {
   const { state } = await dispositionStateOnLedger(supabase, companyId, fiscalPeriodId)
   return bolagsskattDisposition(state, { pendingResultEffect: 0, ...reserveTaxEffects(state) }).amount
+}
+
+/**
+ * Whether the tax on the books is the tax this bolagsskatt proposal computes
+ * (isBolagsskattOn: the öre dropped, or the nearest krona the bokslut booked
+ * before). The card's verdict and the POST's refusal both read it.
+ */
+export function bookedTaxIsProposed(bookedTax: number, proposal: ProposedDisposition): boolean {
+  const taxableResult = proposal.computation?.taxableResult
+  return typeof taxableResult === 'number'
+    ? isBolagsskattOn(bookedTax, taxableResult)
+    : bookedTax === proposal.amount
 }
 
 /**
@@ -295,7 +337,9 @@ export async function closingDeficitOnLedger(
  * (closingDeficitOf): the bolagsskatt computation with `pendingResultEffect`
  * (dispositions proposed and not posted yet) and the balansdag revaluation
  * the close posts on the year's result after this step, while it is pending
- * (pendingBalansdagRevaluation: the preview the close posts from). The
+ * (pendingBalansdagRevaluation: the preview the close posts from, and the
+ * result effect of the stornoes it posts before it for the halves of month
+ * end pairs left standing alone). The
  * revaluation is part of the taxable result the declaration reads, so the
  * underskott the deferred tax step proposes and posts is the one the K3
  * årsredovisning reads once the year is closed. After the close the ledger
@@ -315,7 +359,8 @@ export async function closingDeficitAfterClose(
   return closingDeficitOf(
     bolagsskattDisposition(state, {
       ...options,
-      pendingResultEffect: options.pendingResultEffect + (revaluation?.netEffect ?? 0),
+      pendingResultEffect:
+        options.pendingResultEffect + (revaluation?.netEffect ?? 0) + (revaluation?.monthEndRepairResultEffect ?? 0),
     }),
   )
 }
@@ -371,13 +416,13 @@ async function dispositionStateOnLedger(
   companyId: string,
   fiscalPeriodId: string,
 ): Promise<{ period: { id: string; period_start: string; period_end: string; opening_balance_entry_id: string | null }; state: DispositionState }> {
-  const { data: period, error } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('id, period_start, period_end, opening_balance_entry_id')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-  if (error || !period) throw new Error('Fiscal period not found')
+  const period = requireFiscalPeriod(periodRead)
   const form = await resolveCompanyEntityType(supabase, companyId)
   return { period, state: await loadDispositionState(supabase, companyId, period, form) }
 }
@@ -417,16 +462,15 @@ export async function buildDispositionsProposal(
   fiscalPeriodId: string,
   choices: DispositionChoices = {},
 ): Promise<DispositionsProposal> {
-  const { data: period, error: periodError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('id, name, period_start, period_end, opening_balance_entry_id, previous_period_id')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-  if (periodError || !period) {
-    throw new Error('Fiscal period not found')
-  }
+  const period = requireFiscalPeriod(periodRead)
 
+  // read-error-ignored: the settings row is only a hint; unread, resolveCompanyEntityType reads companies and throws on its own failure
   const { data: settings } = await supabase
     .from('company_settings')
     .select('entity_type')
@@ -465,6 +509,12 @@ export async function buildDispositionsProposal(
   const { taxAdjustments, bookedTax } = state
   const dividendQuestion = dividendConfirmationWarning(taxAdjustments)
   if (dividendQuestion) warnings.push(dividendQuestion)
+  if (state.shareSalesUnanswered) {
+    warnings.push(
+      'Bokföringen visar försäljningar av aktier eller andelar där det inte är angivet vad som såldes (punkt 4.7). Bolagsskatten räknar med det bokförda resultatet för dem tills varje försäljning är besvarad under Försäljning av aktier och andelar: Skatteverket tar inte upp en vinst på näringsbetingade aktier, och en förlust på kapitalplaceringsaktier dras bara av mot vinster på delägarrätter (SKV 294).',
+    )
+  }
+  warnings.push(...(state.shareSaleWarnings ?? []))
   // The tax this step books rests on 4.14 a too: the same reminder as the
   // declaration's when it is empty, the register has no row for the year,
   // and last year ended in an underskott.
@@ -600,8 +650,7 @@ export async function buildDispositionsProposal(
     zeroedBy: zeroingDispositions(pending, bolagsskatt.amount, taxAsBooked),
   }
   if (bookedTax > 0) {
-    const expectedTax = bolagsskatt.amount
-    const matches = bookedTax === expectedTax
+    const matches = bookedTaxIsProposed(bookedTax, bolagsskatt)
     completedDispositions.push({
       kind: 'bolagsskatt',
       label: 'Bolagsskatt 20,6 %',
@@ -663,6 +712,7 @@ export async function buildDispositionsProposal(
     warnings,
     ...(deferred ? { deferredTax: deferred.snapshot } : {}),
     taxBasis,
+    ...(state.shareSales && state.shareSales.sales.length > 0 ? { shareSales: state.shareSales } : {}),
   }
 }
 

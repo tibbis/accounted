@@ -4,9 +4,9 @@ import { SIEJobFailedError, waitForSIEJob } from '@/lib/import/sie-job-client'
 import InvoiceCompletionRecovery from './InvoiceCompletionRecovery'
 import { FortnoxTopupSwitch } from './FortnoxTopupSwitch'
 import { describeImportResponseFailure, formatImportFailure } from '@/lib/import/import-failure'
-import { createContext, useState, useCallback, useContext, useEffect, useReducer, useRef } from 'react'
+import { createContext, useState, useCallback, useContext, useEffect, useMemo, useReducer, useRef } from 'react'
 import { useOAuthPopup } from '@/lib/hooks/use-oauth-popup'
-import { useAccounts } from '@/lib/reference-data/hooks'
+import { useAccounts, useCompanySettings } from '@/lib/reference-data/hooks'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { useTranslations } from 'next-intl'
 import { MigrationRestartOffer } from '@/components/import/MigrationRestartOffer'
@@ -19,6 +19,7 @@ import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
 import { useToast } from '@/components/ui/use-toast'
 import { cn, formatDate } from '@/lib/utils'
+import { useFormat } from '@/lib/hooks/use-format'
 import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { AttnLine } from '@/components/ui/attn-line'
 import { InfoTooltip } from '@/components/ui/info-tooltip'
@@ -49,7 +50,7 @@ import {
 import type { WorkspaceComponentProps } from '@/lib/extensions/workspace-registry'
 import { supportsUnderlagImport } from '@/lib/providers/underlag-import'
 import { previewCountsForSelection, type ProviderPreviewCounts } from '@/lib/providers/preview-counts'
-import { defaultFiscalYearSelection, fiscalYearSelectionProblem, needsSeveralRuns, toggleFiscalYear } from '@/lib/providers/year-selection'
+import { defaultFiscalYearSelection, fiscalYearPickerKey, fiscalYearSelectionProblem, needsSeveralRuns, toggleFiscalYear } from '@/lib/providers/year-selection'
 import {
   ARCIM_DOCUMENT_OAUTH_RESUME_KEY,
   INITIAL_ARCIM_DOCUMENT_IMPORT_STATE,
@@ -61,6 +62,8 @@ import {
   documentImportRunNote,
   documentOAuthProblemFromReason,
   documentReconnectRefused,
+  documentRunNeedsReconnect,
+  documentRunReconnectPlan,
   fetchKeptDocumentImport,
   fetchResumableDocumentImport,
   parseArcimDocumentResumeMarker,
@@ -164,6 +167,7 @@ function readDocumentOAuthResume() {
       window.sessionStorage.getItem(ARCIM_DOCUMENT_OAUTH_RESUME_KEY),
     )
   } catch {
+    // storage blocked: no full-page resume, the workspace starts as usual
     return null
   }
 }
@@ -195,6 +199,7 @@ function takeConnectAttempt(): ArcimProvider | null {
     window.sessionStorage.removeItem(ARCIM_CONNECT_ATTEMPT_KEY)
     return ARCIM_PROVIDERS.find(p => p.id === stored)?.id ?? null
   } catch {
+    // storage blocked: no attempt to report, telemetry only
     return null
   }
 }
@@ -376,13 +381,16 @@ import {
   buildMigrateRequests,
   mergeMigrationResults,
 } from '@/extensions/general/arcim-migration/lib/migrate-plan'
-import { canSkipMappingStep } from '@/extensions/general/arcim-migration/lib/mapping-step'
+import { canSkipMappingStep, registrationDuringMigration } from '@/extensions/general/arcim-migration/lib/mapping-step'
 import AccountMappingStep from '@/components/import/AccountMappingStep'
 import ProviderMigrationProgress from './ProviderMigrationProgress'
 import ProviderMigrationIssues from './ProviderMigrationIssues'
+import EarlierMigrationsMenu from './EarlierMigrationsMenu'
+import { inPlaceParts, inPlaceSentence, leftOutSentences } from './migration-in-place'
 import {
-  MIGRATION_RESOURCES, emptyMigrationRegisters, migrationRefusalMessageValues, migrationRefusals,
-  USER_RIGHT_REFUSAL_MESSAGE_KEY, type MigrationResource, type ProviderMigrationIssue, type ProviderMigrationStatus,
+  MIGRATION_RESOURCES, emptyMigrationRegisters, migrationNotedCounts, migrationRecordsNotImported, migrationRefusalMessageValues,
+  migrationRefusals, USER_RIGHT_REFUSAL_MESSAGE_KEY, type EarlierMigrationReview, type MigrationResource, type ProviderMigrationIssue,
+  type ProviderMigrationStatus,
 } from '@/lib/providers/migration-contract'
 import ArcimMigrationTheater from '@/components/extensions/general/ArcimMigrationTheater'
 import TheaterCanvas from '@/components/import/TheaterCanvas'
@@ -391,7 +399,9 @@ import {
   applyVatTreatmentReviewAll,
   enrichChangedAccountMappingWithVat,
   enrichAccountMappingsWithVat,
+  vatReviewForRegistration,
 } from '@/lib/import/account-vat-treatment'
+import type { VatRegistration } from '@/lib/bookkeeping/vat-registration'
 import { skippedVouchersSentence } from '@/lib/import/skipped-vouchers'
 import type { TheaterModel } from '@/lib/import/theater-model'
 import type { AccountMapping, ImportResult } from '@/lib/import/types'
@@ -795,7 +805,7 @@ export interface ReplacedCopyUnderlagOffer {
   provider: ArcimProvider
   /** Live verifikat whose underlag sits on a reversed copy. */
   count: number
-  /** The latest run on this connection stopped for a reconnect (B11). */
+  /** The latest run on this connection goes no further without a reconnect (documentRunNeedsReconnect). */
   reconnect: boolean
 }
 
@@ -821,12 +831,13 @@ export function replacedCopyUnderlagOffer(
   const runHere = run?.provider === consent.provider ? run : null
   const note = documentImportRunNote(runHere)
   if (note?.kind === 'running' || note?.kind === 'resuming' || note?.kind === 'queued') return null
-  return { consentId: consent.id, provider: consent.provider, count, reconnect: note?.kind === 'reconnect' }
+  return { consentId: consent.id, provider: consent.provider, count, reconnect: runHere !== null && documentRunNeedsReconnect(runHere) }
 }
 
-/** Visma has no logo on purpose (2026-10-29): ProviderMark shows its initial. */
+/** A provider without a mark file here shows its initial (ProviderMark). */
 const PROVIDER_LOGOS: Partial<Record<ArcimProvider, string>> = {
   fortnox: '/logos/fortnox.svg',
+  visma: '/logos/visma.jpeg',
   bokio: '/logos/bokio.png',
   bjornlunden: '/logos/bjornlunden.png',
   briox: '/logos/Briox_logo.png',
@@ -931,7 +942,13 @@ export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus })
       </p>
     )
   }
-  const left = documentRunLeftOut(note, t)
+  // The files on the verifikat get a line of their own when the reconnect on
+  // the row brings them: what is missing, and what the button does.
+  const filesNeedReconnect = run.voucherFilesNeedReconnect === true
+  const left = documentRunLeftOut(
+    filesNeedReconnect ? { ...note, unreachable: note.unreachable.filter(source => source !== 'voucher_files') } : note,
+    t,
+  )
   const provider = ARCIM_PROVIDERS.find(p => p.id === run.provider)?.name ?? run.provider
   return (
     <>
@@ -940,6 +957,9 @@ export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus })
       </p>
       {left.length > 0 && <p className={line}>{t('ext_arcim_documents_last_run_left', { items: left.join(', ') })}</p>}
       <FailedUnderlagList samples={note.failedSamples} failed={note.failed} provider={provider} />
+      {filesNeedReconnect && (
+        <p className="mt-0.5 text-xs text-foreground">{t('ext_arcim_documents_last_run_voucher_files_reconnect', { provider })}</p>
+      )}
     </>
   )
 }
@@ -991,9 +1011,9 @@ export function ProviderStep({
   // theirs keeps "Synka igen" and the SIE upload above is the way forward.
   // The provider list quotes the same label.
   const continuesImport = (provider: ArcimProvider) => !hasSieImport && sieViaApi(provider)
-  const documentRunNeedsReconnect = (provider: ArcimProvider) => {
+  const reconnectsForDocuments = (provider: ArcimProvider) => {
     const run = connectionStatus?.latestDocumentImport
-    return run?.provider === provider && !run.complete && run.needsReconnect === true
+    return run?.provider === provider && documentRunNeedsReconnect(run)
   }
   const connectionAction = (provider: ArcimProvider) =>
     continuesImport(provider) ? t('ext_arcim_continue_import') : t('ext_arcim_resync')
@@ -1078,6 +1098,9 @@ export function ProviderStep({
               const completedImports = connectionStatus?.sieImports.filter(i => i.status === 'completed') ?? []
               const lastImport = connectionStatus?.latestCompletedSieImport ?? completedImports[0]
               const underlagWaitsForLedger = !hasSieImport && supportsUnderlagImport(consent.provider)
+              // A row that asks for the reconnect still needs its connection:
+              // it does not offer to remove the key in the same breath.
+              const keyIdle = consent.keyUse === 'idle' && !reconnectsForDocuments(consent.provider)
 
               return (
                 <div key={consent.id} className="flex flex-wrap items-center gap-3 py-3 sm:flex-nowrap sm:gap-4">
@@ -1126,7 +1149,7 @@ export function ProviderStep({
                     {/* What the stored key is for now (crm#1476): customers
                         asked whether it is still used and whether Accounted
                         can change anything in the source. It only reads. */}
-                    {consent.keyUse === 'idle' && (
+                    {keyIdle && (
                       <p className="mt-0.5 text-xs text-muted-foreground">
                         {t('ext_arcim_key_idle', { provider: providerInfo?.name ?? consent.provider })}
                       </p>
@@ -1175,9 +1198,11 @@ export function ProviderStep({
                         re-run says plainly what it is. */}
                     {hasSieImport && supportsUnderlagImport(consent.provider) && (
                       // The latest run stopped because the provider refused
-                      // the connection: fetching again would meet the same
-                      // refusal, so the one way on is the reconnect (B11).
-                      documentRunNeedsReconnect(consent.provider) ? (
+                      // the connection, or finished without the files on the
+                      // verifikat because it has no access to them: fetching
+                      // again would meet the same refusal, so the one way on
+                      // is the reconnect (B11).
+                      reconnectsForDocuments(consent.provider) ? (
                         <Button
                           onClick={() => (onReconnectDocuments ?? onFetchDocuments)(consent.id, consent.provider)}
                         >
@@ -1219,14 +1244,14 @@ export function ProviderStep({
                     )}
                     {/* A key nothing needs any more gets a named way out
                         instead of the bare icon below. */}
-                    {consent.keyUse === 'idle' && (
+                    {keyIdle && (
                       <Button variant="outline" onClick={() => onDisconnect(consent.id)}>
                         <TrashIcon className="h-3.5 w-3.5" />
                         {t('ext_arcim_key_remove')}
                       </Button>
                     )}
                   </div>
-                  {consent.keyUse !== 'idle' && (
+                  {!keyIdle && (
                     <Button
                       variant="ghost"
                       size="icon"
@@ -1606,6 +1631,21 @@ export function sieErrorRemedy(sieError: SieFetchFailure): SieErrorRemedy {
 }
 
 /**
+ * What the error block offers after a read the provider refused. A dead
+ * connection (expired/revoked refresh token) is recoverable in place:
+ * "Återanslut" is the whole fix. A missing Fortnox integration license or an
+ * inactive Visma API module shows the same button but keeps the SIE file,
+ * because re-auth loops until the customer fixes the subscription (re-orders
+ * the license / activates the API module). So does a refused right, whose text
+ * says to sign in again as a user who has it.
+ */
+export function refusalOffer(code: string | null): { reconnect: boolean; fileToo: boolean } {
+  const mayNotHelp =
+    code === 'PROVIDER_LICENSE_MISSING' || code === 'PROVIDER_API_MODULE_INACTIVE' || code === 'PROVIDER_RESOURCE_FORBIDDEN'
+  return { reconnect: mayNotHelp || code === 'PROVIDER_AUTH_EXPIRED', fileToo: mayNotHelp }
+}
+
+/**
  * A provider that serves SIE over the API did not hand the bookkeeping over:
  * the cause and the way forward, in place of "SIE-import krävs", which asked
  * for a file the provider can serve (crm#1118). The SIE upload stays on offer
@@ -1665,7 +1705,7 @@ export function PreviewStep({
   isLoading,
   error,
   authExpired,
-  licenseMissing,
+  reconnectMayNotHelp,
   selectedYears,
   onSelectedYearsChange,
   onReconnect,
@@ -1677,7 +1717,7 @@ export function PreviewStep({
   isLoading: boolean
   error: string | null
   authExpired: boolean
-  licenseMissing: boolean
+  reconnectMayNotHelp: boolean
   /** Fiscal years (start years) ticked in the picker; default = the three latest. */
   selectedYears: number[]
   onSelectedYearsChange: (years: number[]) => void
@@ -1809,10 +1849,9 @@ export function PreviewStep({
               Återanslut {providerName}
             </Button>
           )}
-          {/* License-missing keeps the SIE fallback visible: re-auth loops
-              until the customer re-orders the Fortnox Integration license,
-              so a manual SIE import is the reliable escape hatch. */}
-          {(!authExpired || licenseMissing) && (
+          {/* Where signing in again may not be enough (refusalOffer), a manual
+              SIE import is the reliable escape hatch. */}
+          {(!authExpired || reconnectMayNotHelp) && (
             <SieFallbackLine message="Du kan också importera din bokföringsdata manuellt via en SIE-fil." />
           )}
         </div>
@@ -1868,6 +1907,7 @@ function MappingStep({
   onMappingChange,
   onVatTreatmentChange,
   onConfirmAllVatTreatments,
+  vatRegistered,
   onContinue,
   onBack,
 }: {
@@ -1882,6 +1922,7 @@ function MappingStep({
     rate: number | null,
   ) => void
   onConfirmAllVatTreatments: () => void
+  vatRegistered: VatRegistration
   onContinue: () => void
   onBack: () => void
 }) {
@@ -1926,6 +1967,7 @@ function MappingStep({
       onMappingChange={onMappingChange}
       onVatTreatmentChange={onVatTreatmentChange}
       onConfirmAllVatTreatments={onConfirmAllVatTreatments}
+      vatRegistered={vatRegistered}
       onContinue={onContinue}
       onBack={onBack}
     />
@@ -3163,13 +3205,16 @@ const NEXT_STEPS: { title: string; sub: string }[] = [
   { title: 'Kontrollera kunder och leverantörer', sub: 'Verifiera kontaktuppgifter, organisationsnummer och bankinfo' },
 ]
 
-/** What an accepted provider import left for review, as its result lists it. */
+/** What a finished provider import noted, as its result lists it. */
 interface ProviderReviewResult {
   issues: ProviderMigrationIssue[]
-  total: number
+  /** Records that did not come in, and records that did and are worth a look (migrationNotedCounts). */
+  missing: number
+  noted: number
   truncated: boolean
   provider: string
-  acceptedAt: string | null
+  /** When the import ran, for an earlier one opened again; null for the latest. */
+  earlierFrom: string | null
 }
 
 export function ResultStep({
@@ -3193,8 +3238,8 @@ export function ResultStep({
   provider: string | null
   results: MigrationResults | null
   /**
-   * Records an accepted provider import left out or could not link: listed
-   * here with their reasons, so finishing the import never hides them.
+   * Records a provider import left out or noted: listed here with their
+   * reasons, so finishing the import never hides them.
    */
   review: ProviderReviewResult | null
   sieResults: ImportResult[]
@@ -3213,6 +3258,7 @@ export function ResultStep({
   onReconnectDocuments: () => void
 }) {
   const t = useTranslations('extensions')
+  const { formatDateLong } = useFormat()
   const fiscalYearSpanLabel = useFiscalYearSpanLabel()
   if (error) {
     // Steps run one request each (#2469), so a failure in a later request
@@ -3350,8 +3396,33 @@ export function ResultStep({
   const reviewCount = review?.issues.length ?? 0
   const nothingNew = sieResults.length === 0 && !entityImported && !apiFailed && reviewCount === 0
 
-  // ── The reveal: a serif verdict derived from the real results ──
   const fyCount = sieResults.length
+  const sieRemarks = (sieResults.length > 0 && !allSieSucceeded) || totalErrors > 0
+  const inPlace = {
+    years: fyCount,
+    customers: (results?.customers?.imported ?? 0) + (results?.customers?.updated ?? 0),
+    suppliers: results?.suppliers?.imported ?? 0,
+    invoices: (results?.salesInvoices?.imported ?? 0) + (results?.supplierInvoices?.imported ?? 0),
+  }
+  const providerName = ARCIM_PROVIDERS.find(p => p.id === provider)?.name ?? provider ?? ''
+  const unpaidSupplierInvoicesOnly = provider === 'fortnox' && !!results?.supplierInvoices && !results.supplierInvoices.paidIncluded
+  const leftOut = leftOutSentences(t, providerName, {
+    unpaidSupplierInvoicesOnly,
+    emptyRegisters: MIGRATION_RESOURCES.filter((register) => results?.[register]?.total === 0),
+    // With years imported in this run they have a section of their own below.
+    years: sieResults.length > 0 ? [] : omittedYears.map(fiscalYearSpanLabel),
+    assetRegister: results?.assets?.scopesMissing,
+    assets: (results?.assets?.skipped ?? 0) > 0
+      ? formatSkipReasons(results?.assets?.skipReasons, 'asset', results?.assets?.errorSample) ?? `${results?.assets?.skipped}` : undefined,
+  })
+  const everything = leftOut.length === 0 && omittedYears.length === 0 && (review?.missing ?? 0) === 0
+    // A register with no result was not chosen; a skipped record is explained under the rows.
+    && MIGRATION_RESOURCES.every((register) => results?.[register]?.skipped === 0)
+  // Registers with no new verifikat beside them: what came in is the verdict.
+  const inPlaceVerdict = nothingNew || apiFailed || totalJournalEntries > 0 || sieRemarks
+    ? null : inPlaceSentence(t, inPlace, everything)
+
+  // ── The reveal: a serif verdict derived from the real results ──
   const verdict = nothingNew
     ? 'Allt är redan uppdaterat.'
     : (anySieFailed || apiFailed)
@@ -3360,18 +3431,13 @@ export function ResultStep({
         ? fyCount === 1
           ? `${totalJournalEntries.toLocaleString('sv-SE')} verifikationer är på plats.`
           : `${totalJournalEntries.toLocaleString('sv-SE')} verifikationer över ${fyCount} räkenskapsår är på plats.`
-        : (sieResults.length > 0 && !allSieSucceeded) || totalErrors > 0 || reviewCount > 0
+        : inPlaceVerdict ?? (sieRemarks || (review?.missing ?? 0) > 0
           ? 'Migreringen är klar, med anmärkningar.'
-          : 'Migreringen är klar.'
+          : 'Migreringen är klar.')
 
-  const statParts: string[] = []
-  if (totalJournalEntries > 0) statParts.push(`${totalJournalEntries.toLocaleString('sv-SE')} verifikat`)
-  if (fyCount > 0) statParts.push(`${fyCount} räkenskapsår`)
-  const customerCount = (results?.customers?.imported ?? 0) + (results?.customers?.updated ?? 0)
-  if (customerCount > 0) statParts.push(`${customerCount.toLocaleString('sv-SE')} kunder`)
-  if ((results?.suppliers?.imported ?? 0) > 0) statParts.push(`${results!.suppliers!.imported.toLocaleString('sv-SE')} leverantörer`)
-  const invoiceCount = (results?.salesInvoices?.imported ?? 0) + (results?.supplierInvoices?.imported ?? 0)
-  if (invoiceCount > 0) statParts.push(`${invoiceCount.toLocaleString('sv-SE')} fakturor`)
+  // The verdict already names them when it is the registers' own sentence.
+  const statParts = inPlaceVerdict ? [] : inPlaceParts(t, inPlace)
+  if (totalJournalEntries > 0) statParts.unshift(`${totalJournalEntries.toLocaleString('sv-SE')} verifikat`)
 
   // The settled constellation only appears over a story that is true:
   // it needs the model and actually imported entries.
@@ -3386,7 +3452,6 @@ export function ResultStep({
   )
   // A register the provider answered with no records at all (crm#1516): its
   // line says so and what to check, instead of the line going missing.
-  const providerName = ARCIM_PROVIDERS.find(p => p.id === provider)?.name ?? provider ?? ''
   const emptyRegister = (resource: MigrationResource) => ({
     label: t(`ext_arcim_job_resource_${resource}`),
     value: t('ext_arcim_register_empty_value'),
@@ -3480,8 +3545,7 @@ export function ResultStep({
       const skipDetail = results.supplierInvoices.skipped > 0
         ? formatSkipReasons(results.supplierInvoices.skipReasons, 'invoice', results.supplierInvoices.errorSample) ?? `${results.supplierInvoices.skipped} hoppades över`
         : undefined
-      const scopeDetail = provider === 'fortnox' && !results.supplierInvoices.paidIncluded
-        ? t('ext_arcim_supplier_invoices_unpaid_only') : undefined
+      const scopeDetail = unpaidSupplierInvoicesOnly ? t('ext_arcim_supplier_invoices_unpaid_only') : undefined
       entityLines.push({
         label: 'Leverantörsfakturor',
         value: `${results.supplierInvoices.imported} importerade`,
@@ -3554,7 +3618,9 @@ export function ResultStep({
       <div className={cn('grid items-center gap-6', showCanvas && 'md:grid-cols-[minmax(280px,380px)_1fr]')}>
         <div>
           <p className="text-xs font-medium text-muted-foreground">
-            Migrering
+            {review?.earlierFrom
+              ? t('ext_arcim_earlier_import_title', { date: formatDateLong(review.earlierFrom) })
+              : 'Migrering'}
           </p>
           <h2 className="mt-2 text-xl text-balance">
             {verdict}
@@ -3567,6 +3633,8 @@ export function ResultStep({
             <p className="mt-3 text-[13px] text-muted-foreground tabular-nums">
               {statParts.join(' · ')}
             </p>
+          ) : inPlaceVerdict && leftOut.length > 0 ? (
+            <p className="mt-3 text-[13px] text-muted-foreground">{leftOut.join(' ')}</p>
           ) : null}
         </div>
         {showCanvas && theaterModel && (
@@ -3660,18 +3728,10 @@ export function ResultStep({
         </section>
       )}
 
-      {/* ── Records the accepted provider import left for review ── */}
-      {review && reviewCount > 0 && (
-        <section className="space-y-3">
-          <SectionKicker>{t('ext_arcim_review_result_kicker')}</SectionKicker>
-          <p className="text-[13px] text-muted-foreground">
-            {review.acceptedAt
-              ? t('ext_arcim_review_result_lede_accepted', { date: formatDate(review.acceptedAt) })
-              : t('ext_arcim_review_result_lede')}
-          </p>
-          <ProviderMigrationIssues issues={review.issues} provider={review.provider}
-            total={review.total} truncated={review.truncated} />
-        </section>
+      {/* ── Records the provider import left out or noted ── */}
+      {review && (
+        <ProviderMigrationIssues issues={review.issues} provider={review.provider}
+          missing={review.missing} noted={review.noted} truncated={review.truncated} />
       )}
 
       <DocumentImportFollowUp
@@ -3859,17 +3919,25 @@ export default function ArcimMigrationWorkspace({
   // Fiscal years (start years) ticked in the preview step's picker. Set from
   // the preview's default selection on load; sent to /sie-data as `years`.
   const [selectedYears, setSelectedYears] = useState<number[]>([])
+  /** What those ticks were set for (fiscalYearPickerKey). */
+  const yearPickerKeyRef = useRef<string | null>(null)
   // Set when a preview/sync fails because the provider connection expired
   // (dead refresh token → PROVIDER_AUTH_EXPIRED). Drives the "Återanslut"
   // affordance so the user can re-authorize in place instead of disconnecting.
   const [authExpired, setAuthExpired] = useState(false)
-  // Set when the failure is specifically a missing/inactive Fortnox integration
-  // license (PROVIDER_LICENSE_MISSING). Re-auth alone can't fix it, so the SIE
-  // fallback stays available alongside the "Återanslut" CTA.
-  const [licenseMissing, setLicenseMissing] = useState(false)
+  // Set when signing in again may not be enough: a missing/inactive license or
+  // API module, or a right the user who connected does not have. The SIE
+  // fallback then stays available alongside the "Återanslut" CTA.
+  const [reconnectMayNotHelp, setReconnectMayNotHelp] = useState(false)
 
   // SIE data state (held between mapping and execution steps)
-  const [sieData, setSieData] = useState<SIEData | null>(null)
+  const [fetchedSieData, setSieData] = useState<SIEData | null>(null)
+  const { settings: companySettings } = useCompanySettings()
+  const vatRegistered = registrationDuringMigration(preview?.companyInfo, companySettings?.vat_registered)
+  const sieData = useMemo(
+    () => fetchedSieData && { ...fetchedSieData, mappings: vatReviewForRegistration(fetchedSieData.mappings, vatRegistered) },
+    [fetchedSieData, vatRegistered],
+  )
   const companyAccountsForVatRef = useRef<BASAccount[]>([])
   // Chart of accounts incl. inactive, from the session cache
   // (lib/reference-data). Re-read when the mapping step opens because the
@@ -3882,6 +3950,8 @@ export default function ArcimMigrationWorkspace({
   // Migration state
   const reconnectJobRef = useRef<string | null>(null)
   const [latestJobId, setLatestJobId] = useState<string | null>(null)
+  // Finished jobs before the latest one that noted records.
+  const [earlierReviews, setEarlierReviews] = useState<EarlierMigrationReview[]>([])
   const [providerJobId, setProviderJobId] = useState<string | null>(null)
   const [providerReview, setProviderReview] = useState<ProviderReviewResult | null>(null)
   const [migrationStep, setMigrationStep] = useState('')
@@ -3994,25 +4064,40 @@ export default function ArcimMigrationWorkspace({
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
+  /** The company's latest job, and the earlier ones whose lists are still offered. */
+  const readLatestJob = useCallback(async (signal?: AbortSignal): Promise<ProviderMigrationStatus | null> => {
+    const response = await fetch('/api/extensions/ext/arcim-migration/migration-jobs', { signal, cache: 'no-store' })
+    if (!response.ok) return null
+    const { data } = await response.json() as { data: ProviderMigrationStatus | null }
+    if (!data || signal?.aborted) return null
+    setLatestJobId(data.job.id)
+    setEarlierReviews(data.earlier ?? [])
+    return data
+  }, [])
+
   // Jobs belong to the company, so a refresh, new tab or another consultant
   // can recover progress without browser storage or a surviving response stream.
   useEffect(() => {
     const controller = new AbortController()
-    void fetch('/api/extensions/ext/arcim-migration/migration-jobs', { signal: controller.signal, cache: 'no-store' })
-      .then(async response => {
-        if (!response.ok) return
-        const { data } = await response.json() as { data: ProviderMigrationStatus | null }
-        if (!controller.signal.aborted && data) setLatestJobId(data.job.id)
-        if (!controller.signal.aborted && data && data.job.state !== 'completed') {
-          setProviderJobId(data.job.id)
-          setConsentId(data.job.consent_id)
-          setSelectedProvider(data.job.provider as ArcimProvider)
-        }
-      }).catch(() => {})
+    void readLatestJob(controller.signal).then(data => {
+      if (!data || data.job.state === 'completed') return
+      setProviderJobId(data.job.id)
+      setConsentId(data.job.consent_id)
+      setSelectedProvider(data.job.provider as ArcimProvider)
+    }).catch(() => {}) // recovery only: without it the workspace starts at its first step
     return () => controller.abort()
-  }, [])
+  }, [readLatestJob])
 
   // ── Step handlers ──────────────────────────────────────────────
+
+  // Flags what the preview step's error block offers after a refused read, and
+  // answers whether that is signing in again.
+  const offerReconnect = useCallback((code: string | null): boolean => {
+    const { reconnect, fileToo } = refusalOffer(code)
+    setAuthExpired(reconnect)
+    setReconnectMayNotHelp(fileToo)
+    return reconnect
+  }, [])
 
   // `previewOnly`: the preview step's own "Försök igen" after a failed SIE
   // fetch (crm#1118) reloads the preview. Every other caller (connect, the
@@ -4022,7 +4107,7 @@ export default function ArcimMigrationWorkspace({
     setIsLoading(true)
     setError(null)
     setAuthExpired(false)
-    setLicenseMissing(false)
+    setReconnectMayNotHelp(false)
     setConsentId(cId)
 
     try {
@@ -4039,31 +4124,19 @@ export default function ArcimMigrationWorkspace({
       const res = await fetch(`/api/extensions/ext/arcim-migration/preview?consentId=${cId}`)
       if (!res.ok) {
         const data = await res.json().catch(() => ({}))
-        // A dead connection (expired/revoked refresh token) is recoverable in
-        // place: flag it so the UI offers "Återanslut" instead of a dead end.
-        // A missing Fortnox integration license or an inactive Visma API
-        // module shows the same CTA but keeps the SIE fallback, because
-        // re-auth loops until the customer fixes the subscription (re-orders
-        // the license / activates the API module).
-        const code = apiErrorCode(data)
-        if (
-          code === 'PROVIDER_AUTH_EXPIRED' ||
-          code === 'PROVIDER_LICENSE_MISSING' ||
-          code === 'PROVIDER_API_MODULE_INACTIVE'
-        ) {
-          setAuthExpired(true)
-        }
-        if (code === 'PROVIDER_LICENSE_MISSING' || code === 'PROVIDER_API_MODULE_INACTIVE') {
-          setLicenseMissing(true)
-        }
+        offerReconnect(apiErrorCode(data))
         throw new Error(apiErrorMessage(data, `HTTP ${res.status}`))
       }
 
       const data = await res.json() as PreviewData
       setPreview(data)
-      setSelectedYears(
-        defaultFiscalYearSelection(data.sourceYears ?? [], data.maxSelectedYears, data.importedFiscalYears),
-      )
+      const yearPickerKey = fiscalYearPickerKey(cId, data.sourceYears ?? [], data.importedFiscalYears)
+      if (yearPickerKeyRef.current !== yearPickerKey) {
+        yearPickerKeyRef.current = yearPickerKey
+        setSelectedYears(
+          defaultFiscalYearSelection(data.sourceYears ?? [], data.maxSelectedYears, data.importedFiscalYears),
+        )
+      }
       const previewProvider = data?.consent?.provider
       if (ARCIM_PROVIDERS.some((provider) => provider.id === previewProvider)) {
         setSelectedProvider(previewProvider as ArcimProvider)
@@ -4075,7 +4148,7 @@ export default function ArcimMigrationWorkspace({
     } finally {
       setIsLoading(false)
     }
-  }, [])
+  }, [offerReconnect])
 
   // The /connect request that opened the connect step: its provider window
   // repeats it, so every window carries a state of its own.
@@ -4233,11 +4306,11 @@ export default function ArcimMigrationWorkspace({
   const handleReconnect = useCallback(async (
     provider: ArcimProvider,
     existingConsentId: string,
-    options?: { onFailure?: () => void; documentScopes?: boolean },
+    options?: { onFailure?: () => void },
   ) => {
     setError(null)
     setAuthExpired(false)
-    setLicenseMissing(false)
+    setReconnectMayNotHelp(false)
     setIsLoading(true)
     setSelectedProvider(provider)
 
@@ -4259,7 +4332,6 @@ export default function ArcimMigrationWorkspace({
         body: JSON.stringify({
           provider,
           reconnect: true,
-          documentScopes: options?.documentScopes === true,
         }),
       })
       if (!res.ok) {
@@ -4415,9 +4487,8 @@ export default function ArcimMigrationWorkspace({
     storeDocumentOAuthResume(reconnectAction, standalone)
     dispatchDocumentImport({ type: 'reconnect-started' })
     void handleReconnect('fortnox', targetConsentId, {
-      // The whole point of this reconnect is the attachment permissions, so
-      // this is the one path that asks Fortnox for them.
-      documentScopes: true,
+      // Every Fortnox login asks for the attachment permissions now; this one
+      // is for a connection made before they were part of the first login.
       onFailure: () => {
         dispatchDocumentImport(
           returnTo
@@ -4467,9 +4538,11 @@ export default function ArcimMigrationWorkspace({
   ])
 
   // "Koppla Fortnox igen" on a connection whose latest underlag run the
-  // provider refused (B11): straight to the login, then a fresh look for
-  // underlag, on the standalone documents page. The popup opens inside the
-  // click, so nothing is awaited before startDocumentReconnect.
+  // provider refused (B11), or finished without the files on the verifikat:
+  // straight to the login, then a fresh look for underlag or the fetch itself
+  // (documentRunReconnectPlan), on the standalone documents page. The popup
+  // opens inside the click, so nothing is awaited before
+  // startDocumentReconnect.
   const handleReconnectDocuments = useCallback((existingConsentId: string, provider: ArcimProvider) => {
     if (provider !== 'fortnox') {
       void handleReconnect(provider, existingConsentId)
@@ -4486,14 +4559,9 @@ export default function ArcimMigrationWorkspace({
     setDocumentsOnly(true)
     setStep('result')
     dispatchDocumentImport({ type: 'discovery-started', provider: 'fortnox', migrationSucceeded: true })
-    startDocumentReconnect(
-      existingConsentId,
-      'discover',
-      null,
-      { code: 'PROVIDER_AUTH_EXPIRED', requestId: null, reconnectRequired: true },
-      true,
-    )
-  }, [handleReconnect, startDocumentReconnect])
+    const { resume, problem } = documentRunReconnectPlan(connectionStatus?.latestDocumentImport)
+    startDocumentReconnect(existingConsentId, resume, null, problem, true)
+  }, [connectionStatus, handleReconnect, startDocumentReconnect])
 
   // Disconnect an existing consent
   const handleDisconnect = useCallback(async (consentIdToDelete: string) => {
@@ -4575,6 +4643,9 @@ export default function ArcimMigrationWorkspace({
         if (documentResume.action === 'discover') {
           await runDocumentDiscovery(callbackConsentId, 'fortnox', true)
         } else {
+          // A reloaded page knows no provider yet: without one the panel
+          // names nobody.
+          dispatchDocumentImport({ type: 'discovery-started', provider: 'fortnox', migrationSucceeded: true })
           await runDocumentImport(callbackConsentId)
         }
       } else {
@@ -4672,6 +4743,7 @@ export default function ArcimMigrationWorkspace({
     setIsLoading(true)
     setError(null)
     setErrorDetails(null)
+    offerReconnect(null)
 
     try {
       // The picker's selection travels as `years`; without a picker (no
@@ -4690,6 +4762,8 @@ export default function ArcimMigrationWorkspace({
             'Bokföringsdatan hos leverantören klarade inte valideringen. Felen nedan måste rättas i källsystemet innan importen kan fortsätta.'
           )
         }
+        // The way forward is a button on the preview step, so say it there.
+        if (offerReconnect(apiErrorCode(data))) setStep('preview')
         throw apiError(data, `HTTP ${res.status}`)
       }
 
@@ -4708,7 +4782,7 @@ export default function ArcimMigrationWorkspace({
 
       // Auto-skip only when the page has nothing to ask: no blank target, no
       // VAT review, and no class 9 account suggested onto 2999 OBS-konto.
-      if (canSkipMappingStep(enrichedMappings, { unmapped: data.mappingStats.unmapped, allImported: data.allImported })) {
+      if (canSkipMappingStep(vatReviewForRegistration(enrichedMappings, vatRegistered), { unmapped: data.mappingStats.unmapped, allImported: data.allImported })) {
         setStep('options')
       }
     } catch (err) {
@@ -4716,7 +4790,7 @@ export default function ArcimMigrationWorkspace({
     } finally {
       setIsLoading(false)
     }
-  }, [consentId, refreshCompanyAccounts, selectedYears])
+  }, [consentId, offerReconnect, refreshCompanyAccounts, selectedYears, vatRegistered])
 
   const handlePreviewContinue = useCallback(() => {
     if (preview?.sieAvailable) {
@@ -4729,10 +4803,10 @@ export default function ArcimMigrationWorkspace({
   }, [preview, loadSIEData])
 
   const handleMappingChange = useCallback((sourceAccount: string, targetAccount: string, targetName: string) => {
-    if (!sieData) return
+    if (!fetchedSieData) return
 
     const updatedMappings = enrichChangedAccountMappingWithVat(
-      sieData.mappings.map(m =>
+      fetchedSieData.mappings.map(m =>
         m.sourceAccount === sourceAccount
           ? { ...m, targetAccount, targetName, isOverride: true, matchType: 'manual' as const, confidence: 1 }
           : m
@@ -4749,7 +4823,7 @@ export default function ArcimMigrationWorkspace({
         mapped: updatedMappings.filter(m => m.targetAccount).length,
       },
     } : null)
-  }, [sieData])
+  }, [fetchedSieData])
 
   const handleVatTreatmentChange = useCallback((
     sourceAccount: string,
@@ -4765,9 +4839,9 @@ export default function ArcimMigrationWorkspace({
   const handleConfirmAllVatTreatments = useCallback(() => {
     setSieData(prev => prev ? {
       ...prev,
-      mappings: applyVatTreatmentReviewAll(prev.mappings),
+      mappings: applyVatTreatmentReviewAll(prev.mappings, vatRegistered),
     } : null)
-  }, [])
+  }, [vatRegistered])
 
   const handleMappingContinue = useCallback(() => {
     setStep('options')
@@ -4780,19 +4854,16 @@ export default function ArcimMigrationWorkspace({
    * accepted (migration_jobs_one_active_company).
    */
   const openActiveProviderJob = useCallback(async (): Promise<boolean> => {
-    const response = await fetch('/api/extensions/ext/arcim-migration/migration-jobs', { cache: 'no-store' }).catch(() => null) // caller falls back to its error
-    if (!response?.ok) return false
-    const { data } = await response.json().catch(() => ({ data: null })) as { data: ProviderMigrationStatus | null }
+    const data = await readLatestJob().catch(() => null) // caller falls back to its error
     if (!data || data.job.state === 'completed') return false
     const waitingForReview = data.job.state === 'needs_attention'
     toast({
       title: t(waitingForReview ? 'ext_arcim_job_open_review_title' : 'ext_arcim_job_open_running_title'),
       description: t(waitingForReview ? 'ext_arcim_job_open_review_description' : 'ext_arcim_job_open_running_description'),
     })
-    setLatestJobId(data.job.id)
     setProviderJobId(data.job.id)
     return true
-  }, [t, toast])
+  }, [readLatestJob, t, toast])
 
   const handleStartMigration = useCallback(async () => {
     if (!consentId) return
@@ -5015,6 +5086,8 @@ export default function ArcimMigrationWorkspace({
     setAuthUrl(null)
     setAuthType(null)
     setPreview(null)
+    // The next run opens on the default, not on the ticks of this one.
+    yearPickerKeyRef.current = null
     setSieData(null)
     setMigrationOptions(DEFAULT_OPTIONS)
     setMigrationResults(null)
@@ -5030,6 +5103,17 @@ export default function ArcimMigrationWorkspace({
     fetchStatus()
   }, [clearDocumentReconnectFailureCleanup, fetchStatus])
 
+  /** Open a job's own result: nothing a run of this visit left behind belongs in it. */
+  const openFinishedJob = (jobId: string) => {
+    setError(null)
+    setMigrationResults(null)
+    setSieData(null)
+    setSieImportResults([])
+    setTheaterModel(null)
+    setDocumentsOnly(false)
+    setProviderJobId(jobId)
+  }
+
   // ── Render ─────────────────────────────────────────────────────
 
   if (providerJobId) {
@@ -5044,10 +5128,12 @@ export default function ArcimMigrationWorkspace({
         // skipped counts every record not imported, failures included, as the
         // per-step path does; without the job's skipped records here, a
         // resource with failures showed only "N misslyckades" and the skipped
-        // ones vanished (agent feedback seq 939430).
+        // ones vanished (agent feedback seq 939430). A flagged record that was
+        // imported is no failure: the list below the counts names it.
+        const notImported = migrationRecordsNotImported(count)
         results[count.resource] = {
-          total: count.total, imported: count.imported, skipped: count.skipped + count.needs_attention,
-          skipReasons: { failed: count.needs_attention, reasonUnknown: count.skipped },
+          total: count.total, imported: count.imported, skipped: count.skipped + notImported,
+          skipReasons: { failed: notImported, reasonUnknown: count.skipped },
           ...(['salesInvoices', 'supplierInvoices'].includes(count.resource) ? {
             fxUnresolved: count.fx_unresolved, vatUnresolved: count.vat_unresolved, creditNotesUnlinked: count.credit_notes_unlinked,
             creditNotesLinked: count.credit_notes_linked ?? 0,
@@ -5073,15 +5159,25 @@ export default function ArcimMigrationWorkspace({
           migrationRefusalMessageValues(group.resources, providerName, r => t(`ext_arcim_job_resource_${r}`))),
       })))
       if (refused.length) results.stepErrors = refused
+      // An earlier import opened from its menu changes neither which job is the
+      // latest nor what is left to fetch. A job that just finished makes the
+      // one before it an earlier one.
+      const reopened = earlierReviews.some(job => job.id === status.job.id)
       setMigrationResults(previous => mergeMigrationResults(previous ?? {}, results))
-      setProviderReview(status.issues.length ? {
-        issues: status.issues, total: status.review.total, truncated: status.review.truncated,
-        provider: status.job.provider, acceptedAt: status.job.review_accepted_at ?? null,
-      } : null)
-      setLatestJobId(status.job.id)
+      // A finished import is not the failure an earlier attempt left behind.
+      setError(null)
+      setProviderReview({
+        ...migrationNotedCounts(status), issues: status.issues, truncated: status.review.truncated, provider: status.job.provider,
+        earlierFrom: reopened ? status.job.created_at : null,
+      })
+      if (!reopened && status.job.id !== latestJobId) {
+        setLatestJobId(status.job.id)
+        void readLatestJob().catch(() => {}) // only the earlier imports' menu waits, until the page opens again
+      }
       setProviderJobId(null)
       setMigrationProgress(100)
       setStep('result')
+      if (reopened) return
       void fetchStatus()
       const provider = resolveArcimDocumentFollowUpProvider(preview?.consent.provider, selectedProvider)
       if (provider && status.job.consent_id) void runDocumentDiscovery(status.job.consent_id, provider, true)
@@ -5094,7 +5190,10 @@ export default function ArcimMigrationWorkspace({
         setStep('preview')
         void handleReconnect('fortnox', id)
       }} />}
-      {step === 'provider' && latestJobId && <Button variant="outline" onClick={() => setProviderJobId(latestJobId)}>{t('ext_arcim_job_latest')}</Button>}
+      {step === 'provider' && latestJobId && <div className="flex flex-wrap items-center gap-2">
+        <Button variant="outline" onClick={() => openFinishedJob(latestJobId)}>{t('ext_arcim_job_latest')}</Button>
+        <EarlierMigrationsMenu earlier={earlierReviews} onOpen={openFinishedJob} />
+      </div>}
       {/* Step indicator: only during interactive steps */}
       {step !== 'provider' && isInteractiveStep && (
         <StepRail steps={userSteps} currentIndex={currentUserStepIndex} />
@@ -5138,7 +5237,7 @@ export default function ArcimMigrationWorkspace({
           isLoading={isLoading}
           error={error}
           authExpired={authExpired}
-          licenseMissing={licenseMissing}
+          reconnectMayNotHelp={reconnectMayNotHelp}
           selectedYears={selectedYears}
           onSelectedYearsChange={setSelectedYears}
           onReconnect={() => {
@@ -5161,6 +5260,7 @@ export default function ArcimMigrationWorkspace({
           onMappingChange={handleMappingChange}
           onVatTreatmentChange={handleVatTreatmentChange}
           onConfirmAllVatTreatments={handleConfirmAllVatTreatments}
+          vatRegistered={vatRegistered}
           onContinue={handleMappingContinue}
           onBack={() => setStep('preview')}
         />
@@ -5194,7 +5294,7 @@ export default function ArcimMigrationWorkspace({
 
       {step === 'result' && (
         <ResultStep
-          provider={preview?.consent.provider ?? selectedProvider}
+          provider={providerReview?.provider ?? preview?.consent.provider ?? selectedProvider}
           results={migrationResults}
           sieResults={sieImportResults}
           omittedYears={sieData?.omittedYears ?? []}

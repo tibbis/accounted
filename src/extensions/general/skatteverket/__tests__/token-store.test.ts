@@ -35,13 +35,21 @@ async function mockSelectReturning(row: unknown) {
 
 describe('getTokens', () => {
   it('returns null when no row exists (NOT_CONNECTED state)', async () => {
-    await mockSelectReturning({ data: null, error: { message: 'no rows' } })
+    await mockSelectReturning({ data: null, error: null })
     // Module-level _serviceClient cache means we need a fresh import after
     // mock changes. Use vitest's resetModules to force re-import.
     vi.resetModules()
     const { getTokens: fresh } = await import('../lib/token-store')
     const result = await fresh(fakeSupabase, 'user-1', 'comp-1')
     expect(result).toBeNull()
+  })
+
+  it('throws a failed read with its SQLSTATE instead of answering not connected', async () => {
+    await mockSelectReturning({ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+    vi.resetModules()
+    const { getTokens: fresh, getTokenHealth } = await import('../lib/token-store')
+    await expect(fresh(fakeSupabase, 'user-1', 'comp-1')).rejects.toMatchObject({ code: '57014' })
+    await expect(getTokenHealth(fakeSupabase, 'user-1', 'comp-1')).rejects.toMatchObject({ code: '57014' })
   })
 
   it('throws TOKEN_CORRUPTED when stored ciphertext cannot be decrypted', async () => {
@@ -75,6 +83,33 @@ describe('getTokens', () => {
       // The verdict is about this row: a flag cannot land on a row stored after it.
       expect(err.tokenRow).toEqual({ userId: 'user-1', version: { rowId: 'row-corrupt', refreshCount: 4 } })
     }
+  })
+})
+
+// The scope Skatteverket granted, read before an Inkomstdeklaration 2-4 call
+// so a token without inkforetag is refused with words, not a 403.
+describe('getStoredScope', () => {
+  async function freshWithRow(row: unknown) {
+    await mockSelectReturning(row)
+    vi.resetModules()
+    return (await import('../lib/token-store')).getStoredScope
+  }
+
+  it('answers the granted scope as stored', async () => {
+    const read = await freshWithRow({ data: { scope: 'momsdeklaration inkforetag' }, error: null })
+    await expect(read('user-1', 'comp-1')).resolves.toBe('momsdeklaration inkforetag')
+  })
+
+  it('answers null when there is no row or nothing was recorded', async () => {
+    const none = await freshWithRow({ data: null, error: null })
+    await expect(none('user-1', 'comp-1')).resolves.toBeNull()
+    const blank = await freshWithRow({ data: { scope: ' ' }, error: null })
+    await expect(blank('user-1', 'comp-1')).resolves.toBeNull()
+  })
+
+  it('throws when the row could not be read: "could not check" is not "no scope"', async () => {
+    const failing = await freshWithRow({ data: null, error: { message: 'connection reset' } })
+    await expect(failing('user-1', 'comp-1')).rejects.toThrow(/connection reset/)
   })
 })
 

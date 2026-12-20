@@ -17,7 +17,8 @@ import { saneIsoDateSchema } from '@/lib/invariants/zod'
 import { bolagetGate } from '@/lib/bolaget/gate'
 import { loadK10Year, saveK10Inputs, type K10OwnerInputs, type K10YearView } from '@/lib/bolaget/owner-tax/k10'
 import { K10_LINE_KEYS } from '@/lib/bolaget/owner-tax/k10-math'
-import { loadKu20Status } from '@/lib/bolaget/owner-tax/ku20'
+import { ku20StatusForMember, loadKu20Status } from '@/lib/bolaget/owner-tax/ku20'
+import { requireCompanyAdmin } from './access'
 import { createOwnerLoan, setLoanInterest, updateOwnerLoan } from '@/lib/bolaget/owner-tax/loans'
 import { loadOwnerLoansView } from '@/lib/bolaget/owner-tax/loans-view'
 import { K10InputsBody, LoanInterestBody, OwnerLoanCreateBody, OwnerLoanUpdateBody } from '@/lib/bolaget/owner-tax/schemas'
@@ -81,6 +82,23 @@ const K10ResultOut = z.object({
   saved_space_carried_forward: z.number(),
 })
 
+const K10BlankettOut = z
+  .object({
+    blankett: z.string().describe('The blankettblock, e.g. K10-2026P4.'),
+    edition: z.string().describe('Skatteverket\'s field-name table the fields follow (SKV 269).'),
+    filoverforing_opens: z.string().describe('The day Skatteverket\'s Filöverföring takes the blankettblock\'s period (2027-01-07 for 2026P4).'),
+    fields: z.array(
+      z.object({
+        point: z.string().nullable().describe('The point on the blankett (1.1); null for the fields above section A.'),
+        code: z.string().describe('The fältkod.'),
+        label_sv: z.string(),
+        value: z.number().int().describe('Hela kronor (öre dropped), or a number of shares for 4531 and 4532.'),
+      }),
+    ),
+    owner_completes_sv: z.array(z.string()).describe('What the owner fills in on the blankett: the books do not hold it.'),
+  })
+  .describe('The result laid out as blankett K10 in hela kronor, the fields the dashboard\'s K10 SRU file holds (with the company\'s organisationsnummer, 4530). Section B is left out when there is no dividend. Null without a result, or for an inkomstår whose K10 Skatteverket has not published.')
+
 const K10YearOut = z.object({
   income_year: z.number().int(),
   supported: z.boolean(),
@@ -113,12 +131,14 @@ const K10YearOut = z.object({
         .describe('Kvalificerade andelar (IL 57:4): the owner\'s answer, or counted as qualified from cash pay the year before; value null while unknown.'),
       cost_basis: z.object({ register_amount: z.number(), contributions_amount: z.number(), amount: z.number(), complete: z.boolean(), gaps_sv: z.array(z.string()) }),
       result: K10ResultOut.nullable().describe('Null when the shares are not kvalificerade: no K10.'),
+      blankett: K10BlankettOut.nullable(),
       warnings: z.array(WARNING),
     }),
   ),
+  unbooked_dividends: z.number().int().describe('Dividends with a betalningsdag in the year that are still only decided, so 0 kr for every owner: the K10 underlag waits while there are any.'),
   unlinked_dividend_payouts: z
     .array(z.object({ journal_entry_id: z.string(), voucher: z.string(), entry_date: z.string(), description: z.string(), amount: z.number() }))
-    .describe('Payouts on 2898 in the year with no dividend in the register: their recipients count 0 kr in K10 until they are entered in Accounted (Kapital, a dividend already booked).'),
+    .describe('Payouts on 2898 in the year that no dividend in the register accounts for, or that may pay another dividend K10 has at 0 kr: the K10 underlag waits while there are any.'),
   company_holders: z.array(z.object({ party_id: z.string(), name: z.string(), shares: z.number().int() })),
 })
 
@@ -164,8 +184,10 @@ function k10ForDoors(view: K10YearView) {
       qualified: o.qualified,
       cost_basis: { register_amount: o.cost_basis.register_amount, contributions_amount: o.cost_basis.contributions_amount, amount: o.cost_basis.amount, complete: o.cost_basis.complete, gaps_sv: o.cost_basis.gaps_sv },
       result: o.result,
+      blankett: o.blankett,
       warnings: o.warnings,
     })),
+    unbooked_dividends: view.unbooked_dividends,
     unlinked_dividend_payouts: view.unlinked_dividend_payouts,
     company_holders: view.company_holders,
   }
@@ -267,15 +289,20 @@ export const k10Get = defineOperation({
   docs: {
     summary: 'Read the K10 underlag per delägare for an inkomstår: gränsbelopp, lönebaserat utrymme, dividend and sparat utdelningsutrymme.',
     description:
-      'For every natural-person holder: shares at the start of the year (aktiebok), the grundbelopp (4 IBB split per share, one per owner in all: split by the holdings when the owner has kvalificerade andelar in other fåmansföretag), the lönebaserat utrymme from the payroll\'s cash pay the year before (50 % of the owner\'s share above 8 IBB, for makar on both their shares together and split per share, at most 50 times their own and närståendes pay), interest on the omkostnadsbelopp above 100 000 kr, the dividend received, and what is carried forward. Each line names its source. The 3:12 rules after SFS 2025:1361; inkomstår 2026 onward.',
+      'For every natural-person holder: shares at the start of the year (aktiebok), the grundbelopp (4 IBB split per share, one per owner in all: split by the holdings when the owner has kvalificerade andelar in other fåmansföretag), the lönebaserat utrymme from the payroll\'s cash pay the year before (50 % of the owner\'s share above 8 IBB, for makar on both their shares together and split per share, at most 50 times the highest cash pay of the owner or a närstående, one person\'s and not the sum), interest on the omkostnadsbelopp above 100 000 kr, the dividend received, and what is carried forward. Each line names its source. The 3:12 rules after SFS 2025:1361; inkomstår 2026 onward.',
     useWhen: 'An owner asks how much dividend is taxed at 20 %, or prepares K10.',
     doNotUseFor: 'Deciding a dividend (POST /dividends) or the company\'s own tax (INK2).',
     pitfalls: [
       'The owner files K10; this is the underlag. Figures the books do not hold (sparat utdelningsutrymme, an omkostnadsbelopp from before the aktiebok) are entered with PUT /k10/{year}/owners/{party_id}.',
       'supported false: the year\'s inkomstbasbelopp or statslåneränta is not in Accounted yet, or the year is before the 2026 rules.',
-      'unlinked_dividend_payouts: a dividend booked on 2898 without the dividend register counts 0 kr for every owner until its recipients are entered.',
+      'unbooked_dividends: book each (POST /dividends/{id}/book) or cancel it. One recorded from the ledger and saved by half is refused there: cancel it and record the recipients again.',
+      'K10_EQUITY_PAYOUT (a warning on every owner with a K10 here): a verifikat debits 2091 or 2098 against an asset and no dividend names it. Ask whether it was a dividend not already in the register; if so, record who received it, or the underlag leaves it out.',
+      'K10_UNPAID_DIVIDEND (a warning on every owner with a K10 here): a verifikat moved fritt eget kapital to 2898 in the year, it belongs to no dividend the register has for the year, and all or part of it was unpaid when the year ended. Ask when it could be drawn: that is the year it is income, paid or not (IL 42 kap. 12 §), usually the day of the bolagsstämma. In this year and paid since: record who received it on its payout with gnubok_record_ledger_dividend, decided_on being the day it was decided and paid_on the day it could be drawn, in this year; already recorded with days in a later year, cancel that record and record it again. In this year and still unpaid: the underlag leaves it out, so the owner adds it by hand.',
+      'unlinked_dividend_payouts: a dividend booked on 2898 without the dividend register counts 0 kr for every owner until its recipients are entered. Of a dividend already in the register, book the decision if it is not booked and link the payout to it (POST /dividends/{id}/pay with journal_entry_id) instead; beside one already marked paid, its amount, payment_date or payout verifikat does not fit.',
       'applies false: the aktiebok holds no shares at the start of the year, or the company is not a fåmansföretag (confirmed under KU31, or as the aktiebok suggests): owners is empty.',
       'result null: the owner answered that the shares are not kvalificerade andelar (IL 57:4).',
+      'The takbelopp (90 IBB) is shared by the owner and the närstående in the same närståendekrets, per company and year (IL 57:20 a); each underlag gives its owner the whole of it. K10_SERVICE_CEILING_SHARED: makar who both take dividend in tjänst together pass it.',
+      'K10_REPAYMENT_NOT_INCLUDED: a minskning av aktiekapitalet för återbetalning registered in the year is not in the underlag yet.',
     ],
     example: { response: { data: { income_year: 2026, supported: true, owners: [{ party_id: '9c1e…', name: 'Anna Ek', result: { total_limit: 750000, saved_space_carried_forward: 650000 } }] }, meta: META } },
   },
@@ -335,7 +362,7 @@ export const ku20StatusGet = defineOperation({
     useWhen: 'Before 31 January, to see whether KU20 for last year can be filed.',
     doNotUseFor: 'Getting the file: there is no machine door for it. KU31 (GET /ku31/{year}) for dividends.',
     pitfalls: ['KU20_NO_RECIPIENTS: enter the year\'s interest per loan first (POST /owner-loans/{id}/interest).'],
-    example: { response: { data: { income_year: 2026, deadline: '2027-01-31', ready: false, blockers: [{ code: 'KU20_CONTACT_MISSING', message_sv: 'Ange kontaktperson…' }] }, meta: META } },
+    example: { response: { data: { income_year: 2026, deadline: '2027-02-01', ready: false, blockers: [{ code: 'KU20_CONTACT_MISSING', message_sv: 'Ange kontaktperson…' }] }, meta: META } },
   },
   input: z.object({ income_year: YEAR.describe('The inkomstår, e.g. 2026.') }),
   output: Ku20StatusOut,
@@ -350,7 +377,9 @@ export const ku20StatusGet = defineOperation({
   },
   run: (ctx, input) =>
     gated(ctx, async () => {
-      const status = await loadKu20Status(ctx, input.income_year)
+      const full = await loadKu20Status(ctx, input.income_year)
+      // Where a recipient lives goes to an owner or admin only, as on the page.
+      const status = (await requireCompanyAdmin(ctx, '')) ? ku20StatusForMember(full) : full
       return { ok: true, data: { ...status, withdrawals: kuWithdrawalsForApi(status.withdrawals) } }
     }),
 })

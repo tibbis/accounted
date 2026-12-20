@@ -37,8 +37,9 @@ import { ReportBodyLoading } from '@/components/reports/ReportLoading'
 import { ReportExportMenu } from '@/components/reports/ReportExportMenu'
 import { useReportRowExpansion } from '@/components/reports/ReportRowExpansion'
 import { VatFilingStatusCard } from '@/components/reports/VatFilingStatusCard'
-import { VatFiledChangesLine } from '@/components/reports/VatFiledChangesLine'
+import { VatFiledPeriodNotice } from '@/components/reports/VatFiledPeriodNotice'
 import { VatHelarsmomsDecisionsLine } from '@/components/reports/VatHelarsmomsDecisionsLine'
+import { VatVmbForenkladLine } from '@/components/reports/VatVmbForenkladLine'
 import { VatMarkEarlierFiledDialog, useEarlierVatPeriods } from '@/components/reports/VatMarkEarlierFiledDialog'
 import { PayDeclarationViaBankButton } from '@/components/payments/PayDeclarationViaBankButton'
 import { VatChecksCard } from '@/components/reports/VatChecksCard'
@@ -49,17 +50,19 @@ import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { compareVatPeriods, mostRecentEndedVatPeriod, previousVatPeriod } from '@/lib/vat/period-defaults'
 import { vatLandingStep } from '@/lib/vat/landing-step'
 import { partlySettledRestBooksAlone } from '@/lib/vat/partly-settled-rest'
-import { postedVatSettlements } from '@/lib/reports/vat-settlement'
+import { postedVatSettlements, settlementBeforePeriodEnd } from '@/lib/reports/vat-settlement'
 import { resolveInitialVatPeriodSelection } from '@/lib/vat/period-selection'
 import { fiscalPeriodForVatYear } from '@/lib/reports/period-dates'
 import { fiscalYearEndMonthIn, fiscalYearEndMonthOn, fiscalYearForDeadlines } from '@/lib/tax/deadline-config'
 import {
   indexVatFilings,
+  vatFilingDeadlineType,
   vatFilingKey,
   vatFilingTaxPeriod,
   type VatFilingRecord,
 } from '@/lib/vat/filing-record'
 import type { VatFilingRecordWithChange } from '@/lib/vat/filed-period-changes'
+import { bookedDeclarationFor, type BookedDeclaration } from '@/lib/tax/skattekonto-declared-periods'
 import { cn, formatAmount, formatDate } from '@/lib/utils'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
@@ -146,19 +149,28 @@ function VatFilingDownloadMenu({ xmlHref, pdfHref }: { xmlHref: string; pdfHref:
 /**
  * The one "?" of the Lämna in step (convention 7): what each action in the
  * row does, including the manual filing steps that used to fill the step
- * as always-visible copy.
+ * as always-visible copy. With direct filing it also gives what Skatteverket's
+ * terms for API Momsdeklaration (Allmänna villkor v1.0, 5 Upplysningsskyldighet)
+ * say the user is to be told: a draft is filed only once signed (a), it can be
+ * changed in the e-tjänst Lämna momsdeklaration (c), and Skatteverket
+ * audit-logs the API's requests (e).
  */
 function VatFilingHelp({ markPrompt }: { markPrompt: string }) {
+  const t = useTranslations('reports')
   return (
     <HelpPopover>
       <div className="space-y-2">
         {SKATTEVERKET_DIRECT_FILING && (
-          <p>
-            Skicka till Skatteverket: deklarationen kontrolleras, sparas som utkast i
-            Eget utrymme (företagets privata yta hos Skatteverket) och låses för
-            signering med BankID. Inget lämnas in förrän du har signerat. Första
-            gången ansluter du med BankID.
-          </p>
+          <>
+            <p>
+              Skicka till Skatteverket: deklarationen kontrolleras, sparas som utkast i
+              Eget utrymme (företagets privata yta hos Skatteverket) och låses för
+              signering med BankID. Inget lämnas in förrän du har signerat. Första
+              gången ansluter du med BankID.
+            </p>
+            <p>{t('vat_filing_api_draft_editable')}</p>
+            <p>{t('vat_filing_api_audit_log')}</p>
+          </>
         )}
         <p>Lämna in själv, med fil. Du behöver inte vara ansluten till Skatteverket.</p>
         <ol className="list-decimal space-y-1 pl-4">
@@ -480,6 +492,14 @@ function VatBookingCard({
           </p>
         )}
 
+        {proposal && !booked && !proposal.is_empty && settlementBeforePeriodEnd(proposal.period.end) && (
+          // The period is not over: VAT booked in it later is left out of
+          // the verifikat (the booking door warns the same way).
+          <p className="text-xs leading-5 text-attn">
+            {t('vat_settlement_period_not_ended', { end: formatDate(proposal.period.end) })}
+          </p>
+        )}
+
         {checksBlocked && (
           <p className="text-xs leading-5 text-attn">
             Det finns fel under steg 1, Kontrollera. Du kan bokföra momsen ändå, men
@@ -581,6 +601,7 @@ function VatStepper({
   bookedVoucher,
   partlySettled,
   filed,
+  booked,
 }: {
   active: number
   onSelect: (step: number) => void
@@ -601,6 +622,8 @@ function VatStepper({
   partlySettled: boolean
   /** The period has a filing record (Skatteverket kvittens or marked by hand). */
   filed: boolean
+  /** No record, but Skatteverket has booked the period's moms on the skattekonto. */
+  booked: boolean
 }) {
   const steps = [
     {
@@ -646,7 +669,7 @@ function VatStepper({
     {
       n: 4,
       label: 'Lämna in',
-      sub: filed ? 'inlämnad' : 'till Skatteverket',
+      sub: filed ? 'inlämnad' : booked ? 'bokförd av Skatteverket' : 'till Skatteverket',
       done: filed,
       warn: false,
     },
@@ -830,11 +853,14 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
   // filed, through the Skatteverket connection or marked by hand. Tagged with
   // the company they were fetched for, because the initial period seed below
   // must read them: a filed period is skipped in favour of the next one.
-  // `changed` holds the filed periods whose books moved after the filing.
+  // `changed` holds the filed periods whose books moved after the filing,
+  // `booked` the momsdeklarationer Skatteverket has booked on the company's
+  // skattekonto, marked as filed here or not.
   const [filings, setFilings] = useState<{
     key: string
     byPeriod: Map<string, VatFilingRecord>
     changed: VatFilingRecordWithChange[]
+    booked: BookedDeclaration[]
   } | null>(null)
   const [filingsRefreshKey, setFilingsRefreshKey] = useState(0)
   // Per-verifikat RC-basis scan, fetched here (not only inside VatChecksCard)
@@ -885,10 +911,11 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
           key: companyKey,
           byPeriod: indexVatFilings(rows),
           changed: rows.filter((row) => row.changed_after_filing),
+          booked: res.ok && Array.isArray(json?.booked) ? json.booked : [],
         })
       })
       .catch(() => {
-        if (!cancelled) setFilings({ key: companyKey, byPeriod: new Map(), changed: [] })
+        if (!cancelled) setFilings({ key: companyKey, byPeriod: new Map(), changed: [], booked: [] })
       })
     return () => {
       cancelled = true
@@ -1030,6 +1057,17 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
   const filingRecord =
     filedByPeriod && periodType
       ? (filedByPeriod.get(vatFilingKey(periodType, year, period)) ?? null)
+      : null
+  // What Skatteverket has booked for it: the label is the deadline's own.
+  const bookedDeclaration =
+    filingsReady && periodType
+      ? bookedDeclarationFor(
+          {
+            tax_deadline_type: vatFilingDeadlineType(periodType),
+            tax_period: vatFilingTaxPeriod(periodType, year, period, fiscalYearEndMonth),
+          },
+          filings.booked,
+        )
       : null
 
   // Earlier periods of the books not on record as filed: a company that
@@ -1223,6 +1261,8 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
           vatAccountsWithoutRuta: data.vatAccountsWithoutRuta,
           kontantmetodCutoff: data.kontantmetodCutoff,
           vmbOutputVatByRate: data.vmbOutputVatByRate,
+          negativeVinstmarginal: data.negativeVinstmarginal,
+          vmbForenklad: data.vmbForenklad?.answer,
         }),
         rcBasisScan,
         data.rcBasisByRate
@@ -1520,9 +1560,20 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
 
       {error && <LoadError title={error} onRetry={() => setRetryKey((k) => k + 1)} />}
 
-      {filingsReady && filings.changed.length > 0 && (
-        <VatFiledChangesLine
+      {filingsReady && periodType && (
+        <VatFiledPeriodNotice
           changed={filings.changed}
+          booked={filings.booked}
+          selected={{
+            period_type: periodType,
+            year,
+            period,
+            fiscal_year_start: yearlyFiscalPeriod?.period_start ?? null,
+            declaration: bookedDeclaration,
+            rutor: upToDate ? (data?.rutor ?? null) : null,
+          }}
+          fiscalPeriods={fiscalPeriods}
+          refreshKey={`${companyKey}:${retryKey}:${filingsRefreshKey}`}
           onOpen={(record) => {
             setPeriodType(record.period_type)
             setYear(record.year)
@@ -1564,6 +1615,7 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
             bookedVoucher={settlement.booked ? formatVoucher(settlement.booked) : null}
             partlySettled={settlement.proposal?.partly_settled === true}
             filed={filingRecord !== null}
+            booked={bookedDeclaration !== null}
           />
 
           {activeStep === 1 && (
@@ -1694,6 +1746,13 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
                       </tr>
                     </tfoot>
                   </Table>
+
+                  {/* Förenklad vinstmarginalbeskattning: what ruta 07 took in
+                      from earlier periods' purchases and carries on to the
+                      next period, with ML 20 kap. 15 §. Here and not on the
+                      ruta 07 row, which hides itself at 0, the very period an
+                      excess makes. */}
+                  {data.vmbForenklad?.groups && <VatVmbForenkladLine groups={data.vmbForenklad.groups} />}
 
                   {/* Omvänd skattskyldighet (inköp) */}
                   {/* Non-zero, not positive, and the same test in all three
@@ -1909,6 +1968,7 @@ export default function VatDeclarationView({ pageTitle }: { pageTitle?: string }
                         fiscalYearEndMonth={fiscalYearEndMonth}
                         periodLabel={filingPeriodLabel}
                         record={filingRecord}
+                        bookedOn={bookedDeclaration?.booked_on ?? null}
                         canWrite={canWrite}
                         onChanged={() => setFilingsRefreshKey((k) => k + 1)}
                       />

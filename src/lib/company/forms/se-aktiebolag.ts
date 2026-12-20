@@ -28,9 +28,11 @@ export const SE_AKTIEBOLAG: LegalFormProfile = {
   },
   filings: {
     incomeReturn: 'INK2',
+    incomeReturnDependsOnIncome: false,
     booksCurrentTax: true,
     corporateTaxDispositions: true,
     arsredovisning: true,
+    eflArsredovisning: false,
     frameworks: ['K2', 'K3'],
     ixbrl: true,
     k3Document: true,
@@ -40,5 +42,6 @@ export const SE_AKTIEBOLAG: LegalFormProfile = {
     cashFlowStatement: 'larger',
     housingKeyRatios: false,
   },
+  payroll: { sportsCompensation: false },
   glossary: { entity: 'bolaget', owner: 'Ägare', meeting: 'årsstämma' },
 }

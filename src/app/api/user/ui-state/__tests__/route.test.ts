@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { NextResponse } from 'next/server'
 import { createQueuedMockSupabase, createMockRequest, parseJsonResponse } from '@/tests/helpers'
 
-const { supabase, enqueue, reset } = createQueuedMockSupabase()
+const { supabase, enqueue, reset, findCalls } = createQueuedMockSupabase()
 
 const requireAuthMock = vi.fn()
 vi.mock('@/lib/auth/require-auth', () => ({
@@ -14,6 +14,8 @@ vi.mock('@/lib/auth/require-auth', () => ({
 }))
 
 import { POST } from '../route'
+import { lookOwner } from '@/lib/theme/look-owner'
+import type { AccountLook } from '@/lib/theme/look-record'
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -326,6 +328,23 @@ describe('POST /api/user/ui-state', () => {
     expect((await POST(request({ agent_questions_not_now: { '11111111-1111-4111-8111-111111111111': true } }))).status).toBe(400)
   })
 
+  it('merges weekly_run_answered per company, and refuses a key or a value that is not one', async () => {
+    enqueue({ data: { ui_state: { weekly_run_answered: { '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z' } } } })
+    enqueue({ data: null })
+
+    const { status, body } = await parseJsonResponse<{ data: { ui_state: { weekly_run_answered: Record<string, string> } } }>(
+      await POST(request({ weekly_run_answered: { '22222222-2222-4222-8222-222222222222': '2026-12-19T09:00:00.000Z' } })),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state.weekly_run_answered).toEqual({
+      '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z',
+      '22222222-2222-4222-8222-222222222222': '2026-12-19T09:00:00.000Z',
+    })
+    expect((await POST(request({ weekly_run_answered: { 'not-a-uuid': '2026-12-19T09:00:00.000Z' } }))).status).toBe(400)
+    expect((await POST(request({ weekly_run_answered: { '11111111-1111-4111-8111-111111111111': true } }))).status).toBe(400)
+  })
+
   it('merges inbox_unsaved_seen per company: seeing one company\'s unsaved mail keeps the mark of another', async () => {
     enqueue({
       data: { ui_state: { inbox_unsaved_seen: { '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z' } } },
@@ -341,6 +360,59 @@ describe('POST /api/user/ui-state', () => {
       '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z',
       '22222222-2222-4222-8222-222222222222': '2026-12-05T14:32:07.123Z',
     })
+  })
+
+  it('merges inkorg_start_answered per company, and refuses a key or a value that is not one', async () => {
+    enqueue({ data: { ui_state: { inkorg_start_answered: { '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z' } } } })
+    enqueue({ data: null })
+
+    const { status, body } = await parseJsonResponse<{ data: { ui_state: { inkorg_start_answered: Record<string, string> } } }>(
+      await POST(request({ inkorg_start_answered: { '22222222-2222-4222-8222-222222222222': '2026-12-20T09:00:00.000Z' } })),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state.inkorg_start_answered).toEqual({
+      '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z',
+      '22222222-2222-4222-8222-222222222222': '2026-12-20T09:00:00.000Z',
+    })
+    expect((await POST(request({ inkorg_start_answered: { 'not-a-uuid': '2026-12-20T09:00:00.000Z' } }))).status).toBe(400)
+    expect((await POST(request({ inkorg_start_answered: { '11111111-1111-4111-8111-111111111111': true } }))).status).toBe(400)
+  })
+
+  it('merges kallor_intro_closed and kallor_hint_closed per company, and refuses a key or a value that is not one', async () => {
+    enqueue({
+      data: {
+        ui_state: {
+          kallor_intro_closed: { '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z' },
+          kallor_hint_closed: { '11111111-1111-4111-8111-111111111111': '2026-12-02T10:00:00.000Z' },
+        },
+      },
+    })
+    enqueue({ data: null })
+
+    const { status, body } = await parseJsonResponse<{
+      data: { ui_state: { kallor_intro_closed: Record<string, string>; kallor_hint_closed: Record<string, string> } }
+    }>(
+      await POST(
+        request({
+          kallor_intro_closed: { '22222222-2222-4222-8222-222222222222': '2026-12-20T09:00:00.000Z' },
+          kallor_hint_closed: { '22222222-2222-4222-8222-222222222222': '2026-12-20T09:05:00.000Z' },
+        }),
+      ),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state.kallor_intro_closed).toEqual({
+      '11111111-1111-4111-8111-111111111111': '2026-12-01T10:00:00.000Z',
+      '22222222-2222-4222-8222-222222222222': '2026-12-20T09:00:00.000Z',
+    })
+    expect(body.data.ui_state.kallor_hint_closed).toEqual({
+      '11111111-1111-4111-8111-111111111111': '2026-12-02T10:00:00.000Z',
+      '22222222-2222-4222-8222-222222222222': '2026-12-20T09:05:00.000Z',
+    })
+    expect((await POST(request({ kallor_intro_closed: { 'not-a-uuid': '2026-12-20T09:00:00.000Z' } }))).status).toBe(400)
+    expect((await POST(request({ kallor_intro_closed: { '11111111-1111-4111-8111-111111111111': true } }))).status).toBe(400)
+    expect((await POST(request({ kallor_hint_closed: { '11111111-1111-4111-8111-111111111111': 'today' } }))).status).toBe(400)
   })
 
   it('returns 400 when inbox_unsaved_seen has a key that is not a company UUID, or a value that is not a timestamp', async () => {
@@ -532,6 +604,22 @@ describe('POST /api/user/ui-state', () => {
     })
   })
 
+  it("stores the Inkorg's moved-pages line as closed beside the existing keys, and refuses a value that is no time", async () => {
+    enqueue({ data: { ui_state: { tx_columns: { hidden: ['date'] } } } })
+    enqueue({ data: null })
+    const seenAt = '2026-12-20T17:00:00.000Z'
+
+    const { status, body } = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ inkorg_moved_seen: seenAt })),
+    )
+
+    expect(status).toBe(200)
+    expect(body.data.ui_state).toEqual({ tx_columns: { hidden: ['date'] }, inkorg_moved_seen: seenAt })
+
+    const refused = await POST(request({ inkorg_moved_seen: 'yes' }))
+    expect(refused.status).toBe(400)
+  })
+
   it('stores the hidden support button beside the existing keys, and shows it again', async () => {
     enqueue({ data: { ui_state: { tx_columns: { hidden: ['date'] } } } })
     enqueue({ data: null })
@@ -613,6 +701,101 @@ describe('POST /api/user/ui-state', () => {
   it('returns 400 on an unknown client_sort value', async () => {
     const res = await POST(request({ client_sort: 'deadline' }))
     expect(res.status).toBe(400)
+  })
+
+  describe('the look', () => {
+    const malm = { name: 'Studio Malm', main: '#1B6F8A', background: '#FBF4EE', at: 1 }
+    const norr = { name: 'Byrå Norr', main: '#7A3E9D', background: '#F4F7FB', at: 2 }
+    const mine = { owner: lookOwner('user-1'), id: 'computer:3' }
+    const post = async (look: unknown) =>
+      parseJsonResponse<{ data: { ui_state: { look: AccountLook; client_sort?: string } } }>(await POST(request({ look })))
+    const stored = (look: AccountLook) => {
+      enqueue({ data: { ui_state: { client_sort: 'name', look }, updated_at: 't1' } })
+      enqueue({ data: null })
+    }
+
+    it("merges palettes one by one, so two devices keep each other's, and gets a later rev", async () => {
+      stored({ rev: 5, palette: 'forest', palettes: { malm } })
+      const { status, body } = await post({ ...mine, palettes: { norr } })
+      expect(status).toBe(200)
+      expect(body.data.ui_state.look).toMatchObject({ palette: 'forest', palettes: { malm, norr }, seen: { computer: [3, expect.any(Number)] } })
+      expect(body.data.ui_state.look.rev).toBeGreaterThan(5)
+      expect(body.data.ui_state.client_sort).toBe('name')
+    })
+
+    it('has a later rev also when the clock is behind the last save', async () => {
+      const ahead = Date.now() + 60_000
+      stored({ rev: ahead, palette: 'forest' })
+      expect((await post({ ...mine, palette: 'sand' })).body.data.ui_state.look.rev).toBe(ahead + 1)
+    })
+
+    it('removes a palette sent as null', async () => {
+      stored({ rev: 5, palette: 'custom:malm', palettes: { malm, norr } })
+      const { body } = await post({ ...mine, palette: 'neutral', palettes: { malm: null } })
+      expect(body.data.ui_state.look).toMatchObject({ palette: 'neutral' })
+      expect(Object.keys(body.data.ui_state.look.palettes!)).toEqual(['norr'])
+    })
+
+    it('makes a change that comes again only once', async () => {
+      const look: AccountLook = { rev: 5, palette: 'sand', palettes: {}, seen: { computer: [3, 4], thephone: [9, 5] } }
+      stored(look)
+      expect((await post({ ...mine, palettes: { malm } })).body.data.ui_state.look).toEqual(look)
+      // The next one from the same browser is new.
+      stored(look)
+      expect((await post({ ...mine, id: 'computer:4', palettes: { malm } })).body.data.ui_state.look.palettes).toEqual({ malm })
+    })
+
+    it("takes a browser's choice from before the look was saved here only when there is none", async () => {
+      stored({ rev: 5, palettes: {} })
+      expect((await post({ ...mine, first: true, palette: 'sand' })).body.data.ui_state.look.palette).toBe('sand')
+      stored({ rev: 5, palette: 'forest' })
+      expect((await post({ ...mine, first: true, palette: 'sand' })).body.data.ui_state.look.palette).toBe('forest')
+    })
+
+    it('returns 400, and writes nothing, for more palettes than an account holds', async () => {
+      stored({ rev: 5, palettes: Object.fromEntries(Array.from({ length: 100 }, (_, i) => [`p${i}`, malm])) })
+      expect((await POST(request({ look: { ...mine, palettes: { norr } } }))).status).toBe(400)
+      expect(findCalls('user_preferences', 'update')).toEqual([])
+    })
+
+    it('returns 409 for a change made by another person in the same browser', async () => {
+      expect((await POST(request({ look: { ...mine, owner: lookOwner('user-2'), palettes: { malm } } }))).status).toBe(409)
+      expect(findCalls('user_preferences', 'select')).toEqual([])
+    })
+
+    it.each([
+      ['no owner', { id: 'computer:3', palette: 'sand' }],
+      ['an id without a number', { ...mine, id: 'computer' }],
+      ['a palette that does not exist', { ...mine, palette: 'sepia' }],
+      ['a choice with a bad id', { ...mine, palette: 'custom:<x>' }],
+      ['a colour that is not a colour', { ...mine, palettes: { malm: { ...malm, main: 'url(https://x.example)' } } }],
+      ['a name that is too long', { ...mine, palettes: { malm: { ...malm, name: 'x'.repeat(41) } } }],
+      ['an unknown key', { ...mine, palettes: { malm: { ...malm, css: 'x' } } }],
+      ['a rev from the browser', { ...mine, rev: 9 }],
+    ])('returns 400 for %s', async (_what, look) => {
+      expect((await POST(request({ look }))).status).toBe(400)
+    })
+  })
+
+  it('starts over from the newer row when another save landed in between, and loses neither', async () => {
+    enqueue({ data: { ui_state: { client_sort: 'name' }, updated_at: 't1' } })
+    enqueue({ data: [] })
+    enqueue({ data: { ui_state: { client_sort: 'name', support_fab_hidden: true }, updated_at: 't2' } })
+    enqueue({ data: [{ user_id: 'user-1' }] })
+    const { status, body } = await parseJsonResponse<{ data: { ui_state: Record<string, unknown> } }>(
+      await POST(request({ nav_side_hidden: true })),
+    )
+    expect(status).toBe(200)
+    expect(body.data.ui_state).toEqual({ client_sort: 'name', support_fab_hidden: true, nav_side_hidden: true })
+    // Each write holds the row to the time it was read.
+    expect(findCalls('user_preferences', 'eq').filter(([column]) => column === 'updated_at')).toEqual([['updated_at', 't1'], ['updated_at', 't2']])
+  })
+
+  it('returns 500 and writes nothing when the row cannot be read: a write would replace everything in it', async () => {
+    enqueue({ data: null, error: { message: 'boom' } })
+    const res = await POST(request({ nav_side_hidden: true }))
+    expect(res.status).toBe(500)
+    expect([...findCalls('user_preferences', 'upsert'), ...findCalls('user_preferences', 'update')]).toEqual([])
   })
 
   it('returns 400 when support_fab_hidden is not a boolean', async () => {

@@ -48,7 +48,8 @@ import {
   type UpdateEmployeeRecurringLineSchema,
 } from '@/lib/api/schemas'
 import { ACCOUNT_NUMBER_MESSAGE, ACCOUNT_NUMBER_RE } from '@/lib/invariants/account-number'
-import { invalidateRunCalculation } from '@/lib/salary/invalidate-calculation'
+import { invalidateRunCalculation, invalidateRunCalculationAgain } from '@/lib/salary/invalidate-calculation'
+import { clearsOpenRuns } from '@/lib/salary/open-run'
 import { RUN_COMPUTED_TAX_ACCOUNT_MESSAGE, isRunComputedTaxAccount } from '@/lib/salary/line-account-override'
 import { roundOre } from '@/lib/money'
 import {
@@ -345,26 +346,29 @@ export async function createEmployeeRecurringLine(
   const invalidated = await invalidateRunCalculation(supabase, args.companyId, { employeeId: args.employeeId })
   if (invalidated) return invalidated
 
-  const { data, error } = await supabase
-    .from('employee_recurring_lines')
-    .insert({
-      employee_id: row.employee_id,
-      company_id: row.company_id,
-      user_id: row.user_id,
-      item_type: row.item_type,
-      description: row.description,
-      amount: row.amount,
-      account_number: row.account_number,
-      benefit_type: row.benefit_type,
-      valid_from: row.valid_from,
-      valid_to: row.valid_to,
-      metadata: row.metadata,
-      is_active: row.is_active,
-    })
-    .select('id, employee_id, company_id, user_id, item_type, description, amount, account_number, benefit_type, valid_from, valid_to, metadata, is_active, created_at, updated_at')
-    .single()
+  const { data, error } = await clearsOpenRuns(
+    supabase
+      .from('employee_recurring_lines')
+      .insert({
+        employee_id: row.employee_id,
+        company_id: row.company_id,
+        user_id: row.user_id,
+        item_type: row.item_type,
+        description: row.description,
+        amount: row.amount,
+        account_number: row.account_number,
+        benefit_type: row.benefit_type,
+        valid_from: row.valid_from,
+        valid_to: row.valid_to,
+        metadata: row.metadata,
+        is_active: row.is_active,
+      })
+      .select('id, employee_id, company_id, user_id, item_type, description, amount, account_number, benefit_type, valid_from, valid_to, metadata, is_active, created_at, updated_at')
+      .single(),
+  )
 
   if (error) return mapWriteError(error)
+  await invalidateRunCalculationAgain(supabase, args.companyId, { employeeId: args.employeeId })
   return { ok: true, data: data as unknown as EmployeeRecurringLineRow }
 }
 
@@ -458,25 +462,27 @@ export async function updateEmployeeRecurringLine(
   const invalidated = await invalidateRunCalculation(supabase, args.companyId, { employeeId: args.employeeId })
   if (invalidated) return invalidated
 
-  const { data, error } = await supabase
-    .from('employee_recurring_lines')
-    // Literal keys so the phantom-column scanner can verify every column;
-    // undefined values are dropped by supabase-js serialisation.
-    .update({
-      description: updates.description,
-      amount: updates.amount,
-      account_number: updates.account_number,
-      benefit_type: updates.benefit_type,
-      valid_from: updates.valid_from,
-      valid_to: updates.valid_to,
-      metadata: updates.metadata,
-      is_active: updates.is_active,
-    })
-    .eq('id', args.lineId)
-    .eq('employee_id', args.employeeId)
-    .eq('company_id', args.companyId)
-    .select('id, employee_id, company_id, user_id, item_type, description, amount, account_number, benefit_type, valid_from, valid_to, metadata, is_active, created_at, updated_at')
-    .single()
+  const { data, error } = await clearsOpenRuns(
+    supabase
+      .from('employee_recurring_lines')
+      // Literal keys so the phantom-column scanner can verify every column;
+      // undefined values are dropped by supabase-js serialisation.
+      .update({
+        description: updates.description,
+        amount: updates.amount,
+        account_number: updates.account_number,
+        benefit_type: updates.benefit_type,
+        valid_from: updates.valid_from,
+        valid_to: updates.valid_to,
+        metadata: updates.metadata,
+        is_active: updates.is_active,
+      })
+      .eq('id', args.lineId)
+      .eq('employee_id', args.employeeId)
+      .eq('company_id', args.companyId)
+      .select('id, employee_id, company_id, user_id, item_type, description, amount, account_number, benefit_type, valid_from, valid_to, metadata, is_active, created_at, updated_at')
+      .single(),
+  )
 
   if (error) {
     // The row's existence was established above, so this is a write failure.
@@ -495,6 +501,7 @@ export async function updateEmployeeRecurringLine(
     return mapWriteError(error)
   }
   if (!data) return lineNotFound(args.lineId)
+  await invalidateRunCalculationAgain(supabase, args.companyId, { employeeId: args.employeeId })
 
   return { ok: true, data: data as unknown as EmployeeRecurringLineRow }
 }
@@ -546,29 +553,35 @@ export async function deleteEmployeeRecurringLine(
   // Selecting the deleted row separates "deleted" from "matched nothing": a
   // filtered DELETE reports no error when the id is unknown or belongs to
   // another company.
-  const { data: deleted, error } = await supabase
-    .from('employee_recurring_lines')
-    .delete()
-    .eq('id', args.lineId)
-    .eq('employee_id', args.employeeId)
-    .eq('company_id', args.companyId)
-    .select('id')
-    .maybeSingle()
+  const { data: deleted, error } = await clearsOpenRuns(
+    supabase
+      .from('employee_recurring_lines')
+      .delete()
+      .eq('id', args.lineId)
+      .eq('employee_id', args.employeeId)
+      .eq('company_id', args.companyId)
+      .select('id')
+      .maybeSingle(),
+  )
 
   if (error && error.code !== '23503') return dbFailure(error)
 
   if (error) {
-    const { error: deactivateError } = await supabase
-      .from('employee_recurring_lines')
-      .update({ is_active: false })
-      .eq('id', args.lineId)
-      .eq('employee_id', args.employeeId)
-      .eq('company_id', args.companyId)
+    const { error: deactivateError } = await clearsOpenRuns(
+      supabase
+        .from('employee_recurring_lines')
+        .update({ is_active: false })
+        .eq('id', args.lineId)
+        .eq('employee_id', args.employeeId)
+        .eq('company_id', args.companyId),
+    )
 
     if (deactivateError) return dbFailure(deactivateError)
+    await invalidateRunCalculationAgain(supabase, args.companyId, { employeeId: args.employeeId })
     return { ok: true, data: { id: args.lineId, deleted: false, deactivated: true } }
   }
 
   if (!deleted) return lineNotFound(args.lineId)
+  await invalidateRunCalculationAgain(supabase, args.companyId, { employeeId: args.employeeId })
   return { ok: true, data: { id: args.lineId, deleted: true } }
 }

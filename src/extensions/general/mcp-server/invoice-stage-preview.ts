@@ -13,8 +13,9 @@
  *     buildInvoicePaymentLines), and the description is read off those lines,
  *     so it cannot claim an account the entry does not touch.
  *   - mark sent / send: a draft has no number until approval
- *     (ensureInvoiceNumber), and it is booked at issue only under
- *     faktureringsmetoden without deferred booking (booksInvoicesOnIssue).
+ *     (ensureInvoiceNumber), and it is booked at issue under
+ *     faktureringsmetoden without deferred booking, and under kontantmetoden
+ *     when it is an EU sale (issueBooksDocument).
  *     The number it will most likely get is peeked, never reserved.
  *   - mark sent, paid at issue (crm#1281, the kontantfaktura): refused by the
  *     rule issueAndBookInvoice applies (paidAtIssueBlockReason), else one cash
@@ -26,7 +27,7 @@
  *     with a note.
  *   - mark paid, the series: the payment names the
  *     verifikationsserie the engine gives its source type
- *     (resolveDefaultSeriesForSource over the company's per-type setting),
+ *     (stagedVoucherSeries over the company's per-type setting),
  *     so the approver sees it before the verifikat is posted.
  *   - send by email, the addresses it goes to (the customer's, and the
  *     company's and the customer's fixed copies): a domain DNS says takes no
@@ -37,11 +38,11 @@
  */
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { booksInvoicesOnIssue } from '@/lib/bookkeeping/booking-mode'
+import { issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
 import { buildInvoiceCashLines, buildInvoicePaymentLines } from '@/lib/bookkeeping/invoice-entries'
+import { stagedVoucherSeries } from '@/lib/bookkeeping/entry-preview'
 import { carriedSekOf } from '@/lib/bookkeeping/ledger-carried-sek'
 import { resolveInvoicePaymentSourceType } from '@/lib/bookkeeping/propose-payment-lines'
-import { resolveDefaultSeriesForSource, type VoucherSeriesMap } from '@/lib/bookkeeping/voucher-series-resolver'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import { dbError } from '@/lib/errors/db-error'
 import { RECIPIENT_DOMAIN_TIMEOUT_MS, checkRecipientDomain, recipientDomainOf } from '@/lib/email/recipient-domain'
@@ -64,7 +65,6 @@ import type {
   DeductionType,
   Invoice,
   InvoiceItem,
-  JournalEntrySourceType,
   VatTreatment,
 } from '@/types'
 import { stagedTitle, type StagedTitle } from '@/lib/pending-operations/staged-title'
@@ -143,30 +143,6 @@ function entryPreviewOf(lines: CreateJournalEntryLineInput[]): NonNullable<MarkP
   }
 }
 
-/**
- * The verifikationsserie the engine numbers a verifikat of this source type
- * in when its caller names none, as createDraftEntry resolves it: the
- * company's per-type setting through resolveDefaultSeriesForSource, 'A'
- * without one. null when the setting could not be read, so a preview never
- * states a series the verifikat may not get.
- */
-export async function stagedVoucherSeries(
-  supabase: SupabaseClient,
-  companyId: string,
-  sourceType: JournalEntrySourceType,
-): Promise<string | null> {
-  const { data, error } = await supabase
-    .from('company_settings')
-    .select('default_voucher_series_per_source_type')
-    .eq('company_id', companyId)
-    .maybeSingle()
-  if (error) return null
-  return resolveDefaultSeriesForSource(
-    data as { default_voucher_series_per_source_type?: VoucherSeriesMap | null } | null,
-    sourceType,
-  )
-}
-
 /** "debit 1930 / credit 3001, 2611": the accounts an entry touches, read off its lines. */
 function describeAccounts(lines: PaymentPreviewLine[]): string {
   const side = (pick: (l: PaymentPreviewLine) => number) =>
@@ -196,12 +172,15 @@ export async function buildMarkPaidPreview(
     settlementAccount?: string
   } = {},
 ): Promise<MarkPaidPreview> {
-  // Same read and defaults as loadBookingContext in the commit executor.
-  const { data: settings } = await supabase
+  // Same read and defaults as loadBookingContext in the commit executor. A
+  // failed read stops the staging: "accrual" by default would show the
+  // approver an entry the executor does not post.
+  const { data: settings, error: settingsError } = await supabase
     .from('company_settings')
     .select('accounting_method, entity_type')
     .eq('company_id', companyId)
     .maybeSingle()
+  if (settingsError) throw dbError(settingsError)
   const companyMethod = (settings as { accounting_method?: string | null } | null)?.accounting_method
   const sourceType = resolveInvoicePaymentSourceType({
     invoiceAlreadyBooked: !!invoice.journal_entry_id,
@@ -232,7 +211,7 @@ export async function buildMarkPaidPreview(
         .select('*')
         .eq('invoice_id', invoice.id)
         .order('sort_order', { ascending: true })
-      if (error) throw new Error(error.message)
+      if (error) throw dbError(error, null)
       const withItems = { ...invoice, items: (rows ?? []) as InvoiceItem[] } as unknown as Invoice
       lines = buildInvoiceCashLines(
         withItems, entityType, customerName, settlementAccount, undefined, undefined,
@@ -310,11 +289,14 @@ export async function buildPaidAtIssuePreview(
 
   let journalEntryPreview: PaidAtIssuePreview['journal_entry_preview'] = null
   try {
-    const { data: settings } = await supabase
+    // A failed read leaves the preview out (the catch below) rather than
+    // previewing the accrual entry for a kontantmetoden company.
+    const { data: settings, error: settingsError } = await supabase
       .from('company_settings')
       .select('entity_type, accounting_method')
       .eq('company_id', companyId)
       .maybeSingle()
+    if (settingsError) throw dbError(settingsError)
     const entityType = await resolveCompanyEntityType(
       supabase,
       companyId,
@@ -372,7 +354,7 @@ export function sentDocumentKind(
 }
 
 export interface IssuePreview {
-  /** Whether approving posts the invoice's own verifikat now (faktureringsmetoden, not deferred). */
+  /** Whether approving posts the invoice's own verifikat now (issueBooksDocument: faktureringsmetoden not deferred, or a kontantmetod EU sale). */
   will_post_journal_entry: boolean
   /** The number the draft will most likely get. Peeked, not reserved; null when unknown. */
   expected_invoice_number: string | null
@@ -401,7 +383,7 @@ export async function buildIssuePreview(
       .maybeSingle()
     // No settings row books at issue (the historical default); a failed read
     // claims nothing it cannot back.
-    willPost = error ? false : booksInvoicesOnIssue(settings as Parameters<typeof booksInvoicesOnIssue>[0])
+    willPost = error ? false : issueBooksDocument(invoice, settings as Parameters<typeof issueBooksDocument>[1])
   }
 
   if (invoice.invoice_number) {
@@ -511,6 +493,7 @@ export async function recipientDomainNote(
   customer: StagedEmailCustomer,
 ): Promise<string | null> {
   // The company's fixed copies; a failed read leaves them out of the check.
+  // read-error-ignored: an advisory note for the approver, never a refusal; the send reads the copies itself
   const { data: settings } = await supabase
     .from('company_settings')
     .select('invoice_email_cc_addresses, invoice_email_bcc_addresses')
@@ -561,7 +544,8 @@ export async function recipientDomainNote(
  * What a send's staging says about the emails the document already got
  * (priorEmailSends): the count and the day of the latest in the preview, so
  * the approver sees them under their own labels, and a note for the agent.
- * Null when it was never emailed. A warning, never a refusal: a history
+ * Null when it was never emailed. An email with no clear answer from the mail
+ * provider may have arrived, so it is named too. A warning, never a refusal: a history
  * that cannot be read is logged and leaves the preview as it was.
  */
 export async function priorEmailSendsStaging(
@@ -569,7 +553,7 @@ export async function priorEmailSendsStaging(
   companyId: string,
   userId: string,
   invoiceId: string,
-): Promise<{ preview: { prior_email_sends: number; last_emailed_on: string | null }; note: string } | null> {
+): Promise<{ preview: { prior_email_sends?: number; last_emailed_on?: string | null; unconfirmed_email_sends?: number }; note: string } | null> {
   const { data, error } = await supabase.rpc('list_invoice_delivery_summaries_for_service', {
     p_company_id: companyId,
     p_user_id: userId,
@@ -580,12 +564,22 @@ export async function priorEmailSendsStaging(
     return null
   }
   const sends = priorEmailSends((data ?? []) as PriorEmailSendRow[])
-  if (sends.count === 0) return null
+  const unconfirmed =
+    sends.unconfirmed > 0
+      ? {
+          preview: { unconfirmed_email_sends: sends.unconfirmed },
+          note: 'MAY_HAVE_BEEN_EMAILED: the mail provider gave no clear answer to an earlier email of this document, so the customer may already have it. Check with the user before approval that it did not arrive.',
+        }
+      : null
+  if (sends.count === 0) return unconfirmed
   const times = sends.count === 1 ? 'once' : `${sends.count} times`
   const last = sends.lastSentOn ? `, last on ${sends.lastSentOn}` : ''
   return {
-    preview: { prior_email_sends: sends.count, last_emailed_on: sends.lastSentOn },
-    note: `ALREADY_EMAILED: this document was already emailed ${times}${last} (gnubok_get_invoice_deliveries lists each send). Approving sends it again: check with the user that the customer needs another copy.`,
+    preview: { prior_email_sends: sends.count, last_emailed_on: sends.lastSentOn, ...unconfirmed?.preview },
+    note: [
+      `ALREADY_EMAILED: this document was already emailed ${times}${last} (gnubok_get_invoice_deliveries lists each send). Approving sends it again: check with the user that the customer needs another copy.`,
+      ...(unconfirmed ? [unconfirmed.note] : []),
+    ].join(' '),
   }
 }
 

@@ -142,6 +142,7 @@ function readCursorPayload(cursor: string | null | undefined): Record<string, un
     const parsed: unknown = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'))
     return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
   } catch {
+    // A stale or tampered client cursor means "start over" (see above).
     return null
   }
 }
@@ -301,4 +302,15 @@ export function nextListCursor(
   updatedSince: string | null,
 ): string | null {
   return updatedSince ? encodeChangeCursor(last) : encodeDefaultCursor(last)
+}
+
+/** Trim the limit + 1 rows applyListPage's caller read to the page, with the cursor of the next one if there is one. */
+export function takeListPage<T extends { created_at: string; updated_at: string; id: string }>(
+  rows: T[],
+  limit: number,
+  updatedSince: string | null,
+): { page: T[]; nextCursor: string | undefined } {
+  const page = rows.slice(0, limit)
+  const last = page[page.length - 1]
+  return { page, nextCursor: rows.length > limit && last ? (nextListCursor(last, updatedSince) ?? undefined) : undefined }
 }

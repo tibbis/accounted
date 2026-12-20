@@ -177,6 +177,8 @@ import '@/app/api/v1/companies/[companyId]/employees/opening-balances/route'
 // OB / overtime premium rules (shift_premium_rules): list/create + update/delete.
 import '@/app/api/v1/companies/[companyId]/salary/premium-rules/route'
 import '@/app/api/v1/companies/[companyId]/salary/premium-rules/[id]/route'
+import '@/app/api/v1/companies/[companyId]/salary/pay-types/route'
+import '@/app/api/v1/companies/[companyId]/salary/pay-types/[id]/route'
 
 // Payroll gap-closure 3.4: vacation ledger + year close.
 import '@/app/api/v1/companies/[companyId]/employees/[id]/vacation-balance/route'
@@ -186,7 +188,18 @@ import '@/app/api/v1/companies/[companyId]/salary/vacation-year-close/route'
 // provisioning), worked days (tidrapport for hourly staff and OB) and the
 // salary payment file (pain.001 / Bankgirot LB) for a run.
 import '@/app/api/v1/companies/[companyId]/salary/settings/route'
+import '@/app/api/v1/companies/[companyId]/salary/absence-days/route'
+import '@/app/api/v1/companies/[companyId]/salary/worked-days/route'
+// Payroll phase 0(c): pay inputs from other systems (lib/salary/pay-inputs.ts).
+import '@/app/api/v1/companies/[companyId]/salary/pay-inputs/route'
 import '@/app/api/v1/companies/[companyId]/salary/fora-report/route'
+import '@/app/api/v1/companies/[companyId]/salary/absence-requests/route'
+import '@/app/api/v1/companies/[companyId]/salary/absence-requests/[id]/decision/route'
+import '@/app/api/v1/companies/[companyId]/salary/worked-hours-reports/route'
+import '@/app/api/v1/companies/[companyId]/salary/worked-hours-reports/[id]/decision/route'
+// Payroll phase 1: the month's payroll as a checklist.
+import '@/app/api/v1/companies/[companyId]/salary/cycle/route'
+import '@/app/api/v1/companies/[companyId]/salary-runs/[id]/review/route'
 import '@/app/api/v1/companies/[companyId]/salary/vacation-liability/reconcile/route'
 import '@/app/api/v1/companies/[companyId]/employees/[id]/worked-days/route'
 import '@/app/api/v1/companies/[companyId]/salary-runs/[id]/payment-file/route'
@@ -287,6 +300,7 @@ import '@/app/api/v1/companies/[companyId]/reports/budget-vs-actual/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/peppol/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/peppol/deliveries/route'
 import '@/app/api/v1/companies/[companyId]/invoices/[id]/send-peppol/route'
+import '@/app/api/v1/companies/[companyId]/invoices/[id]/send-digital-mailbox/route'
 import '@/app/api/v1/companies/[companyId]/peppol/registration/route'
 import '@/app/api/v1/companies/[companyId]/peppol/access-request/route'
 import '@/app/api/v1/companies/[companyId]/fiscal-periods/[id]/arsredovisning/narrative/route'
@@ -381,7 +395,7 @@ import '@/app/api/v1/companies/[companyId]/pos-sales/fetch/route'
 import '@/app/api/v1/companies/[companyId]/cash-forecast/route'
 import '@/app/api/v1/companies/[companyId]/cash-forecast-rows/route'
 import '@/app/api/v1/companies/[companyId]/cash-forecast-rows/cancel/route'
-// Webshop orders (Shopify, WooCommerce, Zettle): lib/operations/webshop-orders.ts
+// Webshop orders (Shopify, WooCommerce, Zettle, and orders sent over the API): lib/operations/webshop-orders.ts
 import '@/app/api/v1/companies/[companyId]/webshop-orders/route'
 import '@/app/api/v1/companies/[companyId]/webshop-orders/[orderId]/route'
 import '@/app/api/v1/companies/[companyId]/webshop-orders/[orderId]/book/route'
@@ -404,6 +418,7 @@ import '@/app/api/v1/companies/[companyId]/spend/connections/[connectionId]/sett
 import '@/app/api/v1/companies/[companyId]/spend/items/route'
 import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/route'
 import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/book/route'
+import '@/app/api/v1/companies/[companyId]/spend/items/[itemId]/link-voucher/route'
 import '@/app/api/v1/companies/[companyId]/spend/items/book/route'
 import '@/app/api/v1/companies/[companyId]/spend/fetch/route'
 // Operation registry, wave 2: booking, payment files, utlägg, payroll.
@@ -499,9 +514,11 @@ import '@/app/api/v1/companies/[companyId]/expense-claims/route'
 import '@/app/api/v1/companies/[companyId]/expense-claims/[id]/route'
 import '@/app/api/v1/companies/[companyId]/expense-claims/payouts/route'
 
-// Deadlines: the list, and the tick that completes one or puts it back (lib/operations/deadlines.ts).
+// Deadlines: the list, the tick that completes one or puts it back, and the
+// fyllnadsinbetalning estimate (lib/operations/deadlines.ts).
 import '@/app/api/v1/companies/[companyId]/deadlines/route'
 import '@/app/api/v1/companies/[companyId]/deadlines/[id]/complete/route'
+import '@/app/api/v1/companies/[companyId]/deadlines/fyllnadsinbetalning/route'
 import '@/app/api/v1/companies/[companyId]/transactions/[id]/match-expense-payout/route'
 import '@/app/api/v1/companies/[companyId]/mileage-trips/route'
 import '@/app/api/v1/companies/[companyId]/mileage-trips/book/route'
@@ -541,6 +558,7 @@ import '@/app/api/v1/byra/tasks/route'
 import '@/app/api/v1/companies/[companyId]/byra-tasks/route'
 import '@/app/api/v1/companies/[companyId]/byra-tasks/[id]/route'
 import '@/app/api/v1/companies/[companyId]/byra-tasks/[id]/complete/route'
+import '@/app/api/v1/companies/[companyId]/client-links/route'
 
 // crm#1367: kvittning, a customer invoice set off against a supplier invoice
 // of the same counterparty, and the counterparty's open items and net.

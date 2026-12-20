@@ -3,8 +3,9 @@
 import { effectiveRow, type EffectiveFiguresInput } from '@/lib/salary/effective-figures'
 import { use, useEffect, useMemo, useRef, useState } from 'react'
 import Link from 'next/link'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { ArrowLeftIcon, CalculatorIcon, SpinnerIcon, XMarkIcon } from '@/components/icons'
+import { useToast } from '@/components/ui/use-toast'
 import { Badge } from '@/components/ui/badge'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { LoadError, NotFoundState } from '@/components/ui/empty-state'
@@ -18,6 +19,7 @@ import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-tabl
 import { SalaryCalendar } from '@/components/salary/SalaryCalendar'
 import { AbsenceRequestsPanel } from '@/components/salary/AbsenceRequestsPanel'
 import { WorkedHoursReportsPanel } from '@/components/salary/WorkedHoursReportsPanel'
+import { PayInputReportsPanel } from '@/components/salary/PayInputReportsPanel'
 import { HourlyTotalHours } from '@/components/salary/HourlyTotalHours'
 import { SalaryOverridePanel } from '@/components/salary/SalaryOverridePanel'
 import { AddPayslipLineDialog } from '@/components/salary/AddPayslipLineDialog'
@@ -27,12 +29,15 @@ import {
   mealBenefitSchablonFromRunParams,
 } from '@/lib/salary/manual-payslip-lines'
 import { comparePayslipLines, isTextRow } from '@/lib/salary/text-rows'
+import { isBaseSalaryDisplayLine, isBaseSalaryLineType, pricedPayType } from '@/lib/salary/line-item-roles'
 import { cn, formatCurrency, formatDate, formatRowAmount } from '@/lib/utils'
 import { hasCustomDeviationWindow, isEmptyDeviationWindow } from '@/lib/salary/deviation-period'
 import { payslipCalendarWindow } from '@/lib/salary/payslip-calendar'
 import type { SalaryRun, SalaryRunEmployee, SalaryLineItem, SalaryLineItemType, EmployeeMasked } from '@/types'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { salaryRunStatusDisplay } from '@/lib/salary/run-status-display'
+import { calculationWarningsIn } from '@/lib/salary/calculation-warnings'
+import { calculationWarningsDescription } from '@/components/salary/calculation-warnings-description'
 
 /** Translation keys in the `salary_run_employee` namespace. */
 const LINE_ITEM_TYPE_KEYS: Record<SalaryLineItemType, string> = {
@@ -82,6 +87,7 @@ const LINE_ITEM_TYPE_KEYS: Record<SalaryLineItemType, string> = {
 type LineRow = SalaryLineItem & {
   source_recurring_line_id?: string | null
   source_benefit_id?: string | null
+  source_pay_input_id?: string | null
 }
 
 interface DetailResponse {
@@ -92,19 +98,24 @@ interface DetailResponse {
 /**
  * Lines the user may take off a draft payslip: an utlägg line (added with one
  * click on the run page, #2331) and a one-off line added by hand here. Lines
- * the calculation or a recurring line derives are left alone: recalculation
- * would only bring them back.
+ * the calculation, a recurring line or a pay input derives are left alone:
+ * recalculation would only bring them back.
  */
-function isRemovableLine(li: LineRow): boolean {
+function isRemovableLine(li: LineRow, runSalaryType: string): boolean {
   if (li.source_expense_claim_id) return true
   // calculation_source marks an engine row, such as the semestertillägg the
   // calculation derives from a vacation line's days (#85): the vacation line
   // itself stays removable. A Semesterlön rörliga lönedelar row is stored as
-  // semesterersättning, a type the dialog does not offer on its own.
+  // semesterersättning, a type the dialog does not offer on its own. A
+  // Grundlön or Timlön row other than the display of the run row's pay type
+  // is pay on top typed through the API, which the calculation asks to have
+  // removed when the employee's pay type changes (base-salary-line.ts).
+  const payOnTop = isBaseSalaryLineType(li.item_type) && !isBaseSalaryDisplayLine(li.item_type, [runSalaryType])
   return (
-    (isManualPayslipLineType(li.item_type) || li.settles_variable_vacation_pay === true) &&
+    (isManualPayslipLineType(li.item_type) || li.settles_variable_vacation_pay === true || payOnTop) &&
     !li.source_recurring_line_id &&
     !li.source_benefit_id &&
+    !li.source_pay_input_id &&
     !li.calculation_source
   )
 }
@@ -118,6 +129,8 @@ export default function SalaryRunEmployeeDetailPage({
   const tSalary = useTranslations('salary')
   const tRun = useTranslations('salary_run')
   const tCommon = useTranslations('common')
+  const locale = useLocale() === 'en' ? 'en' : 'sv'
+  const { toast } = useToast()
   const { id: runId, employeeId } = use(params)
   const { canWrite, lockedTitle } = useViewerLock()
   const [data, setData] = useState<DetailResponse | null>(null)
@@ -203,6 +216,11 @@ export default function SalaryRunEmployeeDetailPage({
         return
       }
       await load()
+      // The run's warnings, as the run page shows them after Beräkna.
+      const warnings = calculationWarningsIn(json, locale)
+      if (warnings.length > 0) {
+        toast({ title: tRun('toast_calculation_warning'), description: calculationWarningsDescription(warnings) })
+      }
     } catch (e) {
       setError(e instanceof Error ? getUserErrorMessage(e) : t('unknown_error'))
     } finally {
@@ -321,7 +339,8 @@ export default function SalaryRunEmployeeDetailPage({
   ]
   // Hourly: a total on the run row with no calendar days is what the
   // calculation prices, so the calendar takes no worked hours meanwhile.
-  const isHourly = employee.salary_type === 'hourly'
+  // The pay type is the one the calculation prices (a correction's own).
+  const isHourly = pricedPayType(run, runEmployee.salary_type, employee.salary_type) === 'hourly'
   const workedHoursFromTotal = isHourly && calendarHours === 0 && (Number(runEmployee.hours_worked) || 0) > 0
   const absenceCounts = [
     { label: t('sick_days'), days: liveCounts?.sick ?? runEmployee.sick_days },
@@ -456,6 +475,15 @@ export default function SalaryRunEmployeeDetailPage({
           void load()
         }}
       />
+      {/* Tillägg this employee reported: approving writes the pay input the
+          run reads (Löneunderlag), so the payslip loads again. */}
+      <PayInputReportsPanel
+        employeeId={employee.id}
+        canWrite={!readOnly}
+        onDecided={() => {
+          void load()
+        }}
+      />
 
       {/* Unified calendar: worked time (for hourly) + absence on the same grid.
           The how-to lives behind the kicker's "?" (convention 7). */}
@@ -463,7 +491,7 @@ export default function SalaryRunEmployeeDetailPage({
         kicker={t('time_absence_title')}
         help={
           <HelpPopover>
-            {employee.salary_type === 'hourly'
+            {isHourly
               ? t('calendar_hint_hourly')
               : t('calendar_hint_monthly')}
           </HelpPopover>
@@ -482,7 +510,7 @@ export default function SalaryRunEmployeeDetailPage({
         <SalaryCalendar
           key={calendarKey}
           employeeId={employee.id}
-          salaryType={employee.salary_type}
+          salaryType={isHourly ? 'hourly' : 'monthly'}
           periodStart={calendarWindow.start}
           periodEnd={calendarWindow.end}
           hoursPerWeek={employee.hours_per_week}
@@ -565,7 +593,7 @@ export default function SalaryRunEmployeeDetailPage({
                       </td>
                       {canEditLines && (
                         <td className={cn(TD_CLASS, 'pr-0 text-right')}>
-                          {isRemovableLine(li) && (
+                          {isRemovableLine(li, runEmployee.salary_type) && (
                             <Button
                               variant="ghost"
                               size="icon"

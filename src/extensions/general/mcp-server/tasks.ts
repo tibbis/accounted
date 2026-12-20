@@ -1,5 +1,11 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { roleAllowsScope } from '@/lib/auth/invoicer-role'
+// Pure data module: the scope each tool requires, as the dispatcher reads it.
+import { TOOL_SCOPE_MAP } from '@/lib/auth/scope-catalog'
 import { createLogger } from '@/lib/logger'
+import { dbError } from '@/lib/errors/db-error'
+import { resolveMcpCompanyContext } from './company-routing'
+import { codedRefusal } from '@/lib/errors/refusal'
 
 const log = createLogger('mcp-server/tasks')
 
@@ -109,10 +115,112 @@ export async function createMcpTask(
     })
     .select('*')
     .single()
-  if (error || !data) {
-    throw new Error(`Failed to create MCP task: ${error?.message ?? 'no row returned'}`)
-  }
+  if (error) throw dbError(error, 'Failed to create MCP task')
+  if (!data) throw codedRefusal('INTERNAL_ERROR', 'Failed to create MCP task: no row returned')
   return data as McpTaskRow
+}
+
+/**
+ * Who reads or cancels a task: the connection that created it, while it still
+ * reaches the task's company. That is the person and the key that started it
+ * (mcp_tasks.api_key_id; an OAuth refresh keeps the key's id), within the pin
+ * or allowlist the connection has now, and only while the person is a live
+ * member of the task's company, checked as a call to that company is
+ * (resolveMcpCompanyContext: a membership that exists, a company that is not
+ * archived, a seat the multi-user gate does not pause). A task past its
+ * expires_at is gone, whether or not the sweep in createMcpTask has deleted
+ * the row yet. A task's result is whatever the tool returned for its
+ * company, so any other task, another connection's of the same person
+ * included, is answered as an unknown one.
+ */
+export interface McpTaskOwner {
+  userId: string
+  /** The connection's key; a credential without one owns no task. */
+  apiKeyId: string | null | undefined
+  /** The pin, else the key's allowlist (effectiveCompanyRestriction); null reaches every membership. */
+  companies: readonly string[] | null
+}
+
+/**
+ * tasks/get: the task as its owner reads it, or null for any other caller and
+ * for an unknown or expired id. A read that fails is thrown: "not found" would
+ * tell the client its call is gone and invite running it again.
+ */
+export async function readOwnMcpTask(
+  supabase: SupabaseClient,
+  taskId: string,
+  owner: McpTaskOwner
+): Promise<McpTaskRow | null> {
+  if (!owner.apiKeyId) return null
+  let query = supabase
+    .from('mcp_tasks')
+    .select('*')
+    .eq('id', taskId)
+    .eq('user_id', owner.userId)
+    .eq('api_key_id', owner.apiKeyId)
+    .gt('expires_at', new Date().toISOString())
+  if (owner.companies) query = query.in('company_id', [...owner.companies])
+  const { data, error } = await query.maybeSingle()
+  if (error) throw dbError(error, 'Failed to read the MCP task')
+  const row = (data as McpTaskRow | null) ?? null
+  if (!row || !(await ownerReachesTaskCompany(supabase, owner, row))) return null
+  return row
+}
+
+/**
+ * tasks/cancel: the owner's still-working task becomes cancelled. Any other
+ * caller's task, and one the owner no longer reaches or that has expired, is
+ * left as it is, and gets the same answer as an unknown id.
+ */
+export async function cancelOwnMcpTask(supabase: SupabaseClient, taskId: string, owner: McpTaskOwner): Promise<void> {
+  const row = await readOwnMcpTask(supabase, taskId, owner)
+  if (!row || !owner.apiKeyId) return
+  await supabase
+    .from('mcp_tasks')
+    .update({ status: 'cancelled' })
+    .eq('id', row.id)
+    .eq('user_id', owner.userId)
+    .eq('api_key_id', owner.apiKeyId)
+    .eq('company_id', row.company_id)
+    .eq('status', 'working')
+    .gt('expires_at', new Date().toISOString())
+}
+
+/**
+ * Does the owner still reach the task's company: a live, unpaused membership
+ * inside the pin or allowlist, whose role may use the task's tool there (the
+ * role's scope rule, roleAllowsScope with the tool's TOOL_SCOPE_MAP scope),
+ * as the dispatcher checks a call to it? A role that could not start the
+ * task now does not read its result either. A refusal answers no, and the
+ * task is then answered as an unknown one. A membership read that failed
+ * throws, as a failed read of the task itself does: the caller answers it as
+ * an internal error to poll again, not as a task that does not exist.
+ */
+async function ownerReachesTaskCompany(
+  supabase: SupabaseClient,
+  owner: McpTaskOwner,
+  row: McpTaskRow
+): Promise<boolean> {
+  try {
+    const context = await resolveMcpCompanyContext({
+      supabase,
+      userId: owner.userId,
+      defaultCompanyId: null,
+      requestedCompanyId: row.company_id,
+      allowedCompanyIds: owner.companies,
+    })
+    return roleAllowsScope(context.role, TOOL_SCOPE_MAP[row.tool_name])
+  } catch (error) {
+    if ((error as { code?: unknown } | null)?.code === 'INTERNAL_ERROR') {
+      log.warn('MCP task membership could not be read', {
+        taskId: row.id,
+        companyId: row.company_id,
+        reason: error instanceof Error ? error.message : String(error),
+      })
+      throw error
+    }
+    return false
+  }
 }
 
 /**
@@ -176,11 +284,16 @@ export async function abandonMcpTaskIfStale(supabase: SupabaseClient, row: McpTa
       ageMs,
     })
     // lastUpdatedAt is the database's time of the write, as on every later poll.
-    const { data: written } = await supabase.from('mcp_tasks').select('updated_at').eq('id', row.id).maybeSingle()
+    // After the write: a failed read answers the time of this poll, logged.
+    const { data: written, error: writtenError } = await supabase.from('mcp_tasks').select('updated_at').eq('id', row.id).maybeSingle()
+    if (writtenError) log.warn('MCP task re-read after abandoning failed', { taskId: row.id, reason: writtenError.message })
     const updatedAt = (written as { updated_at?: string } | null)?.updated_at ?? new Date(now).toISOString()
     return { ...row, status: 'failed', error: ABANDONED_TASK_ERROR, status_message: statusMessage, updated_at: updatedAt }
   }
-  const { data } = await supabase.from('mcp_tasks').select('*').eq('id', row.id).eq('user_id', row.user_id).single()
+  // Resolved by something else: a failed read answers the row as polled (still
+  // working), logged; the next poll reads the terminal state.
+  const { data, error } = await supabase.from('mcp_tasks').select('*').eq('id', row.id).eq('user_id', row.user_id).maybeSingle()
+  if (error) log.warn('MCP task re-read after a concurrent resolve failed', { taskId: row.id, reason: error.message })
   return (data as McpTaskRow | null) ?? row
 }
 

@@ -298,11 +298,11 @@ import {
   OpeningBalanceExistsError,
 } from '@/lib/import/opening-balance/existing'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
-import { previewCurrencyRevaluation } from '@/lib/bookkeeping/currency-revaluation'
+import { executeCurrencyRevaluation, previewCurrencyRevaluation } from '@/lib/bookkeeping/currency-revaluation'
 import { assessForeignCashAccounts } from '@/lib/bookkeeping/cash-account-revaluation'
 import { priorResultCarry } from '../prior-result-carry'
 import { generateIncomeStatement } from '@/lib/reports/income-statement'
-import { countUnbookedInPeriod, findNextPeriod, resolvePreviousFiscalPeriod } from '../period-service'
+import { closePeriod, countUnbookedInPeriod, findNextPeriod, lockPeriod, resolvePreviousFiscalPeriod } from '../period-service'
 import { resolvePeriodLockForDate } from '../period-status'
 import {
   buildCutoffLines,
@@ -313,6 +313,7 @@ import {
   type KontantmetodCutoffAssessment,
 } from '../kontantmetod-cutoff'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
+import { errorResponse } from '@/lib/errors/get-structured-error'
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -365,7 +366,7 @@ describe('validateYearEndReadiness', () => {
   })
 
   it('returns a coded PERIOD_NOT_FOUND blocker when the period is missing', async () => {
-    results = [{ data: null, error: { message: 'not found' } }]
+    results = [{ data: null, error: { code: 'PGRST116', message: 'JSON object requested, multiple (or no) rows returned' } }]
 
     const supabase = makeClient()
     const result = await validateYearEndReadiness(supabase as never, 'company-1', 'user-1', 'fp-x')
@@ -397,6 +398,60 @@ describe('validateYearEndReadiness', () => {
     expect(codes).toContain('PERIOD_ALREADY_CLOSED')
     expect(codes).toContain('CLOSING_ENTRY_EXISTS')
     expect(codes).toContain('CONTINUITY_MISMATCH')
+  })
+
+  it('answers a second close of a closed year with 409 and the reason, not an internal error', async () => {
+    results = noGapResults(makeFiscalPeriod({ id: 'fp-1', is_closed: true, closing_entry_id: 'ce-1' }))
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [],
+      isBalanced: true,
+      totalDebit: 0,
+      totalCredit: 0,
+    } as never)
+
+    const thrown = await executeYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1').catch((e: unknown) => e)
+    const response = errorResponse(thrown, { error: vi.fn(), warn: vi.fn() })
+    const body = (await response.json()) as { error: { code: string; message: string } }
+
+    expect(response.status).toBe(409)
+    expect(body.error.code).toBe('PERIOD_ALREADY_CLOSED')
+    expect(body.error.message).toContain('Perioden är redan stängd')
+    expect(createJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('answers any other readiness refusal with a 4xx that names it', async () => {
+    results = noGapResults(makeFiscalPeriod({ id: 'fp-1', is_closed: false, closing_entry_id: 'ce-1' }))
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [],
+      isBalanced: true,
+      totalDebit: 0,
+      totalCredit: 0,
+    } as never)
+
+    const thrown = await executeYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1').catch((e: unknown) => e)
+    const response = errorResponse(thrown, { error: vi.fn(), warn: vi.fn() })
+    const body = (await response.json()) as { error: { code: string; message: string } }
+
+    expect(response.status).toBe(400)
+    expect(body.error.code).toBe('YEAR_END_FAILED')
+    expect(body.error.message).toMatch(/^Bokslutet kan inte verkställas: /)
+  })
+
+  it('keeps a readiness check that could not read its data a server error, not a 4xx', async () => {
+    results = noGapResults(makeFiscalPeriod({ id: 'fp-1', is_closed: false, closing_entry_id: null }))
+    results[1] = { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' }, count: null }
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [],
+      isBalanced: true,
+      totalDebit: 0,
+      totalCredit: 0,
+    } as never)
+
+    const thrown = await executeYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1').catch((e: unknown) => e)
+    const response = errorResponse(thrown, { error: vi.fn(), warn: vi.fn() })
+
+    expect(response.status).toBeGreaterThanOrEqual(500)
+    expect(createJournalEntry).not.toHaveBeenCalled()
   })
 
   // executeYearEndClosing posts the closing entry INTO the period before it
@@ -532,6 +587,31 @@ describe('validateYearEndReadiness', () => {
     expect(blocker?.message).toContain('2099')
     expect(blocker?.message).toContain('2098')
     expect(blocker?.message).toContain('2091')
+    expect(result.priorResultByHand).toBe(false)
+  })
+
+  // Opening 2099 credit 1000, then a dividend Dr 2099 400 / Cr 2898 400.
+  it('says the rest is booked by hand, with both amounts, when part of the result left 2099 directly', async () => {
+    const period = makeFiscalPeriod({ id: 'fp-1', is_closed: false, closing_entry_id: null })
+    results = withFormLookup(noGapResults(period), 'aktiebolag')
+    vi.mocked(priorResultCarry).mockResolvedValueOnce({
+      resultAccount: '2099', resultAccountName: 'Årets resultat', priorResultAccount: '2098',
+      retainedAccount: '2091', ibNet: 1000, remaining: 1000, overMoved: 0, movedBy: [],
+    })
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [{ account_number: '2099', closing_debit: 400, closing_credit: 1000 }],
+      isBalanced: true,
+      totalDebit: 0,
+      totalCredit: 0,
+    } as never)
+
+    const result = await validateYearEndReadiness(makeClient() as never, 'company-1', 'user-1', 'fp-1')
+
+    const message = result.blockers.find((b) => b.code === 'PRIOR_RESULT_NOT_DISPOSED')?.message
+    expect(message).toMatch(/resultat, 400\skr, är redan bokförd direkt från konto 2099/)
+    expect(message).toMatch(/Resten, 600\skr, bokför du för hand till 2098 eller 2091/)
+    expect(result.priorResultByHand).toBe(true)
+    expect(result.ready).toBe(false)
   })
 
   it('names 2069, 2068 and 2067 for an ideell förening', async () => {
@@ -1151,6 +1231,238 @@ describe('validateYearEndReadiness', () => {
     expect(result.warnings.some((w: string) => w.includes('Nästa räkenskapsperiod finns redan'))).toBe(true)
   })
 
+  // This year's result booked straight off the result account in the next year
+  // (a dividend Dr 2099 / Cr 2898): step 11's omföring would move the whole
+  // result all the same and leave the account wrong by that amount.
+  describe('the next year\'s result account', () => {
+    const NEXT = makeFiscalPeriod({ id: 'fp-2', period_start: '2025-01-01', period_end: '2025-12-31' })
+    type Activity = [account: string, debit: number, credit: number]
+    const tbRow = ([account, debit, credit]: Activity) => ({
+      account_number: account,
+      account_name: account,
+      account_class: Number(account[0]),
+      period_debit: debit,
+      period_credit: credit,
+      closing_debit: debit,
+      closing_credit: credit,
+    })
+
+    /** The year fp-1 and the next year fp-2 with what each has booked per account. */
+    function books(opts: { year: Activity[]; next: Activity[]; entityType?: string; period?: Parameters<typeof makeFiscalPeriod>[0] }) {
+      vi.mocked(findNextPeriod).mockResolvedValue(NEXT as never)
+      vi.mocked(generateTrialBalance).mockImplementation(async (_supabase, _company, periodId) =>
+        ({ rows: (periodId === 'fp-2' ? opts.next : opts.year).map(tbRow), isBalanced: true, totalDebit: 0, totalCredit: 0 }) as never,
+      )
+      results = [
+        ...noGapResults(makeFiscalPeriod({ id: 'fp-1', is_closed: false, closing_entry_id: null, ...opts.period })),
+        { data: { entity_type: opts.entityType ?? 'aktiebolag' }, error: null }, // the preview: company_settings
+        { data: { period_end: '2024-12-31' }, error: null },                     // the preview: the period's last day
+      ]
+      return makeClient() as never
+    }
+    const codes = (result: { blockers: Array<{ code: string }> }) => result.blockers.map((b) => b.code)
+
+    afterEach(() => {
+      vi.mocked(findNextPeriod).mockResolvedValue(null as never)
+      vi.mocked(generateTrialBalance).mockReset()
+    })
+
+    it('blocks and names both amounts when a dividend was booked straight off 2099', async () => {
+      const supabase = books({ year: [['1930', 1000, 0], ['3001', 0, 1000]], next: [['2099', 400, 0], ['2898', 0, 400]] })
+
+      const result = await validateYearEndReadiness(supabase, 'company-1', 'user-1', 'fp-1')
+
+      expect(result.ready).toBe(false)
+      expect(codes(result)).toEqual(['NEXT_PERIOD_RESULT_MOVED'])
+      expect(result.errors[0]).toMatch(/flyttar 1\s000\skr från konto 2099 Årets resultat till 2098 .* visar då 600\skr/)
+      expect(result.errors[0]).toMatch(/400\skr är redan bokfört direkt mot 2099/)
+      expect(result.errors[0]).toMatch(/går mot 2098 i stället för 2099/)
+      // The next year's own resultatavslut is left out: that is not this year's result.
+      const nextReads = vi.mocked(generateTrialBalance).mock.calls.filter((call) => call[2] === 'fp-2')
+      expect(nextReads.map((call) => call[3])).toEqual([{ closingEntry: 'exclude-final' }, { closingEntry: 'exclude-final' }])
+    })
+
+    it('blocks on a loss the same way, and on 2069 for an ideell förening', async () => {
+      const loss = books({ year: [['1930', 0, 1000], ['5010', 1000, 0]], next: [['2099', 200, 0], ['1930', 0, 200]] })
+      const lossResult = await validateYearEndReadiness(loss, 'company-1', 'user-1', 'fp-1')
+      expect(lossResult.errors).toEqual([expect.stringMatching(/flyttar 1\s000\skr .* visar då 1\s200\skr/)])
+
+      resultIdx = 0
+      const forening = books({
+        year: [['1930', 1000, 0], ['3001', 0, 1000]],
+        next: [['2069', 400, 0], ['1930', 0, 400]],
+        entityType: 'ideell_forening',
+      })
+      const foreningResult = await validateYearEndReadiness(forening, 'company-1', 'user-1', 'fp-1')
+      expect(foreningResult.errors).toEqual([expect.stringMatching(/från konto 2069 .* mot 2068 i stället för 2069/)])
+    })
+
+    it('stops the close before anything is posted', async () => {
+      const supabase = books({ year: [['1930', 1000, 0], ['3001', 0, 1000]], next: [['2099', 400, 0], ['2898', 0, 400]] })
+
+      await expect(executeYearEndClosing(supabase, 'company-1', 'user-1', 'fp-1')).rejects.toThrow(
+        /Bokslutet kan inte verkställas: .*redan bokfört direkt mot 2099/,
+      )
+
+      expect(createJournalEntry).not.toHaveBeenCalled()
+      expect(executeCurrencyRevaluation).not.toHaveBeenCalled()
+      expect(lockPeriod).not.toHaveBeenCalled()
+      expect(closePeriod).not.toHaveBeenCalled()
+    })
+
+    it('says nothing, and previews nothing, when the next year has booked nothing on the account', async () => {
+      const supabase = books({ year: [['1930', 1000, 0], ['3001', 0, 1000]], next: [['1930', 0, 50], ['5010', 50, 0]] })
+
+      const result = await validateYearEndReadiness(supabase, 'company-1', 'user-1', 'fp-1')
+
+      expect(result.ready).toBe(true)
+      expect(previewCurrencyRevaluation).not.toHaveBeenCalled()
+    })
+
+    it('says nothing for an enskild firma, whatever its books hold on 2099', async () => {
+      const supabase = books({
+        year: [['1930', 1000, 0], ['3001', 0, 1000]],
+        next: [['2099', 400, 0], ['1930', 0, 400]],
+        entityType: 'enskild_firma',
+      })
+
+      expect((await validateYearEndReadiness(supabase, 'company-1', 'user-1', 'fp-1')).ready).toBe(true)
+    })
+
+    it('says nothing about a year whose result is already closed: the close books no omföring for it', async () => {
+      const supabase = books({
+        year: [['1930', 1000, 0], ['3001', 0, 1000], ['8999', 1000, 0], ['2099', 0, 1000]],
+        next: [['2099', 400, 0], ['2898', 0, 400]],
+      })
+      // The balance on 2099 makes the prior-result check read the form, right after the trial balance.
+      results.splice(6, 0, { data: { entity_type: 'aktiebolag' }, error: null })
+
+      expect(codes(await validateYearEndReadiness(supabase, 'company-1', 'user-1', 'fp-1'))).toEqual([])
+    })
+
+    it('does not look when the year is closed already', async () => {
+      const supabase = books({
+        year: [['3001', 0, 1000]],
+        next: [['2099', 400, 0]],
+        period: { is_closed: true, closing_entry_id: 'ce-1' },
+      })
+
+      expect(codes(await validateYearEndReadiness(supabase, 'company-1', 'user-1', 'fp-1'))).not.toContain('NEXT_PERIOD_RESULT_MOVED')
+      expect(vi.mocked(generateTrialBalance).mock.calls.map((call) => call[2])).not.toContain('fp-2')
+    })
+
+    it('blocks when the next year cannot be read', async () => {
+      const supabase = books({ year: [['1930', 1000, 0], ['3001', 0, 1000]], next: [] })
+      vi.mocked(generateTrialBalance).mockImplementation(async (_supabase, _company, periodId) => {
+        if (periodId === 'fp-2') throw new Error('timeout')
+        return { rows: [], isBalanced: true, totalDebit: 0, totalCredit: 0 } as never
+      })
+
+      const result = await validateYearEndReadiness(supabase, 'company-1', 'user-1', 'fp-1')
+
+      expect(codes(result)).toEqual(['NEXT_PERIOD_RESULT_CHECK_FAILED'])
+      expect(result.errors[0]).toMatch(/försök igen/)
+    })
+  })
+
+  // The close books the next year's ingående balans after it has locked and
+  // closed this year, and the period-lock trigger refuses it in a closed or
+  // locked year: this year stood closed with nothing carried over.
+  describe('a next year that takes no verifikat', () => {
+    const LOCKED = { locked_at: '2026-02-01T00:00:00Z' }
+    const CLOSED = { locked_at: '2026-02-01T00:00:00Z', is_closed: true }
+    const HELD = { import_hold: 'imp-1' }
+
+    function books(next: Parameters<typeof makeFiscalPeriod>[0], period: Parameters<typeof makeFiscalPeriod>[0] = {}) {
+      vi.mocked(findNextPeriod).mockResolvedValue(
+        makeFiscalPeriod({ id: 'fp-2', period_start: '2025-01-01', period_end: '2025-12-31', ...next }) as never,
+      )
+      vi.mocked(generateTrialBalance).mockImplementation(async (_supabase, _company, periodId) => ({
+        rows: periodId === 'fp-2' ? [] : [
+          { account_number: '1930', account_name: '1930', account_class: 1, period_debit: 1000, period_credit: 0, closing_debit: 1000, closing_credit: 0 },
+          { account_number: '3001', account_name: '3001', account_class: 3, period_debit: 0, period_credit: 1000, closing_debit: 0, closing_credit: 1000 },
+        ],
+        isBalanced: true,
+        totalDebit: 1000,
+        totalCredit: 1000,
+      }) as never)
+      results = noGapResults(makeFiscalPeriod({ id: 'fp-1', is_closed: false, closing_entry_id: null, ...period }))
+      return makeClient() as never
+    }
+    const readiness = (...args: Parameters<typeof books>) => validateYearEndReadiness(books(...args), 'company-1', 'user-1', 'fp-1')
+    const codes = (result: { blockers: Array<{ code: string }> }) => result.blockers.map((b) => b.code)
+    const willBook = (result: { warnings: string[] }) => result.warnings.some((w) => w.includes('ingående balanser bokförs i den'))
+
+    afterEach(() => {
+      vi.mocked(findNextPeriod).mockResolvedValue(null as never)
+      vi.mocked(generateTrialBalance).mockReset()
+    })
+
+    it('blocks on a locked next year, naming it and the way out', async () => {
+      const result = await readiness(LOCKED)
+
+      expect(result.ready).toBe(false)
+      expect(codes(result)).toEqual(['NEXT_PERIOD_LOCKED'])
+      expect(result.errors[0]).toMatch(/\(2025-01-01 till 2025-12-31\) är låst.*Lås upp det året.*Klarmarkera/)
+      // It no longer says that the opening balances will be booked there.
+      expect(willBook(result)).toBe(false)
+    })
+
+    it.each([
+      ['with a bokslut here', { closing_entry_id: 'ce-2' }],
+      ['in an earlier program', { closed_externally: true }],
+    ])('blocks on a next year closed %s', async (_how, how) => {
+      const result = await readiness({ ...CLOSED, ...how })
+
+      expect(codes(result)).toEqual(['NEXT_PERIOD_LOCKED'])
+      expect(result.errors[0]).toMatch(/är stängt.*Öppna det året igen.*Klarmarkera/)
+    })
+
+    // guard_sie_held_entry refuses an ingående balans while the import runs.
+    it('blocks on a next year an SIE import still holds, and leaves its half-read figures alone', async () => {
+      const result = await readiness(HELD)
+
+      expect(codes(result)).toEqual(['NEXT_PERIOD_IMPORT_UNFINISHED'])
+      expect(result.errors[0]).toMatch(/SIE-import för nästa räkenskapsår \(2025-01-01 till 2025-12-31\) är inte klar.*Vänta tills importen är klar/)
+      expect(willBook(result)).toBe(false)
+      expect(vi.mocked(generateTrialBalance).mock.calls.map((call) => call[2])).not.toContain('fp-2')
+    })
+
+    it.each([['locked', LOCKED], ['closed', CLOSED], ['held by an SIE import', HELD]])('stops the close before anything is posted (%s)', async (_state, next) => {
+      const supabase = books(next)
+
+      await expect(executeYearEndClosing(supabase, 'company-1', 'user-1', 'fp-1')).rejects.toThrow(
+        /Bokslutet kan inte verkställas: .*ästa räkenskapsår \(2025-01-01 till 2025-12-31\)/,
+      )
+
+      expect(createJournalEntry).not.toHaveBeenCalled()
+      expect(executeCurrencyRevaluation).not.toHaveBeenCalled()
+      expect(lockPeriod).not.toHaveBeenCalled()
+      expect(closePeriod).not.toHaveBeenCalled()
+    })
+
+    it('leaves an open next year ready, as before', async () => {
+      const result = await readiness({})
+
+      expect(result.ready).toBe(true)
+      expect(willBook(result)).toBe(true)
+    })
+
+    it('names the posted opening balances, not the lock, when the year has both', async () => {
+      const supabase = books(CLOSED)
+      vi.mocked(findExistingOpeningBalance).mockResolvedValueOnce({ journal_entry_id: 'ib-1', voucher_label: 'A1', linked: true })
+
+      expect(codes(await validateYearEndReadiness(supabase, 'company-1', 'user-1', 'fp-1'))).toEqual(['NEXT_PERIOD_HAS_IB'])
+    })
+
+    it('does not add it to a year that is closed already', async () => {
+      const result = await readiness(LOCKED, { is_closed: true, closing_entry_id: 'ce-1' })
+
+      expect(codes(result)).toContain('PERIOD_ALREADY_CLOSED')
+      expect(codes(result)).not.toContain('NEXT_PERIOD_LOCKED')
+    })
+  })
+
   it('blocks when next period already has opening balances posted', async () => {
     const period = makeFiscalPeriod({ id: 'fp-1', is_closed: false, closing_entry_id: null })
     results = noGapResults(period)
@@ -1250,6 +1562,15 @@ describe('generateOpeningBalances: one IB per year', () => {
     expect(assertNoOpeningBalance).toHaveBeenCalledWith(supabase, 'company-1', 'fp-2')
     expect(supabase.from).not.toHaveBeenCalled()
     expect(generateTrialBalance).not.toHaveBeenCalled()
+    expect(createJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('throws the read error, posting nothing, when the next year cannot be read', async () => {
+    results = [{ data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } }]
+
+    await expect(
+      generateOpeningBalances(makeClient() as never, 'company-1', 'user-1', 'fp-1', 'fp-2'),
+    ).rejects.toMatchObject({ code: '57014' })
     expect(createJournalEntry).not.toHaveBeenCalled()
   })
 })
@@ -1417,6 +1738,51 @@ describe('validateYearEndReadiness: kontantmetoden cut-off gate', () => {
     expect(result.warnings).toContainEqual(
       expect.stringMatching(/^1 faktura saknar betalningsdatum: .* per 2024-12-31 som i dag\./),
     )
+  })
+
+  // 400 + 100 moms, on kontantmetoden and open on the year's last day.
+  const supplierInvoice = {
+    id: 'si-1', company_id: 'company-1', supplier_invoice_number: 'L-1', arrival_number: 7,
+    invoice_date: '2024-11-20', status: 'registered', currency: 'SEK', exchange_rate: null,
+    subtotal: 400, vat_amount: 100, total: 500, paid_amount: 0, remaining_amount: 500, paid_at: null,
+    reverse_charge: false, is_credit_note: false, vat_treatment: 'standard_25',
+    registration_journal_entry_id: null, supplier: { supplier_type: 'swedish_business' },
+    items: [{ id: 'row-1', sort_order: 0, description: 'Rad', account_number: '6110', line_total: 400, vat_rate: 0.25, vat_amount: 100 }],
+  }
+  const supplierTables = (invoice: Row, payments: Row[] = []): SeededTables => ({
+    ...cashTables(), invoices: [], supplier_invoices: [invoice], supplier_invoice_payments: payments,
+  })
+  const cutoffCodes = (codes: string[]) => codes.filter((code) => code.startsWith('KONTANTMETOD_CUTOFF'))
+
+  it('warns, without blocking, about a supplier invoice paid beyond its total, and carries nothing for it', async () => {
+    const payment = (id: string, paymentDate: string, entryId: string | null): Row => ({
+      id, company_id: 'company-1', supplier_invoice_id: 'si-1', amount: 500, payment_date: paymentDate, journal_entry_id: entryId,
+    })
+    const result = await validateYearEndReadiness(
+      makeFilteringClient(supplierTables(
+        { ...supplierInvoice, status: 'paid', paid_amount: 500, remaining_amount: 0 },
+        [payment('sp-left', '2024-11-28', null), payment('sp-1', '2024-12-02', 'je-paid')],
+      )) as never,
+      'company-1', 'user-1', 'fp-1',
+    )
+    expect(cutoffCodes(result.blockers.map((b) => b.code))).toEqual([])
+    expect(result.ready).toBe(true)
+    expect(result.warnings).toContainEqual(
+      '1 faktura var betald med mer än sitt belopp vid periodens slut och årsomförs därför inte: L-1. Kontrollera betalningarna på fakturan.',
+    )
+  })
+
+  it('names a supplier invoice with a row on 2440 instead of saying only that the check could not run', async () => {
+    const result = await validateYearEndReadiness(
+      makeFilteringClient(supplierTables({
+        ...supplierInvoice, subtotal: 500, vat_amount: 0,
+        items: [{ ...supplierInvoice.items[0], account_number: '2440', line_total: 500, vat_rate: 0, vat_amount: 0 }],
+      })) as never,
+      'company-1', 'user-1', 'fp-1',
+    )
+    expect(cutoffCodes(result.blockers.map((b) => b.code))).toEqual(['KONTANTMETOD_CUTOFF_REQUIRED'])
+    expect(result.blockers.find((b) => b.code === 'KONTANTMETOD_CUTOFF_REQUIRED')!.message)
+      .toMatch(/^1 faktura som var obetald vid periodens slut kan inte årsomföras: L-1 \(.*2440.*\)\. Rätta fakturan och kör avgränsningen igen\./)
   })
 })
 
@@ -1744,6 +2110,16 @@ describe('validateYearEndReadiness: the company lock date over the year\'s last 
     expect(lockBlocker(result)!.message).toContain('låst till och med 2025-03-31')
   })
 
+  // The ingående balans is dated the next year's first day. A lock date over
+  // it is always over this year's last day as well, so this one block covers both.
+  it('covers a lock date over the next year\'s first day with the same block', async () => {
+    vi.mocked(findNextPeriod).mockResolvedValue(
+      makeFiscalPeriod({ id: 'fp-2', period_start: '2025-01-01', period_end: '2025-12-31' }) as never,
+    )
+    const result = await readiness('2025-01-01', null)
+    expect(result.blockers.map((b) => b.code)).toEqual(['COMPANY_LOCK_DATE'])
+  })
+
   it('is the same block with automatic locking off: the lock date is what refuses the closing', async () => {
     const off = await readiness(FX_PERIOD_END, null)
     const on = await readiness(FX_PERIOD_END, 30)
@@ -1847,11 +2223,14 @@ describe('validateYearEndReadiness: the year before still takes verifikat', () =
     expect(checkFailedWarning(result)).toBeUndefined()
     expect(result.blockers).toEqual([])
     expect(result.ready).toBe(true)
+    // For the prior-result row, which points there instead of preparing the omföring.
+    expect(result.openPreviousYear).toMatchObject({ id: 'fp-0', period_start: PREVIOUS_START, period_end: PREVIOUS_END })
   })
 
   it('does not warn when the year before is closed', async () => {
     const result = await readiness({ is_closed: true, closed_at: LOCKED_AT, locked_at: LOCKED_AT })
     expect(openYearWarning(result)).toBeUndefined()
+    expect(result.openPreviousYear).toBeNull()
     expect(checkFailedWarning(result)).toBeUndefined()
     expect(result.ready).toBe(true)
   })
@@ -1960,14 +2339,65 @@ describe('previewYearEndClosing', () => {
     expect(generateIncomeStatement).not.toHaveBeenCalled()
     expect(preview.closingAccount).toBe('2099')
     expect(preview.closingAccountName).toBe('Årets resultat')
-    expect(preview.closingLines.length).toBeGreaterThanOrEqual(3)
     expect(preview.resultAccountSummary).toHaveLength(3)
 
-    // Profit: the 2099 line is a credit equal to netResult.
-    const closingLine2099 = preview.closingLines.find((l) => l.account_number === '2099')
-    expect(closingLine2099).toBeDefined()
-    expect(closingLine2099?.debit_amount).toBe(0)
-    expect(closingLine2099?.credit_amount).toBe(preview.netResult)
+    // Profit: one resultatavslut, Dr 8999 / Cr 2099 for netResult. The result
+    // accounts themselves are not closed, so the huvudbok keeps their
+    // balances and agrees with the resultaträkning.
+    expect(preview.closingLines).toEqual([
+      { account_number: '8999', debit_amount: 150000, credit_amount: 0, line_description: 'Årets resultat' },
+      { account_number: '2099', debit_amount: 0, credit_amount: 150000, line_description: 'Årets resultat → Årets resultat' },
+    ])
+    expect(preview.closingLines.some((l) => ['3001', '5010', '6570'].includes(l.account_number))).toBe(false)
+  })
+
+  it('books a loss as Cr 8999 / Dr the closing account', async () => {
+    results = [
+      { data: { entity_type: 'enskild_firma' }, error: null },
+      { data: { period_end: '2024-12-31' }, error: null },
+    ]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [
+        { account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 40000.1 },
+        { account_number: '5010', account_name: 'Lokalhyra', account_class: 5, closing_debit: 52000.35, closing_credit: 0 },
+      ],
+      isBalanced: true,
+      totalDebit: 52000.35,
+      totalCredit: 40000.1,
+    } as never)
+
+    const preview = await previewYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1')
+
+    expect(preview.netResult).toBe(-12000.25)
+    expect(preview.closingAccount).toBe('2010')
+    expect(preview.closingLines).toEqual([
+      { account_number: '8999', debit_amount: 0, credit_amount: 12000.25, line_description: 'Årets resultat' },
+      expect.objectContaining({ account_number: '2010', debit_amount: 12000.25, credit_amount: 0 }),
+    ])
+  })
+
+  it('books nothing when the result was already moved to equity by hand through 8999', async () => {
+    results = [
+      { data: { entity_type: 'aktiebolag' }, error: null },
+      { data: { period_end: '2024-12-31' }, error: null },
+    ]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [
+        { account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 500000 },
+        { account_number: '5010', account_name: 'Lokalhyra', account_class: 5, closing_debit: 350000, closing_credit: 0 },
+        { account_number: '8999', account_name: 'Årets resultat', account_class: 8, closing_debit: 150000, closing_credit: 0 },
+        { account_number: '2099', account_name: 'Årets resultat', account_class: 2, closing_debit: 0, closing_credit: 150000 },
+      ],
+      isBalanced: true,
+      totalDebit: 500000,
+      totalCredit: 650000,
+    } as never)
+
+    const preview = await previewYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1')
+
+    expect(preview.netResult).toBe(0)
+    expect(preview.closingLines).toEqual([])
+    expect(preview.resultAccountSummary).toHaveLength(3)
   })
 
   it('includes year_end-tagged depreciation in netResult and matches the 2099 line (issue #766)', async () => {
@@ -2085,6 +2515,50 @@ describe('previewYearEndClosing', () => {
     expect(preview.bolagsskattMissing).toBe(false)
   })
 
+  it('flags bolagsskattMissing when only an earlier year\'s tax is booked (8920)', async () => {
+    results = [
+      { data: { entity_type: 'aktiebolag' }, error: null },
+      { data: { period_end: '2024-12-31' }, error: null },
+    ]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [
+        { account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 500000 },
+        { account_number: '5010', account_name: 'Lokalhyra', account_class: 5, closing_debit: 100000, closing_credit: 0 },
+        { account_number: '8920', account_name: 'Skatt på grund av ändrad beskattning', account_class: 8, closing_debit: 5000, closing_credit: 0 },
+      ],
+      isBalanced: true,
+      totalDebit: 105000,
+      totalCredit: 500000,
+    } as never)
+
+    const supabase = makeClient()
+    const preview = await previewYearEndClosing(supabase as never, 'company-1', 'user-1', 'fp-1')
+
+    expect(preview.netResult).toBe(395000)
+    expect(preview.bolagsskattMissing).toBe(true)
+  })
+
+  it.each(['8900', '8911'])('does not flag bolagsskattMissing when the year\'s tax is booked on %s', async (account) => {
+    results = [
+      { data: { entity_type: 'aktiebolag' }, error: null },
+      { data: { period_end: '2024-12-31' }, error: null },
+    ]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [
+        { account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 500000 },
+        { account_number: account, account_name: 'Skatt', account_class: 8, closing_debit: 103000, closing_credit: 0 },
+      ],
+      isBalanced: true,
+      totalDebit: 103000,
+      totalCredit: 500000,
+    } as never)
+
+    const supabase = makeClient()
+    const preview = await previewYearEndClosing(supabase as never, 'company-1', 'user-1', 'fp-1')
+
+    expect(preview.bolagsskattMissing).toBe(false)
+  })
+
   it('does not flag bolagsskattMissing for a loss year or for EF', async () => {
     // Loss year, AB
     results = [
@@ -2156,6 +2630,7 @@ describe('previewYearEndClosing: the omföring it discloses', () => {
       entry_date: '2025-01-01',
       skipped_reason: null,
       disposed_by: [],
+      mismatch: null,
     })
   })
 
@@ -2234,6 +2709,7 @@ describe('previewYearEndClosing: the omföring it discloses', () => {
       entry_date: '2025-01-01',
       skipped_reason: 'already_disposed',
       disposed_by: ['A1172'],
+      mismatch: null,
     })
   })
 
@@ -2253,10 +2729,43 @@ describe('previewYearEndClosing: the omföring it discloses', () => {
   })
 })
 
+describe('previewYearEndClosing: a failed read of the year', () => {
+  const TIMEOUT = { data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } }
+
+  it('throws instead of disclosing no revaluation and no omföring', async () => {
+    results = [{ data: { entity_type: 'aktiebolag' }, error: null }, TIMEOUT]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [{ account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 50000 }],
+      isBalanced: true,
+      totalDebit: 0,
+      totalCredit: 50000,
+    } as never)
+
+    await expect(previewYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1')).rejects.toMatchObject({
+      code: '57014',
+    })
+  })
+
+  it('goes on inside the close itself, which reads neither figure and has already posted its revaluation', async () => {
+    results = [{ data: { entity_type: 'aktiebolag' }, error: null }, TIMEOUT]
+    vi.mocked(generateTrialBalance).mockResolvedValue({
+      rows: [{ account_number: '3001', account_name: 'Tjänsteintäkter', account_class: 3, closing_debit: 0, closing_credit: 50000 }],
+      isBalanced: true,
+      totalDebit: 0,
+      totalCredit: 50000,
+    } as never)
+
+    const preview = await previewYearEndClosing(makeClient() as never, 'company-1', 'user-1', 'fp-1', {
+      resultAppropriation: false,
+    })
+    expect(preview.closingLines).toHaveLength(2)
+  })
+})
+
 describe('kontantmetodCutoffBlockers (year-end readiness texts, #3440)', () => {
   const EMPTY: CutoffCollection = {
     receivables: [], payables: [], unknownVatTreatment: [], strayVatOnZeroRate: [],
-    undatedSettlements: [], rowlessSupplierInvoices: [], carries: [], rotPartialManual: [], rotPartialManualInvoices: [], paidBeforePosting: [],
+    undatedSettlements: [], rowlessSupplierInvoices: [], uncarriable: [], overpaid: [], carries: [], rotPartialManual: [], rotPartialManualInvoices: [], paidBeforePosting: [],
     paidBeforePostingManual: [], legacyCovered: [],
   }
   const plan = { side: 'customer', invoiceId: 'inv-1' } as KontantmetodCarryPlan
@@ -2322,6 +2831,26 @@ describe('kontantmetodCutoffBlockers (year-end readiness texts, #3440)', () => {
       collection: { rowlessSupplierInvoices: Array.from({ length: 12 }, (_, i) => `ankomstnr ${i + 1}`) },
     }), open)
     expect(many[0]!.message).toMatch(/^12 leverantörsfakturor .*ankomstnr 10 och 2 till\./)
+  })
+
+  it('names every invoice whose carry cannot be built, with why, beside the carries that can be posted', () => {
+    const refused = (reference: string, reason: string) =>
+      ({ side: 'supplier' as const, invoiceId: `id-${reference}`, reference, reason })
+    const blockers = kontantmetodCutoffBlockers(assessment({
+      plans: [plan],
+      collection: { uncarriable: [refused('L-7', 'växelkurs till kronor saknas'), refused('L-8', 'raderna stämmer inte')] },
+    }), open)
+    expect(blockers).toHaveLength(2)
+    expect(blockers[1]).toEqual({
+      code: 'KONTANTMETOD_CUTOFF_REQUIRED',
+      message: expect.stringMatching(
+        /^2 fakturor som var obetalda vid periodens slut kan inte årsomföras: L-7 \(växelkurs till kronor saknas\), L-8 \(raderna stämmer inte\)\. Rätta fakturorna och kör avgränsningen igen\./,
+      ),
+    })
+    const many = kontantmetodCutoffBlockers(assessment({
+      collection: { uncarriable: Array.from({ length: 12 }, (_, i) => refused(`L-${i + 1}`, 'x')) },
+    }), open)
+    expect(many[0]!.message).toMatch(/L-10 \(x\) och 2 till\./)
   })
 
   it('names at most ten invoices', () => {

@@ -351,7 +351,63 @@ const KNOWN_STALE_ON_CONFLICT: Record<string, string> = {}
 // on a dry run, used as the draft's customer, so the preview and the write
 // read the same columns. The route inserted the same columns as a literal;
 // the invoice and its rows keep the payloads they had there.
-const UNRESOLVED_CEILING = 464
+// 466 (2026-12-10): +2 for salary_runs.external_pay_lines in the run's
+// insert (lib/salary/create-run.ts) and the correction run's
+// (lib/salary/correct-run.ts): a conditional spread beside the run_number
+// and notes ones there, so a run without the mark names no column the
+// code can meet before migration 20261210220000 is applied.
+// 467 (2026-12-10): +1 for the pay type update (lib/salary/pay-types.ts),
+// whose payload holds only the fields the patch names, so an untouched
+// column keeps its value. The pay type insert is an object literal and is
+// checked.
+// 468 (2026-12-11): +1 for the pay-input register's upsert
+// (lib/salary/pay-inputs.ts): one statement for every row of a request,
+// mapped from the resolved rows like the worked-days upsert, so a retry
+// converges in one write. Its columns are literals in that one mapping.
+// 470 (2026-12-13): +2 for the attest per supplier's policy reads
+// (lib/supplier-invoices/attest-policy-read.ts loadPolicyRow, and
+// attest-queues.ts through withPolicySupplierColumns): each tries the
+// columns with supplier_rules, then the same constant without it when
+// PostgREST answers 42703, because Vercel ships before migration
+// 20261213174500 runs. Both column lists are constants in
+// attest-policy-read.ts.
+// 471 (2026-12-15): +1 for the v1 journal entry list's select
+// (app/api/v1/companies/[companyId]/journal-entries/route.ts): it adds the
+// lines embed only with ?include=lines, so a request without it runs the
+// query it ran before. Both arms are the file's JE_COLUMNS and
+// JE_LINE_COLUMNS constants.
+// 473 (2026-12-16): +2 for the invoice copy to more customers
+// (lib/invoices/copy-to-customers.ts): its invoice insert spreads
+// buildInvoiceWriteData's invoiceFields and its row insert spreads the
+// builder's items, exactly as POST /api/invoices does, so each copy writes
+// the columns the shared builder writes for a new invoice.
+// 474 (2026-12-16): +1 for the agent's list of counterparty templates
+// (extensions/general/mcp-server/server.ts gnubok_get_counterparty_templates):
+// it selects reverse_charge_kind, and reads the list without it on a database
+// migration 20261216161000 has not reached. Both arms are literal strings.
+// 475 (2026-12-16): +1 for the walk over a payment provider's booked rows
+// (lib/webshop-orders/payment-feeds/booked-marks.ts): rows after (updated_at,
+// id), where the two values are the stored cursor's. Rows booked in one
+// transaction share their updated_at, so the time alone could not page them.
+// Both columns are literals in that one filter.
+// 476 (2026-12-16): +1 for the ombud appointments of several companies in one
+// read (extensions/general/skatteverket/lib/connection-store.ts
+// getConnectionsOrThrow), for the byrå client list's Kopplat column: it selects
+// the file's CONNECTION_COLUMNS, the same constant as the one-company read
+// beside it, which the scanner does not resolve either.
+// 477 (2026-12-17): +1 for the bank rows that may pay Skatteverket
+// (lib/payments/orders/skattekonto-underway.ts readSkattekontoBankRows): its
+// .or() is MAY_PAY_SKATTEVERKET, kept beside isSkatteverketPayment so the two
+// are tested against each other. Its four columns are literals in the select of
+// the same query, which the scanner does read.
+// 479 (2026-12-20): +2 for the bank rows a document in another currency may
+// have been paid with: the open rows (lib/documents/inbox-bank-match.ts) and
+// the rows booked without underlag (lib/operations/inbox-booked-payments.ts
+// readBookedRowsWithoutUnderlag). Each filters by an .or() of amount ranges
+// built per search, one between-range per converted amount
+// (paymentRowFilters); the only column it names, amount, is a literal in the
+// kronor branch's .in() beside it, which the scanner reads.
+const UNRESOLVED_CEILING = 479
 
 /**
  * Floor on statically resolved column references. Guards the guard: if a change

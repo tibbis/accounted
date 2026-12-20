@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server'
+import { withAllLines } from '@/lib/bookkeeping/entry-lines'
 import { correctionBusinessEvents } from '@/lib/bookkeeping/ledger-business-events'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { linkBasisColumns } from '@/lib/links/stamp'
@@ -7,7 +8,8 @@ import { voucherOwnerOrNull } from '@/lib/core/bookkeeping/voucher-owner'
 import { validateBody } from '@/lib/api/validate'
 import { CorrectJournalEntryAppSchema } from '@/lib/api/schemas'
 import { withRouteContext } from '@/lib/api/with-route-context'
-import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
+import { dbError } from '@/lib/errors/db-error'
 import { recordVoucherWarningsAcknowledged, runVoucherWarningsGuard } from '@/lib/bookkeeping/voucher-warnings-guard'
 import { correctionLanding } from '@/lib/vat/moved-correction-vat'
 import { linkOpenBankRowsToCorrectedVoucher } from '@/lib/reconciliation/voucher-bank-link'
@@ -23,12 +25,16 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
     // as the pair it posts (these lines out on this date, the new lines in),
     // so one that leaves the moms of a filed period as it was is not warned
     // about. A verifikat that is not there is correctEntry's refusal below.
-    const { data: original } = await supabase
+    // An unread verifikat stops here: read as missing, the rättelse would be
+    // posted without the warnings it is judged by (a filed momsperiod moved).
+    const { data: found, error: foundError } = await supabase
       .from('journal_entries')
       .select('id, entry_date, fiscal_period_id, source_type, lines:journal_entry_lines(account_number, debit_amount, credit_amount)')
       .eq('id', id)
       .eq('company_id', companyId)
       .maybeSingle()
+    if (foundError) return errorResponse(dbError(foundError, 'Journal entry'), log, { requestId })
+    const original = found && (await withAllLines(supabase, found, 'account_number, debit_amount, credit_amount'))
 
     // Where the pair lands: a locked or closed original is corrected in the
     // first open period, and a pair that then changes VAT is told which

@@ -10,9 +10,11 @@
  *   - the day after the company's last imported verifikat (an SIE import or a
  *     provider migration, both journal_entries.source_type 'import'), else
  *     the start of its first fiscal period;
- *   - never later than its first own verifikat (anything but an import or an
- *     opening balance): bookkeeping lags, and a company that books here what
- *     the imported years left open shows the books reach back that far;
+ *   - never later than its first own verifikat (lib/bookkeeping/own-entries.ts:
+ *     anything but an import or an opening balance, and a mailed SIE file's
+ *     verifikat, which are imported but the books kept here): bookkeeping lags, and a
+ *     company that books here what the imported years left open shows the
+ *     books reach back that far;
  *   - never earlier than the first fiscal period, never later than today.
  * An imported verifikat dated after the day it was imported (an accrual or a
  * plan booked ahead) says nothing about how far the books reach, so it is
@@ -23,9 +25,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { IMPORTED_VOUCHER_SCAN, importedVoucherDatedAhead } from '@/lib/bookkeeping/imported-voucher-dated-ahead'
-
-/** Sources that are not the company's own bookkeeping here. */
-const NOT_OWN_SOURCES = ['import', 'opening_balance'] as const
+import { previousSystemEntries } from '@/lib/bookkeeping/imported-entries'
+import { fetchFirstOwnEntryDate } from '@/lib/bookkeeping/own-entries'
 
 export interface BooksStartFacts {
   /** period_start of the company's first fiscal period, null when it has none. */
@@ -93,11 +94,8 @@ export async function resolveBooksStart(
     const firstPeriodStart = (period as { period_start?: string } | null)?.period_start ?? null
     if (!firstPeriodStart) return null
 
-    const { data: imported, error: importedError } = await supabase
-      .from('journal_entries')
-      .select('entry_date, created_at')
+    const { data: imported, error: importedError } = await previousSystemEntries(supabase, 'entry_date, created_at')
       .eq('company_id', companyId)
-      .eq('source_type', 'import')
       .eq('status', 'posted')
       .lte('entry_date', today)
       .order('entry_date', { ascending: false })
@@ -106,21 +104,17 @@ export async function resolveBooksStart(
     const lastImported = ((imported ?? []) as Array<{ entry_date: string; created_at: string | null }>)
       .find((e) => !importedVoucherDatedAhead(e))
 
-    const { data: own, error: ownError } = await supabase
-      .from('journal_entries')
-      .select('entry_date')
-      .eq('company_id', companyId)
-      .in('status', ['posted', 'reversed'])
-      .not('source_type', 'in', `(${NOT_OWN_SOURCES.join(',')})`)
-      .order('entry_date', { ascending: true })
-      .limit(1)
-      .maybeSingle()
-    if (ownError) return failed('own_vouchers', ownError)
+    let firstOwn: string | null
+    try {
+      firstOwn = await fetchFirstOwnEntryDate(supabase, companyId)
+    } catch (error) {
+      return failed('own_vouchers', error)
+    }
 
     return booksStartFrom({
       firstPeriodStart,
       lastImportedDate: lastImported?.entry_date ?? null,
-      firstOwnEntryDate: (own as { entry_date?: string } | null)?.entry_date ?? null,
+      firstOwnEntryDate: firstOwn,
     }, today)
   } catch (error) {
     return failed('unexpected', error)

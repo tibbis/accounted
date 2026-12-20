@@ -4,7 +4,7 @@ import type { CreateInvoiceFromWebshopOrderSchema } from '@/lib/api/schemas'
 import { buildInvoiceWriteData, type InvoiceWriteInput } from '@/lib/invoices/build-invoice-write'
 import { customerInvoiceReference } from '@/lib/customers/invoice-reference'
 import { customerInvoiceMarking } from '@/lib/customers/invoice-marking'
-import { roundOre } from '@/lib/money'
+import { multiplyOre, roundOre } from '@/lib/money'
 import { escapeLikePattern } from '@/lib/supabase/like-pattern'
 import { EU_COUNTRIES } from '@/lib/vat/eu-countries'
 import { normalizeCountryCode } from '@/lib/vat/country-codes'
@@ -16,6 +16,7 @@ import { consumerInvoiceTerms } from '@/lib/invoices/consumer-credit'
 import { loadInvoiceTerms } from '@/lib/invoices/due-date'
 import { resolveDefaultPaymentTerms } from '@/lib/customers/default-payment-terms'
 import { defaultEntryDate } from '@/lib/webshop-orders/booking-lines'
+import { sameOrderRefusalOf, type SameOrderRefusal } from '@/lib/webshop-orders/same-order'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import type { Currency, Customer, CustomerType, Invoice, WebshopOrder } from '@/types'
 
@@ -107,9 +108,10 @@ export async function createInvoiceFromWebshopOrder(
     .select('*')
     .eq('id', orderId)
     .eq('company_id', companyId)
-    .single<WebshopOrder>()
+    .maybeSingle<WebshopOrder>()
 
-  if (fetchError || !order) return { ok: false, code: 'WEBSHOP_ORDER_NOT_FOUND' }
+  if (fetchError && fetchError.code !== '22P02') return { ok: false, code: 'UNKNOWN_ERROR', error: fetchError }
+  if (!order) return { ok: false, code: 'WEBSHOP_ORDER_NOT_FOUND' }
   if (order.invoice_id) {
     return { ok: false, code: 'WEBSHOP_ORDER_ALREADY_INVOICED', details: { invoice_id: order.invoice_id } }
   }
@@ -126,8 +128,8 @@ export async function createInvoiceFromWebshopOrder(
       details: { manually_booked_at: order.manually_booked_at },
     }
   }
-  // Hidden (Dölj): a person said the order is never booked. Visa igen
-  // undoes it.
+  // Hidden: a person (Dölj), or the store's Bokförs inte här for the payment
+  // method, said the order is not booked. Visa igen undoes it.
   if (order.hidden_at) {
     return { ok: false, code: 'WEBSHOP_ORDER_HIDDEN', details: { hidden_at: order.hidden_at } }
   }
@@ -156,6 +158,15 @@ export async function createInvoiceFromWebshopOrder(
       }
     }
   }
+  // The same order from Kustom's settlement report and from the shop's own
+  // feed books from one of them only, an invoice included (same-order.ts).
+  let sameOrder: SameOrderRefusal | null
+  try {
+    sameOrder = await sameOrderRefusalOf(supabase, companyId, order)
+  } catch (err) {
+    return { ok: false, code: 'UNKNOWN_ERROR', error: err }
+  }
+  if (sameOrder) return { ok: false, code: sameOrder, details: { order_number: order.order_number } }
 
   // Resolve the customer: explicit id, else match by email within the
   // company, else create from the billing snapshot (the one the user
@@ -173,12 +184,13 @@ export async function createInvoiceFromWebshopOrder(
   const sellerInVatRegister = async () =>
     (await (vatRegistration ??= readVatRegistration(supabase, companyId))) === true
   if (customer_id) {
-    const { data } = await supabase
+    const { data, error: customerError } = await supabase
       .from('customers')
       .select('*')
       .eq('id', customer_id)
       .eq('company_id', companyId)
-      .single<Customer>()
+      .maybeSingle<Customer>()
+    if (customerError) return { ok: false, code: 'UNKNOWN_ERROR', error: customerError }
     if (!data) return { ok: false, code: 'CUSTOMER_NOT_FOUND', details: { customerId: customer_id } }
     customer = data
   } else {
@@ -191,13 +203,16 @@ export async function createInvoiceFromWebshopOrder(
       // axb@x.se and put this order on another person's customer. What
       // escaping cannot cover (PostgREST reads `*` as `%`, the needle is
       // capped at 200 characters) the equality check below does.
-      const { data } = await supabase
+      const { data, error: matchError } = await supabase
         .from('customers')
         .select('*')
         .eq('company_id', companyId)
         .ilike('email', escapeLikePattern(billingEmail))
         .limit(1)
         .maybeSingle<Customer>()
+      // A failed read is no answer on whether the buyer is a customer: going
+      // on would create a second card for the same person.
+      if (matchError) return { ok: false, code: 'UNKNOWN_ERROR', error: matchError }
       customer = data && data.email?.toLowerCase() === billingEmail.toLowerCase() ? data : null
     }
     if (!customer) {
@@ -312,7 +327,7 @@ export async function createInvoiceFromWebshopOrder(
           const unitPrice =
             item.quantity > 0 ? roundOre(item.total / item.quantity) : item.total
           const dividesEvenly =
-            item.quantity > 0 && roundOre(unitPrice * item.quantity) === item.total
+            item.quantity > 0 && multiplyOre(unitPrice, item.quantity) === item.total
           return dividesEvenly
             ? {
                 description: item.name,
@@ -460,12 +475,13 @@ export async function createInvoiceFromWebshopOrder(
     if (linkError) return { ok: false, code: 'UNKNOWN_ERROR', error: linkError }
     // Zero rows matched: the order was invoiced, booked, marked or hidden
     // concurrently, or a sync changed it after it was read.
-    const { data: current } = await supabase
+    const { data: current, error: currentError } = await supabase
       .from('webshop_orders')
       .select('invoice_id, journal_entry_id, manually_booked_at, hidden_at')
       .eq('id', orderId)
       .eq('company_id', companyId)
       .maybeSingle<Pick<WebshopOrder, 'invoice_id' | 'journal_entry_id' | 'manually_booked_at' | 'hidden_at'>>()
+    if (currentError) return { ok: false, code: 'UNKNOWN_ERROR', error: currentError }
     if (!current || current.invoice_id || current.journal_entry_id || current.manually_booked_at || current.hidden_at) {
       return { ok: false, code: 'WEBSHOP_ORDER_ALREADY_INVOICED' }
     }
@@ -476,6 +492,29 @@ export async function createInvoiceFromWebshopOrder(
       messageSv: 'Ordern uppdaterades från butiken medan fakturan skapades, så ingen faktura skapades. Försök igen.',
       messageEn: 'The order was updated from the store while the invoice was being made, so no invoice was created. Try again.',
     }
+  }
+
+  // The same order from Kustom and the shop's feed (same-order.ts), read
+  // again with the link in place: a row of the other source posted since the
+  // check, or at the same moment, and this draft goes (deleting the
+  // unnumbered draft releases the order through its foreign key).
+  let sameOrderAfter: SameOrderRefusal | null
+  let sameOrderReadError: unknown = null
+  try {
+    sameOrderAfter = await sameOrderRefusalOf(supabase, companyId, order)
+  } catch (err) {
+    sameOrderAfter = null
+    sameOrderReadError = err
+  }
+  if (sameOrderAfter || sameOrderReadError) {
+    await supabase.from('invoice_items').delete().eq('invoice_id', invoice.id)
+    await supabase.from('invoices').delete().eq('id', invoice.id).eq('company_id', companyId)
+    log.error('same order posted from the other source; rolled back draft invoice', sameOrderReadError ?? undefined, {
+      orderId,
+      invoiceId: invoice.id,
+    })
+    if (sameOrderReadError) return { ok: false, code: 'UNKNOWN_ERROR', error: sameOrderReadError }
+    return { ok: false, code: 'WEBSHOP_ORDER_BOOKED_FROM_OTHER_SOURCE', details: { order_number: order.order_number } }
   }
 
   try {

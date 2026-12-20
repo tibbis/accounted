@@ -404,6 +404,9 @@ describe('withApiV1: company membership', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.data.companyId).toBe('c0ffee01-0000-4000-8000-000000000001')
+    // An authenticated answer carries the company's books: no client, proxy
+    // or CDN may write it to disk.
+    expect(res.headers.get('Cache-Control')).toBe('no-store')
   })
 
   it('returns 404 (same shape as a non-member) for a member company outside the key allowlist', async () => {
@@ -718,9 +721,11 @@ describe('withApiV1: idempotency', () => {
     )
 
     expect(res.headers.get('Idempotent-Replayed')).toBe('true')
+    expect(res.headers.get('Cache-Control')).toBe('no-store')
     const body = await res.json()
     expect(body.data.id).toBe('inv-cached')
   })
+
 
   it('honors the require-idempotency-key option', async () => {
     mockValidate.mockResolvedValue({
@@ -1387,6 +1392,68 @@ describe('withApiV1: invoicing-only role (invoicer)', () => {
       companyParams(COMPANY),
     )
     expect(res.status).toBe(200)
+  })
+})
+
+describe('withApiV1: what the byrå limits (connection_limits)', () => {
+  const COMPANY = 'c0ffee01-0000-4000-8000-000000000001'
+  function limitedKey(over: Record<string, unknown>) {
+    mockValidate.mockResolvedValue({
+      userId: 'user-1',
+      companyId: COMPANY,
+      scopes: ['bookkeeping:write', 'reports:read'],
+      mode: 'live',
+      allowedCompanyIds: null,
+      readOnlyCompanyIds: null,
+      ...over,
+    })
+    mockServiceClient.mockReturnValue(makeSupabaseStub({ company_id: COMPANY, role: 'owner' }))
+  }
+  const handlerSpy = vi.fn(async (_req: Request, ctx: { requestId: string }) => ok({ id: 'je-1' }, { requestId: ctx.requestId }))
+  const post = withApiV1<{ params: Promise<{ companyId: string }> }>('journal-entries.create', handlerSpy)
+  const list = withApiV1<{ params: Promise<{ companyId: string }> }>('journal-entries.list', handlerSpy)
+  const write = () =>
+    post(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY}/journal-entries`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer gnubok_sk_x', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description: 'x', lines: [] }),
+      }),
+      companyParams(COMPANY),
+    )
+  const read = () =>
+    list(makeRequest(`https://x.test/api/v1/companies/${COMPANY}/journal-entries`, { headers: { Authorization: 'Bearer gnubok_sk_x' } }), companyParams(COMPANY))
+
+  beforeEach(() => {
+    handlerSpy.mockClear()
+  })
+
+  it.each([
+    ['propose', 'CONNECTION_LIMIT_PROPOSE'],
+    ['never', 'CONNECTION_LIMIT_NEVER'],
+  ])('%s: refuses a write that acts at once, before the handler runs, and still reads', async (level, code) => {
+    limitedKey({ connectionLimits: new Map([[COMPANY, { 'bookkeeping.write': level }]]) })
+    const res = await write()
+    expect(res.status).toBe(403)
+    expect((await res.json()).error.code).toBe(code)
+    expect(handlerSpy).not.toHaveBeenCalled()
+    expect((await read()).status).toBe(200)
+  })
+
+  it('answers a paused company by what happened, read or write, not as an unknown one', async () => {
+    limitedKey({ allowedCompanyIds: [], pausedCompanyIds: [COMPANY] })
+    for (const res of [await read(), await write()]) {
+      expect(res.status).toBe(403)
+      expect((await res.json()).error.code).toBe('CONNECTION_PAUSED')
+    }
+    expect(handlerSpy).not.toHaveBeenCalled()
+  })
+
+  it('leaves a company without limits, and a permission that has none, as they were', async () => {
+    limitedKey({ connectionLimits: new Map([[COMPANY, { invoicing: 'never' }]]) })
+    expect((await (await write()).json()).error?.code ?? '').not.toMatch(/^CONNECTION_/)
+    limitedKey({ connectionLimits: new Map([['c0ffee02-0000-4000-8000-000000000002', { 'bookkeeping.write': 'never' }]]) })
+    expect((await (await write()).json()).error?.code ?? '').not.toMatch(/^CONNECTION_/)
   })
 })
 

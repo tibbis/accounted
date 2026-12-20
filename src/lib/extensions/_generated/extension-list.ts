@@ -15,6 +15,7 @@ import { stripeExtension } from '@/extensions/general/stripe'
 import { whatsappInboxExtension } from '@/extensions/general/whatsapp-inbox'
 import { woocommerceExtension } from '@/extensions/general/woocommerce'
 import { shopifyExtension } from '@/extensions/general/shopify'
+import { nyehandelExtension } from '@/extensions/general/nyehandel'
 import { zettleExtension } from '@/extensions/general/zettle'
 import { mailExtension } from '@/extensions/general/mail'
 import { pushNotificationsExtension } from '@/extensions/general/push-notifications'
@@ -35,6 +36,7 @@ export const FIRST_PARTY_EXTENSIONS: Extension[] = [
   whatsappInboxExtension,
   woocommerceExtension,
   shopifyExtension,
+  nyehandelExtension,
   zettleExtension,
   mailExtension,
   pushNotificationsExtension,

@@ -13,6 +13,14 @@ beforeAll(() => {
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||= 'test-anon-key'
 })
 
+// The restore of an unbooked draft asks the books on the service role first:
+// here they hold no verifikat for the invoice.
+vi.mock('@/lib/supabase/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/supabase/server')>()),
+  createServiceClient: () => noBooks.supabase,
+}))
+const noBooks = createRowsMockSupabase({ journal_entries: [] })
+
 vi.mock('@/lib/auth/api-keys', async () => {
   const actual = await vi.importActual<typeof import('@/lib/auth/api-keys')>('@/lib/auth/api-keys')
   return {
@@ -75,7 +83,7 @@ import {
 } from '@/lib/bookkeeping/invoice-entries'
 import { ensureInvoiceNumber as mockedEnsureInvoiceNumber } from '@/lib/invoices/ensure-invoice-number'
 import { POST as markSent } from '../route'
-import { createTableMockSupabase } from '@/tests/helpers'
+import { createRowsMockSupabase, createTableMockSupabase } from '@/tests/helpers'
 
 const mockValidate = validateApiKey as ReturnType<typeof vi.fn>
 const mockServiceClient = createServiceClientNoCookies as ReturnType<typeof vi.fn>
@@ -980,6 +988,55 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent honours defer
     const body = await res.json()
     expect(body.data.preview.would_create_journal_entry).toBe(false)
     expect(body.data.preview.accounting_method).toBe('accrual')
+  })
+
+  // An EU sale is reported for its invoice's period whatever the method (ML
+  // 7 kap. 29-30 §§), so under kontantmetoden it is the sale that books at issue.
+  const EU_DRAFT_INVOICE = {
+    ...DRAFT_INVOICE,
+    vat_amount: 0,
+    total: 10000,
+    vat_treatment: 'reverse_charge',
+    moms_ruta: '39',
+    customer: {
+      ...DRAFT_INVOICE.customer,
+      name: 'Beispiel GmbH',
+      address_line1: 'Hauptstrasse 1',
+      postal_code: '10115',
+      city: 'Berlin',
+      country: 'DE',
+      vat_number: 'DE123456789',
+    },
+    items: [{ ...DRAFT_INVOICE.items[0], vat_rate: 0, vat_amount: 0 }],
+  }
+
+  it.each([
+    ['a domestic sale books at payment', DRAFT_INVOICE, false],
+    ['an EU sale books at issue', EU_DRAFT_INVOICE, true],
+  ])('dry-run under kontantmetoden: %s', async (_label, invoice, expected) => {
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        invoices: { data: invoice, error: null },
+        company_settings: {
+          data: { accounting_method: 'cash', entity_type: 'enskild_firma', bankgiro: '123-4567', ...SELLER },
+          error: null,
+        },
+      }).supabase,
+    )
+
+    const res = await markSent(
+      makeMarkSentRequest(
+        `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/mark-sent?dry_run=true`,
+      ),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.preview.would_create_journal_entry).toBe(expected)
+    expect(body.data.preview.accounting_method).toBe('cash')
+    expect(mockCreateJournalEntry).not.toHaveBeenCalled()
   })
 })
 

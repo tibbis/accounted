@@ -56,6 +56,11 @@ const m = vi.hoisted(() => ({
 }))
 vi.mock('@/lib/reports/ink2/ink2-engine', () => ({ generateINK2Declaration: m.ink2 }))
 vi.mock('@/lib/reports/ne-bilaga/ne-engine', () => ({ generateNEDeclaration: m.ne }))
+// The confirmed sida 2 figures read the owner's inputs and the preview: none here.
+vi.mock('@/lib/bokslut/enskild-firma/ne-sida2-confirmed', () => ({
+  withConfirmedNeSida2: vi.fn(async (_supabase: unknown, _companyId: string, _periodId: string, declaration: unknown) => declaration),
+  neSida2Step: vi.fn(async (_ctx: unknown, _periodId: string, declaration: unknown) => declaration),
+}))
 vi.mock('@/lib/reports/periodisk-sammanstallning', async (orig) => ({
   ...(await orig<typeof import('@/lib/reports/periodisk-sammanstallning')>()),
   generatePeriodiskSammanstallning: m.ps,
@@ -160,7 +165,9 @@ function ink2Declaration() {
     ink2s: { '7650': 1000 },
     breakdown: {},
     totals: { totalAssets: 1, totalEquityLiabilities: 1, operatingResult: 1, aretsResultat: 1 },
+    resultWithOre: 1,
     arsredovisningUpplysningar: { uppdragstagare: null, revision: null },
+    confirmedFigures: [],
     companyInfo: { companyName: 'Testbolaget AB', orgNumber: '556677-8899', entityType: 'aktiebolag', addressLine1: 'Gatan 1', postalCode: '11122', city: 'Stockholm', email: null },
     warnings: [],
     sruBlockers: [],
@@ -175,6 +182,7 @@ function neDeclaration() {
     companyInfo: { companyName: 'Anna Svensson Konsult', orgNumber: PNR, entityType: 'enskild_firma', addressLine1: 'Gatan 1', postalCode: '11122', city: 'Stockholm', email: 'anna@example.se' },
     warnings: [`Kontrollera ${PNR} mot Skatteverket`],
     bookedResult: 480000,
+    resultWithOre: 480000,
     sruBlockers: [],
     balans: { B1: 0, B2: 0, B3: 0, B4: 0, B5: 0, B6: 0, B7: 0, B8: 0, B9: 0, B10: 0, B11: 0, B12: 0, B13: 0, B14: 0, B15: 0, B16: 0 },
     balansBreakdown: Object.fromEntries(['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14', 'B15', 'B16'].map((b) => [b, { accounts: [], total: 0 }])) as never,
@@ -377,7 +385,9 @@ describe('GET /reports/ne-bilaga and /reports/ne-bilaga/sru', () => {
     expect(endpoint!.summary).toContain('Inkomstdeklaration 1')
     expect(endpoint!.summary).not.toContain('upload')
     expect(endpoint!.description).toContain('It is not the whole NE')
-    expect(endpoint!.description).toContain('R15-R48')
+    // The file carries the sida 2 figures after R29 the owner confirmed; R15-R28 and R44-R48 stay the owner's.
+    expect(endpoint!.description).toContain('R30-R43')
+    expect(endpoint!.description).toContain('R15-R28, and R44-R48')
     expect(endpoint!.doNotUseFor).toContain('Filöverföring')
     expect(endpoint!.pitfalls.some((p) => p.startsWith('Do not send these files through Skatteverket\'s e-tjänst Filöverföring'))).toBe(true)
   })
@@ -428,6 +438,19 @@ describe('GET /reports/periodisk-sammanstallning and /csv', () => {
     const res = await get(getPsCsv, '/reports/periodisk-sammanstallning/csv?period_type=quarterly&year=2026&period=1')
     expect(res.status).toBe(400)
     expect((await res.json()).error.code).toBe('PS_REPORT_CSV_BLOCKED_BY_ERRORS')
+  })
+
+  it('CSV: the refusal names what stops the file, the customer card included, and leaves out what does not', async () => {
+    useClient({ company_settings: filer })
+    const finding = {
+      level: 'error', code: 'INVALID_VAT_NUMBER', customerId: 'cust-x', customerName: 'Köpare X',
+      message: 'Kund "Köpare X" har VAT-nummer DE12345678, som inte kan stämma: det ska vara DE följt av 9 siffror.',
+      messageEn: 'Customer "Köpare X" has VAT number DE12345678, which cannot be right: it should be DE followed by 9 digits.',
+    }
+    m.ps.mockResolvedValue({ ...report, warnings: [{ level: 'warning', code: 'VIES_UNVALIDATED', message: 'y' }, finding] })
+    const res = await get(getPsCsv, '/reports/periodisk-sammanstallning/csv?period_type=quarterly&year=2026&period=1')
+    expect(res.status).toBe(400)
+    expect((await res.json()).error.details.errors).toEqual([finding])
   })
 
   it('CSV: 200 with the SKV 574008 file', async () => {

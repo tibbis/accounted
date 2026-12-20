@@ -47,6 +47,14 @@ describe('validateEmployeeUpdate', () => {
     expect(validateEmployeeUpdate(VALID_ROW, { employment_end: null })).toEqual([])
   })
 
+  it('needs no tax table while the pay is idrottsersättning, and again once it is not', () => {
+    const row = { ...VALID_ROW, tax_table_number: null }
+    expect(validateEmployeeUpdate(row, { sports_compensation: true })).toEqual([])
+    expect(validateEmployeeUpdate({ ...row, sports_compensation: true }, { sports_compensation: false })).toEqual([
+      { field: 'tax_table_number', message: TAX_TABLE_REQUIRED },
+    ])
+  })
+
   it('lets optional contact fields be cleared', () => {
     expect(validateEmployeeUpdate(VALID_ROW, { email: null, phone: null, city: null })).toEqual([])
   })
@@ -279,5 +287,31 @@ describe('validateEmployeeUpdate: sammalöneregeln and a changed employment degr
     expect(entry?.httpStatus).toBe(400)
     expect(entry?.message_sv).toBe(`${SAMMALONEREGELN_DEGREE_CHANGED}.`)
     expect(entry?.message_en).toContain('sammaloneregeln_kollektivavtal_confirmed')
+  })
+})
+
+describe('validateEmployeeUpdate: the tjänsteställe answer (AGI fält 245, 246)', () => {
+  const answered = { ...VALID_ROW, workplace_street: 'Storgatan 1', workplace_city: 'Sundsvall', workplace_several: false }
+
+  it('takes an address with its ort, several tjänsteställen, or the answer taken back', () => {
+    expect(validateEmployeeUpdate(VALID_ROW, { workplace_street: 'Storgatan 1', workplace_city: 'Sundsvall' })).toEqual([])
+    expect(validateEmployeeUpdate(answered, { workplace_several: true, workplace_street: null, workplace_city: null })).toEqual([])
+    expect(validateEmployeeUpdate(answered, { workplace_street: null, workplace_city: null })).toEqual([])
+  })
+
+  it('refuses a row that would hold half an address, or an address next to several', () => {
+    expect(validateEmployeeUpdate(VALID_ROW, { workplace_street: 'Storgatan 1' })).toEqual([
+      { field: 'workplace_city', message: 'Ange både arbetsplatsens gatuadress och ort, eller inget av dem' },
+    ])
+    expect(validateEmployeeUpdate(answered, { workplace_city: null })).toEqual([
+      { field: 'workplace_city', message: 'Ange både arbetsplatsens gatuadress och ort, eller inget av dem' },
+    ])
+    expect(validateEmployeeUpdate(answered, { workplace_several: true })).toEqual([
+      { field: 'workplace_street', message: 'Med flera tjänsteställen lämnas arbetsplatsens adress tom' },
+    ])
+  })
+
+  it('leaves an unrelated edit of a row alone', () => {
+    expect(validateEmployeeUpdate({ ...VALID_ROW, workplace_street: 'Storgatan 1', workplace_city: null }, { email: null })).toEqual([])
   })
 })

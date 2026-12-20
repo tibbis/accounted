@@ -3,10 +3,11 @@
  * order a plain storno released from its verifikat (isWebshopBookingReleased):
  * the list and the read say it is to book, the unbooked list holds it, and a
  * dry run refuses what the commit would, a booking outside the reversed
- * verifikat's fiscal year included.
+ * verifikat's fiscal year included. And on any order, the dry run states
+ * the verifikationsserie the commit numbers the verifikat in.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { createFakeDb, type FakeDb } from '@/lib/pos-sales/__tests__/fake-db'
+import { createFakeDb, failReads, type FakeDb } from '@/lib/pos-sales/__tests__/fake-db'
 
 const h = vi.hoisted(() => ({ findFiscalPeriod: vi.fn() }))
 
@@ -123,6 +124,12 @@ describe('gnubok_get_webshop_order', () => {
     if (!outcome.ok || outcome.dryRun) throw new Error('expected an order')
     expect(outcome.data).toMatchObject({ booking_status: 'to_book', journal_entry_id: 'je-rev' })
   })
+
+  it('answers a failed read of the store settings as one, not with the default payment account as the prefill', async () => {
+    failReads(db, 'webshop_store_settings')
+    const outcome = await webshopOrdersGet.run(ctx(), { webshop_order_id: 'fresh' }, { dryRun: false })
+    expect(outcome).toMatchObject({ ok: false, code: 'WEBSHOP_ORDER_READ_FAILED' })
+  })
 })
 
 describe('bookWebshopOrderWithLines, dry run', () => {
@@ -145,5 +152,47 @@ describe('bookWebshopOrderWithLines, dry run', () => {
   it('refuses an order whose verifikat stands', async () => {
     const outcome = await bookWebshopOrderWithLines(ctx(), { webshop_order_id: 'booked', lines: LINES }, { dryRun: true })
     expect(outcome).toMatchObject({ ok: false, code: 'WEBSHOP_ORDER_ALREADY_BOOKED' })
+  })
+})
+
+describe('bookWebshopOrderWithLines, the series the dry run states', () => {
+  beforeEach(() => {
+    db.tables.company_settings = [{ company_id: COMPANY, default_voucher_series_per_source_type: { webshop_order: 'W' } }]
+  })
+
+  async function previewedSeries(webshop_order_id: string, voucher_series?: string): Promise<unknown> {
+    const outcome = await bookWebshopOrderWithLines(ctx(), { webshop_order_id, lines: LINES, voucher_series }, { dryRun: true })
+    if (!outcome.ok || !outcome.dryRun) throw new Error('expected a preview')
+    return (outcome.preview.journal_entry as { voucher_series?: string }).voucher_series
+  }
+  const storeNames = (voucher_series: string) => {
+    db.tables.webshop_store_settings = [
+      {
+        company_id: COMPANY,
+        platform: 'shopify',
+        store_scope: 'butik.myshopify.com',
+        payment_method_account_map: { shopify_payments: { mode: 'book', account: '1686', voucher_series } },
+        country_account_rules: [],
+      },
+    ]
+  }
+
+  it('is the company\'s for webshop orders when the store and the caller name none', async () => {
+    expect(await previewedSeries('fresh')).toBe('W')
+  })
+
+  it('is the store\'s for the order\'s payment method, over the company\'s', async () => {
+    storeNames('T')
+    expect(await previewedSeries('fresh')).toBe('T')
+  })
+
+  it('is the caller\'s, over the store\'s', async () => {
+    storeNames('T')
+    expect(await previewedSeries('fresh', 'K')).toBe('K')
+  })
+
+  it('is the reversed verifikat\'s for a released order, over the store\'s', async () => {
+    storeNames('T')
+    expect(await previewedSeries('released')).toBe('L')
   })
 })

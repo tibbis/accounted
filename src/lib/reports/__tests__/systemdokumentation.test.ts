@@ -7,7 +7,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { buildSystemdokumentation, loadSystemdokumentationFacts, type SystemdokumentationFacts } from '../systemdokumentation'
-import { CASH_PARTIAL_PAYMENT_RULE, COUNTERPARTY_SETOFF_RULE, EU_GOODS_REGISTRATION_DATE_RULE, KONTANTMETOD_CUTOFF_RULES, KONTANTMETOD_EU_GOODS_RULE, SUPPLIER_INVOICE_ROUNDING_RULES, VOUCHER_SERIES_RULES } from '../system-rules'
+import { CASH_PARTIAL_PAYMENT_RULE, COUNTERPARTY_SETOFF_RULE, EU_GOODS_REGISTRATION_DATE_RULE, KONTANTMETOD_CUTOFF_RULES, KONTANTMETOD_EU_GOODS_RULE, ROUNDED_INVOICE_TOTAL_RULE, SUPPLIER_INVOICE_ROUNDING_RULES, VOUCHER_SERIES_RULES } from '../system-rules'
 
 vi.mock('@/lib/branding/service', () => ({
   getBranding: () => ({ appName: 'Accounted', appUrl: 'https://app.accounted.se' }),
@@ -58,7 +58,7 @@ function facts(overrides: Partial<SystemdokumentationFacts> = {}): Systemdokumen
       { name: 'Byråns assistent', key_prefix: 'gnubok_sk_ab12', user_id: 'u-owner', scopes: ['bookkeeping:write', 'reports:read'], created_at: '2026-03-01T00:00:00Z', last_used_at: null, unattended_commit_limit: '5000.00' },
     ],
     dimensions: [{ name: 'Kostnadsställe' }, { name: 'Projekt' }],
-    connections: { bank: true, skatteverket: true, peppol: false, stripe: true, shopify: false, woocommerce: false, zettle: false, whatsapp: false, email_inbox: false, cloud_backup: false },
+    connections: { bank: true, skatteverket: true, peppol: false, stripe: true, shopify: false, woocommerce: false, nyehandel: false, zettle: false, whatsapp: false, email_inbox: false, cloud_backup: false },
     labels: new Map([
       ['u-owner', 'anna@example.se'],
       ['u-member', 'Bo Bokförare'],
@@ -216,6 +216,8 @@ describe('buildSystemdokumentation', () => {
     const byTitle = Object.fromEntries(r.behandlingsregler.map((x) => [x.rubrik, x.text]))
     expect(byTitle['Öresavrundning på leverantörsfakturor']).toBe(SUPPLIER_INVOICE_ROUNDING_RULES.val)
     expect(byTitle['Öresavrundning på kundfakturor']).toContain('avstängd')
+    // A total rounded before it came here is booked the same way whatever the setting.
+    expect(byTitle['Öresavrundning på kundfakturor']).toContain(ROUNDED_INVOICE_TOTAL_RULE)
     // #3440: the kontantmetoden year end is årsomföring per invoice, no vändning.
     expect(byTitle['Bokslut enligt kontantmetoden']).toBe(KONTANTMETOD_CUTOFF_RULES)
     expect(byTitle['Bokslut enligt kontantmetoden']).toContain('Ingen vändning bokförs.')
@@ -224,7 +226,8 @@ describe('buildSystemdokumentation', () => {
 
     const withAutoLock = buildSystemdokumentation(facts({ settings: { ...facts().settings!, ore_rounding: true, auto_lock_period_days: 45 } }))
     const t2 = Object.fromEntries(withAutoLock.behandlingsregler.map((x) => [x.rubrik, x.text]))
-    expect(t2['Öresavrundning på kundfakturor']).toContain('3740')
+    expect(t2['Öresavrundning på kundfakturor']).toContain('avrundar fakturabeloppet till hel krona; skillnaden bokförs på 3740')
+    expect(t2['Öresavrundning på kundfakturor']).toContain(ROUNDED_INVOICE_TOTAL_RULE)
     // The nightly job locks calendar months (lib/company/auto-lock.ts), whatever the moms period.
     expect(t2['Automatisk låsning']).toBe('Låsdatumet flyttas fram automatiskt 45 dagar efter varje kalendermånads slut.')
   })
@@ -397,7 +400,7 @@ describe('loadSystemdokumentationFacts', () => {
     })
     expect(f).not.toBeNull()
     expect(f!.company.accounting_framework).toBe('k3')
-    expect(f!.connections).toEqual({ bank: true, skatteverket: false, peppol: false, stripe: true, shopify: false, woocommerce: false, zettle: false, whatsapp: false, email_inbox: false, cloud_backup: true })
+    expect(f!.connections).toEqual({ bank: true, skatteverket: false, peppol: false, stripe: true, shopify: false, woocommerce: false, nyehandel: false, zettle: false, whatsapp: false, email_inbox: false, cloud_backup: true })
     expect(f!.collections).toBeNull()
     expect(f!.accounts).toHaveLength(1)
     expect(f!.sequences).toEqual([{ voucher_series: 'A', last_number: 3 }])

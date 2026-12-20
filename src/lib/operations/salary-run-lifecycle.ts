@@ -58,6 +58,11 @@ const PayslipsSent = z.object({
   sent: z.number().int(),
   skipped: z.number().int().describe('Employees without an email address (logged as skipped).'),
   failed: z.number().int(),
+  unconfirmed: z
+    .number()
+    .int()
+    .optional()
+    .describe('Of failed, the emails the provider gave no clear answer to: they may have arrived. Absent when there are none.'),
   total: z.number().int(),
   deliveries: z.array(PayslipDelivery),
 })
@@ -82,7 +87,8 @@ export const salaryRunsSendPayslips = defineOperation({
       'An employee_ids entry not on the run refuses the whole send with 400 SALARY_PAYSLIPS_EMPLOYEE_NOT_ON_RUN (details.employee_ids); nothing is sent.',
       'Employees without an email address are skipped and counted in `skipped`, not an error: fix the address with PATCH /employees/{id} and send again.',
       `Refused with 403 from the sandbox company (SALARY_PAYSLIPS_SEND_SANDBOX). Without a subscription a company sends ${FREE_EMAILS_PER_MONTH} emails a month, invoices and payslips together: a run with more employees with an address than are left is refused whole, dry run too (409 EMAIL_FREE_LIMIT_REACHED, details.left).`,
-      'channel kivra or billo is refused before anything is sent while sending through that mailbox is not active for the company (409 DIGITAL_MAILBOX_SENDING_NOT_ACTIVE with details.state: off, switched on by a person under Settings, Connections; pending, waiting for the provider to approve; rejected, declined by the provider), while Kivra lacks the employer address, email and phone in the company settings (400 DIGITAL_MAILBOX_EMPLOYER_CONTACT_MISSING), and, for Kivra, which is priced per payslip, past what the month includes until the company has asked for more and it is open (409 USAGE_LIMIT_REACHED, or USAGE_SUBSCRIPTION_REQUIRED without a subscription). The dry run applies the same refusals.',
+      'channel kivra or billo is refused before anything is sent while sending through that mailbox is not active for the company (409 DIGITAL_MAILBOX_SENDING_NOT_ACTIVE with details.state: off, switched on by a person under Settings, Connections; pending, waiting for the provider to approve; rejected, declined by the provider), while Kivra lacks the employer address, email and phone in the company settings (400 DIGITAL_MAILBOX_EMPLOYER_CONTACT_MISSING), and, for Kivra, which is priced per payslip, past what the month includes until the charge for more is open (409 USAGE_LIMIT_REACHED, or USAGE_SUBSCRIPTION_REQUIRED without a subscription): an owner or administrator of a paying company opens it under Settings, Subscription, Usage, at the price stated there, any other member asks there and support opens it, and an agent never opens it. The dry run applies the same refusals.',
+      'A delivery counted in `unconfirmed` may have arrived although its status is failed: the mail provider gave no clear answer. Ask the employee before you send it again.',
       'Not idempotent towards the recipients: a replay with a new Idempotency-Key emails everyone again.',
       'The first send (or the first employee-copy PDF, whichever comes first) fixes which payslip sections the employee copy of this run prints, from salary_payslip_show_employer_cost / salary_payslip_show_breakdown at that moment. Changing those settings afterwards never changes a payslip of this run that employees already have; re-sending keeps the fixed sections.',
     ],
@@ -144,8 +150,11 @@ export const salaryRunsSendPayslips = defineOperation({
   run: async (ctx, { salary_run_id, employee_ids, channel }, { dryRun }) => {
     const outcome = await sendPayslips(ctx, salary_run_id, { dryRun, employeeIds: employee_ids, channel })
     if (!outcome.ok || outcome.dryRun) return outcome
-    const { sent, skipped, failed, total, deliveries } = outcome.data
-    return { ok: true, data: { salary_run_id, sent, skipped, failed, total, deliveries } }
+    const { sent, skipped, failed, unconfirmed, total, deliveries } = outcome.data
+    return {
+      ok: true,
+      data: { salary_run_id, sent, skipped, failed, ...(unconfirmed ? { unconfirmed } : {}), total, deliveries },
+    }
   },
 })
 
@@ -499,6 +508,10 @@ const ExpenseClaimsAttached = z.object({
   claim_count: z.number().int(),
   total_sek: z.number(),
   lines: z.array(ExpenseClaimLine),
+  awaiting_attest_count: z
+    .number()
+    .int()
+    .describe('Open claims left off because they wait for their attest (the attest policy attests utlägg); 0 when none.'),
 })
 
 export const salaryRunsAttachExpenseClaims = defineOperation({
@@ -520,6 +533,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
       'The employee must be on the run: otherwise 404 SALARY_RUN_EMPLOYEE_NOT_FOUND.',
       'No open claims returns 404 SALARY_RUN_NO_OPEN_EXPENSE_CLAIMS; a claim that lands on another payslip concurrently returns 409 EXPENSE_CLAIM_ALREADY_ON_PAYSLIP.',
       'Adds all open claims of the employee at once; remove a line you do not want with DELETE /salary-runs/{id}/lines/{lineId}.',
+      'Where the company attests utlägg (Inställningar > Attest), a claim that waits for its attest is left off and counted in awaiting_attest_count; when every open claim waits, 409 SALARY_RUN_EXPENSE_CLAIMS_AWAIT_ATTEST.',
       'Run POST /salary-runs/{id}/calculate afterwards so the totals include the lines.',
       'The claims keep status registered until the run is booked. Until then GET /expense-claims names this run in their salary_run_id: they are paid with the salary and are no payout to make.',
     ],
@@ -539,6 +553,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
               account_number: '2820',
             },
           ],
+          awaiting_attest_count: 0,
         },
         meta: META,
       },
@@ -551,6 +566,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
     'SALARY_RUN_LINE_NOT_DRAFT',
     'SALARY_RUN_EMPLOYEE_NOT_FOUND',
     'SALARY_RUN_NO_OPEN_EXPENSE_CLAIMS',
+    'SALARY_RUN_EXPENSE_CLAIMS_AWAIT_ATTEST',
     'EXPENSE_CLAIM_ALREADY_ON_PAYSLIP',
   ],
   http: {
@@ -569,7 +585,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
   run: async (ctx, { salary_run_id, employee_id }, { dryRun }) => {
     const outcome = await attachOpenExpenseClaims(ctx, { salaryRunId: salary_run_id, employeeId: employee_id }, { dryRun })
     if (!outcome.ok || outcome.dryRun) return outcome
-    const { claim_count, total_sek, lines } = outcome.data
+    const { claim_count, total_sek, lines, awaiting_attest_count } = outcome.data
     return {
       ok: true,
       created: true,
@@ -585,6 +601,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
           amount: line.amount,
           account_number: line.account_number,
         })),
+        awaiting_attest_count,
       },
     }
   },

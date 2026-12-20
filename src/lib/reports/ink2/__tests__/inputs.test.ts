@@ -2,7 +2,9 @@ import { describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import {
   applyInk2InputsPatch,
+  applyShareSalesPatch,
   auditedAnswer,
+  Ink2InputsBodySchema,
   EMPTY_INK2_INPUTS,
   loadInk2Inputs,
   preparedWithUppdragstagare,
@@ -39,6 +41,20 @@ describe('validateInk2Inputs', () => {
     expect(validateInk2Inputs({ '8044': true, '8045': true })).toEqual([
       { code: '8045', message: 'Fältkod 8044 och 8045 kan inte båda vara ikryssade.' },
     ])
+  })
+
+  it('takes 4.20 (8026) as whole kronor that are not negative (Numeriskt_B)', () => {
+    expect(validateInk2Inputs({ '8026': 150_000 })).toEqual([])
+    expect(validateInk2Inputs({ '8026': -1 })).toEqual([
+      { code: '8026', message: 'Fältkod 8026 tar ett belopp i hela kronor som inte är negativt.' },
+    ])
+  })
+
+  it('takes 4.21 (8022) as whole kronor of any sign, and refuses a box or öre there', () => {
+    expect(validateInk2Inputs({ '8022': 12_000 })).toEqual([])
+    expect(validateInk2Inputs({ '8022': -500 })).toEqual([])
+    expect(validateInk2Inputs({ '8022': true })).toEqual([{ code: '8022', message: 'Fältkod 8022 tar ett belopp i hela kronor.' }])
+    expect(validateInk2Inputs({ '8022': 10.5 })).toEqual([{ code: '8022', message: 'Fältkod 8022 tar ett belopp i hela kronor.' }])
   })
 
   it('refuses both boxes of the pair, once', () => {
@@ -101,7 +117,29 @@ describe('revisionSuggestion: the prefill from the årsredovisning data', () => 
 describe('loadInk2Inputs', () => {
   it('reads the saved values and drops codes that are not inputs', async () => {
     const supabase = supabaseAnswering({ data: { field_values: { '8041': true, '9999': 5 } }, error: null })
-    expect(await loadInk2Inputs(supabase, 'company-1', 'period-1')).toEqual({ fieldValues: { '8041': true } })
+    expect(await loadInk2Inputs(supabase, 'company-1', 'period-1')).toEqual({ fieldValues: { '8041': true }, shareSales: {} })
+  })
+
+  it('reads the answers per share sale and drops one this version does not know', async () => {
+    const supabase = supabaseAnswering({
+      data: { field_values: {}, share_sales: { 'entry-1': 'kapitalplacering', 'entry-2': 'lager' } },
+      error: null,
+    })
+    expect(await loadInk2Inputs(supabase, 'company-1', 'period-1')).toEqual({
+      fieldValues: {},
+      shareSales: { 'entry-1': 'kapitalplacering' },
+    })
+  })
+
+  it('still reads the other inputs before the share_sales column is migrated (42703)', async () => {
+    const maybeSingle = vi
+      .fn()
+      .mockResolvedValueOnce({ data: null, error: { code: '42703', message: 'column ink2_declaration_inputs.share_sales does not exist' } })
+      .mockResolvedValueOnce({ data: { field_values: { '8041': true } }, error: null })
+    const chain = { select: vi.fn(() => chain), eq: vi.fn(() => chain), maybeSingle }
+    const supabase = { from: vi.fn(() => chain) } as unknown as SupabaseClient
+    expect(await loadInk2Inputs(supabase, 'company-1', 'period-1')).toEqual({ fieldValues: { '8041': true }, shareSales: {} })
+    expect(chain.select.mock.calls).toEqual([['field_values, share_sales'], ['field_values']])
   })
 
   it('is empty when nothing is saved', async () => {
@@ -118,5 +156,54 @@ describe('loadInk2Inputs', () => {
   it('throws on any other error', async () => {
     const supabase = supabaseAnswering({ data: null, error: { code: '57014', message: 'canceling statement' } })
     await expect(loadInk2Inputs(supabase, 'company-1', 'period-1')).rejects.toThrow('Failed to load INK2 inputs')
+  })
+})
+
+describe('1.16 gåva (1581): whole kronor up to the 800 000 kr ceiling', () => {
+  it('takes 0 to 800 000 and names the ceiling above it', async () => {
+    const { validateInk2Inputs } = await import('../inputs')
+    expect(validateInk2Inputs({ '1581': 0 })).toEqual([])
+    expect(validateInk2Inputs({ '1581': 800_000 })).toEqual([])
+    expect(validateInk2Inputs({ '1581': 800_001 })).toEqual([
+      { code: '1581', message: 'Underlaget för skattereduktion för gåva får uppgå till högst 800 000 kronor för ett kalenderår.' },
+    ])
+    expect(validateInk2Inputs({ '1581': -1 })[0]?.message).toContain('inte är negativt')
+  })
+})
+
+describe('share sale answers (INK2S 4.7)', () => {
+  const ENTRY = '6F1C2A5E-8B1D-4C3E-9F20-0A1B2C3D4E5F'
+
+  it('sets an answer under the lower-case id and clears one with null, keeping the rest', () => {
+    expect(
+      applyShareSalesPatch(
+        { 'aa000000-0000-4000-8000-000000000001': 'naringsbetingad', 'bb000000-0000-4000-8000-000000000002': 'annat' },
+        { [ENTRY]: 'kapitalplacering', 'bb000000-0000-4000-8000-000000000002': null },
+      ),
+    ).toEqual({
+      'aa000000-0000-4000-8000-000000000001': 'naringsbetingad',
+      [ENTRY.toLowerCase()]: 'kapitalplacering',
+    })
+  })
+
+  it('takes answers by verifikat id in the body, alone or with field codes', () => {
+    expect(Ink2InputsBodySchema.safeParse({ share_sales: { [ENTRY]: 'naringsbetingad_inom_ett_ar' } }).success).toBe(true)
+    expect(Ink2InputsBodySchema.safeParse({ field_values: { '7658': 1 }, share_sales: { [ENTRY]: null } }).success).toBe(true)
+  })
+
+  it.each([
+    ['nothing to save', {}],
+    ['an answer that is not one of the five', { share_sales: { [ENTRY]: 'lager' } }],
+    ['a sale that is not a verifikat id', { share_sales: { A12: 'kapitalplacering' } }],
+    ['an unknown key', { share_sales: {}, answers: {} }],
+  ])('refuses a body with %s', (_label, body) => {
+    expect(Ink2InputsBodySchema.safeParse(body).success).toBe(false)
+  })
+
+  it('takes 4.7 e and f as whole kronor that are not negative (Numeriskt_B)', () => {
+    expect(validateInk2Inputs({ '7658': 30_000, '7757': 0 })).toEqual([])
+    expect(validateInk2Inputs({ '7757': -1 })).toEqual([
+      { code: '7757', message: 'Fältkod 7757 tar ett belopp i hela kronor som inte är negativt.' },
+    ])
   })
 })

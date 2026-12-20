@@ -13,7 +13,9 @@
  *              A bank that signs on its own page (redirect) gets the entry
  *              point's return URL (lib/bank-feed/return-url.ts) and answers
  *              the bank's page in the challenge; the browser comes back with
- *              the connection named and polls as for decoupled;
+ *              the connection named and polls as for decoupled. The attempts
+ *              nobody finished go first, each with the consents it names
+ *              (dropAttempt);
  *   poll       fresh BankID data while pending; a valid consent's accounts
  *              are read and finalize_open_payments_consent makes the row
  *              await account selection (adopting the Enable Banking dedup
@@ -35,8 +37,9 @@
  *              point's return when that is how the bank signs), the listing
  *              consent ended once the second is valid;
  *   sync       "Synka nu": one read with the person present;
- *   disconnect the shared disconnect RPC, then the consent ended at the bank
- *              under the revocation claim of the 'openpayments' namespace; a
+ *   disconnect the shared disconnect RPC, then every consent the row names
+ *              (consentsOf) ended at the bank under the revocation claim of
+ *              the 'openpayments' namespace; a
  *              consent the bank did not end stays named on the removed row,
  *              asked again by the next attempt and by the daily retry
  *              (./unended-consents.ts).
@@ -44,12 +47,13 @@
  * Connect counts one bank connection per company: a consent holds the place
  * until it is ended. A new consent that replaces one (a renewal's, Svea's
  * listing consent) names it on the creation, so Connect keeps the old one
- * live, outside that count, until the new one is valid, and ends it then. A
- * Connect deployed before it took replacements refuses over the count
- * instead: the old consent is ended first, as before, and the new one asked
- * for once more without naming it (createConsentReplacing). When Connect
- * refuses any other new consent over the count, start ends the removed rows'
- * unended consents and asks once more.
+ * live, outside that count, until the new one is valid, and ends it then.
+ * When Connect refuses a new consent over the count all the same, other
+ * consents hold the places: the removed rows' unended consents are ended and
+ * the consent asked for once more when one was (createConsentReplacing,
+ * releaseHeldConsents). The one it replaces is never ended for it: Connect
+ * does not count that one, and a renewal's is the one the company still
+ * reads with.
  *
  * The signer's personnummer comes from their BankID login or the number they
  * typed; it is sent to the bank and never logged. The number a consent was
@@ -61,19 +65,22 @@
  */
 
 import type { AisAccount, AisBankDetails, AisConsentCreated, AisConsentSigningProgress, AisConsentSigningStarted, AisParty } from '@accounted/connect-contract'
-import { hasSignerOnFile } from '@/lib/auth/bankid-signer'
+import { signerSourceOnFile } from '@/lib/auth/bankid-signer'
 import { rememberConnectionPsu, storedConnectionPsu, type ConnectionPsuSource } from '@/lib/auth/resource-psu'
 import { isEntityType, usesPersonnummerAsOrgNumber } from '@/lib/company/entity-type'
 import { aggregatorOf, AGGREGATOR_SESSION_NAMESPACE, LIVE_CONNECTION_STATUSES, OPEN_PAYMENTS_AGGREGATOR, OPEN_PAYMENTS_PROVIDER_SLUG } from '@/lib/bank-sync/aggregator'
 import { disconnectBankConnection, readBankConfiguration, saveBankAccountSelection, type BankAccountSelection } from '@/lib/cash-accounts/configuration'
 import { resolvePsd2LedgerAccount } from '@/lib/cash-accounts/service'
 import { normalizeIban, physicalAccountKey } from '@/lib/cash-accounts/ledger-slots'
+import { cardRowOfAccount, isCardLedgerAccount } from '@/lib/cash-accounts/card-ledger'
+import { mapWithConcurrency } from '@/lib/concurrency'
 import { endOfDayIsoStockholm } from '@/lib/dates/iso'
 import { hasErrorEntry } from '@/lib/errors/structured-errors'
 import { userFacingCode } from '@/lib/errors/user-facing'
 import { eventBus } from '@/lib/events/bus'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import type { SigningChallenge } from '@/lib/payments/initiation/provider'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { createServiceClient } from '@/lib/supabase/server'
 import type { TriggerSyncResult } from '@/lib/bank-sync/trigger-sync-contract'
 import { bankCoveredByOpenPayments } from './bank-coverage'
@@ -81,8 +88,8 @@ import { BANK_FEED_NOT_FOUND, BankFeedError, BankFeedRefusedError, ConsentOverEr
 import { openBankFeedDoor, reachesUncoveredBanks } from './door'
 import { consentFailureText, OPEN_BANKING_FAILURE_TEXTS, refusalNamesReason } from './failure-text'
 import { runOpenPaymentsSync } from './feed'
-import { enableBankingRowsTakenOver, type HandoverCandidate } from './handover'
-import { buildBankFeedParty, psuTypeOf, UNATTENDED_SIGNER, type BankFeedSignerInput, type PsuType } from './party'
+import { enableBankingRowsTakenOver, openPaymentsRowsTakenOver, type HandoverCandidate } from './handover'
+import { buildBankFeedParty, psuTypeOf, UNATTENDED_SIGNER, type BankFeedSignerInput, type PartyResult, type PsuType } from './party'
 import { BANK_CONNECT_SIGNATORY_TARGET, bankConnectReturnUrl, type BankConnectReturnTarget } from './return-url'
 import { viaCanonicalOrigin } from '@/lib/connect/return-bounce'
 import { getCanonicalAppOrigin } from '@/lib/domains/trusted-app-origin'
@@ -196,6 +203,8 @@ export const STALE_ATTEMPT_MS = 60 * 60 * 1000
  */
 export const INITIAL_SYNC_ANSWER_MS = 20_000
 export const INITIAL_SYNC_WAIT_MS = 240_000
+/** Connections whose consents are ended in parallel when a person's account is erased. */
+const CONSENT_END_CONCURRENCY = 4
 /** Svea Bank lists accounts under a first consent and reads them under a second one naming them. */
 export const SVEA_BIC = 'SVEASESS'
 const LEDGER = /^19\d{2}$/
@@ -214,7 +223,11 @@ export interface ConsentAttempt {
   extended_history_days?: number | null
   /** Redirect: the entry point the browser comes back to, so a restart needs no body. */
   return_to?: BankConnectReturnTarget | null
-  /** Svea: the listing consent, ended once the second consent (naming the chosen accounts) is valid. */
+  /**
+   * Svea: the listing consent, ended once the second consent (naming the
+   * chosen accounts) is valid, or with the row when that one never is. On a
+   * removed connection: the bank did not end it, as unended_consent_id.
+   */
   listing_consent_id?: string | null
   /**
    * A renewal: the Open Payments row whose consent this attempt's consent
@@ -271,6 +284,21 @@ type Row = {
 const ROW_COLUMNS =
   'id, company_id, user_id, status, aggregator, provider, bic, affiliated_aspsp_id, psu_type, bank_name, session_id, authorization_id, consent_expires, last_synced_at, initial_sync_completed_at, error_message, accounts_data, consent_attempt'
 
+/**
+ * Every bank consent a row names, each once: the one it signs or reads with,
+ * Svea's listing consent while the second one is signed, and one the bank
+ * did not end when the connection was removed. Connect counts each as the
+ * company's bank connection until it is ended, and nothing but the row names
+ * them: whatever drops a row ends all of them.
+ */
+function consentsOf(row: Pick<Row, 'session_id' | 'consent_attempt'>): string[] {
+  const named = [row.session_id, row.consent_attempt?.listing_consent_id, row.consent_attempt?.unended_consent_id]
+  return [...new Set(named.filter((consentId): consentId is string => Boolean(consentId)))]
+}
+
+/** The removed connections that still name a consent (consentsOf: their session_id is cleared), as a PostgREST or(). */
+const NAMES_UNENDED_CONSENT = 'consent_attempt->>listing_consent_id.not.is.null,consent_attempt->>unended_consent_id.not.is.null'
+
 type Failure = Extract<OperationOutcome<never>, { ok: false }>
 
 /** Connect's refusal when the company already holds its one bank connection (or an attempt in progress). */
@@ -278,6 +306,21 @@ const CONNECTOR_QUOTA_EXCEEDED = 'CONNECTOR_QUOTA_EXCEEDED'
 
 /** Connect's refusal when the connector key already serves all the companies it covers. */
 const CONNECTOR_COMPANY_LIMIT = 'CONNECTOR_COMPANY_LIMIT'
+
+/**
+ * Connect's refusals about the connector key itself and its company list
+ * (the company is not on the list, the connection was made for another
+ * organisationsnummer, the company's day is used up, the key's paid period
+ * is over). Not the bank's refusal: each is answered under its own code,
+ * which lib/errors/structured-errors.ts has a sentence for.
+ */
+const CONNECTOR_KEY_REFUSALS: ReadonlySet<string> = new Set([
+  CONNECTOR_COMPANY_LIMIT,
+  'CONNECTOR_COMPANY_NOT_LISTED',
+  'CONNECTOR_COMPANY_MISMATCH',
+  'CONNECTOR_COMPANY_DAILY_LIMIT',
+  'CONNECTOR_PERIOD_ENDED',
+])
 
 function isQuotaRefusal(error: unknown): boolean {
   return error instanceof BankFeedError && error.code === CONNECTOR_QUOTA_EXCEEDED
@@ -290,9 +333,10 @@ function providerFailure(error: unknown, log?: Pick<OperationContext['log'], 'wa
     // One bank connection per company: another connection, or an attempt
     // still in progress, holds the place. Not the bank's refusal.
     if (error.code === CONNECTOR_QUOTA_EXCEEDED) return { ok: false, code: 'BANK_CONNECTION_IN_PROGRESS' }
-    // The connector key covers no more companies: Accounted adds the company
-    // to the key. Not the bank's refusal either.
-    if (error.code === CONNECTOR_COMPANY_LIMIT) return { ok: false, code: CONNECTOR_COMPANY_LIMIT }
+    // The connector key does not cover the company (it covers no more, or
+    // the company is not on its list), or the company's day or the key's
+    // period is over. Not the bank's refusal either.
+    if (CONNECTOR_KEY_REFUSALS.has(error.code)) return { ok: false, code: error.code }
     // The bank's own code reaches the log: the response names it only in
     // details, and the route logs the generic refusal.
     log?.warn('bank provider refused', { code: error.code, provider_code: error.providerCode, status: error.status, retryable: error.retryable })
@@ -465,8 +509,12 @@ async function partyFor(
   })
 }
 
-/** Whether the row's attempt is a co-signer's: the consent was partly signed before this BankID. */
-function isCoSigning(attempt: ConsentAttempt | null): boolean {
+/**
+ * Whether the row's attempt is a co-signer's: the consent was partly signed
+ * before this BankID. It waits for them however their own try went, so such
+ * an attempt is never swept as abandoned.
+ */
+export function isCoSigning(attempt: ConsentAttempt | null): boolean {
   return attempt?.state === 'partially_authorised' || attempt?.co_signing === true
 }
 
@@ -505,14 +553,34 @@ async function rememberConsentPsu(ctx: OperationContext, connectionId: string, p
   await rememberConnectionPsu({ connectionId, companyId: ctx.companyId, personalNumber: party.party.personalNumber, source: party.source ?? 'typed' })
 }
 
-async function writeAttempt(ctx: OperationContext, row: Row, patch: Record<string, unknown>): Promise<void> {
-  const { error } = await ctx.supabase
+/**
+ * Writes onto the attempt only while the row is the one that was read: the
+ * same status and consent. One dropped meanwhile (dropAttempt) names its
+ * consents in consent_attempt, and an older copy written over it would lose
+ * them. The rows written: none when the row has changed.
+ */
+async function writeAttempt(ctx: OperationContext, row: Pick<Row, 'id' | 'status' | 'session_id'>, patch: Record<string, unknown>): Promise<number> {
+  const query = ctx.supabase
     .from('bank_connections')
     .update(patch)
     .eq('id', row.id)
     .eq('company_id', ctx.companyId)
     .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
+    .eq('status', row.status)
+  const { data, error } = await (row.session_id ? query.eq('session_id', row.session_id) : query.is('session_id', null)).select('id')
   if (error) throw error
+  return (data ?? []).length
+}
+
+/**
+ * Ends a consent just created for an attempt that was not written: no row
+ * names it, so nothing else would. Best effort; an unsigned consent stops
+ * holding a place at Connect after a quarter of an hour.
+ */
+async function endUnnamedConsent(ctx: OperationContext, connect: BankFeedConnect, connectionId: string, party: AisParty, consentId: string): Promise<void> {
+  await connect.revokeConsent(ctx.companyId, { party, consentId }).catch((error: unknown) => {
+    ctx.log.warn('bank consent no row names not ended', { connectionId, message: error instanceof Error ? error.message : String(error) })
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -598,7 +666,7 @@ export async function getBankFeedOverview(ctx: OperationContext): Promise<Operat
       available: door.ok,
       reason: door.ok ? null : door.reason,
       connections: ((data ?? []) as Row[]).map(connectionView),
-      signer_known: await hasSignerOnFile(ctx.userId),
+      signer_known: (await signerSourceOnFile(ctx.userId, ctx.companyId)) !== null,
     },
   }
 }
@@ -630,7 +698,7 @@ interface RenewedConnection {
   affiliated_aspsp_id: string | null
   bank_name: string | null
   psu_type: string | null
-  /** The consent being replaced: ended when Connect needs the company's one place for the new one (releaseHeldConsents). */
+  /** The consent being replaced: named on the new consent's creation, so Connect does not count it while the new one is signed. */
   session_id: string | null
 }
 
@@ -714,22 +782,19 @@ interface ReplacedConsent {
   consentId: string
   /** The row that keeps the PSU-ID the replaced consent was created with (bank_connection_psus). */
   connectionId: string
-  /**
-   * Ends the replaced consent to free the company's one place, for a Connect
-   * deployed before it took replacements (it strips the field and refuses
-   * over the count). True when asking again can succeed.
-   */
-  release: () => Promise<boolean>
 }
 
 /**
- * Creates a consent, naming the one it replaces. A Connect that takes
- * replacements keeps the old consent live, outside the company's one place,
- * until the new one is valid, then ends it with the PSU-ID it was created
- * with (a renewal by another signatory must not end it under the new
- * signer's number). A Connect that does not refuses over the count: the old
- * consent is ended first, as before replacements, and the new one asked for
- * once more without naming it, since it is gone. Works against either.
+ * Creates a consent, naming the one it replaces, if any. Connect keeps the
+ * old consent live, outside the company's places, until the new one is
+ * valid, then ends it with the PSU-ID it was created with (a renewal by
+ * another signatory must not end it under the new signer's number). Refused
+ * over the count all the same, other consents hold the company's places:
+ * those of removed connections the bank did not end are ended
+ * (releaseHeldConsents) and, when one was, the consent asked for once more,
+ * naming the same one. That one is never ended for it: Connect does not
+ * count it, so ending it frees no place, and a renewal's is the one the
+ * company still reads with.
  */
 async function createConsentReplacing(
   ctx: OperationContext,
@@ -737,33 +802,16 @@ async function createConsentReplacing(
   input: { party: AisParty; validUntil: string; accounts?: Array<{ iban: string }> },
   replaced: ReplacedConsent | null,
 ): Promise<AisConsentCreated> {
-  if (!replaced) return connect.createConsent(ctx.companyId, input)
-  const kept = await storedConnectionPsu(replaced.connectionId)
+  const kept = replaced ? await storedConnectionPsu(replaced.connectionId) : null
+  const naming = replaced
+    ? { ...input, replacesConsentId: replaced.consentId, ...(kept ? { replacedPersonalNumber: kept.personalNumber } : {}) }
+    : input
   try {
-    return await connect.createConsent(ctx.companyId, {
-      ...input,
-      replacesConsentId: replaced.consentId,
-      ...(kept ? { replacedPersonalNumber: kept.personalNumber } : {}),
-    })
+    return await connect.createConsent(ctx.companyId, naming)
   } catch (error) {
-    if (!isQuotaRefusal(error) || !(await replaced.release())) throw error
-    return connect.createConsent(ctx.companyId, input)
+    if (!isQuotaRefusal(error) || !(await releaseHeldConsents(ctx, connect))) throw error
+    return connect.createConsent(ctx.companyId, naming)
   }
-}
-
-/**
- * Ends Svea's listing consent before its second consent is created, for a
- * Connect that does not take replacements. The place is free afterwards even
- * when the bank refuses the end (Connect releases its row whatever the bank
- * answers, and one already ended answers so), so asking again may follow.
- */
-async function endListingConsent(ctx: OperationContext, connect: BankFeedConnect, connectionId: string, party: AisParty, consentId: string): Promise<boolean> {
-  try {
-    await connect.revokeConsent(ctx.companyId, { party, consentId })
-  } catch (error) {
-    ctx.log.warn('svea listing consent not ended before the second consent', { connectionId, error: error instanceof Error ? error.message : String(error) })
-  }
-  return true
 }
 
 /**
@@ -771,23 +819,21 @@ async function endListingConsent(ctx: OperationContext, connect: BankFeedConnect
  * to create the consent anew: Svea's listing consent on the row itself, or
  * the consent of the row the attempt renews while that row still holds one.
  */
-async function replacedConsentOf(ctx: OperationContext, connect: BankFeedConnect, row: Row, party: AisParty): Promise<ReplacedConsent | null> {
+async function replacedConsentOf(ctx: OperationContext, row: Row): Promise<ReplacedConsent | null> {
   const attempt = row.consent_attempt
   const listing = attempt?.listing_consent_id
-  if (attempt?.listing_only !== true && listing && listing !== row.session_id) {
-    return { consentId: listing, connectionId: row.id, release: () => endListingConsent(ctx, connect, row.id, party, listing) }
-  }
+  if (attempt?.listing_only !== true && listing && listing !== row.session_id) return { consentId: listing, connectionId: row.id }
   if (!attempt?.renews_connection_id) return null
   const { data, error } = await ctx.supabase
     .from('bank_connections')
-    .select('id, status, bic, affiliated_aspsp_id, bank_name, psu_type, session_id')
+    .select('id, status, session_id')
     .eq('id', attempt.renews_connection_id)
     .eq('company_id', ctx.companyId)
     .maybeSingle()
   if (error) throw error
-  const renewed = data as ({ status: string } & RenewedConnection) | null
+  const renewed = data as Pick<Row, 'id' | 'status' | 'session_id'> | null
   if (!renewed?.session_id || renewed.status === 'revoked') return null
-  return { consentId: renewed.session_id, connectionId: renewed.id, release: () => releaseHeldConsents(ctx, connect, renewed) }
+  return { consentId: renewed.session_id, connectionId: renewed.id }
 }
 
 export async function startBankFeedConsent(ctx: OperationContext, input: StartInput): Promise<OperationOutcome<StartView>> {
@@ -866,58 +912,61 @@ export async function startBankFeedConsent(ctx: OperationContext, input: StartIn
   if (!party.ok) return party.outcome
 
   // A new attempt replaces an abandoned one for the same bank, and the
-  // company's stale attempts go with it. A partially authorised attempt waits
-  // for its second signatory and is never swept. Never-finished rows hold no data.
+  // company's stale attempts go with it, each with the consents it names: one
+  // left behind would hold the company's place at Connect and refuse this new
+  // attempt. A partly signed one waits for its co-signer and is never swept.
+  // One at a time: each removal takes the company's lock, and fails while
+  // another holds it.
+  //
+  // One this start would only repeat is asked about first: the person may
+  // have signed it at the bank without the browser coming back here, and then
+  // goes on with it to the accounts instead of signing once more.
   const { data: pendingRows } = await ctx.supabase
     .from('bank_connections')
-    .select('id, bic, created_at, session_id, consent_attempt')
+    .select('id, bic, affiliated_aspsp_id, psu_type, session_id, authorization_id, updated_at, consent_attempt, created_at')
     .eq('company_id', ctx.companyId)
     .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
     .eq('status', 'pending')
-  const swept = ((pendingRows ?? []) as Array<{ id: string; bic: string | null; created_at: string; session_id: string | null; consent_attempt: ConsentAttempt | null }>)
-    .filter((r) => r.consent_attempt?.state !== 'partially_authorised')
+  const swept = ((pendingRows ?? []) as Array<AbandonedAttempt & { created_at: string }>)
+    .filter((r) => !isCoSigning(r.consent_attempt))
     .filter((r) => r.bic === bank.bic || new Date(r.consent_attempt?.started_at ?? r.created_at).getTime() < now - STALE_ATTEMPT_MS)
-  if (swept.length > 0) {
-    // End each abandoned attempt's consent before its row goes: a company
-    // holds one bank connection at Connect, and a consent left behind would
-    // hold that place and refuse this new attempt. Best effort: one already
-    // ended (or never signed) answers so, which changes nothing here.
-    await Promise.all(
-      swept
-        .filter((r) => r.session_id)
-        .map((r) => connect.revokeConsent(ctx.companyId, { party: party.party, consentId: r.session_id! }).catch(() => {})),
-    )
-    await ctx.supabase.from('bank_connections').delete().in('id', swept.map((r) => r.id)).eq('company_id', ctx.companyId).eq('aggregator', OPEN_PAYMENTS_AGGREGATOR).eq('status', 'pending')
+  const sameStart = async (attempt: AbandonedAttempt): Promise<boolean> =>
+    attempt.bic === bank.bic &&
+    (attempt.affiliated_aspsp_id ?? null) === affiliatedAspspId &&
+    attempt.psu_type === psuType &&
+    (attempt.consent_attempt?.replace_connection_id ?? null) === (renewed ? null : input.replaceConnectionId ?? null) &&
+    (attempt.consent_attempt?.renews_connection_id ?? null) === (renewed?.session_id ? renewed.id : null) &&
+    // Svea's second consent carries the accounts chosen before it; a new start chooses them anew.
+    !attempt.consent_attempt?.selection?.accounts &&
+    (await storedConnectionPsu(attempt.id))?.personalNumber === party.party.personalNumber
+  for (const pending of swept) {
+    let abandoned: AbandonedAttempt | null = pending
+    if (await sameStart(pending)) {
+      const asked = await askBankAboutAttempt(ctx, pending, input.signer)
+      if (asked.state === 'signed') {
+        // The poll the browser asks for next answers valid, with the accounts.
+        const signed = { state: 'pending' as const, challenge: null, failureCode: null, scaStatus: null }
+        return { ok: true, data: { connection_id: pending.id, attempt: attemptView(pending.consent_attempt?.method ?? method, pending.authorization_id, signed) } }
+      }
+      if (asked.state === 'partly_signed') continue
+      if (asked.state === 'unsigned') abandoned = asked.attempt
+    }
+    if (abandoned) await dropAttempt(ctx, connect, abandoned)
   }
 
   const listingOnly = bank.bic === SVEA_BIC
   const consentInput = { party: consentPartyFor(party.party, method), validUntil: validUntilRequested(now) }
   // A renewal names the consent it replaces. Should Connect refuse over the
-  // company's one place anyway, the release frees what the company no longer
-  // needs (that consent, and the removed rows' unended ones) before asking
-  // once more (releaseHeldConsents).
-  const replaced: ReplacedConsent | null = renewed?.session_id
-    ? { consentId: renewed.session_id, connectionId: renewed.id, release: () => releaseHeldConsents(ctx, connect, renewed) }
-    : null
-  let created: AisConsentCreated | null = null
+  // company's places anyway, a place held by a removed connection's consent
+  // that the bank did not end at the time is freed, and the consent asked for
+  // once more (createConsentReplacing).
+  const replaced: ReplacedConsent | null = renewed?.session_id ? { consentId: renewed.session_id, connectionId: renewed.id } : null
+  let created: AisConsentCreated
   try {
     created = await createConsentReplacing(ctx, connect, consentInput, replaced)
   } catch (error) {
-    // Connect holds one bank connection per company. A place held by a
-    // removed connection's consent that the bank did not end at the time is
-    // freed, and the consent asked for once more. (A renewal's release has
-    // already done so.)
-    let failure: unknown = error
-    if (!replaced && isQuotaRefusal(error) && (await releaseHeldConsents(ctx, connect, null))) {
-      created = await connect.createConsent(ctx.companyId, consentInput).catch((retryError: unknown) => {
-        failure = retryError
-        return null
-      })
-    }
-    if (!created) {
-      ctx.log.warn('bank consent did not start', { code: failure instanceof BankFeedError ? failure.code : undefined })
-      return providerFailure(failure, ctx.log)
-    }
+    ctx.log.warn('bank consent did not start', { code: error instanceof BankFeedError ? error.code : undefined })
+    return providerFailure(error, ctx.log)
   }
 
   const attempt: ConsentAttempt = {
@@ -953,7 +1002,10 @@ export async function startBankFeedConsent(ctx: OperationContext, input: StartIn
     .single()
   if (insertError || !inserted) {
     // Nothing points at the consent: end it rather than leave it signable.
-    await connect.revokeConsent(ctx.companyId, { party: party.party, consentId: created.consentId }).catch(() => {})
+    await connect.revokeConsent(ctx.companyId, { party: party.party, consentId: created.consentId }).catch((revokeError: unknown) => {
+      // The consent lapses at the bank unsigned; the attempt already answers as failed.
+      ctx.log.warn('open payments consent of an attempt not stored was not ended', { message: revokeError instanceof Error ? revokeError.message : String(revokeError) })
+    })
     return { ok: false, code: 'INTERNAL_ERROR', error: insertError ?? new Error('Bank connection attempt not stored') }
   }
   // The bank accepted the consent with this PSU-ID: every later call to it sends the same one.
@@ -1016,8 +1068,7 @@ export async function restartBankFeedConsent(
     // place at Connect (an unsigned one for a quarter of an hour), so it is
     // ended first. Connect frees the place whatever the bank answers; when
     // Connect itself did not answer the place may still be held, and a new
-    // consent refused over it would end the live consent a renewal replaces
-    // (createConsentReplacing's release): then the refusal stands instead.
+    // consent would be refused over it: then the refusal stands instead.
     if (refused) {
       const held = await connect.revokeConsent(ctx.companyId, { party: party.party, consentId: row.session_id }).then(
         () => false,
@@ -1030,7 +1081,7 @@ export async function restartBankFeedConsent(
     }
     let created
     try {
-      const replaced = await replacedConsentOf(ctx, connect, row, party.party)
+      const replaced = await replacedConsentOf(ctx, row)
       created = await createConsentReplacing(ctx, connect, {
         party: consentPartyFor(party.party, method),
         validUntil: validUntilRequested(now),
@@ -1044,7 +1095,12 @@ export async function restartBankFeedConsent(
     // A new consent, created with this party's PSU-ID and signed from the
     // start: it replaces the kept number, and nobody co-signs it yet.
     const attempt: ConsentAttempt = { ...(row.consent_attempt ?? {}), co_signing: false }
-    await writeAttempt(ctx, row, { session_id: created.consentId, consent_expires: consentExpiresAt(created.validUntil), authorization_id: null, consent_attempt: attempt })
+    if ((await writeAttempt(ctx, row, { session_id: created.consentId, consent_expires: consentExpiresAt(created.validUntil), authorization_id: null, consent_attempt: attempt })) === 0) {
+      // The attempt was dropped meanwhile (dropAttempt): no row names the new
+      // consent, so it is ended rather than left signable.
+      await endUnnamedConsent(ctx, connect, row.id, party.party, created.consentId)
+      return { ok: false, code: 'BANK_CONSENT_CHANGED' }
+    }
     await rememberConsentPsu(ctx, row.id, party)
     return startSigning(ctx, connect, { ...row, session_id: created.consentId, consent_attempt: attempt }, party.party, method, ret)
   }
@@ -1076,7 +1132,12 @@ async function accountChoices(ctx: OperationContext, accounts: readonly BankFeed
       const resolved = await resolvePsd2LedgerAccount(ctx.supabase, ctx.companyId, ctx.userId, {
         iban: account.iban ?? null, bban: account.bban ?? null, currency: account.currency, accountName: account.name ?? null,
         consent, exclude: used, prepareOnly: true,
-      }).catch(() => null)
+      }).catch((error: unknown) => {
+        // Only the suggestion shown next to the account: none is shown, and
+        // the ledger account is resolved again when the selection is saved.
+        ctx.log.warn('ledger account suggestion for a bank account not read', { message: error instanceof Error ? error.message : String(error) })
+        return null
+      })
       suggested = resolved?.ledgerAccount ?? null
       if (resolved?.source === 'iban') existing = resolved.ledgerAccount
     }
@@ -1209,9 +1270,7 @@ export async function pollBankFeedConsent(
       if (!saved.ok) return saved
     }
     const listingConsentId = row.consent_attempt?.listing_consent_id
-    if (listingConsentId && listingConsentId !== row.session_id) {
-      await connect.revokeConsent(ctx.companyId, { party: party.party, consentId: listingConsentId }).catch(() => {})
-    }
+    if (listingConsentId && listingConsentId !== row.session_id) await endRemovedConsent(ctx, connect, row, listingConsentId)
     return base('valid', { consent_expires: expires, status: 'active' })
   }
   return base('valid', {
@@ -1358,9 +1417,7 @@ async function endSupersededConsents(
   }
   for (const row of (data ?? []) as UnendedConsentRow[]) {
     const consentId = live.find((s) => s.id === row.id)?.session_id
-    if (!consentId) continue
-    const outcome = await endRemovedConsent(ctx, connect, row, consentId)
-    if (outcome === 'failed') await markUnendedConsent(ctx, row, consentId)
+    if (consentId) await endRemovedConsents(ctx, connect, row, consentsOf({ session_id: consentId, consent_attempt: row.consent_attempt }))
   }
 }
 
@@ -1377,6 +1434,75 @@ async function anotherAttemptAtAccountStep(ctx: OperationContext, connection: { 
     .neq('id', connection.id)
     .limit(1)
   return Boolean(error) || (data ?? []).length > 0
+}
+
+/** A company cash row as the account step reads it. */
+interface AccountStepCashRow {
+  id: string
+  iban: string | null
+  currency: string
+  ledger_account: string
+  bank_connection_id?: string | null
+  external_uid?: string | null
+  created_at?: string | null
+}
+
+/** The company's cash rows: an account already synced before (by another feed or connection) keeps its row and history when its IBAN matches. */
+async function readAccountStepCashRows(ctx: OperationContext): Promise<{ ok: true; rows: AccountStepCashRow[] } | Failure> {
+  const { data, error } = await ctx.supabase
+    .from('cash_accounts')
+    .select('id, iban, currency, ledger_account, bank_connection_id, external_uid, created_at')
+    .eq('company_id', ctx.companyId)
+  if (error) return databaseFailure(error)
+  return { ok: true, rows: (data ?? []) as AccountStepCashRow[] }
+}
+
+/**
+ * The account step's rule for a company card: a card's liability account
+ * only for the account that already books there, as a renewal keeps it, and
+ * a card keeps it. The account step never makes an account a card or a bank
+ * account again; the ledger change does (lib/cash-accounts/ledger-change.ts).
+ * What an account books on now is the row this connection binds it to. An
+ * account it binds no row to yet (a renewal or a reconnect is a new
+ * connection) goes by its stored ledger, else by the card that carries its
+ * IBAN and currency (cardRowOfAccount, the card the renewal's suggestion
+ * names too). A row left with the same IBAN never speaks for a bound account.
+ *
+ * Asked by the save, and for Svea before the second consent is signed too,
+ * so a mapping the save would refuse is refused before anyone signs.
+ */
+function cardMappingRefusal(
+  connectionId: string,
+  existing: readonly BankFeedAccount[],
+  selection: readonly SelectionInput[],
+  rows: readonly AccountStepCashRow[],
+): Failure | null {
+  const boundRow = (uid: string) => rows.find((r) => r.bank_connection_id === connectionId && r.external_uid === uid)
+  const sameAccountRows = (uid: string) => {
+    const physical = physicalAccountKey(existing.find((e) => e.uid === uid) ?? {})
+    return physical === null ? [] : rows.filter((r) => physicalAccountKey(r) === physical)
+  }
+  const newCard = selection.find((a) => {
+    if (!a.ledgerAccount || !isCardLedgerAccount(a.ledgerAccount)) return false
+    const bound = boundRow(a.uid)
+    if (bound) return bound.ledger_account !== a.ledgerAccount
+    if (existing.find((e) => e.uid === a.uid)?.ledger_account === a.ledgerAccount) return false
+    return !sameAccountRows(a.uid).some((r) => r.ledger_account === a.ledgerAccount)
+  })
+  if (newCard) return { ok: false, code: 'VALIDATION_ERROR', details: { field: 'ledger_account', reason: 'not_a_bank_account' } }
+  const cardLedgerOf = (uid: string) => {
+    const bound = boundRow(uid)
+    if (bound) return isCardLedgerAccount(bound.ledger_account) ? bound.ledger_account : null
+    const ledger = existing.find((e) => e.uid === uid)?.ledger_account
+    if (isCardLedgerAccount(ledger)) return ledger
+    return cardRowOfAccount(sameAccountRows(uid))?.ledger_account ?? null
+  }
+  const leavesCard = selection.find((a) => {
+    const card = a.ledgerAccount ? cardLedgerOf(a.uid) : null
+    return card !== null && card !== a.ledgerAccount
+  })
+  if (leavesCard) return { ok: false, code: 'VALIDATION_ERROR', details: { field: 'ledger_account', reason: 'card_keeps_ledger' } }
+  return null
 }
 
 async function saveSelection(
@@ -1400,7 +1526,7 @@ async function saveSelection(
   if (selection.some((a) => !existing.some((e) => e.uid === a.uid))) {
     return { ok: false, code: 'VALIDATION_ERROR', details: { field: 'accounts', reason: 'unknown_account' } }
   }
-  if (selection.some((a) => a.ledgerAccount && !LEDGER.test(a.ledgerAccount))) {
+  if (selection.some((a) => a.ledgerAccount && !LEDGER.test(a.ledgerAccount) && !isCardLedgerAccount(a.ledgerAccount))) {
     return { ok: false, code: 'VALIDATION_ERROR', details: { field: 'ledger_account', reason: 'not_a_bank_account' } }
   }
   const enabled = existing.filter((a) => byUid.get(a.uid)?.enabled === true)
@@ -1410,14 +1536,11 @@ async function saveSelection(
   const explicit = enabled.map((a) => byUid.get(a.uid)?.ledgerAccount).filter((l): l is string => Boolean(l))
   if (new Set(explicit).size !== explicit.length) return { ok: false, code: 'BANK_SELECTION_LEDGER_CONFLICT' }
 
-  // The company's cash rows: an account already synced before (by another
-  // feed or connection) keeps its row and history when its IBAN matches.
-  const { data: cashRows, error: cashError } = await ctx.supabase
-    .from('cash_accounts')
-    .select('id, iban, currency, ledger_account')
-    .eq('company_id', ctx.companyId)
-  if (cashError) return databaseFailure(cashError)
-  const rows = (cashRows ?? []) as Array<{ id: string; iban: string | null; currency: string; ledger_account: string }>
+  const cash = await readAccountStepCashRows(ctx)
+  if (!cash.ok) return cash
+  const rows = cash.rows
+  const refused = cardMappingRefusal(connection.id, existing, selection, rows)
+  if (refused) return refused
 
   // Selected accounts claim their BAS numbers first. An unselected account
   // keeps the number it already had only while no selected account wants it
@@ -1485,15 +1608,16 @@ async function saveSelection(
   const replaced = row.consent_attempt?.selection?.replace_connection_id ?? row.consent_attempt?.replace_connection_id ?? null
   const { data: liveRows, error: liveError } = await ctx.supabase
     .from('bank_connections')
-    .select('id, aggregator, accounts_data')
+    .select('id, aggregator, status, accounts_data')
     .eq('company_id', ctx.companyId)
     .in('status', [...LIVE_CONNECTION_STATUSES])
     .is('superseded_by', null)
     .neq('id', connection.id)
-  if (liveError) ctx.log.warn('enable banking rows to take over not read', { connectionId: connection.id, message: liveError.message })
+  if (liveError) ctx.log.warn('rows to take over not read', { connectionId: connection.id, message: liveError.message })
+  const live = Array.isArray(liveRows) ? (liveRows as Array<HandoverCandidate & { status: string }>) : []
   const takenOver = liveError
     ? (replaced ? [replaced] : [])
-    : enableBankingRowsTakenOver({ reads: enabled, replaced, live: Array.isArray(liveRows) ? (liveRows as HandoverCandidate[]) : [] })
+    : enableBankingRowsTakenOver({ reads: enabled, replaced, live })
   for (const old of takenOver) {
     const { data: handover, error: supersedeError } = await ctx.supabase.rpc('supersede_enable_banking_connection', {
       p_company_id: ctx.companyId, p_user_id: ctx.userId, p_new: connection.id, p_old: old,
@@ -1510,6 +1634,21 @@ async function saveSelection(
         })
       }
     }
+  }
+
+  // The same bank connected under another name (a savings bank and its group)
+  // is not among the bank's older rows above, which are found by name, and a
+  // row of the same name the takeover left live (it refused, or the row
+  // changed meanwhile) is not taken over either. An Open Payments row whose
+  // every account this connection now reads is ended the way a person removes
+  // one: its history stays, nothing is carried over, so this connection still
+  // makes its own full first import. Asked once more when a sync wrote the row
+  // between the read and the write.
+  for (const old of openPaymentsRowsTakenOver({ reads: enabled, live })) {
+    const end = () => disconnectBankFeedConnection(ctx, old, connection.id).catch((error: unknown) => databaseFailure(error))
+    let ended = await end()
+    if (!ended.ok && ended.code === 'BANK_CONFIGURATION_CHANGED') ended = await end()
+    if (!ended.ok) ctx.log.warn('open payments connection of the same accounts not ended', { connectionId: connection.id, replaced: old, code: ended.code })
   }
 
   const after = await loadRow(ctx, row.id)
@@ -1531,13 +1670,20 @@ async function saveSelection(
     companyId: ctx.companyId, userId: ctx.userId, connectionId: connection.id, log: ctx.log,
     trigger: 'initial', signer: options.signer, now: options.now,
   })
-  sync.catch(() => {})
+  // Only stops an unhandled rejection: the race below and keepAlive's own
+  // handler (the select routes log it) take the failure.
+  sync.catch(() => {}) // handled by the race and keepAlive
   const waitMs = options.keepAlive ? INITIAL_SYNC_ANSWER_MS : INITIAL_SYNC_WAIT_MS
   let timer: ReturnType<typeof setTimeout> | undefined
   const result = await Promise.race([
     sync,
     new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), waitMs) }),
-  ]).catch(() => null)
+  ]).catch((error: unknown) => {
+    // The import threw before the wait was up: the answer says it is pending
+    // (sync_pending) and the cron reads what did not land.
+    ctx.log.warn('initial open payments import failed; the cron reads again', { connectionId: connection.id, message: error instanceof Error ? error.message : String(error) })
+    return null
+  })
   if (timer) clearTimeout(timer)
   if (!result) options.keepAlive?.(sync)
   const synced = await loadRow(ctx, row.id)
@@ -1587,6 +1733,14 @@ export async function selectBankFeedAccounts(
     }
     const ibans = chosen.map((a) => normalizeIban(existing.find((e) => e.uid === a.uid)?.iban)).filter((iban): iban is string => Boolean(iban))
     if (ibans.length !== chosen.length) return { ok: false, code: 'VALIDATION_ERROR', details: { field: 'accounts', reason: 'iban_missing' } }
+    // The card rule of the save, asked before anyone signs: refused only at
+    // the save, after the second signing, the person would have signed for a
+    // choice that cannot be saved, and a signatory's link is spent by then.
+    // The save asks again, as the second consent lists the accounts anew.
+    const cash = await readAccountStepCashRows(ctx)
+    if (!cash.ok) return cash
+    const refused = cardMappingRefusal(row.id, existing, input.accounts, cash.rows)
+    if (refused) return refused
     // The second signing is started the way the first was: on the bank's
     // page when that is the only way it signs and the browser said where
     // to come back to, else with the person's method. The bank's details
@@ -1612,24 +1766,18 @@ export async function selectBankFeedAccounts(
     // The second consent replaces the listing one: Connect keeps the listing
     // consent live while the second signs and ends it once that is valid, so
     // a failed second attempt never leaves the company without bank access.
-    // A Connect that does not take replacements refuses over the company's
-    // one bank connection: the listing consent is then ended first, as
-    // before, and the accounts it listed stay on the row, so a second
-    // consent that fails is created again from them without listing anew.
+    // The accounts it listed stay on the row, so a second consent that fails
+    // is created again from them without listing anew.
     let created
     try {
-      const listingConsentId = row.session_id
       created = await createConsentReplacing(ctx, connect, {
         party: consentPartyFor(party.party, method),
         validUntil: validUntilRequested(now),
         accounts: ibans.map((iban) => ({ iban })),
-      }, listingConsentId
-        ? { consentId: listingConsentId, connectionId: row.id, release: () => endListingConsent(ctx, connect, row.id, party.party, listingConsentId) }
-        : null)
+      }, row.session_id ? { consentId: row.session_id, connectionId: row.id } : null)
     } catch (error) {
       return providerFailure(error, ctx.log)
     }
-    await rememberConsentPsu(ctx, row.id, party)
     const attempt: ConsentAttempt = {
       method,
       state: 'pending',
@@ -1649,7 +1797,7 @@ export async function selectBankFeedAccounts(
         accounts: input.accounts.map((a) => ({ uid: a.uid, enabled: a.enabled, ledger_account: a.ledgerAccount ?? null })),
       },
     }
-    await writeAttempt(ctx, row, {
+    const written = await writeAttempt(ctx, row, {
       session_id: created.consentId,
       consent_expires: consentExpiresAt(created.validUntil),
       status: 'pending',
@@ -1657,6 +1805,13 @@ export async function selectBankFeedAccounts(
       accounts_data: existing.map((a) => ({ ...a, enabled: chosen.some((c) => c.uid === a.uid) })),
       consent_attempt: attempt,
     })
+    if (written === 0) {
+      // The row changed meanwhile: no row names the second consent, so it is
+      // ended rather than left signable.
+      await endUnnamedConsent(ctx, connect, row.id, party.party, created.consentId)
+      return { ok: false, code: 'BANK_CONFIGURATION_CHANGED' }
+    }
+    await rememberConsentPsu(ctx, row.id, party)
     const started = await startSigning(ctx, connect, { ...row, session_id: created.consentId, status: 'pending', consent_attempt: attempt }, party.party, method, ret)
     if (!started.ok) return started
     return {
@@ -1691,27 +1846,31 @@ export async function syncBankFeedConnection(
 export type RemovedConsentOutcome = 'ended' | 'already_ended' | 'busy' | 'failed'
 
 /**
- * The provider's answer that the consent is no longer there to end: over
- * (expired, revoked or rejected at the bank) or unknown to it. Nothing is
- * left live to hold the company's place or to be billed, and asking again
- * never answers otherwise.
+ * The answer that the consent is no longer there to end: over (expired,
+ * revoked or rejected at the bank), unknown to the bank, or not one Connect
+ * holds for this key. Nothing is left live to hold the company's place or to
+ * be billed, and asking again never answers otherwise.
  */
 function consentAlreadyGone(error: unknown): boolean {
-  return error instanceof ConsentOverError || (error instanceof BankFeedRefusedError && error.code === BANK_FEED_NOT_FOUND)
+  return error instanceof ConsentOverError || (error instanceof BankFeedRefusedError && (error.code === BANK_FEED_NOT_FOUND || error.code === 'CONNECTOR_NOT_OWNED'))
 }
 
 /**
- * Ends the consent of a removed connection at the bank, under the claim that
- * fences a new holder while the call is out: 'ended' now, 'already_ended'
- * earlier or, by the provider's answer, no longer there (consentAlreadyGone),
- * 'busy' while another call holds the claim, 'failed' when the bank, Connect
- * or the claim did not answer (the consent may still be live).
+ * Ends a consent no connection reads with any more (a removed connection's,
+ * Svea's listing one once the second took its place) at the bank, under the
+ * claim that fences a new holder while the call is out: 'ended' now,
+ * 'already_ended' earlier or, by the answer, no longer there
+ * (consentAlreadyGone), 'busy' while another call holds the claim or a
+ * connection still holds the consent, 'failed' when the bank, Connect or the
+ * claim did not answer (the consent may still be live). `as`: the party, when
+ * it was read before the row lost the number (prepareConsentEnds).
  */
 async function endRemovedConsent(
   ctx: OperationContext,
   connect: BankFeedConnect,
   row: Pick<Row, 'id' | 'bic' | 'affiliated_aspsp_id' | 'psu_type'>,
   consentId: string,
+  as?: PartyResult,
 ): Promise<RemovedConsentOutcome> {
   const service = createServiceClient()
   const identity = { p_provider: AGGREGATOR_SESSION_NAMESPACE.open_payments, p_session_id: consentId }
@@ -1721,7 +1880,7 @@ async function endRemovedConsent(
     const token = claim as { claimed?: boolean; token?: string; reason?: string } | null
     if (token?.claimed !== true || typeof token.token !== 'string') return token?.reason === 'already-revoked' ? 'already_ended' : 'busy'
     let outcome: 'ended' | 'already_ended' | 'failed' = 'failed'
-    const party = await partyFor(ctx, row, UNATTENDED_SIGNER, false)
+    const party = as ?? (await partyFor(ctx, row, UNATTENDED_SIGNER, false))
     if (party.ok) {
       outcome = await connect.revokeConsent(ctx.companyId, { party: party.party, consentId }).then(
         () => 'ended' as const,
@@ -1737,12 +1896,40 @@ async function endRemovedConsent(
   }
 }
 
-/** The removed connection's consent, kept on the row while the bank has not ended it; null clears it once it has. */
-async function markUnendedConsent(ctx: OperationContext, row: Pick<Row, 'id' | 'consent_attempt'>, consentId: string | null): Promise<void> {
-  const { unended_consent_id: _previous, ...attempt } = row.consent_attempt ?? {}
+/** Ends consents of a removed connection, and writes on its row the ones it still has to name: those the bank has not ended. What each came to, in the order given. */
+async function endRemovedConsents(ctx: OperationContext, connect: BankFeedConnect, row: UnendedConsentRow, consentIds: string[], as?: PartyResult): Promise<RemovedConsentOutcome[]> {
+  const outcomes = await Promise.all(consentIds.map((consentId) => endRemovedConsent(ctx, connect, row, consentId, as)))
+  const named = consentsOf({ session_id: null, consent_attempt: row.consent_attempt })
+  const unended = new Set(named)
+  outcomes.forEach((outcome, i) => {
+    if (outcome === 'failed') unended.add(consentIds[i])
+    else if (outcome !== 'busy') unended.delete(consentIds[i])
+  })
+  if (unended.size !== named.length || named.some((consentId) => !unended.has(consentId))) await nameUnendedConsents(ctx, row, unended)
+  return outcomes
+}
+
+/** The attempt record of a removed row that still has to name these consents: the listing one where it was, the other as unended_consent_id. */
+function attemptNaming(attempt: ConsentAttempt | null, unended: ReadonlySet<string>): ConsentAttempt {
+  const { listing_consent_id: listing, unended_consent_id: _previous, ...rest } = attempt ?? {}
+  const other = [...unended].find((consentId) => consentId !== listing)
+  return {
+    ...rest,
+    ...(listing && unended.has(listing) ? { listing_consent_id: listing } : {}),
+    ...(other ? { unended_consent_id: other } : {}),
+  }
+}
+
+/** A row as its removal leaves it: session_id is cleared, so the attempt record names every consent the row held. */
+function asRemoved<T extends Pick<Row, 'session_id' | 'consent_attempt'>>(row: T): T {
+  return { ...row, session_id: null, consent_attempt: attemptNaming(row.consent_attempt, new Set(consentsOf(row))) }
+}
+
+/** Writes on a removed connection's row the consents it still has to name; the ended ones are cleared. */
+async function nameUnendedConsents(ctx: OperationContext, row: Pick<Row, 'id' | 'consent_attempt'>, unended: ReadonlySet<string>): Promise<void> {
   const { error } = await ctx.supabase
     .from('bank_connections')
-    .update({ consent_attempt: consentId ? { ...attempt, unended_consent_id: consentId } : attempt })
+    .update({ consent_attempt: attemptNaming(row.consent_attempt, unended) })
     .eq('id', row.id)
     .eq('company_id', ctx.companyId)
     .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
@@ -1751,85 +1938,228 @@ async function markUnendedConsent(ctx: OperationContext, row: Pick<Row, 'id' | '
 }
 
 /** A removed connection as ending its unended consent reads it. */
-export type UnendedConsentRow = Pick<Row, 'id' | 'bic' | 'affiliated_aspsp_id' | 'psu_type' | 'consent_attempt'>
+type UnendedConsentRow = Pick<Row, 'id' | 'bic' | 'affiliated_aspsp_id' | 'psu_type' | 'consent_attempt'>
+type HeldConsentRow = UnendedConsentRow & Pick<Row, 'company_id' | 'user_id'>
 
-/**
- * Asks once more to end the consent a removed connection still names
- * (consent_attempt.unended_consent_id), and clears it from the row once it
- * is ended or already gone. One the bank still does not end stays named,
- * its refusal on the revocation claim. The connect path (releaseHeldConsents)
- * and the daily retry (./unended-consents.ts) both end them here. Null when
- * the row names no consent.
- */
-export async function endUnendedConsent(ctx: OperationContext, connect: BankFeedConnect, removed: UnendedConsentRow): Promise<RemovedConsentOutcome | null> {
-  const consentId = removed.consent_attempt?.unended_consent_id
-  if (!consentId) return null
-  const outcome = await endRemovedConsent(ctx, connect, removed, consentId)
-  if (outcome === 'ended' || outcome === 'already_ended') await markUnendedConsent(ctx, removed, null)
-  return outcome
+/** Every company's removed connections that still name a consent, for the daily retry (./unended-consents.ts). */
+export function readUnendedConsentRows(supabase: OperationContext['supabase'], maxRows: number): Promise<HeldConsentRow[]> {
+  return fetchAllRows<HeldConsentRow>(
+    ({ from, to }) =>
+      supabase
+        .from('bank_connections')
+        .select('id, company_id, user_id, bic, affiliated_aspsp_id, psu_type, consent_attempt')
+        .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
+        .eq('status', 'revoked')
+        .or(NAMES_UNENDED_CONSENT)
+        .order('id', { ascending: true })
+        .range(from, to),
+    { maxRows },
+  )
 }
 
 /**
- * Frees the company's one place at Connect (one bank connection per company:
- * an active consent holds it until ended, an unsigned one for 15 minutes)
- * from consents the company no longer needs: the consent a renewal replaces,
- * and the consents of removed connections the bank did not end at the time.
- * Called when Connect refuses a new consent over that limit. True when a
- * consent was ended now, so asking again can succeed.
+ * Asks once more to end the consents a removed connection still names
+ * (NAMES_UNENDED_CONSENT), and clears each from the row once it is ended or
+ * already gone. One the bank still does not end stays named, its refusal on
+ * the revocation claim. The connect path (releaseHeldConsents) and the daily
+ * retry (./unended-consents.ts) both end them here. What each came to; none
+ * when the row names no consent.
  */
-async function releaseHeldConsents(ctx: OperationContext, connect: BankFeedConnect, renewed: RenewedConnection | null): Promise<boolean> {
-  let freed = false
-  // The renewal's own consent: the person asked for a new one in its place,
-  // and the new one supersedes the row once its accounts are saved.
-  if (renewed?.session_id) {
-    const party = await partyFor(ctx, renewed, UNATTENDED_SIGNER, false)
-    if (party.ok) {
-      freed = await connect.revokeConsent(ctx.companyId, { party: party.party, consentId: renewed.session_id }).then(() => true, () => false)
+export async function endUnendedConsents(ctx: OperationContext, connect: BankFeedConnect, removed: UnendedConsentRow, as?: PartyResult): Promise<RemovedConsentOutcome[]> {
+  return endRemovedConsents(ctx, connect, removed, consentsOf({ session_id: null, consent_attempt: removed.consent_attempt }), as)
+}
+
+/** A pending attempt as dropping it reads it, updated_at being the state of the row that was read. */
+export type AbandonedAttempt = UnendedConsentRow & Pick<Row, 'session_id' | 'authorization_id'> & { updated_at: string }
+
+/** What the bank says about a pending attempt nobody polls any more. */
+export type AttemptAtBank =
+  /** Signed: the row now awaits its accounts, as after any poll that found it so. */
+  | { state: 'signed' }
+  /** One signatory has signed, and the consent waits for another. */
+  | { state: 'partly_signed' }
+  /** The bank could not answer now. */
+  | { state: 'unanswered' }
+  /** Not signed: the attempt as its row reads now, null when it is no longer pending. */
+  | { state: 'unsigned'; attempt: AbandonedAttempt | null }
+
+/**
+ * Asks the bank about an attempt before it is dropped. Only the browser's
+ * poll learns that a consent was signed, and the browser may never come back
+ * from the bank's page (another app opened the return link, the tab was
+ * closed): the row then still reads pending over a signed consent, and
+ * dropping it ended what the person had just signed (2026-12-15). One never
+ * started or refused by the bank is not asked about.
+ */
+export async function askBankAboutAttempt(ctx: OperationContext, attempt: AbandonedAttempt, signer: BankFeedSignerInput = UNATTENDED_SIGNER): Promise<AttemptAtBank> {
+  if (!attempt.session_id || !attempt.authorization_id || attempt.consent_attempt?.state === 'failed') return { state: 'unsigned', attempt }
+  try {
+    const polled = await pollBankFeedConsent(ctx, { connectionId: attempt.id, signer })
+    if (polled.ok && !polled.dryRun) {
+      if (polled.data.state === 'valid') {
+        ctx.log.info('bank consent was signed without the browser coming back: kept', { connectionId: attempt.id })
+        return { state: 'signed' }
+      }
+      if (polled.data.state === 'partially_authorised') return { state: 'partly_signed' }
     }
-    if (!freed) ctx.log.warn('renewed bank consent not ended before the new one', { connectionId: renewed.id })
+    if (!polled.ok && polled.code === 'BANK_PROVIDER_UNAVAILABLE') return { state: 'unanswered' }
+    // The poll may have written the bank's answer, which moves updated_at.
+    const { data, error } = await ctx.supabase
+      .from('bank_connections')
+      .select('id, bic, affiliated_aspsp_id, psu_type, session_id, authorization_id, updated_at, consent_attempt')
+      .eq('id', attempt.id)
+      .eq('company_id', ctx.companyId)
+      .eq('status', 'pending')
+      .maybeSingle()
+    if (error) throw error
+    return { state: 'unsigned', attempt: (data as AbandonedAttempt | null) ?? null }
+  } catch (error) {
+    ctx.log.warn('bank consent attempt could not be asked about', { connectionId: attempt.id, message: error instanceof Error ? error.message : String(error) })
+    return { state: 'unanswered' }
   }
+}
+
+/**
+ * Drops an attempt nobody finished, the way a connection is removed: its row
+ * becomes a removed one that names every consent it held, those are ended
+ * (endUnendedConsents), and the row goes when every one of them is. An
+ * attempt left at Svea's second signing holds a place at Connect with the
+ * listing consent, signed and live, that only the row names. The first write
+ * takes the row only as it was read, so an attempt written since (resumed,
+ * signed, finished) keeps its row and its consents, and one written after the
+ * drop finds the row changed (writeAttempt). When a consent is not ended the
+ * row stays, as a connection removed under Settings does, naming it for the
+ * next attempt (releaseHeldConsents) and the daily retry
+ * (./unended-consents.ts). Without a connector key (null) there is nobody to
+ * ask, and the row goes. True when the attempt is out of the way.
+ */
+export async function dropAttempt(ctx: OperationContext, connect: BankFeedConnect | null, attempt: AbandonedAttempt): Promise<boolean> {
+  const removed = asRemoved(attempt)
+  const { data, error } = await ctx.supabase
+    .from('bank_connections')
+    .update({ status: 'revoked', session_id: null, authorization_id: null, consent_attempt: removed.consent_attempt })
+    .eq('id', attempt.id)
+    .eq('company_id', ctx.companyId)
+    .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
+    .eq('status', 'pending')
+    .eq('updated_at', attempt.updated_at)
+    .select('id')
+  if (error) ctx.log.warn('abandoned bank consent attempt not dropped', { connectionId: attempt.id, message: error.message })
+  if (error || (data ?? []).length === 0) return false
+
+  const outcomes = connect ? await endUnendedConsents(ctx, connect, removed) : []
+  if (outcomes.every((outcome) => outcome === 'ended' || outcome === 'already_ended')) {
+    const { error: deleteError } = await ctx.supabase
+      .from('bank_connections')
+      .delete()
+      .eq('id', attempt.id)
+      .eq('company_id', ctx.companyId)
+      .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
+      .eq('status', 'revoked')
+    if (deleteError) ctx.log.warn('dropped bank consent attempt not deleted', { connectionId: attempt.id, message: deleteError.message })
+  }
+  return true
+}
+
+/**
+ * Frees places of the company's at Connect (an active consent holds one
+ * until it is ended, an unsigned one for 15 minutes) from consents the
+ * company no longer needs: those of removed connections the bank did not end
+ * at the time. Called when Connect refuses a new consent over that limit.
+ * True when one was ended now, so asking again can succeed.
+ */
+async function releaseHeldConsents(ctx: OperationContext, connect: BankFeedConnect): Promise<boolean> {
   const { data, error } = await ctx.supabase
     .from('bank_connections')
     .select('id, bic, affiliated_aspsp_id, psu_type, consent_attempt')
     .eq('company_id', ctx.companyId)
     .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
     .eq('status', 'revoked')
-    .not('consent_attempt->>unended_consent_id', 'is', null)
-  if (error) {
-    ctx.log.warn('removed connections with a live consent not read', { message: error.message })
-    return freed
-  }
+    .or(NAMES_UNENDED_CONSENT)
+  if (error) ctx.log.warn('removed connections with a live consent not read', { message: error.message })
+  let freed = false
   for (const removed of (data ?? []) as UnendedConsentRow[]) {
-    if ((await endUnendedConsent(ctx, connect, removed)) === 'ended') freed = true
+    if ((await endUnendedConsents(ctx, connect, removed)).includes('ended')) freed = true
   }
   return freed
 }
 
-/** Remove the connection and end its consent at the bank. */
-export async function disconnectBankFeedConnection(ctx: OperationContext, connectionId: string): Promise<OperationOutcome<{ connection_id: string }>> {
+/**
+ * Remove the connection and end the consents it names at the bank;
+ * supersededById names the connection that replaced it, when no person
+ * removed it. expectedToken: the bank configuration a caller decided on, read
+ * before it looked (bank_configuration_token); the removal is then refused
+ * (BANK_CONFIGURATION_CHANGED) when anything changed since.
+ */
+export async function disconnectBankFeedConnection(
+  ctx: OperationContext,
+  connectionId: string,
+  supersededById: string | null = null,
+  expectedToken: string | null = null,
+): Promise<OperationOutcome<{ connection_id: string }>> {
   const row = await loadRow(ctx, connectionId)
   if (!row) return { ok: false, code: 'NOT_FOUND' }
   let released
   try {
-    const snapshot = await readBankConfiguration(ctx.supabase, ctx.companyId, connectionId)
-    released = await disconnectBankConnection(ctx.supabase, ctx.companyId, ctx.userId, connectionId, snapshot.token)
+    const token = expectedToken ?? (await readBankConfiguration(ctx.supabase, ctx.companyId, connectionId)).token
+    released = await disconnectBankConnection(ctx.supabase, ctx.companyId, ctx.userId, connectionId, token)
   } catch (error) {
     return databaseFailure(error)
   }
 
-  // The local disconnect stands. Ending the consent at the bank is best
+  // The local disconnect stands. Ending the consents at the bank is best
   // effort; one the bank did not end stays on the row, because Connect keeps
   // counting it as the company's bank connection: the next attempt ends it.
   const connect = getBankFeedConnect()
-  if (released.session_id && row.bic && connect) {
-    const outcome = await endRemovedConsent(ctx, connect, row, released.session_id)
-    if (outcome === 'failed') await markUnendedConsent(ctx, row, released.session_id)
+  if (row.bic && connect) {
+    await endRemovedConsents(ctx, connect, row, consentsOf({ session_id: released.session_id, consent_attempt: row.consent_attempt }))
   }
-  await emitQuietly(ctx, {
-    type: 'bank_connection.revoked',
-    payload: { connectionId, bankName: released.bank_name, userId: ctx.userId, companyId: ctx.companyId },
-  })
+  const ended = { connectionId, bankName: released.bank_name, userId: ctx.userId, companyId: ctx.companyId }
+  await emitQuietly(ctx, supersededById
+    ? { type: 'bank_connection.superseded', payload: { ...ended, supersededById } }
+    : { type: 'bank_connection.revoked', payload: ended })
   return { ok: true, data: { connection_id: connectionId } }
+}
+
+/**
+ * The consents of every connection a person made, read before their account
+ * is erased (api/account/delete): the erasure removes the connections, clears
+ * their session_id and deletes the numbers the consents were created with,
+ * which ends nothing at the bank. The returned call ends them, for after the
+ * erasure has gone through. It names them on the removed rows before any bank
+ * is asked, so one it does not get to, or the bank does not end, is the daily
+ * retry's. Null when there is none, or no connector key to end it with.
+ */
+export async function prepareConsentEnds(userId: string, log: OperationContext['log']): Promise<(() => Promise<void>) | null> {
+  const connect = getBankFeedConnect()
+  if (!connect) return null
+  const supabase = createServiceClient()
+  type ErasedRow = UnendedConsentRow & Pick<Row, 'company_id' | 'session_id'>
+  const rows = await fetchAllRows<ErasedRow>(({ from, to }) =>
+    supabase
+      .from('bank_connections')
+      .select('id, company_id, bic, affiliated_aspsp_id, psu_type, session_id, consent_attempt')
+      .eq('user_id', userId)
+      .eq('aggregator', OPEN_PAYMENTS_AGGREGATOR)
+      .or(`session_id.not.is.null,${NAMES_UNENDED_CONSENT}`)
+      .order('id', { ascending: true })
+      .range(from, to),
+  )
+  if (rows.length === 0) return null
+  const contextOf = (row: ErasedRow): OperationContext => ({ supabase, companyId: row.company_id, userId, log })
+  // A party that cannot be read now is built at the end instead, without the number.
+  const held = await mapWithConcurrency(rows, CONSENT_END_CONCURRENCY, async (row) => ({
+    row,
+    party: await partyFor(contextOf(row), row, UNATTENDED_SIGNER, false).catch((error: unknown) => {
+      log.warn('consent end: the party was not read now; it is built at the end without the number', { connectionId: row.id, message: error instanceof Error ? error.message : String(error) })
+      return undefined
+    }),
+  }))
+  return async () => {
+    const removed = held.map(({ row, party }) => ({ row: asRemoved(row), party }))
+    await mapWithConcurrency(removed, CONSENT_END_CONCURRENCY, ({ row }) => nameUnendedConsents(contextOf(row), row, new Set(consentsOf(row))))
+    await mapWithConcurrency(removed, CONSENT_END_CONCURRENCY, ({ row, party }) => endUnendedConsents(contextOf(row), connect, row, party))
+  }
 }
 
 /** The connection as the dashboard shows it, for the routes that answer with one. */

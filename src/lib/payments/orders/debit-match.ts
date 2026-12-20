@@ -33,15 +33,11 @@
  * order (its end-to-end id, its payee, or its own OCR number or message).
  */
 
-import { addDaysIso } from '@/lib/dates/iso'
+import { debitInExecutionWindow } from '@/lib/dates/debit-window'
 import { roundOre } from '@/lib/money'
 import type { Transaction } from '@/types'
 import type { PaymentOrderStatus } from './status'
 import type { PaymentOrderRow } from './types'
-
-/** Days before and after requested_execution_date a debit may land on and still be the order's. */
-export const DEBIT_WINDOW_DAYS_BEFORE = 1
-export const DEBIT_WINDOW_DAYS_AFTER = 3
 
 /**
  * The bank feeds whose debits may move a payment order without a person: rows
@@ -146,14 +142,6 @@ function sameAmount(debit: OrderDebit, order: DebitMatchCandidate): boolean {
 
 function sameAccount(debit: OrderDebit, order: DebitMatchCandidate): boolean {
   return debit.cash_account_id == null || debit.cash_account_id === order.cash_account_id
-}
-
-/** Whether the debit's booking date or value date lies in the order's execution window. */
-export function debitInExecutionWindow(debit: OrderDebit, order: Pick<DebitMatchCandidate, 'requested_execution_date'>): boolean {
-  const from = addDaysIso(order.requested_execution_date, -DEBIT_WINDOW_DAYS_BEFORE)
-  const to = addDaysIso(order.requested_execution_date, DEBIT_WINDOW_DAYS_AFTER)
-  const inWindow = (day: string | null | undefined) => Boolean(day) && (day as string) >= from && (day as string) <= to
-  return inWindow(debit.date) || inWindow(debit.value_date)
 }
 
 /**
@@ -332,12 +320,19 @@ function debitNamesPayeeAccount(debit: OrderDebit, order: DebitLinkCandidate): b
   return [debit.description, debit.reference].some((text) => containsGiroNumber(text, account))
 }
 
-/** What in the debit names this order besides its amount, or null when nothing does. */
+/**
+ * What in the debit names this order besides its amount, or null when nothing
+ * does. An utlägg payment's message is never enough: it is a person's own
+ * words ('Utlägg' unless they write another), which a transfer typed into the
+ * online bank may carry as well, and its debit books the claims paid
+ * (lib/expenses/bank-payment-debit.ts). Only the end-to-end id or the payee
+ * names it; a debit with neither is booked by a person.
+ */
 export function debitLinkEvidence(debit: OrderDebit, order: DebitLinkCandidate): DebitLinkBasis | null {
   const endToEndId = debit.end_to_end_id?.trim().toLowerCase() ?? ''
   if (endToEndId && endToEndId === order.end_to_end_id.toLowerCase()) return 'end_to_end_id'
   if (debitNamesPayee(debit, order) || debitNamesPayeeAccount(debit, order)) return 'payee'
-  if (debitCarriesReference(debit, order.reference)) return 'reference'
+  if (order.purpose !== 'expense_payout' && debitCarriesReference(debit, order.reference)) return 'reference'
   return null
 }
 

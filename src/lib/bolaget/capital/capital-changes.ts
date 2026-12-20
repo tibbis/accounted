@@ -26,15 +26,21 @@
  */
 import { resolvePrimaryBankAccount } from '@/lib/bookkeeping/settlement-account'
 import { addDaysIso, addMonthsIso, todayIsoStockholm } from '@/lib/dates/iso'
-import { roundOre } from '@/lib/money'
+import { dbError } from '@/lib/errors/db-error'
+import { multiplyOre, roundOre } from '@/lib/money'
+import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib/operations/types'
 import { checkPartyRef, type PartyRef } from '../people'
 import { registerShareEvent } from '../share-register'
 import { completeCapitalDeadlines, upsertCapitalDeadline } from './deadlines'
-import { fondemissionLines, minskningLines, nyemissionPaymentLines, nyemissionRegistrationLines, postCapitalEntry, type CapitalLine } from './postings'
+import { fondemissionLines, minskningLines, nyemissionPaymentLines, nyemissionRegistrationLines, type CapitalLine } from './postings'
+import { repaymentReportingSv, repaymentReportingWarning } from './repayment-reporting'
+import { postStep, releaseUnpostedStep, stepInLedger, stepRefusal, unnamedVouchers, unpostedEntries, wroteRow, type StepName } from './steps'
 import {
   CAPITAL_CHANGE_LABELS_SV,
   minskningTargetAccount,
+  SHARE_CAPITAL_ACCOUNT,
+  UNREGISTERED_SHARE_CAPITAL_ACCOUNT,
   type CapitalChangeKind,
   type CapitalChangeStatus,
   type CapitalDecidedBy,
@@ -78,8 +84,16 @@ export interface CapitalChangeRow {
   status: CapitalChangeStatus
   note: string | null
   created_at: string
+  updated_at: string
+  /** The step a booking has claimed and not yet named a verifikat for. */
+  booking_claim: CapitalStep | null
 }
 
+/** payment: a nyemission's subscription money; registration: Bolagsverket registered the decision. */
+export type CapitalStep = 'payment' | 'registration'
+
+const CHANGE_COLUMNS =
+  'id, kind, decided_on, decided_by, decision_id, document_id, share_class_id, share_count, share_capital_amount, price_per_share, premium_amount, premium_bound_amount, subscription_start, subscription_end, source_account, purpose, target_account, allotments, registered_on, stamma_approved_on, payment_entry_id, registration_entry_id, status, note, created_at, updated_at, booking_claim'
 
 function normalise(row: Record<string, unknown>): CapitalChangeRow {
   const num = (v: unknown) => (v === null || v === undefined ? null : Number(v))
@@ -94,21 +108,75 @@ function normalise(row: Record<string, unknown>): CapitalChangeRow {
   }
 }
 
+/** The changes as their posted verifikat leave them: a step that posted nothing is not done. */
 export async function loadCapitalChanges(ctx: OperationContext): Promise<CapitalChangeRow[]> {
-  const { data, error } = await ctx.supabase.from('capital_changes').select('id, kind, decided_on, decided_by, decision_id, document_id, share_class_id, share_count, share_capital_amount, price_per_share, premium_amount, premium_bound_amount, subscription_start, subscription_end, source_account, purpose, target_account, allotments, registered_on, stamma_approved_on, payment_entry_id, registration_entry_id, status, note, created_at').eq('company_id', ctx.companyId).order('decided_on', { ascending: false })
+  const { data, error } = await ctx.supabase.from('capital_changes').select(CHANGE_COLUMNS).eq('company_id', ctx.companyId).order('decided_on', { ascending: false })
   if (error) throw new Error(`capital_changes read failed: ${error.message}`)
-  return ((data ?? []) as Record<string, unknown>[]).map(normalise)
+  const changes = ((data ?? []) as Record<string, unknown>[]).map(normalise)
+  const unposted = await unpostedEntries(ctx.supabase, ctx.companyId, changes.flatMap((c) => [c.payment_entry_id, c.registration_entry_id]))
+  return changes.map((c) => {
+    const step = unpostedStep(c, unposted)
+    return step ? withoutStep(c, step.step) : c
+  })
 }
 
 async function loadCapitalChange(ctx: OperationContext, id: string): Promise<CapitalChangeRow | null> {
-  const { data, error } = await ctx.supabase.from('capital_changes').select('id, kind, decided_on, decided_by, decision_id, document_id, share_class_id, share_count, share_capital_amount, price_per_share, premium_amount, premium_bound_amount, subscription_start, subscription_end, source_account, purpose, target_account, allotments, registered_on, stamma_approved_on, payment_entry_id, registration_entry_id, status, note, created_at').eq('company_id', ctx.companyId).eq('id', id).maybeSingle()
+  const { data, error } = await ctx.supabase.from('capital_changes').select(CHANGE_COLUMNS).eq('company_id', ctx.companyId).eq('id', id).maybeSingle()
   if (error) throw new Error(`capital_changes read failed: ${error.message}`)
   return data ? normalise(data as Record<string, unknown>) : null
 }
 
+// ── A step and its verifikat (steps.ts) ─────────────────────────────
+
+/** The step a change has claimed that has no posted verifikat, and its draft. */
+function unpostedStep(change: CapitalChangeRow, unposted: ReadonlySet<string>): { step: CapitalStep; draftId: string | null } | null {
+  if (change.registration_entry_id && unposted.has(change.registration_entry_id)) return { step: 'registration', draftId: change.registration_entry_id }
+  if (change.payment_entry_id && unposted.has(change.payment_entry_id)) return { step: 'payment', draftId: change.payment_entry_id }
+  return change.booking_claim ? { step: change.booking_claim, draftId: null } : null
+}
+
+const withoutStep = (change: CapitalChangeRow, step: CapitalStep): CapitalChangeRow =>
+  step === 'payment'
+    ? { ...change, payment_entry_id: null, booking_claim: null }
+    : { ...change, registration_entry_id: null, registered_on: null, status: 'decided', booking_claim: null }
+
+/** Moves a claimed step back, when it names the draft given (null: none yet). */
+function takeStepBack(ctx: OperationContext, changeId: string, step: CapitalStep, draftId: string | null) {
+  const changes = ctx.supabase.from('capital_changes')
+  const undone =
+    step === 'payment'
+      ? changes.update({ payment_entry_id: null, booking_claim: null }).eq('company_id', ctx.companyId).eq('id', changeId)
+      : changes.update({ registration_entry_id: null, registered_on: null, status: 'decided', booking_claim: null }).eq('company_id', ctx.companyId).eq('id', changeId)
+  const column = step === 'payment' ? 'payment_entry_id' : 'registration_entry_id'
+  return draftId === null ? undone.eq('booking_claim', step).is(column, null) : undone.eq(column, draftId)
+}
+
+const stepName = (step: CapitalStep): StepName =>
+  step === 'payment' ? { sv: 'Inbetalningen', en: 'The payment' } : { sv: 'Registreringen', en: 'The registration' }
+
+/** The verifikat text of a step, up to the date a registration adds. */
+const stepText = (change: CapitalChangeRow, step: CapitalStep) => `${CAPITAL_CHANGE_LABELS_SV[change.kind]}: ${step === 'payment' ? 'inbetalning' : 'registrerad'}`
+
+/** Posted verifikat that may be a step of a change, though no change names them: its text, and its amount on the aktiekapital account. */
+function unnamedSteps(ctx: OperationContext, change: CapitalChangeRow, step: CapitalStep): Promise<string[]> {
+  return unnamedVouchers(ctx, {
+    account: step === 'payment' ? UNREGISTERED_SHARE_CAPITAL_ACCOUNT : SHARE_CAPITAL_ACCOUNT,
+    side: step === 'registration' && change.kind === 'minskning' ? 'debit' : 'credit',
+    since: change.created_at,
+    isLike: (v) => roundOre(v.amount) === roundOre(change.share_capital_amount) && Boolean(v.description?.startsWith(stepText(change, step))),
+    named: async () => {
+      const rows = await fetchAllRows<{ payment_entry_id: string | null; registration_entry_id: string | null }>(({ from, to }) =>
+        ctx.supabase.from('capital_changes').select('id, payment_entry_id, registration_entry_id').eq('company_id', ctx.companyId).order('id').range(from, to),
+      )
+      return new Set(rows.flatMap((r) => [r.payment_entry_id, r.registration_entry_id]).filter((id): id is string => Boolean(id)))
+    },
+  })
+}
+
 /** Kvotvärde from the company settings (aktiekapital / antal aktier), or null when either is missing. */
 async function quotaValue(ctx: OperationContext): Promise<number | null> {
-  const { data } = await ctx.supabase.from('company_settings').select('aktiekapital, antal_aktier').eq('company_id', ctx.companyId).maybeSingle()
+  const { data, error } = await ctx.supabase.from('company_settings').select('aktiekapital, antal_aktier').eq('company_id', ctx.companyId).maybeSingle()
+  if (error) throw dbError(error, 'company_settings read failed')
   const row = data as { aktiekapital: number | string | null; antal_aktier: number | string | null } | null
   const capital = Number(row?.aktiekapital ?? 0)
   const shares = Number(row?.antal_aktier ?? 0)
@@ -221,7 +289,7 @@ export async function createCapitalChange(
   if (input.kind === 'nyemission') {
     if (input.share_count < 1) return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'En nyemission ger ut minst en aktie.' }
     if (!(input.price_per_share && input.price_per_share > 0)) return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'Ange teckningskursen per aktie.' }
-    const paid = roundOre(input.price_per_share * input.share_count)
+    const paid = multiplyOre(input.price_per_share, input.share_count)
     if (paid < capital) {
       return { ok: false, code: 'VALIDATION_ERROR', messageSv: 'Teckningskursen kan inte vara lägre än kvotvärdet.' }
     }
@@ -272,6 +340,8 @@ export async function createCapitalChange(
       'Aktier som dras in stryks ur aktieboken genast när minskningen registrerats (20 kap. 21 § ABL), under Aktiebok.',
       'Cancelled shares are struck from the share register as soon as the reduction is registered (ABL 20:21).',
     ))
+    // The repayment is reported to Skatteverket (KU31 or KU32), which Accounted does not do yet.
+    if (input.purpose === 'aterbetalning') warnings.push(repaymentReportingWarning(input.share_count))
   }
   const source = input.kind === 'fondemission' ? input.source_account ?? '2091' : null
   const target = input.kind === 'minskning' && input.purpose ? minskningTargetAccount(input.purpose) : null
@@ -282,7 +352,7 @@ export async function createCapitalChange(
   if (approvedOn && allotments.length > 0 && allottedOn < approvedOn && approvedOn > input.decided_on) {
     return { ok: false, code: 'CAPITAL_BOARD_APPROVAL_MISSING', messageSv: `Aktierna kan inte föras in i aktieboken före stämmans godkännande ${approvedOn} (13 kap. 32 § ABL).` }
   }
-  const priceTotal = (count: number) => roundOre((input.price_per_share ?? 0) * count)
+  const priceTotal = (count: number) => multiplyOre(input.price_per_share ?? 0, count)
   for (const a of allotments) {
     const check = await registerShareEvent(
       ctx,
@@ -377,8 +447,7 @@ export async function createCapitalChange(
 
 export interface BookCapitalChangeInput {
   capital_change_id: string
-  /** payment: a nyemission's subscription money; registration: Bolagsverket registered the decision. */
-  step: 'payment' | 'registration'
+  step: CapitalStep
   /** The day the money came in, or the registration day. */
   date: string
   bank_account?: string | null
@@ -386,7 +455,7 @@ export interface BookCapitalChangeInput {
 
 export interface CapitalChangeBooked {
   capital_change_id: string
-  step: 'payment' | 'registration'
+  step: CapitalStep
   journal_entry_id: string
   status: CapitalChangeStatus
 }
@@ -396,8 +465,25 @@ export async function bookCapitalChange(
   input: BookCapitalChangeInput,
   { dryRun }: { dryRun: boolean },
 ): Promise<OperationOutcome<CapitalChangeBooked>> {
-  const change = await loadCapitalChange(ctx, input.capital_change_id)
-  if (!change) return { ok: false, code: 'CAPITAL_CHANGE_NOT_FOUND' }
+  const loaded = await loadCapitalChange(ctx, input.capital_change_id)
+  if (!loaded) return { ok: false, code: 'CAPITAL_CHANGE_NOT_FOUND' }
+  const unposted = unpostedStep(loaded, await unpostedEntries(ctx.supabase, ctx.companyId, [loaded.payment_entry_id, loaded.registration_entry_id]))
+  if (unposted) {
+    const why = await releaseUnpostedStep(
+      ctx,
+      {
+        table: 'capital_changes',
+        id: loaded.id,
+        draftId: unposted.draftId,
+        updatedAt: loaded.updated_at,
+        vouchers: () => unnamedSteps(ctx, loaded, unposted.step),
+        takeBack: () => takeStepBack(ctx, loaded.id, unposted.step, unposted.draftId).eq('updated_at', loaded.updated_at).select('id'),
+      },
+      dryRun,
+    )
+    if (why) return stepRefusal(stepName(unposted.step), why)
+  }
+  const change = unposted ? withoutStep(loaded, unposted.step) : loaded
   if (change.status !== 'decided') return { ok: false, code: 'CAPITAL_CHANGE_STATUS_INVALID', details: { status: change.status } }
   if (input.date > todayIsoStockholm()) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Datumet kan inte ligga i framtiden.' }
   if (input.date < change.decided_on) return { ok: false, code: 'BOLAGET_DATES_INVALID', messageSv: 'Datumet kan inte ligga före beslutet.' }
@@ -420,6 +506,13 @@ export async function bookCapitalChange(
           : minskningLines(change.target_account ?? '2091', change.share_capital_amount)
   }
 
+  if (unposted?.step !== input.step) {
+    const vouchers = await unnamedSteps(ctx, change, input.step)
+    if (vouchers.length > 0) return stepInLedger(stepName(input.step), vouchers)
+  }
+
+  // A registered minskning för återbetalning is paid to the holders and reported to Skatteverket, which Accounted does not do yet.
+  const repayment = input.step === 'registration' && change.kind === 'minskning' && change.purpose === 'aterbetalning'
   if (dryRun) {
     return {
       ok: true,
@@ -430,7 +523,7 @@ export async function bookCapitalChange(
         step: input.step,
         entry_date: input.date,
         lines: lines.map((l) => ({ account_number: l.account_number, debit: l.debit_amount, credit: l.credit_amount })),
-        warnings: [],
+        warnings: repayment ? [repaymentReportingSv(change.share_count)] : [],
       },
     }
   }
@@ -445,51 +538,41 @@ export async function bookCapitalChange(
     .eq('status', 'decided')
     .is('booking_claim', null)
     .is(entryColumn, null)
-    .select('id')
-  if (claim.error) throw new Error(`capital_changes update failed: ${claim.error.message}`)
-  if (!Array.isArray(claim.data) || claim.data.length === 0) {
+    .select('updated_at')
+  if (!wroteRow('capital_changes', claim)) {
     return { ok: false, code: 'CAPITAL_CHANGE_STATUS_INVALID', messageSv: 'Kapitaländringen bokförs redan, eller är redan bokförd.' }
   }
-  const label = CAPITAL_CHANGE_LABELS_SV[change.kind]
-  let entry: { id: string }
-  try {
-    entry = await postCapitalEntry({
-      supabase: ctx.supabase,
-      companyId: ctx.companyId,
-      userId: ctx.userId,
+  const claimedAt = (claim.data as Array<{ updated_at: string }>)[0]!.updated_at
+  const entry = await postStep(ctx, {
+    table: 'capital_changes',
+    id: change.id,
+    entry: {
       entryDate: input.date,
-      description: input.step === 'payment' ? `${label}: inbetalning` : `${label}: registrerad ${input.date}`,
+      description: input.step === 'payment' ? stepText(change, 'payment') : `${stepText(change, 'registration')} ${input.date}`,
       lines,
       category: null,
-      pendingOperationId: ctx.pendingOperationId ?? null,
-    })
-  } catch (error) {
-    // Nothing was posted: release the claim, then let the engine's refusal reach the caller.
-    const release = await ctx.supabase
-      .from('capital_changes')
-      .update({ booking_claim: null })
-      .eq('company_id', ctx.companyId)
-      .eq('id', change.id)
-      .eq('booking_claim', input.step)
-      .is(entryColumn, null)
-    if (release.error) ctx.log.error('[bolaget] capital change claim not released', new Error(release.error.message), { companyId: ctx.companyId, capitalChangeId: change.id })
-    throw error
-  }
-  const { error } =
-    input.step === 'payment'
-      ? await ctx.supabase.from('capital_changes').update({ payment_entry_id: entry.id, booking_claim: null }).eq('company_id', ctx.companyId).eq('id', change.id)
-      : await ctx.supabase
-          .from('capital_changes')
-          .update({ registration_entry_id: entry.id, registered_on: input.date, status: 'registered', booking_claim: null })
-          .eq('company_id', ctx.companyId)
-          .eq('id', change.id)
-  if (error) {
-    ctx.log.error('[bolaget] capital change booked but not marked', new Error(error.message), { companyId: ctx.companyId, capitalChangeId: change.id })
-    return { ok: false, code: 'CAPITAL_CHANGE_UPDATE_FAILED', partialPostedIds: { journal_entry_id: entry.id } }
-  }
+    },
+    // Named in the state the change has when the step is done.
+    name: (draftId) =>
+      (input.step === 'payment'
+        ? ctx.supabase.from('capital_changes').update({ payment_entry_id: draftId, booking_claim: null })
+        : ctx.supabase.from('capital_changes').update({ registration_entry_id: draftId, registered_on: input.date, status: 'registered', booking_claim: null })
+      )
+        .eq('company_id', ctx.companyId)
+        .eq('id', change.id)
+        .eq('booking_claim', input.step)
+        .eq('updated_at', claimedAt)
+        .select('id'),
+    takeBack: (draftId) => {
+      const back = takeStepBack(ctx, change.id, input.step, draftId)
+      return (draftId === null ? back.eq('updated_at', claimedAt) : back).select('id')
+    },
+  })
+  if (!entry) return { ok: false, code: 'CAPITAL_STEP_IN_PROGRESS' }
   if (input.step === 'registration') await completeCapitalDeadlines(ctx, `bolaget:capital:${change.id}:registration`)
   return {
     ok: true,
     data: { capital_change_id: change.id, step: input.step, journal_entry_id: entry.id, status: input.step === 'registration' ? 'registered' : 'decided' },
+    ...(repayment ? { warnings: [repaymentReportingWarning(change.share_count)] } : {}),
   }
 }

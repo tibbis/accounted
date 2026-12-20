@@ -232,6 +232,26 @@ describe('TIC lookup route', () => {
     expect(data.companyName).toBe('Test AB')
   })
 
+  it('returns the SNI 2025 codes when the document also lists the old SNI 2007 ones', async () => {
+    // A company that changed its codes after SNI 2025 replaced SNI 2007:
+    // Lens keeps the 2007 list as registered beside the current 2025 list.
+    mockSearch.mockResolvedValue({
+      ...mockDoc,
+      sniCodes: [
+        { rank: 1, sni_2007Code: '62010', sni_2007Name: 'Dataprogrammering', sni_2007Section: 'J' },
+        { rank: 2, sni_2025Code: '85510', sni_2025Name: 'Sport- och fritidsutbildning', sni_2025Section: 'Q' },
+        { rank: 1, sni_2025Code: '62100', sni_2025Name: 'Dataprogrammering', sni_2025Section: 'K' },
+      ],
+    })
+
+    const res = await lookupHandler(makeRequest('556036-0793'))
+    const { data } = await res.json()
+    expect(data.sniCodes).toEqual([
+      { code: '62100', name: 'Dataprogrammering' },
+      { code: '85510', name: 'Sport- och fritidsutbildning' },
+    ])
+  })
+
   it('handles missing optional fields gracefully', async () => {
     mockSearch.mockResolvedValue({
       ...mockDoc,
@@ -268,6 +288,55 @@ describe('TIC lookup route', () => {
     const res = await lookupHandler(makeRequest('556036-0793'))
     const { data } = await res.json()
     expect(data.isCeased).toBe(false)
+  })
+
+  // SCB's "Är ej längre verksam": no F-skatt, no moms, not an employer. The
+  // company is still registered at Bolagsverket and still keeps books.
+  it.each(['isNoLongerActive', 'hasNeverBeenActive'])(
+    'says a company SCB marks %s lacks tax registrations, not that it is struck off',
+    async (activityStatus) => {
+      mockSearch.mockResolvedValue({
+        ...mockDoc,
+        isCeased: false,
+        activityStatus,
+        isRegisteredForFTax: false,
+        isRegisteredForVAT: false,
+        isRegisteredForPayroll: false,
+      })
+
+      const { data } = await (await lookupHandler(makeRequest('556036-0793'))).json()
+      expect(data.isCeased).toBe(false)
+      expect(data.lacksTaxRegistrations).toBe(true)
+    },
+  )
+
+  it('does not say a company lacks tax registrations next to one the register names', async () => {
+    mockSearch.mockResolvedValue({
+      ...mockDoc,
+      activityStatus: 'isNoLongerActive',
+      isRegisteredForFTax: false,
+      isRegisteredForVAT: false,
+      isRegisteredForPayroll: true,
+    })
+    const employer = await (await lookupHandler(makeRequest('556036-0793'))).json()
+    expect(employer.data.lacksTaxRegistrations).toBe(false)
+
+    mockSearch.mockResolvedValue(mockDoc)
+    const active = await (await lookupHandler(makeRequest('556036-0793'))).json()
+    expect(active.data.lacksTaxRegistrations).toBe(false)
+  })
+
+  it('claims neither when the register gives no state', async () => {
+    mockSearch.mockResolvedValue({
+      ...mockDoc,
+      isCeased: undefined,
+      activityStatus: undefined,
+      isRegisteredForFTax: undefined,
+      isRegisteredForVAT: undefined,
+    })
+    const { data } = await (await lookupHandler(makeRequest('556036-0793'))).json()
+    expect(data.isCeased).toBe(false)
+    expect(data.lacksTaxRegistrations).toBe(false)
   })
 
   it('returns 503 when TIC is not configured', async () => {

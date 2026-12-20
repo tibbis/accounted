@@ -19,6 +19,11 @@ vi.mock('@/lib/reports/trial-balance', () => ({
 vi.mock('@/lib/bokslut/tax-provision/tax-adjustment-service', () => ({
   // INK2S 4.9 (lib/bokslut/assets/building-tax-service): no buildings here.
   loadBuildingTaxAdjustment: vi.fn(async () => ({ net: 0, lines: [], warnings: [] })),
+  // INK2S 4.17 and 4.18: no buildings or markanläggningar either.
+  loadAccumulatedTaxDeductions: vi.fn(async () => ({
+    buildings: { amount: 0, assets: [], withoutPlan: [] },
+    landImprovements: { amount: 0, assets: [], withoutPlan: [] },
+  })),
   loadTaxAdjustmentSnapshot: vi.fn(),
 }))
 
@@ -66,7 +71,7 @@ function makeSupabase(entityType: 'aktiebolag' | 'enskild_firma') {
 
   function chain(result: unknown): Record<string, unknown> {
     const c: Record<string, unknown> = {}
-    for (const m of ['select', 'eq', 'in', 'gte', 'lte', 'lt', 'neq', 'or', 'order', 'limit', 'contains']) {
+    for (const m of ['select', 'eq', 'in', 'gte', 'lte', 'lt', 'neq', 'or', 'order', 'limit', 'contains', 'not']) {
       c[m] = () => c
     }
     c.single = async () => result

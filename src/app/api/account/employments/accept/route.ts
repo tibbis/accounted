@@ -11,11 +11,14 @@ import { acceptEmployeeLogin } from '@/lib/salary/employee-logins'
 const log = createLogger('api/account/employments/accept')
 
 /**
- * POST /api/account/employments/accept { token }: accept the employer's
- * invite to report absence, as the signed-in account. The account's email
- * must be the invited one; the token is used once (acceptEmployeeLogin).
- * Accepting makes no company membership: it links the account to one
- * employees row and nothing else.
+ * POST /api/account/employments/accept { token }: accept the company's
+ * invite to report through one's own login, as the signed-in account. The
+ * account must be the invited person's, by the invited email or, for an
+ * employee, by a BankID identity with their personnummer; the token is used
+ * once (acceptEmployeeLogin). Accepting makes no company membership: it links
+ * the account to one employees row, or to one person who only reports
+ * expenses, and nothing else. Each link given is logged with its id and
+ * the proof it was given on (email or bankid), and nothing of the person.
  */
 export async function POST(request: Request) {
   const auth = await requireAuth()
@@ -33,5 +36,6 @@ export async function POST(request: Request) {
     userEmail: auth.user.email,
   })
   if (!result.ok) return errorResponseFromCode(result.code, log)
+  log.info('employee login accepted', { loginId: result.data.loginId, proof: result.data.proof })
   return NextResponse.json({ data: { id: result.data.loginId } }, { headers: PRIVATE_NO_STORE_HEADERS })
 }

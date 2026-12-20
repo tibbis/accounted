@@ -12,22 +12,9 @@ import {
   isBolagsverketEnvironment,
   bolagsverketErrorDetail,
 } from './lib/client'
-import {
-  ACTIVE_SUBMISSION_STATUSES,
-  applyHandelse,
-  BolagsverketSubmissionError,
-  checkArsredovisningFilable,
-  checkFilingPreflight,
-  ensureSubscription,
-  handleWebhook,
-  loadVersionSignatureEvidence,
-  MAX_HANDLING_BYTES,
-  getOrgnr,
-  settleStaleSending,
-  submitArsredovisning,
-  submitRevisionsberattelse,
-  type SubmitResult,
-} from './lib/submission-service'
+import { BolagsverketSubmissionError, MAX_HANDLING_BYTES } from './lib/submission-error'
+import type { SubmitResult } from './lib/submission-service'
+import { ACTIVE_SUBMISSION_STATUSES } from '@/lib/bokslut/arsredovisning/bolagsverket-submissions'
 import type { BolagsverketEnvironment, HandelseMeddelande } from './types'
 import { stockholmYearMonth } from '@/lib/dates/iso'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
@@ -62,6 +49,21 @@ import type {
  * Self-hosted installs without a certificate can skip this extension entirely
  * and file manually with the downloaded .xhtml.
  */
+
+// lib/init registers every extension for every route that emits an event or
+// reads a registry (an MCP call among them), and the submission flow brings
+// the iXBRL generator and its taxonomies: the largest part of what loading
+// this extension would cost. Load it on the first call that needs it instead;
+// concurrent callers share one import, a failed one is retried.
+type SubmissionService = typeof import('./lib/submission-service')
+let submissionServiceModule: Promise<SubmissionService> | null = null
+function submissionService(): Promise<SubmissionService> {
+  submissionServiceModule ??= import('./lib/submission-service').catch((err: unknown) => {
+    submissionServiceModule = null
+    throw err
+  })
+  return submissionServiceModule
+}
 
 /** Roles allowed to file/poll: the dispatcher itself only authenticates. */
 const WRITE_ROLES = new Set(['owner', 'admin', 'member'])
@@ -325,6 +327,7 @@ async function submitParsedArsredovisning(ctx: FilingContext, parsed: SubmitBody
     )
   }
   const client = await clientFor(ctx)
+  const { submitArsredovisning } = await submissionService()
   return submitArsredovisning(
     { supabase: ctx.supabase, client, appUrl, log: ctx.log },
     {
@@ -395,6 +398,7 @@ const filingServices: BolagsverketFilingServices = {
         fiscalPeriodId: input.fiscal_period_id,
         annualReportVersionId: input.annual_report_version_id,
       }
+      const { checkArsredovisningFilable, checkFilingPreflight, loadVersionSignatureEvidence } = await submissionService()
       const { versionRow } = await checkArsredovisningFilable(ctx.supabase, params)
       const signatures = await loadVersionSignatureEvidence(ctx.supabase, params)
       await checkFilingPreflight(ctx.supabase, params, versionRow, signatures)
@@ -429,6 +433,96 @@ const PollSchema = z.object({
   fromtidpunkt: z.string().optional(),
 })
 
+/**
+ * Fetch the händelser Bolagsverket kept for the company (~1 year, GUIDE
+ * §5.4.4), in case webhook deliveries were missed, and apply them to its
+ * filings. Bolagsverket keeps only the händelser a subscription asked for,
+ * so while a filing of the company's is still open with it, a company without
+ * one (its creation after the upload failed) gets it here first, through the
+ * path the upload uses, and one that has run out is renewed. With nothing
+ * open, Bolagsverket is asked for no subscription. Answers how many were
+ * applied; throws when they could not be read.
+ */
+async function pollHandelser(
+  ctx: ExtensionContext,
+  client: BolagsverketClient,
+  orgnr: string,
+  fromtidpunkt: string | undefined,
+): Promise<number> {
+  const { data: sub } = await ctx.supabase
+    .from('bolagsverket_subscriptions')
+    .select('url, expires_at')
+    .eq('company_id', ctx.companyId)
+    .eq('orgnr', orgnr)
+    .eq('environment', client.environment)
+    .maybeSingle()
+  // Bolagsverket drops a subscription after six months: while a filing
+  // is open, one that has run out is renewed like a missing one.
+  const subscription = sub as { url: string; expires_at: string | null } | null
+  let subscriptionUrl =
+    subscription && !(subscription.expires_at && Date.parse(subscription.expires_at) <= Date.now())
+      ? subscription.url
+      : null
+  if (!subscriptionUrl) {
+    const { data: openRows, error: openError } = await ctx.supabase
+      .from('arsredovisning_submissions')
+      .select('id')
+      .eq('company_id', ctx.companyId)
+      .eq('environment', client.environment)
+      .in('status', [...ACTIVE_SUBMISSION_STATUSES])
+      .limit(1)
+    if (openError) {
+      ctx.log.warn('could not tell whether a filing is open with Bolagsverket: asking for no subscription', {
+        companyId: ctx.companyId,
+        dbError: openError.message,
+      })
+    }
+    const open = !openError && ((openRows as Array<{ id: string }> | null) ?? []).length > 0
+    if (open) {
+      const appUrl = appUrlOrNull()
+      if (!appUrl && !subscription) {
+        throw new BolagsverketSubmissionError(
+          'BOLAGSVERKET_CONFIG_MISSING',
+          'NEXT_PUBLIC_APP_URL is missing or not an absolute URL',
+          { missing: 'NEXT_PUBLIC_APP_URL' },
+        )
+      }
+      if (appUrl) {
+        try {
+          const { ensureSubscription } = await submissionService()
+          subscriptionUrl = (
+            await ensureSubscription({ supabase: ctx.supabase, client, appUrl, log: ctx.log }, ctx.companyId, ctx.userId, orgnr)
+          ).url
+        } catch (err) {
+          // A run-out subscription that could not be renewed is polled as it
+          // stands; a missing one leaves nothing to poll with.
+          if (!subscription) throw err
+          ctx.log.warn('could not renew the Bolagsverket subscription: polling with the stored one', {
+            companyId: ctx.companyId,
+            ...bolagsverketErrorDetail(err),
+          })
+        }
+      }
+    }
+    subscriptionUrl ??= subscription?.url ?? null
+    // Nothing open and nothing subscribed: nothing for Bolagsverket to report.
+    if (!subscriptionUrl) return 0
+  }
+  const svar = await client.hamtaHandelser({
+    url: subscriptionUrl,
+    orgnr: [orgnr],
+    ...(fromtidpunkt ? { fromtidpunkt } : {}),
+  })
+  // In the order Bolagsverket numbered them (nr, per company), so a
+  // registrerad listed before its inkommen still lands last.
+  const meddelanden = [...(svar.meddelanden ?? [])].sort((a, b) => a.nr - b.nr)
+  const { applyHandelse } = await submissionService()
+  for (const message of meddelanden) {
+    await applyHandelse(ctx.supabase, message, [ctx.companyId], ctx.log, [client.environment])
+  }
+  return meddelanden.length
+}
+
 export const bolagsverketExtension: Extension = {
   id: 'bolagsverket',
   name: 'Bolagsverket: digital årsredovisning',
@@ -462,6 +556,7 @@ export const bolagsverketExtension: Extension = {
       handler: async (_request, ctx) => {
         try {
           const client = await clientFor(ctx)
+          const { getOrgnr } = await submissionService()
           const orgnr = await getOrgnr(ctx.supabase, ctx.companyId)
           const data = await client.getGrunduppgifter(orgnr)
           return NextResponse.json({ data })
@@ -476,6 +571,7 @@ export const bolagsverketExtension: Extension = {
       handler: async (_request, ctx) => {
         try {
           const client = await clientFor(ctx)
+          const { getOrgnr } = await submissionService()
           const orgnr = await getOrgnr(ctx.supabase, ctx.companyId)
           const data = await client.getArendestatus(orgnr)
           return NextResponse.json({ data })
@@ -492,6 +588,7 @@ export const bolagsverketExtension: Extension = {
         const fiscalPeriodId = url.searchParams.get('fiscal_period_id')
         // A sending whose request was cut off reads as unknown, never as a
         // filing still on its way.
+        const { settleStaleSending } = await submissionService()
         await settleStaleSending(ctx.supabase, ctx.companyId, ctx.log)
         let query = ctx.supabase
           .from('arsredovisning_submissions')
@@ -572,6 +669,7 @@ export const bolagsverketExtension: Extension = {
         }
         try {
           const client = await clientFor(ctx)
+          const { submitRevisionsberattelse } = await submissionService()
           const result = await submitRevisionsberattelse(
             { supabase: ctx.supabase, client, appUrl, log: ctx.log },
             {
@@ -611,9 +709,11 @@ export const bolagsverketExtension: Extension = {
         try {
           message = (await request.json()) as HandelseMeddelande
         } catch {
+          // Not JSON: refused as such, before anything is read or written.
           return NextResponse.json({ ok: false, reason: 'invalid json' }, { status: 400 })
         }
         const serviceClient = createServiceClientNoCookies()
+        const { handleWebhook } = await submissionService()
         const result = await handleWebhook(
           serviceClient,
           message,
@@ -624,13 +724,12 @@ export const bolagsverketExtension: Extension = {
       },
     },
     {
-      // Polling fallback: fetch händelser kept by Bolagsverket (~1 year) in
-      // case webhook deliveries were missed (GUIDE §5.4.4). Bolagsverket keeps
-      // only the händelser a subscription asked for, so while a filing of the
-      // company's is still open with it, a company without one (its creation
-      // after the upload failed) gets it here first, through the path the
-      // upload uses, and one that has run out is renewed. With nothing open,
-      // Bolagsverket is asked for no subscription.
+      // The status refresh: two reads of Bolagsverket that do not need each
+      // other. The händelser of the company's subscription (pollHandelser)
+      // move its filings; its latest ärende (GUIDE §5.2.2) needs no
+      // subscription and names no document, so it moves nothing and is
+      // answered as it is. What Bolagsverket refuses of one, such as the
+      // subscription, never hides the other.
       method: 'POST',
       path: '/poll-events',
       handler: async (request, ctx) => {
@@ -643,86 +742,36 @@ export const bolagsverketExtension: Extension = {
           parsed = {}
         }
         try {
+          const { getOrgnr, settleStaleSending } = await submissionService()
           await settleStaleSending(ctx.supabase, ctx.companyId, ctx.log)
           const client = await clientFor(ctx)
           const orgnr = await getOrgnr(ctx.supabase, ctx.companyId)
-          const { data: sub } = await ctx.supabase
-            .from('bolagsverket_subscriptions')
-            .select('url, expires_at')
-            .eq('company_id', ctx.companyId)
-            .eq('orgnr', orgnr)
-            .eq('environment', client.environment)
-            .maybeSingle()
-          // Bolagsverket drops a subscription after six months: while a filing
-          // is open, one that has run out is renewed like a missing one.
-          const subscription = sub as { url: string; expires_at: string | null } | null
-          let subscriptionUrl =
-            subscription && !(subscription.expires_at && Date.parse(subscription.expires_at) <= Date.now())
-              ? subscription.url
-              : null
-          if (!subscriptionUrl) {
-            const { data: openRows, error: openError } = await ctx.supabase
-              .from('arsredovisning_submissions')
-              .select('id')
-              .eq('company_id', ctx.companyId)
-              .eq('environment', client.environment)
-              .in('status', [...ACTIVE_SUBMISSION_STATUSES])
-              .limit(1)
-            if (openError) {
-              ctx.log.warn('could not tell whether a filing is open with Bolagsverket: asking for no subscription', {
-                companyId: ctx.companyId,
-                dbError: openError.message,
-              })
-            }
-            const open = !openError && ((openRows as Array<{ id: string }> | null) ?? []).length > 0
-            // Nothing open and nothing subscribed: nothing for Bolagsverket to report.
-            if (!open && !subscription) return NextResponse.json({ data: { applied: 0 } })
-            if (open) {
-              const appUrl = appUrlOrNull()
-              if (appUrl) {
-                try {
-                  subscriptionUrl = (
-                    await ensureSubscription({ supabase: ctx.supabase, client, appUrl, log: ctx.log }, ctx.companyId, ctx.userId, orgnr)
-                  ).url
-                } catch (err) {
-                  // A run-out subscription that could not be renewed is
-                  // polled as it stands, as before; a missing one leaves
-                  // nothing to poll with.
-                  if (!subscription) {
-                    ctx.log.warn('could not create the Bolagsverket subscription for an open filing', {
-                      companyId: ctx.companyId,
-                      ...bolagsverketErrorDetail(err),
-                    })
-                    throw err
-                  }
-                  ctx.log.warn('could not renew the Bolagsverket subscription: polling with the stored one', {
-                    companyId: ctx.companyId,
-                    ...bolagsverketErrorDetail(err),
-                  })
-                }
-              } else if (!subscription) {
-                return errorResponseFromCode('BOLAGSVERKET_CONFIG_MISSING', ctx.log, {
-                  requestId: ctx.requestId,
-                  reason: 'NEXT_PUBLIC_APP_URL is missing or not an absolute URL',
-                  details: { missing: 'NEXT_PUBLIC_APP_URL' },
-                })
-              }
-            }
-            subscriptionUrl ??= subscription?.url ?? null
-            if (!subscriptionUrl) return NextResponse.json({ data: { applied: 0 } })
+          const [handelser, arendestatus] = await Promise.allSettled([
+            pollHandelser(ctx, client, orgnr, parsed.fromtidpunkt),
+            client.getArendestatus(orgnr),
+          ])
+          if (handelser.status === 'rejected') {
+            ctx.log.warn('could not read the händelser from Bolagsverket', {
+              companyId: ctx.companyId,
+              ...bolagsverketErrorDetail(handelser.reason),
+            })
+            // Passed over only when Bolagsverket failed and the ärendestatus
+            // was read: a failure of our own is the route's error, as ever.
+            if (!(handelser.reason instanceof BolagsverketApiError) || arendestatus.status === 'rejected') throw handelser.reason
           }
-          const svar = await client.hamtaHandelser({
-            url: subscriptionUrl,
-            orgnr: [orgnr],
-            ...(parsed.fromtidpunkt ? { fromtidpunkt: parsed.fromtidpunkt } : {}),
+          if (arendestatus.status === 'rejected') {
+            ctx.log.warn('could not read the ärendestatus from Bolagsverket', {
+              companyId: ctx.companyId,
+              ...bolagsverketErrorDetail(arendestatus.reason),
+            })
+          }
+          return NextResponse.json({
+            data: {
+              applied: handelser.status === 'fulfilled' ? handelser.value : 0,
+              handelser_read: handelser.status === 'fulfilled',
+              arendestatus: arendestatus.status === 'fulfilled' ? arendestatus.value : null,
+            },
           })
-          // In the order Bolagsverket numbered them (nr, per company), so a
-          // registrerad listed before its inkommen still lands last.
-          const meddelanden = [...svar.meddelanden].sort((a, b) => a.nr - b.nr)
-          for (const message of meddelanden) {
-            await applyHandelse(ctx.supabase, message, [ctx.companyId], ctx.log, [client.environment])
-          }
-          return NextResponse.json({ data: { applied: meddelanden.length } })
         } catch (err) {
           return apiErrorResponse(err, ctx)
         }

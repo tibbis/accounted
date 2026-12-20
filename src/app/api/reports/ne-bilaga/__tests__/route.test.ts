@@ -27,6 +27,11 @@ const generateMock = vi.fn()
 vi.mock('@/lib/reports/ne-bilaga/ne-engine', () => ({
   generateNEDeclaration: (...args: unknown[]) => generateMock(...args),
 }))
+// The confirmed sida 2 figures read the owner's inputs and the preview: none here.
+vi.mock('@/lib/bokslut/enskild-firma/ne-sida2-confirmed', () => ({
+  withConfirmedNeSida2: vi.fn(async (_supabase: unknown, _companyId: string, _periodId: string, declaration: unknown) => declaration),
+  neSida2Step: vi.fn(async (_ctx: unknown, _periodId: string, declaration: unknown) => declaration),
+}))
 
 import { GET } from '../route'
 
@@ -44,6 +49,7 @@ function blockedDeclaration() {
     companyInfo: { companyName: 'Testfirman', orgNumber: '198001011234', addressLine1: null, postalCode: null, city: null, email: null },
     warnings: [BLOCKER],
     bookedResult: 479_900,
+    resultWithOre: 480_000,
     sruBlockers: [BLOCKER],
     balans: { B1: 0, B2: 0, B3: 0, B4: 0, B5: 0, B6: 0, B7: 0, B8: 0, B9: 0, B10: 0, B11: 0, B12: 0, B13: 0, B14: 0, B15: 0, B16: 0 },
     balansBreakdown: Object.fromEntries(['B1', 'B2', 'B3', 'B4', 'B5', 'B6', 'B7', 'B8', 'B9', 'B10', 'B11', 'B12', 'B13', 'B14', 'B15', 'B16'].map((b) => [b, { accounts: [], total: 0 }])) as never,

@@ -1,6 +1,7 @@
 import { searchCompaniesByName, searchCompanyByOrgNumber } from './tic-client'
 import { toTicCallPurpose, type TicCallContext } from '@/lib/tic-budget/budget'
-import { isLensDocumentCeased } from './lens-status'
+import { isLensDocumentCeased, isLensDocumentInactive, lacksTaxRegistrations } from './lens-status'
+import { currentSniCodes } from './sni-codes'
 import { TICAPIError, type TICCompanyDocument } from './tic-types'
 import type {
   CompanyLookupResult,
@@ -96,14 +97,7 @@ export function mapDocumentToLookupResult(doc: TICCompanyDocument): CompanyLooku
       bic: null,
     }))
 
-  // Search-doc shape is `{ rank, sni_2007Code, sni_2007Name, ... }`;
-  // map to the canonical { code, name } the rest of the app expects.
-  const sniCodes = (doc.sniCodes ?? [])
-    .filter((s) => s.sni_2007Code)
-    .map((s) => ({
-      code: s.sni_2007Code ?? '',
-      name: s.sni_2007Name ?? '',
-    }))
+  const sniCodes = currentSniCodes(doc.sniCodes)
 
   const email = doc.emailAddresses?.[0]?.emailAddress ?? null
 
@@ -117,6 +111,7 @@ export function mapDocumentToLookupResult(doc: TICCompanyDocument): CompanyLooku
   return {
     companyName,
     isCeased,
+    lacksTaxRegistrations: lacksTaxRegistrations(doc),
     address,
     registration,
     bankAccounts,
@@ -140,7 +135,7 @@ export async function lookupCompanyByOrgNumber(
 }
 
 /** A TIC failure as the reason core names it (lib/company-lookup/types.ts). */
-function unavailableReason(code: string | undefined): RegistryUnavailableReason {
+export function unavailableReason(code: string | undefined): RegistryUnavailableReason {
   if (code === 'NOT_CONFIGURED') return 'not_configured'
   if (code === 'RATE_LIMIT_EXCEEDED') return 'rate_limited'
   if (code === 'TIMEOUT') return 'timeout'
@@ -183,15 +178,16 @@ export async function searchCompaniesForLookup(
   query: string,
   ctx: TicCallContext = {}
 ): Promise<CompanySearchHit[]> {
-  const docs = await searchCompaniesByName(query, COMPANY_SEARCH_LIMIT, ctx)
+  const found = await searchCompaniesByName(query, COMPANY_SEARCH_LIMIT, ctx)
+  // Stable: inactive companies sink below active ones but keep their rank.
+  const docs = [...found.filter((d) => !isLensDocumentInactive(d)), ...found.filter(isLensDocumentInactive)]
   const hits: CompanySearchHit[] = []
   for (const doc of docs) {
     const orgNumber = lensRegistrationToOrgNumber(doc.registrationNumber)
     if (!orgNumber) continue
     hits.push({ orgNumber, result: mapDocumentToLookupResult(doc) })
   }
-  // Stable: ceased companies sink below active ones but keep their rank.
-  return [...hits.filter((h) => !h.result.isCeased), ...hits.filter((h) => h.result.isCeased)]
+  return hits
 }
 
 /**

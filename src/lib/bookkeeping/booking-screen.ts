@@ -37,9 +37,13 @@ function first(value: QueryValue): string | null {
  * search, page) kept. Each is a menu row: the screen keeps the one it was
  * opened from lit (bookingScreenOrigin). Hem is one menu row whatever its
  * view (`/`, a Börja step `/?vy=borja&steg=…`): the address is kept, the
- * origin is Hem.
+ * origin is Hem. Inkorg, the decision inbox (DECISION_INBOX_PATH), is
+ * returned to with its row named (`/att-gora?rad=…`): booked, the row has
+ * left and the next one opens. Written out, as the others are: Bankrader's
+ * pages load this file, and the inbox's address module would be one more
+ * chunk on them.
  */
-export const BOOKING_SCREEN_RETURN_PATHS = ['/bookkeeping', '/transactions', '/att-bokfora', '/'] as const
+export const BOOKING_SCREEN_RETURN_PATHS = ['/bookkeeping', '/transactions', '/att-bokfora', '/att-gora', '/'] as const
 export type BookingScreenOrigin = (typeof BOOKING_SCREEN_RETURN_PATHS)[number]
 
 /** The page a path lands on, of those the screen returns to. */
@@ -73,8 +77,8 @@ export function bookingScreenOrigin(back: string | null, hasTransaction: boolean
 }
 
 /**
- * The screen's address for a subject, with the page to return to after
- * booking when it is one the screen may return to (`tillbaka`).
+ * The screen's address for a subject, with the page to return to when it is
+ * one the screen may return to (`tillbaka`).
  */
 export function bookingScreenHref(subject: BookingScreenSubject, back?: string | null): string {
   const params = new URLSearchParams()
@@ -128,7 +132,7 @@ export function parseBookingScreenSubject(query: {
   }
 }
 
-/** The page to return to after booking, when the address names a safe one. */
+/** The page to return to, when the address names a safe one. */
 export function parseBookingScreenBack(query: { tillbaka?: QueryValue }): string | null {
   return safeReturnPath(first(query.tillbaka))
 }

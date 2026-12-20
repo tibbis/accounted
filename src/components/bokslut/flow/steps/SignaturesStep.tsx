@@ -25,7 +25,7 @@ import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { useToast } from '@/components/ui/use-toast'
 import type { AnnualReportComplianceIssue, AnnualReportVersionSummary } from '@/lib/bokslut/arsredovisning/compliance-types'
-import { flowIssueKind, flowStepForIssue, isK3DraftOnly } from '@/lib/bokslut/arsredovisning/flow/issues'
+import { flowIssueKind, flowStepForIssue, inFlowTerms, isK3DraftOnly } from '@/lib/bokslut/arsredovisning/flow/issues'
 import { contentApproved, flowStepSettled } from '@/lib/bokslut/arsredovisning/flow/state'
 import { carryAssignments, rosterToLock } from '@/lib/bokslut/arsredovisning/flow/roster'
 import { isApprovableStepKey } from '@/lib/bokslut/arsredovisning/flow/steps'
@@ -38,6 +38,7 @@ import {
 import { isAuditorRole } from '@/lib/bokslut/arsredovisning/workflow-schemas'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { useFormat } from '@/lib/hooks/use-format'
+import { hasEnded, todayIsoStockholm } from '@/lib/dates/iso'
 import type { CreatedSigningRequest } from '@/lib/signing/requests'
 import { SIGNING_DEFAULT_TTL_DAYS } from '@/lib/signing/types'
 import { useAnnualReportFlow, type BoardSigningMethod } from '../flow-context'
@@ -160,6 +161,8 @@ export function SignaturesStep() {
   // How the board signs where BankID is open: the pick (kept across the steps), BankID until one is made.
   const chosen: BoardSigningMethod = signingMethod ?? 'bankid'
   const lead = availability.known && !bankId ? t('signatures.lead_paper') : t('signatures.lead')
+  // Read once: a step left open past midnight keeps the day it opened on, as PaperSigning does.
+  const [today] = React.useState(() => todayIsoStockholm())
 
   // The slots on screen. A roster read carries each person's choice (who signs, by mail or here)
   // from them: a lock that copies the roster gives every slot a new id.
@@ -375,7 +378,15 @@ export function SignaturesStep() {
   // A granskningsutkast is never locked (AR-K3-DRAFT-ONLY, completeness.ts): Skicka waits and
   // says so, instead of recording the roster confirmation for a lock that is refused.
   const k3DraftOnly = isK3DraftOnly(compliance.validation.issues)
-  const readyToSend = contentApproved(states) && rosterBoard.length > 0 && !k3DraftOnly
+  // A year still running is not locked: its bokslut is not booked yet, so the board would sign
+  // figures that still change. Skicka waits for the day after the last day, and says so.
+  const yearEnded = hasEnded(report.fiscal_period.period_end, today)
+  const yearOpenLine = (
+    <div className="text-xs leading-[18px] text-muted-foreground">
+      {t('signatures.year_not_ended', { date: formatDateLong(report.fiscal_period.period_end) })}
+    </div>
+  )
+  const readyToSend = contentApproved(states) && rosterBoard.length > 0 && !k3DraftOnly && yearEnded
 
   /**
    * Lock a version of what is stored now: the finalize the one-page view's
@@ -454,12 +465,13 @@ export function SignaturesStep() {
   /**
    * Issues that stop a lock, each with the step that answers it; one this
    * step holds itself links nowhere, the step is already here. A deviation
-   * says what to do about it, as the step showing it does (FlowStepIssues). A
-   * question or an approval is settled on its step, with that step's own
-   * controls: its text names the one-page view's, so it is not repeated here.
+   * says what to do about it, as the step showing it does (FlowStepIssues),
+   * in the steps' terms (inFlowTerms). A question or an approval is settled
+   * on its step, with that step's own controls: its text names the one-page
+   * view's, so it is not repeated here.
    */
   const issueLines = (list: readonly AnnualReportComplianceIssue[]) =>
-    list.map((issue, i) => {
+    list.map(inFlowTerms).map((issue, i) => {
       const step = flowStepForIssue(issue)
       const remediation = flowIssueKind(issue, report) === 'deviation' ? issue.remediation : undefined
       return (
@@ -632,7 +644,9 @@ export function SignaturesStep() {
               {locksOnly ? t('signatures.lock_only') : together ? tSign('sign_now') : t('signatures.send')}
             </Button>
           </div>
-          {canWrite && k3DraftOnly ? (
+          {canWrite && !yearEnded ? (
+            yearOpenLine
+          ) : canWrite && k3DraftOnly ? (
             <div className="text-xs leading-[18px] text-muted-foreground">{t('signatures.k3_draft_only')}</div>
           ) : canWrite && unsettledSteps.length > 0 ? (
             <div className="text-xs leading-[18px] text-muted-foreground">
@@ -724,7 +738,8 @@ export function SignaturesStep() {
   // version's signing, not that list, and its lock does not confirm it. So the new version is
   // locked where the person sees and confirms the list: on the one-page view.
   const rosterChangedAfterLock = (slots ?? []).some((slot) => slot.annual_report_version_id === null && slot.status === 'pending')
-  const relockHeld = !canWrite || busy !== null || paperSaving || slotsFailed || blocking.length > 0 || rosterChangedAfterLock || readFailed
+  const relockHeld =
+    !canWrite || busy !== null || paperSaving || slotsFailed || blocking.length > 0 || rosterChangedAfterLock || readFailed || !yearEnded
   const relock = async () => {
     if (!relockable || relockHeld) return
     setBusy('relock')
@@ -968,7 +983,9 @@ export function SignaturesStep() {
               {t('signatures.relock')}
             </Button>
           </div>
-          {canWrite && rosterChangedAfterLock ? (
+          {canWrite && !yearEnded ? (
+            yearOpenLine
+          ) : canWrite && rosterChangedAfterLock ? (
             <AttnLine action={{ label: t('signatures.open_one_page'), href: onePageSignatures }}>
               {t('signatures.relock_roster_changed')}
             </AttnLine>

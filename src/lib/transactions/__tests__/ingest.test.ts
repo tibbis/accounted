@@ -448,6 +448,7 @@ describe('ingestTransactions', () => {
       data: [{ id: 'ca-1930', ledger_account: '1930', iban: null, currency: 'SEK', enabled: false, bank_connection_id: 'conn-1' }],
       error: null,
     })
+    enqueue({ data: [{ id: 'conn-1', status: 'active' }], error: null })
     enqueue({ data: makeTransaction({ id: 'tx-1', external_id: raw.external_id }), error: null }) // insert
     mockEvaluateMappingRules.mockResolvedValue(makeMappingResult({ confidence: 0.5 }))
 
@@ -3566,6 +3567,32 @@ describe('ingestTransactions', () => {
         { potential_match_method: 'bankgiro_split', potential_match_confidence: 0.95, potential_invoice_id: null, potential_supplier_invoice_id: null },
       ])
       expect(mockLoadInvoiceMatchPool).toHaveBeenCalledTimes(1)
+    })
+
+    it('suggests a supplier invoice a person has turned down for the row for none of its parts on a re-read', async () => {
+      const supplier = makeSupplier({ id: 'sup-1', name: 'Tele2 Sverige AB', bankgiro: '5020-3103' })
+      const turnedDown = makeSupplierInvoice({ id: 'si-1', supplier_id: 'sup-1', supplier_invoice_number: 'INV-8', total: 1200, remaining_amount: 1200, supplier })
+      const other = makeSupplierInvoice({ id: 'si-2', supplier_id: 'sup-1', supplier_invoice_number: 'INV-9', total: 300, remaining_amount: 300, supplier })
+      const raw = splitDeposit({ amount: -1500, parts: [
+        part({ amount: -1200, invoice_numbers: ['INV-8'], counterparty_name: 'TELE2', counterparty_account: '5020-3103' }),
+        part({ amount: -300, invoice_numbers: ['INV-9'], counterparty_name: 'TELE2', counterparty_account: '5020-3103' }),
+      ] })
+      const stored = storedRow({ id: 'tx-split', amount: -1500 }, { external_id: raw.external_id })
+      const { supabase, enqueue, inserts, updates } = createQueueMockSupabase()
+      enqueue({ data: [] }, { data: [] }, { data: [turnedDown, other] }, { data: [{ id: stored.id, external_id: raw.external_id }] }, { data: [stored] })
+      // What a person has turned down for the row.
+      enqueue({ data: [{ transaction_id: 'tx-split', supplier_invoice_id: 'si-1', previous_state: { potential_supplier_invoice_id: 'si-1' } }] })
+      enqueue({ data: null }, { data: null }) // parts: delete, insert
+
+      const result = await ingestTransactions(supabase as never, COMPANY_ID, USER_ID, [raw])
+
+      expect(result).toMatchObject({ imported: 0, duplicates: 1, errors: 0, auto_matched_invoices: 0 })
+      expect(inserts['bank_transaction_parts']).toEqual([[
+        storedPartRow(1, -1200, { counterparty_name: 'TELE2', suggested_supplier_invoice_id: null, suggestion_reason: null }),
+        storedPartRow(2, -300, { counterparty_name: 'TELE2', suggested_supplier_invoice_id: 'si-2', suggestion_reason: 'invoice_number' }),
+      ]])
+      // One part is left without an invoice: the split does not explain the row.
+      expect(updates['transactions']).toBeUndefined()
     })
 
     it('replaces the parts on an Open Payments re-read, clears the single hint the split contradicts, and never reads a split for an Enable Banking row', async () => {

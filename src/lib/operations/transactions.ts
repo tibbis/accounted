@@ -29,6 +29,7 @@ import { batchRotRutPayoutDoor } from '@/lib/invoices/batch-rot-rut-payouts'
 import { checkBankHeldPayments, withBankHeldPaymentWarnings } from '@/lib/payments/orders/signed-payment'
 import { bulkBookTransactions } from '@/lib/transactions/bulk-book'
 import { coveredDayReason, type CoveredFeedRows } from '@/lib/bookkeeping/feed-row-coverage'
+import { unusableAccountsError } from '@/lib/bookkeeping/unusable-accounts'
 import { hasScope, type ApiKeyScope } from '@/lib/auth/api-keys'
 import { codedRefusal } from '@/lib/errors/refusal'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
@@ -38,6 +39,7 @@ import {
   type AlreadyExplainedDetails,
 } from '@/lib/invoices/already-explained-guard'
 import { defineOperation } from './types'
+import { datedAheadNote } from './preview-warnings-note'
 import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
 const META = { request_id: 'req_…', api_version: '2026-05-12' }
@@ -390,6 +392,11 @@ export const transactionsLinkJournalEntry = defineOperation({
       if (outcome.code === 'LINK_TX_DB_ERROR') {
         return { ok: false, code: 'UNKNOWN_ERROR', error: new Error(String(outcome.details?.reason ?? 'Database error')) }
       }
+      // Held back for a moment with nothing written: an approval stays
+      // pending, so the same approval goes through shortly.
+      if (outcome.code === 'TRANSIENT_ERROR') {
+        return { ok: false, code: outcome.code, details: outcome.details, returnToPending: true }
+      }
       return { ok: false, code: outcome.code, details: outcome.details }
     }
     const r = outcome.result
@@ -462,7 +469,7 @@ export const transactionsMatchBatch = defineOperation({
       'customer_receivables is the customer side: the part of an incoming payment (a Bankgirot deposit that also pays invoices issued in the bookkeeping kept before, which a SIE import carries only as the 1510 balance) booked as a credit on an active 151x account (1510 Kundfordringar), no VAT. Customer invoices only (BATCH_RECEIVABLE_CUSTOMER_ONLY); allocations - fees + customer_receivables = |amount|. It may be larger than the invoices. At most 5 fee and receivable rows together (BATCH_RECEIVABLE_INVALID); another account returns BATCH_RECEIVABLE_ACCOUNT_INVALID. total_debts in the answer is these rows together.',
       'A row that posted vouchers already explain (each invoice marked paid by hand) returns 409 BATCH_TX_POSSIBLE_DUPLICATE with the vouchers: link the row to them instead. force=true needs expected_journal_entry_ids naming exactly that set.',
       'Kontantmetoden: unbooked SEK customer invoices paid in full book their revenue and moms here (all or none, BATCH_CASH_LINES_MIXED). One unbooked supplier invoice allocated the whole row (no fees) is booked as match-supplier-invoice books it: cost and moms at payment, its lines in the dry run. Others return 400 BATCH_CASH_METHOD_UNBOOKED_INVOICE.',
-      'Faktureringsmetoden with defer_invoice_booking (Registrera men bokför inte): each supplier invoice registered without its verifikat is booked first by the supplier-invoices :book step (dated on its invoice date), then the samlingsverifikation clears its 2440; registration_journal_entry_ids names them and the dry run shows them as registration_entries. A refusal of the book step (PERIOD_LOCKED on an invoice date, SI_BOOK_NO_FISCAL_PERIOD, SI_ACCRUED_COST_PERIOD_LOCKED, SI_BOOK_INVALID_STATUS for a partially paid invoice) refuses the batch with that code and details.registration_first, before anything is booked.',
+      'Faktureringsmetoden with defer_invoice_booking (Registrera men bokför inte): each supplier invoice registered without its verifikat is booked first by the supplier-invoices :book step (dated on its invoice date), then the samlingsverifikation clears its 2440; registration_journal_entry_ids names them and the dry run shows them as registration_entries. A refusal of the book step (PERIOD_LOCKED on an invoice date, SI_BOOK_NO_FISCAL_PERIOD, SI_ACCRUED_COST_PERIOD_LOCKED, SI_BOOK_INVALID_STATUS for a partially paid invoice, 409 SI_BOOK_NO_ROWS for an invoice without rows) refuses the batch with that code and details.registration_first, before anything is booked.',
       'Faktureringsmetoden with defer_invoice_booking (Registrera men bokför inte): each customer invoice sent without its verifikat gets its sale booked first by the invoices :book step (dated on its invoice date), then the samlingsverifikation clears its 1510; sale_journal_entry_ids names them and the dry run shows them as sale_entries. A refusal of the book step (PERIOD_LOCKED on an invoice date, INVOICE_BOOK_NO_FISCAL_PERIOD, INVOICE_BOOK_INVALID_STATUS for a partially paid invoice) refuses the batch with that code and details.sale_first, before anything is booked.',
       'Proformas and quotes return 400 MATCH_INVOICE_NOT_INVOICE_TYPE.',
       'A supplier invoice with a payment the bank holds (Betala via banken) is not refused: the row may be that payment. The dry run\'s preview.bank_payments names each such order (payment_order_id, status, signed, requested_execution_date, amount) and preview.warnings says it, as the answer\'s meta.warnings does, each warning naming the order (payment_order_id) and the invoice (supplier_invoice_id): SI_SIGNED_BANK_PAYMENT when a payment that is signed or being signed still goes out on its date, so unless this row is that payment the supplier is paid twice (cancel the order first with POST /payment-orders/{id}/cancel, or match another row); SI_UNSIGNED_BANK_PAYMENT when it waits unsigned: it never executes, and the status sync asks the bank to cancel it once the invoice no longer needs paying; SI_BANK_PAYMENT_CHECK_FAILED when the orders could not be read. Both are part of the preview a Preview-Token pins: an order that moves (signed, cancelled, executed) between the dry run and a commit or staging that sends its Preview-Token answers 409 PREVIEW_STALE with the preview as it now stands.',
@@ -551,6 +558,7 @@ export const transactionsMatchBatch = defineOperation({
     'BATCH_ROT_RUT_ACCOUNT_INVALID',
     'BATCH_ROT_RUT_TOO_MANY_LINES',
     'BATCH_ROT_RUT_1513_WITH_DEDUCTION_SALE',
+    'VOUCHER_POSTED_NOT_LINKED',
     'ROT_RUT_SETTLE_DEDUCTION_SPLIT_UNKNOWN',
     'BATCH_PERIOD_LOCKED',
     'BATCH_RPC_FAILED',
@@ -558,6 +566,7 @@ export const transactionsMatchBatch = defineOperation({
     'PERIOD_LOCKED',
     'SI_BOOK_NO_FISCAL_PERIOD',
     'SI_BOOK_INVALID_STATUS',
+    'SI_BOOK_NO_ROWS',
     'SI_BOOK_FAILED',
     'INVOICE_BOOK_NO_FISCAL_PERIOD',
     'INVOICE_BOOK_INVALID_STATUS',
@@ -796,7 +805,7 @@ export const transactionsBulkBook = defineOperation({
       'All rows must share one direction and one currency, and one date unless they are linked to an existing verifikat: BULK_BOOK_DATE_MISMATCH / BULK_BOOK_DIRECTION_MISMATCH / BULK_BOOK_MIXED_CURRENCY otherwise. A new verifikat takes SEK rows only (BULK_BOOK_FOREIGN_CURRENCY).',
       'Rows in another currency link only to a verifikat whose lines on their account state the amount in that currency, and the amounts must equal the rows\' sum in it: BULK_BOOK_VOUCHER_NO_FOREIGN_AMOUNT / BULK_BOOK_AMOUNT_MISMATCH otherwise.',
       'A row that looks already booked returns 409 TRANSACTION_BOOK_POSSIBLE_DUPLICATE naming it; resend with force=true only after reviewing the candidate (each dismissal is logged in behandlingshistorik).',
-      'manual_lines accounts must be active in the company\'s chart (BULK_BOOK_INVALID_ACCOUNT) and balance; amounts are kronor, account numbers strings.',
+      'manual_lines accounts must be active in the company\'s chart (BULK_BOOK_INVALID_ACCOUNT) and balance; amounts are kronor, account numbers strings. Staged with ?stage=true, the lines (and a template\'s) may name a standard BAS 2026 account the chart lacks: the preview lists it in will_activate_accounts, and it is added when a person approves.',
       'For SEK rows the lines on 1900-1999 must net to the rows\' sum (BULK_BOOK_AMOUNT_MISMATCH), so a transfer between two own cash accounts is refused: categorize the row with account_override set to the other cash account, then link the other row with POST /transactions/{id}/link-journal-entry. Rows in another currency are measured on their own settlement account only, in that currency.',
       'default_dimensions tag the business lines only: the bank side and the moms lines stay untagged. A line\'s own dimensions are kept as given.',
       'A posted samlingsverifikat is permanent: undo with storno (POST /journal-entries/{id}/reverse).',
@@ -865,7 +874,7 @@ export const transactionsBulkBook = defineOperation({
     visibility: 'default',
     keywords: ['bokför', 'kontera', 'massbokföring', 'banktransaktioner'],
     description:
-      'Stage N bank txs of one direction: 1 SEK samlingsverifikat of one date (BFL 5 kap 6§) via template or manual_lines, or a link (any dates, one currency) to a posted verifikat. Dimensions: code or name.',
+      'Stage N same-direction bank txs: 1 SEK samlingsverifikat of one date (template or manual_lines) or a link (any dates, one currency) to a posted one. Refuses own-account transfers: categorize. Dimensions: code or name.',
     stage: {
       pendingType: 'bulk_book_transactions',
       // The queue title is what a reviewer approves from (often on a phone):
@@ -969,6 +978,9 @@ export const transactionsBulkBook = defineOperation({
           // The later of the two dates: rows in an open period linked to a
           // verifikat in a locked one must report the locked one.
           periodDate: jeDate > txDate ? jeDate : txDate,
+          // A new samlingsverifikat dated after today: the approver reads the
+          // warning the dashboard asks. A link posts nothing.
+          ...(p.mode === 'create_new' ? datedAheadNote(p.tx_date) : {}),
         }
       },
       // The legal limits read as legal limits, with the split that works: a
@@ -1075,11 +1087,7 @@ export const transactionsBulkBook = defineOperation({
           case 'BULK_BOOK_INVALID_ACCOUNT': {
             const d = (failure.details ?? {}) as { inactive_accounts?: string[]; not_in_chart?: string[] }
             if (!d.inactive_accounts && !d.not_in_chart) return undefined
-            const accounts = [...(d.inactive_accounts ?? []), ...(d.not_in_chart ?? [])].join(', ')
-            return codedRefusal(
-              failure.code,
-              `Not active in the chart: ${accounts}. Ask the user, then activate them with gnubok_activate_accounts (BAS 2026 numbers; it also reactivates a deactivated one) and stage again.`,
-            )
+            return unusableAccountsError(failure.code, { missing: d.not_in_chart, inactive: d.inactive_accounts })
           }
           // Which rows, through which day and what holds it (crm#1901): the
           // registry sentence named none of them, so an agent probed day by

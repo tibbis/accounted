@@ -73,7 +73,8 @@ export type SkattekontoPaymentSource = SkattekontoDeclarationSource | { kind: 'd
 /**
  * How a caller names what a skattekonto payment pays, the same on every door
  * (the dashboard route and payment-orders.prepare): next_charge (the default)
- * is what the synced skattekonto lacks for its next charge; vat_declaration
+ * is what Hem asks for, a debt standing on the skattekonto or what it lacks for
+ * its next charge; vat_declaration
  * and agi name a declaration by its period; due_date names a day and pays
  * every declaration due on it.
  */
@@ -82,7 +83,8 @@ export const SKATTEKONTO_SOURCE_FIELDS = {
     .enum(['next_charge', 'vat_declaration', 'agi', 'due_date'])
     .optional()
     .describe(
-      'What the payment pays. next_charge (default): what the synced skattekonto lacks for its next charge. vat_declaration: ' +
+      'What the payment pays. next_charge (default): the debt of a skattekonto that has stood below zero for three banking ' +
+        'days, on the earliest day the bank takes, else what it lacks for its next charge. vat_declaration: ' +
         'the momsdeklaration of period_type/year/period (ruta 49, due on its deadline). agi: the arbetsgivardeklaration of ' +
         'year/month (avdragen skatt + arbetsgivaravgifter, due the 12th, 17th in January and August). due_date: everything ' +
         'declared due on due_date (the momsdeklaration and the AGI due that day) as one payment.',
@@ -207,7 +209,11 @@ export type SkattekontoSourceResolution =
   | { ok: true; due: SkattekontoSourceDue }
   | {
       ok: false
-      code: 'SKATTEKONTO_PAYMENT_AGI_NOT_FOUND' | 'VAT_REPORT_GENERATION_FAILED' | 'AGI_PAYMENT_PERIOD_CONFLICT'
+      code:
+        | 'SKATTEKONTO_PAYMENT_AGI_NOT_FOUND'
+        | 'VAT_REPORT_FISCAL_YEAR_NOT_FOUND'
+        | 'VAT_REPORT_GENERATION_FAILED'
+        | 'AGI_PAYMENT_PERIOD_CONFLICT'
       details?: Record<string, unknown>
       /** AGI_PAYMENT_PERIOD_CONFLICT: the refusal's own sentence, naming the other runs. */
       messageSv?: string
@@ -243,7 +249,13 @@ async function resolveVatDeclaration(
   } catch (err) {
     return {
       ok: false,
-      code: 'VAT_REPORT_GENERATION_FAILED',
+      // A helårsmoms year no räkenskapsår ends in is refused under its own
+      // code (resolvePeriodDates): there is no such declaration, which is not
+      // one that could not be computed.
+      code:
+        (err as { code?: unknown } | null)?.code === 'VAT_REPORT_FISCAL_YEAR_NOT_FOUND'
+          ? 'VAT_REPORT_FISCAL_YEAR_NOT_FOUND'
+          : 'VAT_REPORT_GENERATION_FAILED',
       details: { reason: err instanceof Error ? err.message : 'unknown' },
     }
   }
@@ -500,6 +512,10 @@ export async function resolveSkattekontoDueDate(
     })
     if (placed.due_date !== dueDate) continue
     const resolved = await resolveVatDeclaration(supabase, companyId, source, today, placed)
+    // No räkenskapsår ends in that year, so it has no declaration. One the
+    // deadline list shows may be kept in another program: the day's sum is
+    // not known without it.
+    if (!resolved.ok && resolved.code === 'VAT_REPORT_FISCAL_YEAR_NOT_FOUND' && !placed.listed) continue
     if (!resolved.ok) return { ok: false, code: 'VAT_REPORT_GENERATION_FAILED', details: resolved.details }
     parts.push(resolved.due)
   }

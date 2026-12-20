@@ -1,4 +1,5 @@
 import crypto from 'crypto'
+import tls from 'node:tls'
 
 /**
  * Configuration for the system (organization certificate) auth flow.
@@ -104,6 +105,7 @@ function decodePemEnv(name: string): string | null {
     const decoded = Buffer.from(raw, 'base64').toString('utf8')
     return decoded.includes('-----BEGIN') ? decoded : null
   } catch {
+    // Not base64 PEM: read as not configured, which the status endpoint reports.
     return null
   }
 }
@@ -122,6 +124,41 @@ export function getSystemKeyPassphrase(): string | null {
 
 export function getSystemCaPem(): string | null {
   return decodePemEnv('SKATTEVERKET_SYSTEM_CA_PEM_B64')
+}
+
+/** The root Skatteverket's G5 hierarchy chains to, as Node's own store holds it. */
+const G5_ROOT_SUBJECT = 'CN=DigiCert TLS RSA4096 Root G5'
+
+let g5Root: string | null | undefined
+function skatteverketG5Root(): string | null {
+  if (g5Root === undefined) {
+    g5Root = tls.rootCertificates.find((pem) => new crypto.X509Certificate(pem).subject.includes(G5_ROOT_SUBJECT)) ?? null
+  }
+  return g5Root
+}
+
+/**
+ * The roots the token call trusts when a CA is configured: that CA, plus
+ * the root of Skatteverket's new chain.
+ *
+ * Node's `ca` option replaces the default list ("If specified, the default
+ * list would be completely replaced (instead of being concatenated) by the
+ * certificates in the ca option", Node's tls docs). A configured CA holding
+ * today's chain alone would stop every token call when Skatteverket moves
+ * its APIs to the G5 hierarchy shortly after 1 February 2027 (Utvecklar-
+ * portalen, "Ny CA-kedja för Skatteverkets API:er", 2026-12-09: "senast den
+ * 1 februari säkerställa att hela G5-hierarkin är betrodd i din truststore",
+ * "Rotcertifikat: DigiCert TLS RSA4096 Root G5", "Även andra CA-kedjor inom
+ * G5-hierarkin kan komma att användas"). Every chain in that hierarchy ends
+ * in the G5 root, so the configured CA keeps its narrow trust and gains only
+ * that root, taken from Node's own store, never every public root.
+ * undefined, Node's defaults, when no CA is configured.
+ */
+export function getSystemTrustedCas(): string[] | undefined {
+  const configured = getSystemCaPem()
+  if (!configured) return undefined
+  const g5 = skatteverketG5Root()
+  return g5 ? [configured, g5] : [configured]
 }
 
 /**
@@ -162,6 +199,7 @@ export function getSystemCertInfo(): SystemCertInfo | null {
       expiresSoon: daysUntilExpiry <= CERT_EXPIRY_WARNING_DAYS,
     }
   } catch {
+    // Unparseable certificate: token minting fails on it and says so (see above).
     return null
   }
 }

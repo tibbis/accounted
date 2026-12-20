@@ -66,13 +66,14 @@ describe('syncVacationLedgerForEmployees', () => {
 
   const queueBase = (over: {
     basis?: string
-    booked?: Array<{ employee_id: string; vacation_days_taken: number; vacation_paid_days_per_day_off?: number | null; salary_run: { period_year: number; period_month: number; status: string } }>
+    basisError?: { code: string; message: string }
+    booked?: Array<{ employee_id: string; vacation_days_taken: number; vacation_paid_days_per_day_off?: number | null; line_items?: Array<Record<string, unknown>>; salary_run: { period_year: number; period_month: number; status: string } }>
     openRows?: Array<Record<string, unknown>>
     opening?: Array<Record<string, unknown>>
     savedLegacy?: number
     employmentStart?: string
   }) => {
-    mock.enqueue({ data: { salary_vacation_year_basis: over.basis ?? 'calendar' } }) // company_settings
+    mock.enqueue(over.basisError ? { data: null, error: over.basisError } : { data: { salary_vacation_year_basis: over.basis ?? 'calendar' } }) // company_settings
     mock.enqueue({
       data: [
         {
@@ -110,6 +111,16 @@ describe('syncVacationLedgerForEmployees', () => {
     expect(row.taken_days).toBe(5)
     // Calendar basis: sammanfallande year, accrued stays 0.
     expect(row.accrued_days).toBe(0)
+  })
+
+  // Read as the calendar year, a company on the statutory semesterår got rows
+  // for a year it does not have.
+  it('writes no row when the vacation year basis could not be read', async () => {
+    queueBase({ basisError: { code: '57014', message: 'canceling statement due to statement timeout' } })
+
+    const result = await syncVacationLedgerForEmployees(supabase, COMPANY_ID, [EMPLOYEE_ID], '2026-07-13')
+    expect(result.ok).toBe(false)
+    expect(upserted).toBeNull()
   })
 
   it('counts a short week\'s days off as paid days at each payslip\'s factor (Semesterlagen 12 a §)', async () => {
@@ -229,6 +240,44 @@ describe('syncVacationLedgerForEmployees', () => {
     // Remaining (entitled - taken) stays 12.5 - 2 = 10.5.
     expect(row.entitled_days).toBe(19.5)
     expect(row.taken_days).toBe(9)
+  })
+
+  it('reads an advance_only row as the förskott pool alone, never as a cutover', async () => {
+    // Förskott recorded after the first booked run: the year's paid days stay
+    // Semesterlagen 7 §, the October run before the row's cutover_date still
+    // counts, and every advance line booked in the year counts against the pool.
+    queueBase({
+      basis: 'statutory_apr_mar',
+      opening: [
+        {
+          employee_id: EMPLOYEE_ID,
+          cutover_date: '2026-12-01',
+          vacation_paid_days_remaining: 0,
+          vacation_days_taken_this_year: 0,
+          vacation_saved_days_by_year: {},
+          vacation_advance_days_remaining: 30,
+          advance_only: true,
+        },
+      ],
+      booked: [
+        { employee_id: EMPLOYEE_ID, vacation_days_taken: 2, salary_run: { period_year: 2026, period_month: 10, status: 'booked' } },
+        {
+          employee_id: EMPLOYEE_ID,
+          vacation_days_taken: 16,
+          line_items: [{ item_type: 'vacation', quantity: 16, vacation_category: 'advance', vacation_saved_year: null }],
+          salary_run: { period_year: 2026, period_month: 12, status: 'booked' },
+        },
+      ],
+    })
+
+    const result = await syncVacationLedgerForEmployees(supabase, COMPANY_ID, [EMPLOYEE_ID], '2026-12-20')
+    expect(result.ok).toBe(true)
+    const row = upserted![0]
+    expect(row.vacation_year_start).toBe('2026-04-01')
+    expect(row.entitled_days).toBe(25)
+    expect(row.taken_days).toBe(2)
+    expect(row.advance_days).toBe(14)
+    expect(row.saved_days).toEqual({})
   })
 
   it('seeds legacy vacation_days_saved under the previous year when no cutover row exists', async () => {

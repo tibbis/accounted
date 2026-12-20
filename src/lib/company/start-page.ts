@@ -1,10 +1,12 @@
 /**
  * Startsida: the page a person lands on in a company when nothing asked for
- * another one, after signing in (lib/company/landing-server.ts, also behind
- * MFA) and after switching company (POST /api/company/switch). An explicit
- * destination (a `next` or `returnTo`, a deep link, a switch made for a given
- * page) still goes first: the callers ask for the start page only when they
- * would have landed on '/'.
+ * another one: opening the app at its bare address (app/(dashboard)/page.tsx),
+ * after signing in (lib/company/landing-server.ts, also behind MFA) and after
+ * switching company (POST /api/company/switch). An explicit destination (a
+ * `next` or `returnTo`, a deep link, a switch made for a given page) still
+ * goes first: the callers ask for the start page only when they would have
+ * landed on '/'. The menu's Hem row is such a destination: it leads to Hem's
+ * own address (lib/navigation/hem-address.ts).
  *
  * Chosen per person and per company under Inställningar > Ditt konto, stored
  * in user_preferences.ui_state.start_page (company id -> start page id). No
@@ -16,8 +18,12 @@
 import { isInvoicerPagePath, isInvoicerRole } from '@/lib/auth/invoicer-role'
 
 /**
- * The pages a person can start on, each the page its area's menu button
- * opens (components/dashboard/nav-v3.ts), and the nav label it goes by.
+ * The pages a person can start on, each a page of the menu
+ * (components/dashboard/nav-v3.ts), and the nav label it goes by. Nyckeltal
+ * is the page Rapporter opens: the overview of the company, which people
+ * asked to land on. The id 'reports' is Resultat, the page Rapporter opened
+ * before Nyckeltal led it: it keeps its id, so a stored choice still lands
+ * where it did, and is named for the page it opens.
  */
 export const START_PAGES = [
   { id: 'todo', path: '/', labelKey: 'v2_todo' },
@@ -25,7 +31,8 @@ export const START_PAGES = [
   { id: 'to_book', path: '/att-bokfora', labelKey: 'v3_to_book' },
   { id: 'supplier_invoices', path: '/supplier-invoices', labelKey: 'supplier_invoices' },
   { id: 'invoices', path: '/invoices', labelKey: 'invoices' },
-  { id: 'reports', path: '/reports/resultatrapport', labelKey: 'reports' },
+  { id: 'kpi', path: '/kpi', labelKey: 'kpi' },
+  { id: 'reports', path: '/reports/resultatrapport', labelKey: 'v3_report_result' },
 ] as const
 
 export type StartPage = (typeof START_PAGES)[number]

@@ -389,6 +389,15 @@ describe('auditRowToEvent: journal_entries', () => {
     expect(ev.details).toEqual(['Notering: (tomt) → Kvitto saknas'])
   })
 
+  it('names the opening balance mark set on a booked verifikat or taken off again (#5569)', () => {
+    const verifikat = (source_type: string) => ({ status: 'posted', voucher_series: 'A', voucher_number: 3, source_type })
+    const marked = auditRowToEvent(auditRow({ action: 'UPDATE', old_state: verifikat('manual'), new_state: verifikat('opening_balance') }))!
+    expect(marked).toMatchObject({ code: 'journal_entry.updated', object: 'A3' })
+    expect(marked.details).toEqual(['Källa: Manuell verifikation → Ingående balans'])
+    const takenOff = auditRowToEvent(auditRow({ action: 'UPDATE', old_state: verifikat('opening_balance'), new_state: verifikat('manual') }))!
+    expect(takenOff.details).toEqual(['Källa: Ingående balans → Manuell verifikation'])
+  })
+
   it('suppresses the trigger UPDATE row that duplicates a metadata rättelse', () => {
     const row = auditRow({
       action: 'UPDATE',
@@ -1061,7 +1070,7 @@ function ledger(rows: { entries?: unknown[]; audit?: unknown[]; rattelse?: unkno
 
 function makeBuilder(table: string) {
   const b: Record<string, unknown> = {}
-  for (const m of ['select', 'eq', 'in', 'gte', 'lte', 'or', 'order', 'range']) {
+  for (const m of ['select', 'eq', 'in', 'like', 'gt', 'gte', 'lte', 'or', 'order', 'range']) {
     b[m] = vi.fn().mockReturnValue(b)
   }
   const consume = (): MockResult => {
@@ -1095,6 +1104,27 @@ describe('generateBehandlingshistorik', () => {
     mockResults = { fiscal_periods: [{ data: null }] }
     const report = await generateBehandlingshistorik(makeClient(), 'company-1', { periodId: 'nope' })
     expect(report).toBeNull()
+  })
+
+  it('names who set an opening balance mark, not who made the verifikat (#5569)', async () => {
+    const created_at = '2026-08-03T08:00:00.123456+00:00'
+    const verifikat = (source_type: string) => ({ status: 'posted', voucher_series: 'A', voucher_number: 12, source_type })
+    const client = makeClient()
+    rpcResults = {
+      behandlingshistorik_sources: ledger({
+        audit: [auditRow({ record_id: 'entry-1', action: 'UPDATE', created_at, old_state: verifikat('manual'), new_state: verifikat('opening_balance') })],
+      }),
+    }
+    mockResults = {
+      fiscal_periods: [{ data: period }],
+      audit_log: [{ data: [{ record_id: 'entry-1', created_at, actor_id: 'user-3', actor_type: 'user', actor_label: null }] }],
+    }
+    const report = await generateBehandlingshistorik(client, 'company-1', { periodId: 'period-1' }, {
+      resolveUserLabels: vi.fn().mockResolvedValue(new Map([['user-1', 'anna@example.se'], ['user-3', 'kim@example.se']])),
+    })
+    expect(report!.events.filter((e) => e.code === 'journal_entry.updated')).toMatchObject([
+      { object: 'A12', details: ['Källa: Manuell verifikation → Ingående balans'], actor: { user_id: 'user-3', label: 'kim@example.se' } },
+    ])
   })
 
   it('assembles, sorts and labels events from every source in fiscal-year mode', async () => {
@@ -1202,6 +1232,78 @@ describe('generateBehandlingshistorik', () => {
     // No record-id union in date-range mode.
     const window = { p_company_id: 'company-1', p_period_id: 'period-1', p_from: '2026-03-01T00:00:00.000Z', p_to: '2026-03-31T23:59:59.999Z', p_fiscal_year: false }
     expect(client.rpc.mock.calls).toEqual([['behandlingshistorik_sources', window], ['behandlingshistorik_decisions', window]])
+  })
+
+  describe('a verifikat whose text or date was corrected later', () => {
+    const corrected = { ...baseEntry, description: 'Hyra april', entry_date: '2026-03-31' }
+    const headerRattelse = (over: Record<string, unknown>) => ({
+      id: 'r1', journal_entry_id: 'entry-1', rattelse_type: 'metadata', struck_lines: null, added_lines: null, actor: 'user-1', ...over,
+    })
+    const first = headerRattelse({
+      id: 'r1', old_description: 'Hyra', new_description: 'Hyra mars', old_entry_date: '2026-03-09', new_entry_date: '2026-03-09', created_at: '2026-04-02T08:00:00.000Z',
+    })
+    const second = headerRattelse({
+      id: 'r2', old_description: 'Hyra mars', new_description: 'Hyra april', old_entry_date: '2026-03-09', new_entry_date: '2026-03-31', created_at: '2026-04-03T08:00:00.000Z',
+    })
+    const tables = () => ({
+      fiscal_periods: [{ data: period }],
+      company_settings: [{ data: { company_name: 'T', org_number: null } }],
+    })
+
+    it('shows the booking with the text and date it was booked with, and each rättelse as its own event', async () => {
+      mockResults = tables()
+      // The log's rows come in no promised order.
+      rpcResults = { behandlingshistorik_sources: ledger({ entries: [corrected], rattelse: [second, first] }) }
+      const report = await generateBehandlingshistorik(makeClient(), 'company-1', { periodId: 'period-1' })
+      const byId = Object.fromEntries(report!.events.map((e) => [e.id, e]))
+      expect(byId['entry:entry-1'].details.slice(0, 2)).toEqual(['Datum: 2026-03-09', 'Text: Hyra'])
+      expect(byId['rattelse:r1'].details).toEqual(['Beskrivning: Hyra → Hyra mars'])
+      expect(byId['rattelse:r2'].details).toEqual(['Beskrivning: Hyra mars → Hyra april', 'Datum: 2026-03-09 → 2026-03-31'])
+    })
+
+    it('reads a rättelse made after a date range for the text, without listing it in the range', async () => {
+      mockResults = { ...tables(), journal_entry_rattelse_log: [{ data: [first, second] }] }
+      rpcResults = { behandlingshistorik_sources: ledger({ entries: [corrected] }) }
+      const client = makeClient()
+      const report = await generateBehandlingshistorik(client, 'company-1', {
+        periodId: 'period-1', fromDate: '2026-03-01', toDate: '2026-03-31',
+      })
+      expect(report!.events.map((e) => e.id)).toEqual(['entry:entry-1'])
+      expect(report!.events[0].details.slice(0, 2)).toEqual(['Datum: 2026-03-09', 'Text: Hyra'])
+      // The mock answers any filter, so the read itself is checked: this
+      // company's header rättelser, from where the range ends.
+      const reads = client.from.mock.calls.flatMap(([table]: [string], i: number) =>
+        table === 'journal_entry_rattelse_log' ? [client.from.mock.results[i].value] : [],
+      )
+      expect(reads).toHaveLength(1)
+      expect(reads[0].eq.mock.calls).toEqual([['company_id', 'company-1'], ['rattelse_type', 'metadata']])
+      expect(reads[0].gt.mock.calls).toEqual([['created_at', '2026-03-31T23:59:59.999Z']])
+    })
+
+    it('takes the first rättelse when one was made inside a date range and one after it', async () => {
+      const inside = { ...first, created_at: '2026-03-20T08:00:00.000Z' }
+      mockResults = { ...tables(), journal_entry_rattelse_log: [{ data: [second] }] }
+      rpcResults = { behandlingshistorik_sources: ledger({ entries: [corrected], rattelse: [inside] }) }
+      const report = await generateBehandlingshistorik(makeClient(), 'company-1', {
+        periodId: 'period-1', fromDate: '2026-03-01', toDate: '2026-03-31',
+      })
+      expect(report!.events.map((e) => e.id).sort()).toEqual(['entry:entry-1', 'rattelse:r1'])
+      const booked = report!.events.find((e) => e.id === 'entry:entry-1')!
+      expect(booked.details.slice(0, 2)).toEqual(['Datum: 2026-03-09', 'Text: Hyra'])
+    })
+
+    it('leaves the booking as it is when only its lines were corrected', async () => {
+      mockResults = tables()
+      rpcResults = {
+        behandlingshistorik_sources: ledger({
+          entries: [baseEntry],
+          rattelse: [headerRattelse({ rattelse_type: 'lines', old_description: null, new_description: null, old_entry_date: null, new_entry_date: null, struck_lines: [], added_lines: [], created_at: '2026-04-02T08:00:00.000Z' })],
+        }),
+      }
+      const report = await generateBehandlingshistorik(makeClient(), 'company-1', { periodId: 'period-1' })
+      const booked = report!.events.find((e) => e.id === 'entry:entry-1')!
+      expect(booked.details.slice(0, 2)).toEqual(['Datum: 2026-03-09', 'Text: Hyra mars'])
+    })
   })
 
   it('shows the verified principal beside the asserted actor, resolving its user, and nothing on older verifikat', async () => {
@@ -1919,6 +2021,17 @@ describe('auditRowToEvent: behandlingsregler', () => {
     expect(rule).toMatchObject({ code: 'categorization_template.updated', object: 'Spotify AB' })
     expect(rule.details).toEqual(['Debetkonto: 6540 → 6212'])
 
+    // Another reverse-charge box is another booking by the rule.
+    const box = auditRowToEvent(
+      auditRow({
+        table_name: 'categorization_templates',
+        action: 'UPDATE',
+        old_state: { counterparty_name: 'Spotify AB', vat_treatment: 'reverse_charge', reverse_charge_kind: 'eu_services' },
+        new_state: { counterparty_name: 'Spotify AB', vat_treatment: 'reverse_charge', reverse_charge_kind: 'non_eu_services' },
+      }),
+    )!
+    expect(box.details).toEqual(['Ruta för omvänd skattskyldighet: ruta 21 → ruta 22'])
+
     // A pause carries why, beside the pause itself.
     const paused = auditRowToEvent(
       auditRow({
@@ -2319,6 +2432,52 @@ describe('auditRowToEvent: förattest and substitutes (#192)', () => {
   })
 })
 
+describe('auditRowToEvent: attest per supplier', () => {
+  const policy = {
+    company_id: 'company-1',
+    enabled: true,
+    threshold_amount: 10000,
+    mode: 'any',
+    attesters: ['a'],
+    preparer_may_attest: false,
+    two_step_from_sek: null,
+    pre_attesters: [],
+    project_attesters: {},
+    supplier_rules: {},
+  }
+
+  it('states no rule per supplier when the policy has none', () => {
+    const created = auditRowToEvent(auditRow({ table_name: 'company_attest_policies', action: 'INSERT', new_state: policy }))
+    expect(created?.details?.some((d) => d.startsWith('Attest per leverantör'))).toBe(false)
+  })
+
+  it('states a supplier switched from always to never, though the count of suppliers stays the same', () => {
+    expect(
+      auditRowToEvent(
+        auditRow({
+          table_name: 'company_attest_policies',
+          action: 'UPDATE',
+          old_state: { ...policy, supplier_rules: { 's-1': 'always' } },
+          new_state: { ...policy, supplier_rules: { 's-1': 'never' } },
+        }),
+      ),
+    ).toMatchObject({ code: 'attest_policy.updated', details: ['Attest per leverantör: alltid 1 st, aldrig 0 st → alltid 0 st, aldrig 1 st'] })
+  })
+
+  it('states one supplier swapped for another under the same rule', () => {
+    expect(
+      auditRowToEvent(
+        auditRow({
+          table_name: 'company_attest_policies',
+          action: 'UPDATE',
+          old_state: { ...policy, supplier_rules: { 's-1': 'never' } },
+          new_state: { ...policy, supplier_rules: { 's-2': 'never' } },
+        }),
+      ),
+    ).toMatchObject({ code: 'attest_policy.updated', details: ['Attest per leverantör: alltid 0 st, aldrig 1 st → alltid 0 st, aldrig 1 st'] })
+  })
+})
+
 describe('auditRowToEvent: hard blocks (accounted#130)', () => {
   const block = {
     id: 'block-1',
@@ -2624,6 +2783,19 @@ describe('auditRowToEvent: skattekonto links and ignores (accounted#50)', () => 
     })
   })
 
+  it('a link the sync made by rule reads as automatic, a person\'s does not', () => {
+    const byRule = { ...linked, link_basis: 'rule_amount_date' }
+    expect(auditRowToEvent(skv(row, byRule), ctx)).toMatchObject({
+      category: 'beslut',
+      code: 'skattekonto.auto_linked',
+      event: 'Skattekontohändelse kopplad automatiskt till verifikat',
+      details: ['Belopp: \u221212\u00a0345,50 kr', 'Verifikat: A214'],
+    })
+    expect(auditRowToEvent(skv(row, { ...linked, link_basis: 'user_confirmed' }), ctx)?.code).toBe('skattekonto.linked')
+    // Also to a verifikat Bokför once created for the row: nobody booked it now.
+    expect(auditRowToEvent(skv(row, { ...byRule, journal_entry_id: 'entry-10' }), ctx)?.code).toBe('skattekonto.auto_linked')
+  })
+
   it('a link to the verifikat Bokför created for the row reads as booked', () => {
     const booked = { ...row, journal_entry_id: 'entry-10' }
     expect(auditRowToEvent(skv(row, booked), ctx)).toMatchObject({
@@ -2643,6 +2815,14 @@ describe('auditRowToEvent: skattekonto links and ignores (accounted#50)', () => 
     expect(auditRowToEvent(skv(gone, row), ctx)?.details).toEqual(['Belopp: \u221212\u00a0345,50 kr', 'Verifikat: borttaget'])
     // Without a lookup the report does not guess.
     expect(auditRowToEvent(skv(gone, row))?.details).toEqual(['Belopp: \u221212\u00a0345,50 kr', 'Verifikat: okänt'])
+  })
+
+  it('a link that ended with its verifikat is nobody\'s removal: only a removal is noted on the row', () => {
+    const at = '2026-03-20T08:00:00+00:00'
+    const ended = { category: 'beslut', code: 'skattekonto.link_ended', event: 'Skattekontohändelsens koppling upphörd med verifikationen', details: ['Belopp: \u221212\u00a0345,50 kr', 'Verifikat: A214'] }
+    expect(auditRowToEvent(skv({ ...linked, link_removed_at: null }, { ...row, link_removed_at: null }), ctx)).toMatchObject(ended)
+    expect(auditRowToEvent(skv({ ...linked, link_removed_at: at }, { ...row, link_removed_at: at }), ctx)).toMatchObject(ended)
+    expect(auditRowToEvent(skv({ ...linked, link_removed_at: null }, { ...row, link_removed_at: at }), ctx)?.code).toBe('skattekonto.unlinked')
   })
 
   it('a link moved from one verifikat to another names both', () => {

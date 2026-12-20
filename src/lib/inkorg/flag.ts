@@ -59,13 +59,24 @@ export function inboxHref(inkorgV2Enabled: boolean): string {
 }
 
 /**
+ * Where one inbox item opens: the new page with that item in its focus view
+ * inside the rollout; outside it the workspace, which opens nothing from its
+ * address, so the link lands on its list.
+ */
+export function inboxItemHref(itemId: string, inkorgV2Enabled: boolean): string {
+  if (!inkorgV2Enabled) return LEGACY_INBOX_HREF
+  return `${INKORG_HREF}?${new URLSearchParams({ [INKORG_FOCUS_QUERY]: itemId })}`
+}
+
+/**
  * The words the command palette finds the inbox by, under either name.
  * An utlägg starts here (the receipt, then "Vem betalade?"), and the
  * Utlägg menu row stays hidden until the first claim exists, so "utlägg"
  * and "kvitto" must land on the inbox rather than on nothing (PH 201).
- * The menu calls the inbox Inkommande, and people ask for "inkorgen": a
+ * The menu calls the inbox Inkorg, and people ask for "inkorgen": a
  * typed word must be found whole, so the definite form is a word of its own.
+ * Its former name (Inkommande, Incoming) is still what some people type.
  * Swedish in every locale: it is what people type, not text on screen.
  */
 export const INBOX_SEARCH_KEYWORDS =
-  'inkorg inkorgen dokumentinkorg dokumentinkorgen underlag kvitto kvitton utlägg eget utlägg privat betalat fakturor saknar underlag inbox receipt expense'
+  'inkorg inkorgen dokumentinkorg dokumentinkorgen inkommande underlag kvitto kvitton utlägg eget utlägg privat betalat fakturor saknar underlag inbox incoming receipt expense'

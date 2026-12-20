@@ -4,6 +4,7 @@
   "exportName": "skatteverketExtension",
   "entryPoint": "@/extensions/general/skatteverket",
   "workspace": null,
+  "pageServices": "@/extensions/general/skatteverket/page-services",
   "requiredEnvVars": [
     "SKATTEVERKET_OAUTH2_CLIENT_ID",
     "SKATTEVERKET_OAUTH2_CLIENT_SECRET",
@@ -17,6 +18,8 @@
     "SKATTEVERKET_AGD_INLAMNING_API_BASE_URL",
     "SKATTEVERKET_AGD_PERIOD_API_BASE_URL",
     "SKATTEVERKET_SKATTEKONTO_API_BASE_URL",
+    "SKATTEVERKET_INKOMSTDEKLARATION_API_BASE_URL",
+    "INCOME_TAX_FILING_COMPANY_IDS",
     "SKATTEVERKET_DISABLED",
     "SKATTEVERKET_SYSTEM_AUTH_MODE",
     "SKATTEVERKET_SYSTEM_AUTH_MECHANISM",

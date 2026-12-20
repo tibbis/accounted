@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import type { NormalizedBankTransaction } from '@accounted/connect-contract'
+import type { AisBalances, NormalizedBankTransaction } from '@accounted/connect-contract'
 import { buildStableExternalIds } from '@/lib/transactions/external-id'
 import type { BankIngestRoute, IngestOptions } from '@/types'
 
@@ -194,6 +194,18 @@ describe('syncOpenPaymentsAccount', () => {
     expect((await readAt('Swedbank')).map((r) => r.description)).toEqual(['Reservation Kortköp FACEBK *7K4XZ2PQ9M', 'Kortköp 261119 KAFFEROSTERIET'])
   })
 
+  it("keeps a Nordea payment whose payer's message starts with the word: only a card purchase is held", async () => {
+    const incoming = row({ amount: 3126, description: 'Reservation no 1000001' })
+    mocks.ingest.mockClear()
+    await syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12',
+      bankRoute: ROUTE, party: PARTY, bankName: 'Nordea', connect: fakeConnect({ syncTransactions: vi.fn().mockResolvedValue(page([incoming])) }),
+    })
+    const [, , , rows, options] = mocks.ingest.mock.calls[0] as [unknown, string, string, Array<{ description: string; amount: number }>, IngestOptions]
+    expect(rows.map((r) => [r.description, r.amount])).toEqual([['Reservation no 1000001', 3126]])
+    expect(options.isNotBooked?.('Reservation no 1000001')).toBe(false)
+  })
+
   it("tells ingest how the bank's card holds read, so a hold stored before never takes a purchase (crm#2076)", async () => {
     const isNotBookedAt = async (bankName?: string) => {
       mocks.ingest.mockClear()
@@ -260,6 +272,17 @@ describe('syncOpenPaymentsAccount', () => {
     expect(result).toMatchObject({ truncated: true, historyNarrowed: true, effectiveFromDate: '2026-09-15' })
   })
 
+  it('reads the balance when a person asked, however fresh the stored one is (crm#2774)', async () => {
+    const connect = fakeConnect()
+    const acc = { ...account(), balance: 5, balance_updated_at: new Date().toISOString() }
+    await syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE,
+      party: { ...PARTY, psuIpAddress: '203.0.113.7' }, connect,
+    })
+    expect(connect.balances).toHaveBeenCalledTimes(1)
+    expect(acc.balance).toBe(1000)
+  })
+
   it('fails the sync when rows were rejected, keeping the cursor for a retry', async () => {
     mocks.ingest.mockResolvedValueOnce({ imported: 0, duplicates: 0, errors: 1, first_error: { code: 'PT409', message: 'route changed' }, transaction_ids: [] })
     await expect(syncOpenPaymentsAccount({} as never, { companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: account(), fromDate: '2026-09-01', toDate: '2026-10-12', bankRoute: ROUTE, party: PARTY, connect: fakeConnect() }))
@@ -316,6 +339,30 @@ describe('syncOpenPaymentsAccount', () => {
     await run(fakeConnect({ balances: vi.fn().mockResolvedValue({ booked: 750, available: null }) }), onlyBooked)
     expect(onlyBooked).toMatchObject({ balance: 750, balance_updated_at: '2026-12-01T15:31:00.000Z' })
     expect(onlyBooked.available_balance).toBeUndefined()
+  })
+
+  it('keeps the day and type the bank gave with the booked balance, and none with a balance that came without', async () => {
+    const run = (balances: AisBalances, acc: BankFeedAccount) => syncOpenPaymentsAccount({} as never, {
+      companyId: 'co-1', userId: 'user-1', connectionId: 'conn-1', account: acc, fromDate: '2026-11-25', toDate: '2026-12-01', bankRoute: ROUTE, party: PARTY,
+      connect: fakeConnect({ balances: vi.fn().mockResolvedValue(balances) }), now: Date.parse('2026-12-01T21:18:00Z'),
+    })
+    // Read late in the evening, the booked balance is still the close of the day before.
+    const closed = account()
+    await run({ booked: 1000, available: 850, bookedReference: { date: '2026-11-30', type: 'closingBooked' } }, closed)
+    expect(closed).toMatchObject({ balance: 1000, balance_updated_at: '2026-12-01T21:18:00.000Z', balance_reference: { date: '2026-11-30', type: 'closingBooked' } })
+
+    // Replaced with the balance, never kept: a service that does not say, a
+    // bank that names no day, the available balance taken for want of a booked one.
+    const unnamed: AisBalances[] = [
+      { booked: 750, available: 700 },
+      { booked: 750, available: 700, bookedReference: null },
+      { booked: null, available: 750, bookedReference: { date: '2026-11-30', type: 'closingBooked' } },
+    ]
+    for (const balances of unnamed) {
+      const acc: BankFeedAccount = { ...account(), balance: 5, balance_updated_at: '2026-11-26T09:41:03.637Z', balance_reference: { date: '2026-11-25', type: 'closingBooked' } }
+      await run(balances, acc)
+      expect(acc).toMatchObject({ balance: 750, balance_reference: null })
+    }
   })
 
   it('lets a consent that is over fail the sync even from the balance read, and swallows any other balance failure', async () => {

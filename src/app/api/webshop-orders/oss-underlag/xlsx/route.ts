@@ -13,15 +13,22 @@ import {
   xlsxFilename,
 } from '@/lib/reports/xlsx-export'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
-import { getOssUnderlag } from '@/lib/webshop-orders/oss-underlag'
+import { getOssUnderlag, type OssUnderlagRow } from '@/lib/webshop-orders/oss-underlag'
+
+/** The e-tjänst's GOODS and SERVICES, and a row whose orders and verifikat state neither. */
+function supplyText(supply: OssUnderlagRow['supply']): string {
+  if (supply === 'goods') return 'Varor'
+  if (supply === 'services') return 'Tjänster'
+  return 'Ej angivet'
+}
 
 /**
  * GET /api/webshop-orders/oss-underlag/xlsx?year=2026&quarter=3
  *
- * The OSS underlag as a workbook: the declaration's figures per country and
- * rate, the corrections, the OSS verifikat it does not cover, the refunds it
- * took off the quarter, and the ECB rates used. Headers are Swedish, as
- * Skatteverket's form is.
+ * The OSS underlag as a workbook: the declaration's figures per country,
+ * goods or services, and rate, the corrections, the OSS verifikat it does not
+ * cover, the refunds it took off the quarter, and the ECB rates used. Headers
+ * are Swedish, as Skatteverket's form is.
  */
 export const GET = withRouteContext('webshop_orders.oss_underlag.xlsx', async (request, { supabase, companyId, user, log, requestId }) => {
   const query = validateQuery(request, OssUnderlagQuerySchema)
@@ -31,6 +38,7 @@ export const GET = withRouteContext('webshop_orders.oss_underlag.xlsx', async (r
   if (!outcome.ok) return sessionFailureResponse(outcome, log, requestId)
   const underlag = outcome.data
 
+  // read-error-ignored: the company name only goes into the file name
   const { data: company } = await supabase
     .from('company_settings')
     .select('company_name')
@@ -42,6 +50,7 @@ export const GET = withRouteContext('webshop_orders.oss_underlag.xlsx', async (r
       name: `OSS ${underlag.period.label}`,
       columns: [
         textColumn('Land'),
+        textColumn('Varor eller tjänster'),
         decimalColumn('Momssats (%)'),
         decimalColumn('Försäljning exkl. moms (EUR)'),
         decimalColumn('Moms (EUR)'),
@@ -54,6 +63,7 @@ export const GET = withRouteContext('webshop_orders.oss_underlag.xlsx', async (r
       rows: underlag.rows,
       mapRow: (row) => [
         row.country,
+        supplyText(row.supply),
         row.vat_rate,
         row.net_eur,
         row.vat_eur,

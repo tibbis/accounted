@@ -29,6 +29,7 @@ import {
   type StructuredErrorEntry,
   type StructuredErrorRemediation,
 } from './structured-errors'
+import { matchSiAfterStornoMessages } from './match-si-after-storno'
 import { bankRowAlreadyBookedMessages } from './match-si-tx-already-booked'
 import { agiIncompleteDataMessages } from '@/lib/salary/agi/missing-company-data'
 import { peppolRefusalMessages } from '@/lib/invoices/peppol-refusal-code'
@@ -56,6 +57,7 @@ import {
   ImportVatWithoutBaseError,
   CorrectionBankAccountChangedError,
   DepreciationCorrectionOwnFlowError,
+  K3TransitionCorrectionOwnFlowError,
   OpeningBalanceCorrectionOwnFlowError,
   SalaryRunCorrectionOwnFlowError,
   MigratedDeductionHeldByRequestError,
@@ -164,7 +166,7 @@ const TIMEOUT_MESSAGE_SV = 'En tjänst som behövs för det här svarade inte i 
 const TIMEOUT_MESSAGE_EN =
   'A service this request depends on did not answer in time. Retry after a short wait; if the request changes something, first check whether it already went through.'
 
-function isTransientFailure(error: unknown, message: string): boolean {
+export function isTransientFailure(error: unknown, message: string): boolean {
   if (typeof error === 'object' && error !== null) {
     const obj = error as Record<string, unknown>
     // A deadline that ran out, by the name the platform gives it (a
@@ -392,6 +394,9 @@ export function classifyError(error: unknown): ErrorClassification {
   const transient = isTransientFailure(error, message)
 
   if (isPostgresError(error)) {
+    // A refusal one of our triggers names in its HINT: the code it answers.
+    const hinted = hintedRefusalCode(error)
+    if (hinted) return { code: hinted, details: { pgCode: error.code }, transient: false }
     // Application conflicts use PT409 so PostgREST does not retry them as
     // serialization failures. A serialization failure or a statement timeout
     // is the opposite: the same statement may succeed on retry.
@@ -424,8 +429,11 @@ export function classifyError(error: unknown): ErrorClassification {
 
   const code = extractCode(error)
   if (code) {
+    // An operation's refusal that brought both its sentences (OperationError).
+    const messageEn = (error as { messageEn?: unknown }).messageEn
     return {
       code,
+      ...(typeof messageEn === 'string' && messageEn ? { message_sv: message, message_en: messageEn } : {}),
       ...(code === 'VALIDATION_ERROR' ? { details: thrownIssues(error) } : {}),
       ...(remediation ? { remediation } : {}),
       transient,
@@ -609,6 +617,27 @@ function isPostgresError(err: unknown): err is { code: string; message: string }
     typeof (err as { code?: unknown }).code === 'string' &&
     /^[0-9A-Z]{5}$/.test((err as { code: string }).code)
   )
+}
+
+/**
+ * The refusals our own triggers raise with a HINT that names them (RAISE ...
+ * USING HINT), by that hint: the registry code each one answers at every door
+ * instead of a bare 23514. Migration 20261213235400:
+ *   - expense_claim_in_bank_payment: a claim a bank payment holds is deleted,
+ *     changed or put on a payslip (expense_claim_bank_payment_hold,
+ *     salary_line_items_bank_payment_hold).
+ *   - expense_payout_claim_gone: an utlägg payment is approved or signed after
+ *     one of its claims was removed or paid (freeze_expense_payout_payment_order).
+ */
+const HINTED_REFUSALS: Readonly<Record<string, string>> = {
+  expense_claim_in_bank_payment: 'EXPENSE_CLAIM_IN_BANK_PAYMENT',
+  expense_payout_claim_gone: 'EXPENSE_BANK_PAYMENT_CLAIM_GONE',
+}
+
+/** The registry code of a refusal one of our triggers named in its HINT, or null. */
+export function hintedRefusalCode(error: unknown): string | null {
+  const hint = typeof error === 'object' && error !== null ? (error as { hint?: unknown }).hint : undefined
+  return typeof hint === 'string' ? (HINTED_REFUSALS[hint] ?? null) : null
 }
 
 export function isIgnoredTransactionJournalConstraint(error: unknown): boolean {
@@ -853,6 +882,9 @@ export function extractBookkeepingDetails(err: unknown): { code: string; details
   if (err instanceof DepreciationCorrectionOwnFlowError) {
     return { code: err.code, details: { assetId: err.assetId } }
   }
+  if (err instanceof K3TransitionCorrectionOwnFlowError) {
+    return { code: err.code, details: { journal_entry_id: err.journalEntryId } }
+  }
   // Without this arm a required-dimension refusal (account_dimension_rules)
   // fell through to the INTERNAL_ERROR default: a 500 that never said which
   // account needs which dimension, so the user could not fix the tag.
@@ -940,7 +972,9 @@ function buildResponse(
   }
   // A match on a booked bank row names the verifikat that books it
   // (accounted#58), on every door that answers with the code.
-  const alreadyBooked = !authoredMessage ? bankRowAlreadyBookedMessages(code, details) : null
+  const alreadyBooked = !authoredMessage
+    ? (bankRowAlreadyBookedMessages(code, details) ?? matchSiAfterStornoMessages(code, details))
+    : null
   if (alreadyBooked) {
     body.error.message = alreadyBooked.message_sv
     body.error.message_en = alreadyBooked.message_en

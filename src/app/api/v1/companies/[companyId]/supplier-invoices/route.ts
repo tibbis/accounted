@@ -52,6 +52,7 @@ import { loadOpenPaymentInstructions } from '@/lib/supplier-invoices/lifecycle-s
 import { SETTLED_SUPPLIER_INVOICE_STATUSES } from '@/lib/supplier-invoices/stages'
 import { filterSupplierInvoicesByReportedStatus } from '@/lib/supplier-invoices/reported-status'
 import { PAYMENT_ORDER_STATUSES } from '@/lib/payments/orders/status'
+import { ISO_DATE_MESSAGE, ISO_DATE_RE } from '@/lib/invariants/iso-date'
 
 const SupplierInvoiceStatus = z.enum([
   'registered',
@@ -83,6 +84,20 @@ const OpenPayment = z.object({
       provider_error_code: z.string().nullable(),
     })
     .nullable(),
+  // Handed over to a connected payment provider, where a person pays it.
+  // Present only then: batch and payment_order are null beside it.
+  provider_handoff: z
+    .object({
+      id: z.string().uuid(),
+      provider_name: z.string(),
+      // sending: not confirmed by the provider yet; ending: being taken back or closed there.
+      status: z.enum(['sending', 'sent', 'ending']),
+      // Why the provider last did not let it be taken back (payment_under_way).
+      refusal: z.string().nullable(),
+      created_at: z.string(),
+    })
+    .nullable()
+    .optional(),
 })
 
 const SupplierInvoiceSummary = z.object({
@@ -140,12 +155,12 @@ const ListFilters = z.object({
     .describe('3-letter ISO 4217 code, uppercase (e.g. SEK, EUR).'),
   date_from: z
     .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, 'date_from must be ISO YYYY-MM-DD')
+    .regex(ISO_DATE_RE, ISO_DATE_MESSAGE)
     .optional()
     .describe('YYYY-MM-DD. Invoices with invoice_date on or after this date.'),
   date_to: z
     .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, 'date_to must be ISO YYYY-MM-DD')
+    .regex(ISO_DATE_RE, ISO_DATE_MESSAGE)
     .optional()
     .describe('YYYY-MM-DD. Invoices with invoice_date on or before this date.'),
 })
@@ -168,7 +183,7 @@ registerEndpoint({
     'Credit notes (is_credit_note=true) appear in the same list as the originals; filter by status=credited or check the flag to separate.',
     'remaining_amount is the unpaid portion; a partially_paid SI has remaining_amount > 0.',
     'status does not say whether an invoice is attested (an attested invoice past its due date is overdue): read approved_at, which kontantmetoden companies leave null (no attest step there), or filter ?status=approved, which returns every attested invoice nothing is paid on, the overdue ones included. ?status=overdue also returns a part-paid invoice past its due date. bank_entered_at is set while a payment entered at the bank by hand has not landed; it clears itself when a payment is recorded on the invoice.',
-    'An invoice a bank payment or a payment file already covers keeps its status (approved, overdue) and remaining_amount until the payment lands: read open_payment, null when nothing covers it. payment_order.provider_status RCVD means the payment waits at the bank unsigned.',
+    'An invoice a bank payment or a payment file already covers keeps its status (approved, overdue) and remaining_amount until the payment lands: read open_payment, null when nothing covers it. payment_order.provider_status RCVD means the payment waits at the bank unsigned. provider_handoff is there when the invoice is with a connected payment provider to be paid there: no payment file or bank payment takes it until a person has taken it back in Accounted.',
     'arrival_number is internal book-keeping, not the seller\'s invoice number: use supplier_invoice_number for matching to received documents.',
     'Ordering is by created_at (registration time), not invoice_date. A late-registered invoice appears where it was registered: filter on ?date_from / ?date_to when you care about the seller\'s invoice date.',
     'Cursor pagination: pass ?cursor=<next_cursor> from the previous response. A stale or tampered cursor is ignored and the first page is returned again.',
@@ -609,11 +624,15 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string }> }>(
       )
 
     if (result.dryRun) {
-      const warnings = await advice(result.preview, result.preview.verifikat ? [result.preview.verifikat] : [])
+      const warnings = [
+        ...result.warnings,
+        ...(await advice(result.preview, result.preview.verifikat ? [result.preview.verifikat] : [])),
+      ]
       return dryRunPreview(result.preview, { requestId: ctx.requestId, log: ctx.log, ...(warnings.length > 0 ? { warnings } : {}) })
     }
 
     // Refetch with the response projection and the items, beside the verifikat the advice reads.
+    // read-error-ignored: the invoice is already registered and booked; a failed refetch answers with the row the route holds, and an error would invite a second registration
     const [{ data: complete }, posted] = await Promise.all([
       ctx.supabase
         .from('supplier_invoices')

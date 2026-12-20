@@ -2,10 +2,11 @@ import { createHash } from 'node:crypto'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { SpendAckResult, SpendExpense, SpendFile } from '@accounted/connect-contract'
+import { loadBookableAccounts } from '@/lib/bookkeeping/bookable-accounts'
 import { DimensionValidationError } from '@/lib/bookkeeping/dimension-errors'
 import { SPEND_CONNECT_PROTOCOL_ERROR, SPEND_CONNECT_UNREACHABLE } from '../connect-client'
 import { buildSpendMasterData } from '../master-data'
-import { loadBookableAccounts, reevaluateSpendItems, syncSpendConnection, type SpendSyncOptions } from '../sync'
+import { reevaluateSpendItems, syncSpendConnection, type SpendSyncOptions } from '../sync'
 import { createFakeDb, type FakeDb } from './fake-db'
 
 const mocks = vi.hoisted(() => ({
@@ -14,6 +15,8 @@ const mocks = vi.hoisted(() => ({
   safeFetch: vi.fn(),
   readBodyWithCap: vi.fn(),
   uploadDocument: vi.fn(),
+  linkLateSpendReceipts: vi.fn(),
+  spendItemTakesLink: vi.fn(),
   ackMax: { value: null as number | null },
 }))
 
@@ -40,6 +43,13 @@ vi.mock('@/lib/http/safe-fetch', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/http/safe-fetch')>()),
   safeFetch: mocks.safeFetch,
   readBodyWithCap: mocks.readBodyWithCap,
+}))
+// The receipts' own rules are link-entry's (its tests); here which verifikat
+// the sync hands them to, and what it does with the answer.
+vi.mock('../link-entry', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../link-entry')>()),
+  linkLateSpendReceipts: mocks.linkLateSpendReceipts,
+  spendItemTakesLink: mocks.spendItemTakesLink,
 }))
 vi.mock('@/lib/core/documents/document-service', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/core/documents/document-service')>()),
@@ -194,7 +204,9 @@ function storedItem(overrides: Record<string, unknown> = {}) {
 
 type Answer = () => Response
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(body), { status, headers })
-const page = (expenses: SpendExpense[], more = false): Answer => () => json({ expenses, more, serverTime: NOW.toISOString() })
+/** A page of waiting expenses; `nextCursor` as a service with cursors names it (left out: a service without them). */
+const page = (expenses: SpendExpense[], more = false, nextCursor?: string | null): Answer => () =>
+  json({ expenses, more, ...(nextCursor !== undefined ? { nextCursor } : {}), serverTime: NOW.toISOString() })
 const fail = (status: number, code: string, retryable: boolean, retryAfter?: string): Answer => () =>
   json({ error: 'x', code, retryable }, status, retryAfter ? { 'retry-after': retryAfter } : {})
 
@@ -262,6 +274,8 @@ beforeEach(() => {
   mocks.readBodyWithCap.mockImplementation(async (res: Response) => Buffer.from(await res.arrayBuffer()))
   let next = 0
   mocks.uploadDocument.mockImplementation(async () => ({ id: `doc-${++next}` }))
+  mocks.linkLateSpendReceipts.mockResolvedValue('taken')
+  mocks.spendItemTakesLink.mockResolvedValue('taken')
 })
 
 afterEach(() => {
@@ -389,7 +403,7 @@ describe('syncSpendConnection: receiving expenses', () => {
   })
 
   it('never rewrites a booked expense: a different answer only flags it', async () => {
-    const db = seed({ items: [storedItem({ journal_entry_id: 'je-1', status: 'booked' })] })
+    const db = seed({ items: [storedItem({ journal_entry_id: 'je-1', status: 'booked', document_ids: ['doc-0'] })] })
     const changed = purchase('exp-1', {
       amount: 999,
       lines: [{ account: '5410', amount: 999, vat: { code: 'SE25', type: 'standard', rate: 0.25, amount: 199.8 }, dimensions: {}, description: null }],
@@ -411,6 +425,192 @@ describe('syncSpendConnection: receiving expenses', () => {
     })
     expect((c.of('/acknowledge')[0].body.results as SpendAckResult[])[0]).toMatchObject({ outcome: 'received', ledgerRef: 'item-1' })
     expect(mocks.safeFetch).not.toHaveBeenCalled()
+  })
+
+  describe('a receipt that arrives after the expense was booked without one', () => {
+    // The model as stored when it was received without its receipt.
+    const { raw: _raw, exportRef: _exportRef, ...model } = purchase('exp-1', { files: [], issues: [{ code: 'receipt_missing', message: 'Kvitto saknas' }] as never })
+    const booked = (entries: Array<Record<string, unknown>> = [{ id: 'je-1', company_id: COMPANY, status: 'posted' }], item: Record<string, unknown> = {}) => {
+      const db = seed({ items: [storedItem({ journal_entry_id: 'je-1', status: 'booked', document_ids: [], expense: model, ...item })] })
+      db.tables.journal_entries = entries
+      return db
+    }
+    const withReceipt = (overrides: Partial<SpendExpense> = {}) =>
+      purchase('exp-1', { batchRef: 'batch-2', raw: { contentType: 'application/json', body: '{"v":2}', sha256: sha('b') }, ...overrides })
+    const lateLink = (entryId: string) => [expect.anything(), COMPANY, { itemId: 'item-1', entryId, documentIds: ['doc-1'], userId: USER }, log]
+
+    it('stores it with the expense and makes it the underlag of the verifikat, without flagging a change', async () => {
+      const db = booked()
+      const c = connect({ pages: [page([withReceipt()])] })
+      const result = await run(db, c)
+
+      expect(result).toMatchObject({ received: 1, changedAfterBooking: 0 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: ['doc-1'], raw_sha256: sha('a'), changed_after_booking: false, latest_raw_sha256: sha('b') })
+      expect(mocks.linkLateSpendReceipts).toHaveBeenCalledWith(...lateLink('je-1'))
+      expect((c.of('/acknowledge')[0].body.results as SpendAckResult[])[0]).toMatchObject({ outcome: 'received', ledgerRef: 'item-1' })
+    })
+
+    it('takes nothing from an export that changed more than its receipt, and flags it', async () => {
+      const db = booked()
+      const result = await run(db, connect({ pages: [page([withReceipt({ amount: 150 })])] }))
+
+      expect(result).toMatchObject({ received: 1, changedAfterBooking: 1 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: [], amount: 125, changed_after_booking: true, latest_raw_sha256: sha('b') })
+      expect(mocks.uploadDocument).not.toHaveBeenCalled()
+      expect(mocks.linkLateSpendReceipts).not.toHaveBeenCalled()
+    })
+
+    it('takes the export it took once when it comes again, without a flag: a lost reply or a failed mark', async () => {
+      const db = booked()
+      await run(db, connect({ pages: [page([withReceipt()])] }))
+      const again = await run(db, connect({ pages: [page([withReceipt()])] }))
+
+      expect(again).toMatchObject({ received: 1, changedAfterBooking: 0 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: ['doc-1'], changed_after_booking: false, latest_raw_sha256: sha('b') })
+      expect(mocks.uploadDocument).toHaveBeenCalledTimes(1)
+      expect(mocks.linkLateSpendReceipts).toHaveBeenCalledTimes(1)
+    })
+
+    it('makes it the underlag of the rättelse that took the reversed verifikat’s place', async () => {
+      const db = booked([
+        { id: 'je-1', company_id: COMPANY, status: 'reversed' },
+        { id: 'je-2', company_id: COMPANY, status: 'posted', correction_of_id: 'je-1' },
+      ])
+      const result = await run(db, connect({ pages: [page([withReceipt()])] }))
+
+      expect(result).toMatchObject({ received: 1, changedAfterBooking: 0 })
+      expect(mocks.linkLateSpendReceipts).toHaveBeenCalledWith(...lateLink('je-2'))
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: ['doc-1'], changed_after_booking: false })
+    })
+
+    it('flags the expense, receipt kept, when a rule keeps the receipt off the verifikat', async () => {
+      mocks.linkLateSpendReceipts.mockResolvedValue('refused')
+      const db = booked()
+      const result = await run(db, connect({ pages: [page([withReceipt()])] }))
+
+      expect(result).toMatchObject({ received: 1, changedAfterBooking: 1 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: ['doc-1'], changed_after_booking: true, latest_raw_sha256: sha('b') })
+    })
+
+    it('leaves the expense unanswered when a read or the link write fails, and takes the receipt on the next delivery', async () => {
+      // The same file of the same expense is the same document (its idempotency key).
+      const byKey = new Map<string, string>()
+      mocks.uploadDocument.mockImplementation(async (...args: unknown[]) => {
+        const key = (args[4] as { idempotency_key: string }).idempotency_key
+        if (!byKey.has(key)) byKey.set(key, `doc-${byKey.size + 1}`)
+        return { id: byKey.get(key) }
+      })
+      mocks.linkLateSpendReceipts.mockResolvedValueOnce('failed')
+      const db = booked()
+      const c = connect({ pages: [page([withReceipt()])] })
+      const result = await run(db, c)
+
+      // Nothing decided and nothing recorded: no flag, and the answer is not taken.
+      expect(result).toMatchObject({ received: 0, deferred: 1, changedAfterBooking: 0 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: [], changed_after_booking: false, latest_raw_sha256: null })
+      expect(c.of('/acknowledge')).toEqual([])
+
+      const again = await run(db, connect({ pages: [page([withReceipt()])] }))
+      expect(again).toMatchObject({ received: 1, changedAfterBooking: 0 })
+      expect(mocks.linkLateSpendReceipts).toHaveBeenCalledTimes(2)
+      expect(mocks.linkLateSpendReceipts).toHaveBeenLastCalledWith(...lateLink('je-1'))
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: ['doc-1'], changed_after_booking: false, latest_raw_sha256: sha('b') })
+    })
+
+    it('leaves a released expense unanswered when its link rules cannot be read', async () => {
+      mocks.spendItemTakesLink.mockResolvedValueOnce('failed')
+      const db = booked([{ id: 'je-1', company_id: COMPANY, status: 'reversed' }])
+      const result = await run(db, connect({ pages: [page([withReceipt()])] }))
+
+      expect(result).toMatchObject({ received: 0, deferred: 1, changedAfterBooking: 0 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: [], changed_after_booking: false, latest_raw_sha256: null })
+    })
+
+    it('keeps the receipt for the next link when a storno released the expense, and flags it when it may take none', async () => {
+      const db = booked([{ id: 'je-1', company_id: COMPANY, status: 'reversed' }])
+      expect(await run(db, connect({ pages: [page([withReceipt()])] }))).toMatchObject({ changedAfterBooking: 0 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: ['doc-1'], changed_after_booking: false })
+      expect(mocks.spendItemTakesLink).toHaveBeenCalledWith(expect.anything(), COMPANY, 'item-1', log)
+      expect(mocks.linkLateSpendReceipts).not.toHaveBeenCalled()
+
+      mocks.spendItemTakesLink.mockResolvedValue('refused')
+      const stuck = booked([{ id: 'je-1', company_id: COMPANY, status: 'reversed' }])
+      expect(await run(stuck, connect({ pages: [page([withReceipt()])] }))).toMatchObject({ changedAfterBooking: 1 })
+      expect(stuck.tables.spend_items[0]).toMatchObject({ document_ids: [expect.any(String)], changed_after_booking: true })
+    })
+
+    it('reads the expense again when a person links it while the receipt is stored, and gives the receipt to that verifikat', async () => {
+      // The same file of the same expense is the same document (its idempotency key).
+      const byKey = new Map<string, string>()
+      mocks.uploadDocument.mockImplementation(async (...args: unknown[]) => {
+        const key = (args[4] as { idempotency_key: string }).idempotency_key
+        if (!byKey.has(key)) byKey.set(key, `doc-${byKey.size + 1}`)
+        return { id: byKey.get(key) }
+      })
+      const db = booked([
+        { id: 'je-1', company_id: COMPANY, status: 'reversed' },
+        { id: 'je-hand', company_id: COMPANY, status: 'posted' },
+      ])
+      const client = intercept(db, 'spend_items', 'update', (patch) => {
+        if (!('document_ids' in patch)) return false
+        db.tables.spend_items[0].journal_entry_id = 'je-hand'
+        return true
+      })
+      const result = await run(client, connect({ pages: [page([withReceipt()])] }))
+
+      expect(result).toMatchObject({ received: 1, changedAfterBooking: 0 })
+      expect(mocks.linkLateSpendReceipts).toHaveBeenCalledWith(...lateLink('je-hand'))
+      expect(db.tables.spend_items[0]).toMatchObject({ journal_entry_id: 'je-hand', document_ids: ['doc-1'], changed_after_booking: false })
+    })
+
+    it('leaves the expense unanswered when the receipt cannot be downloaded, and stores nothing', async () => {
+      mocks.safeFetch.mockImplementation(async () => new Response('unavailable', { status: 503 }))
+      const db = booked()
+      const c = connect({ pages: [page([withReceipt()])] })
+      const result = await run(db, c)
+
+      expect(result).toMatchObject({ received: 0, deferred: 1 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: [], changed_after_booking: false, latest_raw_sha256: null })
+      expect(mocks.linkLateSpendReceipts).not.toHaveBeenCalled()
+    })
+
+    it('flags it, without storing, when the receipt can never be stored', async () => {
+      const db = booked()
+      const result = await run(db, connect({ pages: [page([withReceipt({ files: [receipt('file-1', { contentType: 'text/plain' })] })])] }))
+
+      expect(result).toMatchObject({ received: 1, changedAfterBooking: 1 })
+      expect(db.tables.spend_items[0]).toMatchObject({ document_ids: [], changed_after_booking: true })
+    })
+  })
+
+  describe('an expense booked though no link names a verifikat', () => {
+    const changed = purchase('exp-1', { amount: 999, raw: { contentType: 'application/json', body: '{"v":3}', sha256: sha('c') } })
+
+    it('keeps the answer its own Kortköp verifikat was booked from, and flags a different one', async () => {
+      const db = seed({ items: [storedItem()] })
+      db.tables.journal_entries = [{ id: 'je-k', company_id: COMPANY, source_type: 'spend_item', source_id: 'item-1', status: 'reversed' }]
+      const result = await run(db, connect({ pages: [page([changed])] }))
+
+      expect(result).toMatchObject({ received: 1, changedAfterBooking: 1 })
+      expect(db.tables.spend_items[0]).toMatchObject({ raw_body: 'original', raw_sha256: sha('a'), amount: 125, changed_after_booking: true, latest_raw_sha256: sha('c') })
+    })
+
+    it('keeps the answer of an expense whose released verifikat is recorded', async () => {
+      const db = seed({ items: [storedItem({ released_entry_ids: ['je-hand'] })] })
+      const result = await run(db, connect({ pages: [page([changed])] }))
+
+      expect(result).toMatchObject({ changedAfterBooking: 1 })
+      expect(db.tables.spend_items[0]).toMatchObject({ raw_sha256: sha('a'), amount: 125, changed_after_booking: true })
+    })
+
+    it('rewrites one whose only Kortköp verifikat is a cancelled draft: nothing was booked from it', async () => {
+      const db = seed({ items: [storedItem()] })
+      db.tables.journal_entries = [{ id: 'je-k', company_id: COMPANY, source_type: 'spend_item', source_id: 'item-1', status: 'cancelled' }]
+      const result = await run(db, connect({ pages: [page([changed])] }))
+
+      expect(result).toMatchObject({ changedAfterBooking: 0 })
+      expect(db.tables.spend_items[0]).toMatchObject({ raw_sha256: sha('c'), amount: 999, changed_after_booking: false })
+    })
   })
 
   it('leaves a booked expense unflagged when the provider sends the same answer again', async () => {
@@ -472,7 +672,7 @@ describe('syncSpendConnection: receipts', () => {
     expect(db.tables.spend_connections[0]).toMatchObject({ health: 'ok', failures_in_row: 0 })
   })
 
-  it('stops paging when a page holds only expenses waiting for their receipts', async () => {
+  it('stops paging when a page holds only expenses waiting for their receipts and Connect names no cursor', async () => {
     mocks.safeFetch.mockRejectedValue(new Error('connect timeout'))
     const db = seed()
     const c = connect({ pages: [page([purchase('exp-1')], true), page([purchase('exp-2')])] })
@@ -481,6 +681,43 @@ describe('syncSpendConnection: receipts', () => {
     expect(result).toMatchObject({ received: 0, rejected: 0, deferred: 1 })
     expect(c.of('/expenses')).toHaveLength(1)
     expect(c.of('/acknowledge')).toHaveLength(0)
+  })
+
+  it("reads past a page of expenses waiting for their receipts with Connect's cursor, and answers the ones behind it", async () => {
+    mocks.safeFetch.mockImplementation(async (url: string) =>
+      url.endsWith('/file-1') ? new Response('unavailable', { status: 503 }) : new Response(new Uint8Array(PDF)),
+    )
+    const db = seed()
+    const c = connect({
+      pages: [page([purchase('exp-1')], true, 'cursor-1'), page([purchase('exp-2', { files: [receipt('file-2')] })], false, 'cursor-2')],
+    })
+    const result = await run(db, c)
+
+    expect(result).toMatchObject({ status: 'synced', received: 1, deferred: 1 })
+    // The run starts at the oldest waiting expense and reads on from where Connect said the page ended.
+    expect(c.of('/expenses').map((call) => call.body)).toEqual([{ limit: 50 }, { limit: 50, cursor: 'cursor-1' }])
+    expect((c.of('/acknowledge')[0].body.results as SpendAckResult[]).map((r) => r.externalId)).toEqual(['exp-2'])
+    const items = byExternalId(db)
+    expect(items['exp-1'].ack_outcome ?? null).toBeNull()
+    expect(items['exp-2']).toMatchObject({ ack_outcome: 'received' })
+  })
+
+  it('passes each page its cursor and stops where Connect says nothing more waits', async () => {
+    const db = seed()
+    const c = connect({ pages: [page([expense('exp-1')], true, 'c-1'), page([expense('exp-2')], true, 'c-2'), page([expense('exp-3')], false, 'c-3')] })
+    const result = await run(db, c)
+
+    expect(result.received).toBe(3)
+    expect(c.of('/expenses').map((call) => call.body.cursor ?? null)).toEqual([null, 'c-1', 'c-2'])
+  })
+
+  it("never sends an earlier page's cursor again: a page that names none is read on from the oldest waiting expense", async () => {
+    const db = seed()
+    const c = connect({ pages: [page([expense('exp-1')], true, 'c-1'), page([expense('exp-2')], true, null), page([expense('exp-3')], false)] })
+    const result = await run(db, c)
+
+    expect(result.received).toBe(3)
+    expect(c.of('/expenses').map((call) => call.body.cursor ?? null)).toEqual([null, 'c-1', null])
   })
 
   it('rejects an expense whose receipt can never be stored, and tells the provider why', async () => {
@@ -775,6 +1012,76 @@ describe('syncSpendConnection: the run', () => {
       'exp-d': 'received',
       'exp-e': 'received',
     })
+  })
+
+  it('answers each expense with the export Connect named, and keeps that identity out of the stored model', async () => {
+    const db = seed()
+    const c = connect({ pages: [page([expense('exp-1', { exportRef: 'export-1' }), expense('exp-2')])] })
+    await run(db, c)
+
+    const results = c.of('/acknowledge')[0].body.results as SpendAckResult[]
+    expect(results.map((r) => ({ externalId: r.externalId, exportRef: r.exportRef }))).toEqual([
+      { externalId: 'exp-1', exportRef: 'export-1' },
+      { externalId: 'exp-2', exportRef: undefined },
+    ])
+    // Connect's older shape (no exportRef) is answered as before: the answer sent carries exactly these keys.
+    expect(Object.keys(results[1]).sort()).toEqual(['externalId', 'ledgerRef', 'ledgerUrl', 'outcome'])
+    expect(byExternalId(db)['exp-1'].expense).not.toHaveProperty('exportRef')
+  })
+
+  it('leaves an answer Connect calls stale unanswered here: the expense was exported again and that export comes next', async () => {
+    const db = seed()
+    const c = connect({
+      pages: [page([expense('exp-1', { exportRef: 'export-1' }), expense('exp-2', { exportRef: 'export-2' })])],
+      acknowledge: () => json({ accepted: 1, unknown: [], stale: ['exp-1'] }),
+    })
+    const result = await run(db, c)
+
+    // Counted as received only where Connect took the answer.
+    expect(result).toMatchObject({ received: 1, rejected: 0 })
+    expect(log.info).toHaveBeenCalledWith(
+      'spend acknowledgement named exports that were exported again since; the new export is answered when it comes',
+      { connectionId: 'conn-1', stale: 1 },
+    )
+    expect(log.warn).not.toHaveBeenCalledWith('spend acknowledgement named expenses Connect no longer holds', expect.anything())
+    const items = byExternalId(db)
+    expect(items['exp-1']).toMatchObject({ ack_outcome: null, acknowledged_at: null })
+    expect(items['exp-2']).toMatchObject({ ack_outcome: 'received' })
+  })
+
+  it('answers a rejected expense with the export Connect named, and leaves a stale rejection unanswered here', async () => {
+    const db = seed()
+    const unknownAccount = { account: '6110', amount: 125, vat: { code: 'SE25', type: 'standard' as const, rate: 0.25, amount: 25 }, dimensions: {}, description: null }
+    const c = connect({
+      pages: [
+        page([
+          purchase('exp-1', { exportRef: 'export-1', lines: [unknownAccount] }),
+          purchase('exp-2', { exportRef: 'export-2', files: [receipt('file-2', { name: 'sida.html', contentType: 'text/html' })] }),
+        ]),
+      ],
+      acknowledge: () => json({ accepted: 1, unknown: [], stale: ['exp-1'] }),
+    })
+    const result = await run(db, c)
+
+    const results = c.of('/acknowledge')[0].body.results as SpendAckResult[]
+    expect(results).toEqual([
+      expect.objectContaining({ externalId: 'exp-1', exportRef: 'export-1', outcome: 'rejected', reasonCode: 'account_unknown' }),
+      expect.objectContaining({ externalId: 'exp-2', exportRef: 'export-2', outcome: 'rejected', reasonCode: 'receipt_unusable' }),
+    ])
+    // Counted as rejected only where Connect took the answer; the stale one waits for its new export.
+    expect(result).toMatchObject({ received: 0, rejected: 1 })
+    const items = byExternalId(db)
+    expect(items['exp-1']).toMatchObject({ status: 'rejected', ack_outcome: null, acknowledged_at: null })
+    expect(items['exp-2']).toMatchObject({ status: 'rejected', ack_outcome: 'rejected' })
+  })
+
+  it('answers the rejection for a connection without its owner with the export Connect named', async () => {
+    const db = seed({ connection: { created_by: null } })
+    const c = connect({ pages: [page([purchase('exp-1', { exportRef: 'export-1' })])] })
+    await run(db, c)
+
+    const [answer] = c.of('/acknowledge')[0].body.results as SpendAckResult[]
+    expect(answer).toMatchObject({ externalId: 'exp-1', exportRef: 'export-1', outcome: 'rejected', reasonCode: 'internal_error' })
   })
 
   it('logs the expenses Connect no longer holds when it acknowledges, and leaves them unanswered here', async () => {

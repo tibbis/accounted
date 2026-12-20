@@ -1,3 +1,4 @@
+import { dbError } from '@/lib/errors/db-error'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { releaseDoubtfulReserveAfterChange } from '@/lib/customer-loss/doubtful'
@@ -5,7 +6,7 @@ import { eventBus } from '@/lib/events'
 import { createCreditNoteJournalEntry } from '@/lib/bookkeeping/invoice-entries'
 import { creditBooksOriginalFirst, creditNoteNeedsJournalEntry } from '@/lib/bookkeeping/booking-mode'
 import { cancelSchedulesForSource } from '@/lib/bookkeeping/accruals/service'
-import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
+import { checkBookingPeriod } from '@/lib/bookkeeping/booking-period'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { bookInvoice } from '@/lib/invoices/book-service'
@@ -227,7 +228,7 @@ async function bookOriginalBeforeCredit(input: {
 }): Promise<{ ok: true; journalEntryId: string | null } | { ok: false; failure: CreditNoteIssueFailure }> {
   const { supabase, companyId, userId, creditNote, originalInvoiceId, log } = input
   try {
-    const creditLock = await checkPeriodLock(supabase, companyId, creditNote.invoice_date)
+    const creditLock = await checkBookingPeriod(supabase, companyId, creditNote.invoice_date, 'customer_invoice')
     if (creditLock.locked || creditLock.reason === 'no_fiscal_period') {
       // Answered as the credit's own verifikat would be refused there; a
       // lookup that failed keeps the server's failure.
@@ -250,12 +251,14 @@ async function bookOriginalBeforeCredit(input: {
     }
     if (outcome.code === 'INVOICE_BOOK_ALREADY_BOOKED') {
       // Booked by a concurrent Bokför since the original was read: reverse that verifikat.
-      const { data } = await supabase
+      const { data, error } = await supabase
         .from('invoices')
         .select('journal_entry_id')
         .eq('id', originalInvoiceId)
         .eq('company_id', companyId)
         .maybeSingle()
+      // Unread, the verifikat to reverse is unknown: the refusal below.
+      if (error) throw dbError(error, "the original invoice's verifikat")
       return { ok: true, journalEntryId: (data?.journal_entry_id as string | null | undefined) ?? null }
     }
     log.warn('original invoice could not be booked before its credit note', {

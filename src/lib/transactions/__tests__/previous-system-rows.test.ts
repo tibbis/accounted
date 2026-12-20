@@ -6,10 +6,16 @@
  * open_bank_rows seeded as the view holds them (not ignored, not private, no
  * live verifikat), so a test says what a real query would return.
  */
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createRowsMockSupabase, type TableMockResolver } from '@/tests/helpers'
+import { createRowsMockSupabase, withImportedEntries, type TableMockResolver } from '@/tests/helpers'
 import { findPreviousSystemRows, markPreviousSystemRows } from '@/lib/transactions/previous-system-rows'
+import { runUnattendedReconciliationSweep } from '@/lib/reconciliation/unattended-sweep'
+
+// The sweep that runs first is covered against a real database (tests/pg/previous-system-sweep.pg.test.ts).
+vi.mock('@/lib/reconciliation/unattended-sweep', () => ({
+  runUnattendedReconciliationSweep: vi.fn().mockResolvedValue({ accounts: [], applied: 0, errors: 0, skippedBelowThreshold: 0, suggested: 0, unmatched: 0, matchedTransactionIds: [], failedAccounts: 0 }),
+}))
 
 const COMPANY = 'company-1'
 const CUTOFF = '2026-09-30'
@@ -63,28 +69,32 @@ interface Seed {
   imported?: boolean
   /** The import's own columns beside its id (job state, imported_at, the bank sweep receipt). */
   importRow?: Row
+  /** More sie_imports rows: a mailed SIE file's import beside the migration. */
+  moreImports?: Row[]
   entries?: Row[]
   /** The imported verifikat's lines: which ledger accounts the old books booked. */
   lines?: Row[]
   /** The company's cash accounts, by id and ledger account. */
   cashAccounts?: Row[]
   links?: Partial<Record<'transaction_voucher_links' | 'invoice_payments' | 'supplier_invoice_payments', Row[]>>
+  /** The view's rows, when a test changes them while the code runs; else a snapshot of `rows`. */
+  open?: Row[]
 }
 
-function seed({ rows = [], imported = true, importRow = {}, entries, lines = [], cashAccounts = [], links = {} }: Seed) {
-  const mock = createRowsMockSupabase({
-    sie_imports: imported ? [{ id: 'import-1', company_id: COMPANY, status: 'completed', ...importRow }] : [],
+function seed({ rows = [], imported = true, importRow = {}, moreImports = [], entries, lines = [], cashAccounts = [], links = {}, open }: Seed) {
+  const mock = createRowsMockSupabase(withImportedEntries({
+    sie_imports: [...(imported ? [{ id: 'import-1', company_id: COMPANY, status: 'completed', ...importRow }] : []), ...moreImports],
     journal_entries: entries ?? [
       { id: 'e-1', company_id: COMPANY, entry_date: '2026-05-01', status: 'posted', source_type: 'import', description: 'Hyra' },
       { id: 'e-2', company_id: COMPANY, entry_date: CUTOFF, status: 'posted', source_type: 'import', description: 'Bankavgift' },
     ],
     journal_entry_lines: lines,
     cash_accounts: cashAccounts,
-    open_bank_rows: openOf(rows),
+    open_bank_rows: open ?? openOf(rows),
     transaction_voucher_links: links.transaction_voucher_links ?? [],
     invoice_payments: links.invoice_payments ?? [],
     supplier_invoice_payments: links.supplier_invoice_payments ?? [],
-  })
+  }))
   mock.setTable('transactions', writeTo(rows))
   return { ...mock, client: mock.supabase as unknown as SupabaseClient }
 }
@@ -158,12 +168,12 @@ describe('findPreviousSystemRows', () => {
     const { client } = seed({
       rows: [
         tx('n1', '2026-05-04', { cash_account_id: 'acct-northmill' }),
-        tx('a1', '2026-06-04', { cash_account_id: 'acct-avanza' }),
-        tx('a2', '2026-07-04', { cash_account_id: 'acct-avanza' }),
+        tx('a1', '2026-06-04', { cash_account_id: 'acct-savings' }),
+        tx('a2', '2026-07-04', { cash_account_id: 'acct-savings' }),
       ],
       cashAccounts: [
         { id: 'acct-northmill', company_id: COMPANY, ledger_account: '1931' },
-        { id: 'acct-avanza', company_id: COMPANY, ledger_account: '1932' },
+        { id: 'acct-savings', company_id: COMPANY, ledger_account: '1932' },
       ],
       lines: [
         { id: 'l-n', journal_entry_id: 'e-2', account_number: '1931' },
@@ -171,7 +181,7 @@ describe('findPreviousSystemRows', () => {
       ],
     })
     const all = await findPreviousSystemRows(client, COMPANY)
-    expect(all.accounts).toEqual([{ cash_account_id: 'acct-avanza', count: 2 }, { cash_account_id: 'acct-northmill', count: 1 }])
+    expect(all.accounts).toEqual([{ cash_account_id: 'acct-savings', count: 2 }, { cash_account_id: 'acct-northmill', count: 1 }])
     const one = await findPreviousSystemRows(client, COMPANY, { cashAccountId: 'acct-northmill' })
     expect(one.ids).toEqual(['n1'])
     expect(one.accounts).toEqual([{ cash_account_id: 'acct-northmill', count: 1 }])
@@ -208,10 +218,12 @@ describe('markPreviousSystemRows', () => {
     ]
     const { client, findCalls } = seed({ rows })
 
-    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF)).resolves.toEqual({
+    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })).resolves.toEqual({
       ok: true,
       cutoff: CUTOFF,
       transaction_ids: ['a1', 'a2'],
+      linked: 0,
+      suggested: 0,
     })
     const flags = Object.fromEntries(rows.map((r) => [r.id, r.is_ignored]))
     expect(flags).toEqual({ a1: true, a2: true, 'b-after': false, 'b-booked': false, 'b-invoice': false })
@@ -222,14 +234,14 @@ describe('markPreviousSystemRows', () => {
   it('marks only the chosen bank account\'s rows when the line was narrowed to it', async () => {
     const rows = [
       tx('n1', '2026-05-04', { cash_account_id: 'acct-northmill' }),
-      tx('a1', '2026-06-04', { cash_account_id: 'acct-avanza' }),
-      tx('a2', CUTOFF, { cash_account_id: 'acct-avanza' }),
+      tx('a1', '2026-06-04', { cash_account_id: 'acct-savings' }),
+      tx('a2', CUTOFF, { cash_account_id: 'acct-savings' }),
     ]
     const { client } = seed({
       rows,
       cashAccounts: [
         { id: 'acct-northmill', company_id: COMPANY, ledger_account: '1931' },
-        { id: 'acct-avanza', company_id: COMPANY, ledger_account: '1932' },
+        { id: 'acct-savings', company_id: COMPANY, ledger_account: '1932' },
       ],
       lines: [
         { id: 'l-n', journal_entry_id: 'e-2', account_number: '1931' },
@@ -237,10 +249,12 @@ describe('markPreviousSystemRows', () => {
       ],
     })
 
-    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF, { cashAccountId: 'acct-avanza' })).resolves.toEqual({
+    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF, { cashAccountId: 'acct-savings', userId: 'user-1' })).resolves.toEqual({
       ok: true,
       cutoff: CUTOFF,
       transaction_ids: ['a1', 'a2'],
+      linked: 0,
+      suggested: 0,
     })
     expect(Object.fromEntries(rows.map((r) => [r.id, r.is_ignored]))).toEqual({ n1: false, a1: true, a2: true })
   })
@@ -251,16 +265,77 @@ describe('markPreviousSystemRows', () => {
     // The view was read before the person booked a2.
     rows[1].is_business = true
 
-    const outcome = await markPreviousSystemRows(client, COMPANY, CUTOFF)
-    expect(outcome).toEqual({ ok: true, cutoff: CUTOFF, transaction_ids: ['a1'] })
+    const outcome = await markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })
+    expect(outcome).toEqual({ ok: true, cutoff: CUTOFF, transaction_ids: ['a1'], linked: 0, suggested: 0 })
     expect(rows[1].is_ignored).toBe(false)
+  })
+
+  it('marks only rows the sweep ran over: a row that arrived meanwhile stays open', async () => {
+    const rows = [tx('a1', '2026-05-04'), tx('a2', '2026-06-01')]
+    const open = openOf(rows)
+    const { client } = seed({ rows, open })
+    vi.mocked(runUnattendedReconciliationSweep).mockImplementationOnce(async () => {
+      // The sweep links a1; a bank-file import adds a May row meanwhile.
+      rows[0].booked = true
+      rows.push(tx('late', '2026-05-01'))
+      open.splice(0, open.length, ...openOf(rows))
+      return { accounts: [], applied: 1, errors: 0, skippedBelowThreshold: 0, suggested: 0, unmatched: 0, matchedTransactionIds: [], failedAccounts: 0 }
+    })
+
+    const outcome = await markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })
+    expect(outcome).toEqual({ ok: true, cutoff: CUTOFF, transaction_ids: ['a2'], linked: 1, suggested: 0 })
+    expect(Object.fromEntries(rows.map((r) => [r.id, r.is_ignored]))).toEqual({ a1: false, a2: true, late: false })
+  })
+
+  it('leaves a row open when the matcher found its verifikat but the link was not written', async () => {
+    const rows = [tx('a1', '2026-05-04'), tx('a2', '2026-06-01')]
+    const { client } = seed({ rows })
+    // The matcher paired a1; its write lost (an error or a row that changed), so a1 is still pointer free.
+    vi.mocked(runUnattendedReconciliationSweep).mockResolvedValueOnce({
+      accounts: [], applied: 0, errors: 1, skippedBelowThreshold: 0, suggested: 0, unmatched: 0,
+      matchedTransactionIds: ['a1'], failedAccounts: 0,
+    })
+
+    const outcome = await markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })
+    expect(outcome).toEqual({ ok: true, cutoff: CUTOFF, transaction_ids: ['a2'], linked: 0, suggested: 0 })
+    expect(Object.fromEntries(rows.map((r) => [r.id, r.is_ignored]))).toEqual({ a1: false, a2: true })
+  })
+
+  it('marks nothing when an account\'s sweep run failed', async () => {
+    const rows = [tx('a1', '2026-05-04')]
+    const { client, findCalls } = seed({ rows })
+    vi.mocked(runUnattendedReconciliationSweep).mockResolvedValueOnce({
+      accounts: [], applied: 0, errors: 1, skippedBelowThreshold: 0, suggested: 0, unmatched: 0,
+      matchedTransactionIds: [], failedAccounts: 1,
+    })
+
+    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })).rejects.toThrow()
+    expect(findCalls('transactions', 'update')).toEqual([])
+    expect(rows[0].is_ignored).toBe(false)
+  })
+
+  it('sweeps verifikat dated up to the matcher\'s date range before the first row', async () => {
+    const rows = [tx('a1', '2026-06-02'), tx('a2', '2026-07-01')]
+    const { client } = seed({ rows })
+    vi.mocked(runUnattendedReconciliationSweep).mockClear()
+
+    await markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })
+    expect(vi.mocked(runUnattendedReconciliationSweep).mock.calls[0][3]).toMatchObject({ dateFrom: '2026-05-28', dateTo: CUTOFF })
+  })
+
+  it('asks the sweep to leave out the pairs a person has turned down: proposed again, they would hold their rows back every time', async () => {
+    const { client } = seed({ rows: [tx('a1', '2026-06-02')] })
+    vi.mocked(runUnattendedReconciliationSweep).mockClear()
+
+    await markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })
+    expect(vi.mocked(runUnattendedReconciliationSweep).mock.calls[0][3]).toMatchObject({ skipRejectedPairs: true })
   })
 
   it('writes nothing when the cut-off is not the one the person saw', async () => {
     const rows = [tx('a1', '2026-05-04')]
     const { client, findCalls } = seed({ rows })
 
-    await expect(markPreviousSystemRows(client, COMPANY, '2026-08-31')).resolves.toEqual({
+    await expect(markPreviousSystemRows(client, COMPANY, '2026-08-31', { userId: 'user-1' })).resolves.toEqual({
       ok: false,
       reason: 'cutoff_changed',
       cutoff: CUTOFF,
@@ -273,7 +348,7 @@ describe('markPreviousSystemRows', () => {
     const rows = [tx('a1', '2026-05-04')]
     const { client, findCalls } = seed({ rows, imported: false })
 
-    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF)).resolves.toEqual({
+    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })).resolves.toEqual({
       ok: false,
       reason: 'no_import',
       cutoff: null,
@@ -285,7 +360,7 @@ describe('markPreviousSystemRows', () => {
     const rows = Array.from({ length: 205 }, (_, i) => tx(`a${String(i).padStart(3, '0')}`, '2026-06-01'))
     const { client, findCalls } = seed({ rows })
 
-    const outcome = await markPreviousSystemRows(client, COMPANY, CUTOFF)
+    const outcome = await markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })
     expect(outcome.ok && outcome.transaction_ids.length).toBe(205)
     expect(findCalls('transactions', 'in').map(([, ids]) => (ids as string[]).length)).toEqual([100, 100, 5])
   })
@@ -364,6 +439,53 @@ describe('rows on a bank account the imported books never booked', () => {
     expect((await findPreviousSystemRows(client, COMPANY)).ids).toEqual([])
   })
 
+  it('a register\'s mailed SIE files move neither the cut-off nor the accounts the old books booked', async () => {
+    // The register mails its days from October (lib/import/sie-mail-proposal.ts):
+    // its verifikat book 1930 and 1931, but they are the books kept here.
+    const mailed = { id: 'mailed-1', company_id: COMPANY, status: 'completed', job_state: 'completed', job_kind: 'import', mailed_file: true, bank_sweep: { state: 'done' } }
+    const { client } = seed({
+      rows: [
+        tx('on-1930', '2026-06-01', { cash_account_id: 'ca-1930' }),
+        tx('october-1930', '2026-10-14', { cash_account_id: 'ca-1930' }),
+        tx('on-1931', '2026-06-02', { cash_account_id: 'ca-1931' }),
+      ],
+      moreImports: [mailed],
+      entries: [
+        ...entries,
+        { id: 'm-1', company_id: COMPANY, entry_date: '2026-10-20', status: 'posted', source_type: 'import', description: 'Dagskassa', import_batch_id: 'mailed-1' },
+      ],
+      lines: [
+        ...lines,
+        { id: 'l-m1', journal_entry_id: 'm-1', account_number: '1930' },
+        { id: 'l-m2', journal_entry_id: 'm-1', account_number: '1931' },
+      ],
+      cashAccounts: accounts,
+    })
+
+    await expect(findPreviousSystemRows(client, COMPANY)).resolves.toEqual({
+      cutoff: CUTOFF,
+      ids: ['on-1930'],
+      first_date: '2026-06-01',
+      last_date: '2026-06-01',
+      accounts: [{ cash_account_id: 'ca-1930', count: 1 }],
+    })
+  })
+
+  it('has no cut-off when the only import is a mailed file', async () => {
+    const { client } = seed({
+      imported: false,
+      rows: [tx('on-1930', '2026-10-14', { cash_account_id: 'ca-1930' })],
+      moreImports: [{ id: 'mailed-1', company_id: COMPANY, status: 'completed', job_state: 'completed', job_kind: 'import', mailed_file: true, bank_sweep: { state: 'done' } }],
+      entries: [
+        { id: 'm-1', company_id: COMPANY, entry_date: '2026-10-20', status: 'posted', source_type: 'import', description: 'Dagskassa', import_batch_id: 'mailed-1' },
+      ],
+      lines: [{ id: 'l-m1', journal_entry_id: 'm-1', account_number: '1930' }],
+      cashAccounts: accounts,
+    })
+
+    expect((await findPreviousSystemRows(client, COMPANY)).cutoff).toBeNull()
+  })
+
   it('marks only the rows it offers', async () => {
     const rows = [
       tx('on-1930', '2026-06-01', { cash_account_id: 'ca-1930' }),
@@ -371,10 +493,12 @@ describe('rows on a bank account the imported books never booked', () => {
     ]
     const { client } = seed({ rows, entries, lines, cashAccounts: accounts })
 
-    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF)).resolves.toEqual({
+    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })).resolves.toEqual({
       ok: true,
       cutoff: CUTOFF,
       transaction_ids: ['on-1930'],
+      linked: 0,
+      suggested: 0,
     })
     expect(rows.map((r) => [r.id, r.is_ignored])).toEqual([['on-1930', true], ['on-1931', false]])
   })
@@ -454,7 +578,7 @@ describe('while the bank sweep after an import has still to run', () => {
     const rows = [tx('a1', '2026-05-04'), tx('a2', CUTOFF)]
     const { client, findCalls } = seed({ rows, importRow: justImported({ state: 'running', attempt: 1 }) })
 
-    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF)).resolves.toEqual({
+    await expect(markPreviousSystemRows(client, COMPANY, CUTOFF, { userId: 'user-1' })).resolves.toEqual({
       ok: false,
       reason: 'relink_pending',
       cutoff: CUTOFF,

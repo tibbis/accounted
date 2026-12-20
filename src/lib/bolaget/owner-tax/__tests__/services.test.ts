@@ -9,7 +9,13 @@ import { createTableMockSupabase } from '@/tests/helpers'
 import type { OperationContext } from '@/lib/operations/types'
 
 vi.mock('@/lib/bolaget/share-register', () => ({ loadShareRegisterData: vi.fn() }))
-vi.mock('@/lib/bolaget/capital/dividends', () => ({ loadDividends: vi.fn(), loadDistributions: vi.fn(), listLedgerDividendPayouts: vi.fn() }))
+vi.mock('@/lib/bolaget/capital/dividends', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bolaget/capital/dividends')>()),
+  loadDividends: vi.fn(),
+  loadDistributions: vi.fn(),
+  payoutsNotCountedAsReceived: vi.fn(),
+  equityPayoutsAwaitingRecipients: vi.fn().mockResolvedValue([]),
+}))
 vi.mock('@/lib/bolaget/capital/contributions', () => ({ loadContributions: vi.fn() }))
 vi.mock('@/lib/bolaget/capital/ku31', () => ({
   loadKu31Settings: vi.fn(),
@@ -30,6 +36,7 @@ vi.mock('@/lib/bolaget/people', async (importOriginal) => ({
   ensureRegisterParty: vi.fn(),
   assertPartiesInCompany: vi.fn(),
   loadFullPersonnummer: vi.fn(),
+  loadSavedCountries: vi.fn(async () => new Map()),
 }))
 vi.mock('../payroll', async (importOriginal) => ({ ...(await importOriginal<typeof import('../payroll')>()), loadPayrollCashPay: vi.fn() }))
 vi.mock('../ledger', async (importOriginal) => ({
@@ -45,7 +52,7 @@ vi.mock('@/lib/dates/iso', async (importOriginal) => ({
 }))
 
 const { loadShareRegisterData } = await import('@/lib/bolaget/share-register')
-const { loadDividends, loadDistributions, listLedgerDividendPayouts } = await import('@/lib/bolaget/capital/dividends')
+const { loadDividends, loadDistributions, payoutsNotCountedAsReceived, equityPayoutsAwaitingRecipients } = await import('@/lib/bolaget/capital/dividends')
 const { loadContributions } = await import('@/lib/bolaget/capital/contributions')
 const { loadKu31Settings, famansDerivationFor, companyIdentity } = await import('@/lib/bolaget/capital/ku31')
 const { loadRegisterParties, ensureRegisterParty } = await import('@/lib/bolaget/people')
@@ -122,7 +129,8 @@ beforeEach(() => {
   ] as never)
   vi.mocked(loadDistributions).mockResolvedValue(new Map([['div-1', [{ party_id: ANNA, share_count: 600, amount: 60_000, by_class: [] }, { party_id: HOLDING, share_count: 400, amount: 40_000, by_class: [] }]]]))
   vi.mocked(loadContributions).mockResolvedValue([])
-  vi.mocked(listLedgerDividendPayouts).mockResolvedValue([])
+  vi.mocked(payoutsNotCountedAsReceived).mockResolvedValue([])
+  vi.mocked(equityPayoutsAwaitingRecipients).mockResolvedValue([])
   vi.mocked(accountRangeMovement).mockResolvedValue(0)
   vi.mocked(accountRangeBalance).mockResolvedValue(0)
   vi.mocked(loadKu31Settings).mockResolvedValue({ famansforetag: true } as never)
@@ -165,6 +173,19 @@ describe('loadK10Year', () => {
     expect(anna.inputs_saved).toBe(true)
     // (500 000 - 100 000) x 11.55 % = 46 200; own pay 0 caps the lönebaserat utrymme at 0.
     expect(anna.result).toMatchObject({ capital_interest: 46_200, wage_space: 0, total_limit: 193_440 + 46_200 + 100_000 })
+  })
+
+  it('names a minskning för återbetalning registered in the year: the underlag does not count it yet', async () => {
+    expect((await loadK10Year(ctx, 2026)).owners[0]!.warnings.map((w) => w.code)).not.toContain('K10_REPAYMENT_NOT_INCLUDED')
+    // With indragning of 100 shares: an inlösen, KU32, and the gain treated as utdelning (IL 57:2).
+    mock.setTable('capital_changes', { data: [{ id: 'cc-1', registered_on: '2026-09-15', share_count: 100, share_capital_amount: 2_500 }] })
+    const anna = (await loadK10Year(ctx, 2026)).owners[0]!
+    const w = anna.warnings.find((x) => x.code === 'K10_REPAYMENT_NOT_INCLUDED')!
+    expect(w.message_sv).toContain('Bolaget registrerade 2026-09-15 en minskning av aktiekapitalet för återbetalning med 2 500 kr.')
+    expect(w.message_sv).toContain('"Till avyttring räknas även inlösen av delägarrätter och fordringsrätter."')
+    expect(w.message_sv).toContain('57 kap. 2 § IL')
+    // The figures are unchanged: a warning only.
+    expect(anna.result).toMatchObject({ dividend: 60_000, saved_space_carried_forward: 261_040 })
   })
 
   it('splits the grundbelopp by the holdings in other fåmansföretag, and asks for them after an old "used elsewhere"', async () => {
@@ -212,6 +233,111 @@ describe('loadK10Year', () => {
     expect(anna.result!.wage_space).toBe(213_800)
     expect(bo.result!.wage_space).toBe(213_800)
     expect(bo.warnings.map((w) => w.code)).not.toContain('K10_OWN_PAY_UNMATCHED')
+  })
+
+  /** Anna and Bo, makar at the start of 2026, with the shares and the payroll given. */
+  function makar(shares: { anna: number; bo: number }, employees: Array<{ employee_id: string; name: string; amount: number }>) {
+    vi.mocked(loadShareRegisterData).mockResolvedValue({
+      ...registerAtStart(),
+      summary: {
+        total_shares: shares.anna + shares.bo,
+        total_votes: shares.anna + shares.bo,
+        classes: [],
+        holders: [
+          { party_id: ANNA, shares: shares.anna, votes: shares.anna, capital_pct: 0, votes_pct: 0, by_class: [], ranges: [{ share_class_id: CLASS_A, party_id: ANNA, range_start: 1, range_end: shares.anna }] },
+          { party_id: BO, shares: shares.bo, votes: shares.bo, capital_pct: 0, votes_pct: 0, by_class: [], ranges: [{ share_class_id: CLASS_A, party_id: BO, range_start: shares.anna + 1, range_end: shares.anna + shares.bo }] },
+        ],
+      },
+    } as never)
+    const total = employees.reduce((n, e) => n + e.amount, 0)
+    vi.mocked(loadPayrollCashPay).mockResolvedValue({ year: 2025, total, runs: 12, payments: [], opening_balances: [], opening_balance_amount: 0, board_fees: [], employees })
+    mock.setTable('k10_owner_inputs', { data: [{ party_id: ANNA, saved_dividend_space: 0, cost_basis_override: null, payroll_base_override: null, own_pay_override: null, uses_basic_amount: true, spouse_party_id: BO, note: null, updated_at: '2026-10-01' }] })
+  }
+
+  it("caps makar at 50 times the higher of their pays, not the sum: Skatteverket's Amy and Gedion (IL 57:16 tredje stycket)", async () => {
+    // Beräkna ditt gränsbelopp, "Lönebaserat utrymme för makar": 4 000 000 kr paid in 2025, Amy (60 %)
+    // 500 000 and Gedion (40 %) 300 000; "Amy hade högst kontant ersättning (500 000 kronor)": at most
+    // 25 000 000 kr (50 x 500 000) each. Summed, the cap read 40 000 000.
+    makar({ anna: 600, bo: 400 }, [
+      { employee_id: 'emp-staff', name: 'Cia Berg', amount: 3_200_000 },
+      { employee_id: 'emp-anna', name: 'Anna Ek', amount: 500_000 },
+      { employee_id: 'emp-bo', name: 'Bo Ek', amount: 300_000 },
+    ])
+    const view = await loadK10Year(ctx, 2026)
+    const anna = view.owners.find((o) => o.party_id === ANNA)!
+    const bo = view.owners.find((o) => o.party_id === BO)!
+    const line = (o: typeof anna, key: string) => o.result!.lines.find((l) => l.key === key)!
+    for (const owner of [anna, bo]) {
+      expect(line(owner, 'own_pay').amount).toBe(500_000)
+      expect(line(owner, 'own_pay').detail_sv).toBe('Den högsta av makarnas löner 2025: Anna Ek 500 000 kr, Bo Ek 300 000 kr')
+      expect(line(owner, 'own_pay_cap').amount).toBe(25_000_000)
+      expect(owner.own_pay_employees.map((e) => e.employee_id)).toEqual(['emp-anna'])
+      expect(owner.warnings.map((w) => w.code)).not.toContain('K10_OWN_PAY_UNMATCHED')
+    }
+    // (4 000 000 - 644 800) x 0,5 = 1 677 600: 60 % and 40 %.
+    expect(anna.result!.wage_space).toBe(1_006_560)
+    expect(bo.result!.wage_space).toBe(671_040)
+  })
+
+  it('where the cap binds, makar get 50 times the higher pay, not 50 times the two pays together', async () => {
+    // 50/50, löneunderlag 4 000 000: 838 800 each before the cap. Pay 10 000 and 6 000: 50 x 10 000 = 500 000
+    // (the sum would allow 800 000).
+    makar({ anna: 500, bo: 500 }, [
+      { employee_id: 'emp-staff', name: 'Cia Berg', amount: 3_984_000 },
+      { employee_id: 'emp-anna', name: 'Anna Ek', amount: 10_000 },
+      { employee_id: 'emp-bo', name: 'Bo Ek', amount: 6_000 },
+    ])
+    const view = await loadK10Year(ctx, 2026)
+    expect(view.owners).toHaveLength(2)
+    for (const owner of view.owners) {
+      expect(owner.result!.lines.find((l) => l.key === 'wage_space_before_cap')!.amount).toBe(838_800)
+      expect(owner.result!.wage_space).toBe(500_000)
+      expect(owner.blankett!.fields.find((f) => f.code === '4521')!.value).toBe(500_000)
+    }
+  })
+
+  describe('the takbelopp is shared in the närståendekrets, per company and year (IL 57:20 a)', () => {
+    /** Makar 50/50 (gränsbelopp 375 000 each: 161 200 + 213 800) with the 2026 dividends given. */
+    async function makarWithDividends(anna: number, bo: number) {
+      makar({ anna: 500, bo: 500 }, [{ employee_id: 'emp-anna', name: 'Anna Ek', amount: 1_500_000 }])
+      vi.mocked(loadDistributions).mockResolvedValue(
+        new Map([['div-1', [{ party_id: ANNA, share_count: 500, amount: anna, by_class: [] }, { party_id: BO, share_count: 500, amount: bo, by_class: [] }]]]),
+      )
+      const view = await loadK10Year(ctx, 2026)
+      return { anna: view.owners.find((o) => o.party_id === ANNA)!, bo: view.owners.find((o) => o.party_id === BO)! }
+    }
+    const shared = (o: { warnings: Array<{ code: string; message_sv: string }> }) => o.warnings.find((w) => w.code === 'K10_SERVICE_CEILING_SHARED')
+
+    it('warns both makar when their dividend in tjänst together passes 90 IBB, without splitting it', async () => {
+      // 5 000 000 - 375 000 = 4 625 000 and 4 000 000 - 375 000 = 3 625 000 in tjänst: 8 250 000 > 7 506 000.
+      const { anna, bo } = await makarWithDividends(5_000_000, 4_000_000)
+      expect(anna.result!.dividend_service).toBe(4_625_000)
+      expect(bo.result!.dividend_service).toBe(3_625_000)
+      for (const [owner, other] of [[anna, 'Bo Ek'], [bo, 'Anna Ek']] as const) {
+        const w = shared(owner)!
+        expect(w.message_sv).toContain(`Du och ${other}`)
+        expect(w.message_sv).toContain('sammanlagt 8 250 000 kr')
+        expect(w.message_sv).toContain('7 506 000 kr för 2026')
+        expect(w.message_sv).toContain('per år och företag (57 kap. 20 a § IL)')
+      }
+      // Each underlag still states its own figures: the split is not guessed.
+      expect(anna.blankett!.fields.find((f) => f.code === '4526')!.value).toBe(4_625_000)
+    })
+
+    it('says nothing when both pass the gränsbelopp but stay under the takbelopp together', async () => {
+      const { anna, bo } = await makarWithDividends(1_000_000, 1_000_000)
+      expect(anna.result!.dividend_service).toBe(625_000)
+      expect(shared(anna)).toBeUndefined()
+      expect(shared(bo)).toBeUndefined()
+    })
+
+    it('says nothing when only one of them takes dividend in tjänst, even above the takbelopp', async () => {
+      const { anna, bo } = await makarWithDividends(9_000_000, 100_000)
+      expect(anna.result!.dividend_service).toBe(7_506_000)
+      expect(bo.result!.dividend_service).toBe(0)
+      expect(shared(anna)).toBeUndefined()
+      expect(shared(bo)).toBeUndefined()
+    })
   })
 
   it('counts only the pay paid while a share was held in the year before (57:16 a)', async () => {
@@ -263,12 +389,16 @@ describe('loadK10Year', () => {
   })
 
   it('names the year\'s payouts on 2898 without recipients: they count 0 kr and the PDF waits', async () => {
-    vi.mocked(listLedgerDividendPayouts).mockResolvedValue([{ journal_entry_id: 'je-1', voucher: 'A12', entry_date: '2026-05-20', description: 'Utdelning', amount: 100_000 }])
+    vi.mocked(payoutsNotCountedAsReceived).mockResolvedValue([{ journal_entry_id: 'je-1', voucher: 'A12', entry_date: '2026-05-20', description: 'Utdelning', amount: 100_000, account: '2898' }])
     const view = await loadK10Year(ctx, 2026)
-    expect(vi.mocked(listLedgerDividendPayouts).mock.calls[0]!.slice(1)).toEqual([COMPANY, 2026])
-    expect(view.unlinked_dividend_payouts).toHaveLength(1)
-    expect(k10PdfBlockedReason(view)).toContain('A12 2026-05-20 (100 000 kr)')
-    vi.mocked(listLedgerDividendPayouts).mockResolvedValue([])
+    // Matched against every dividend of the register, as KU31 matches them.
+    expect(vi.mocked(payoutsNotCountedAsReceived).mock.calls[0]!.slice(1)).toEqual([COMPANY, 2026, await vi.mocked(loadDividends).mock.results[0]!.value])
+    expect(view.unlinked_dividend_payouts.map((p) => p.journal_entry_id)).toEqual(['je-1'])
+    expect(k10PdfBlockedReason(view)).toMatchObject({ code: 'K10_DIVIDENDS_UNLINKED', messageSv: expect.stringContaining('A12 2026-05-20 (100 000 kr)') })
+    vi.mocked(payoutsNotCountedAsReceived).mockResolvedValue([])
+    // div-2 of the year is still only decided.
+    expect(k10PdfBlockedReason(await loadK10Year(ctx, 2026))).toMatchObject({ code: 'K10_DIVIDEND_UNBOOKED', messageSv: expect.stringContaining('en utdelning med betalningsdag 2026 står som beslutad') })
+    vi.mocked(loadDividends).mockResolvedValue([{ id: 'div-1', status: 'paid', payment_date: '2026-05-15' }, { id: 'div-3', status: 'decided', payment_date: '2027-05-15' }] as never)
     expect(k10PdfBlockedReason(await loadK10Year(ctx, 2026))).toBeNull()
   })
 

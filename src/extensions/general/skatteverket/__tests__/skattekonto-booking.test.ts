@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { createQueuedMockSupabase } from '@/tests/helpers'
+import { createQueuedMockSupabase, createTableMockSupabase } from '@/tests/helpers'
 
 // The company's skattekonto account (lib/skatteverket/skattekonto-account.ts):
 // 1630 here, what every company resolved to before the setting existed.
@@ -499,6 +499,156 @@ describe('guessCounterAccount: a VAT refund clears the 1650 receivable', () => {
   })
 })
 
+// "Tillfälligt betalningsanstånd upphör" matched no rule and sat open on the
+// skattekonto forever. When the anstånd ends, Skatteverket charges the deferred
+// amount back; a company that booked the anstånd holds it on 2852
+// Anståndsbelopp (swedish-daily-bookkeeping, skattekonto-and-owner.md §1.2),
+// so the charge clears 2852. With nothing on 2852 it needs no booking.
+describe('an ended anstånd clears 2852, or needs no booking', () => {
+  const endedText = 'Tillfälligt betalningsanstånd upphör'
+  const deferralName = 'Anståndsbelopp för moms, arbetsgivaravgifter och personalskatt'
+  const guess = (supabase: unknown, belopp: number, text = endedText) =>
+    guessCounterAccount(supabase as SupabaseClient, 'company-1', text, 'aktiebolag', belopp, false, '2026-10-05')
+  const guessWithSeeds = async (belopp: number, text = endedText) => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    return { supabase, match: await guess(supabase, belopp, text) }
+  }
+  const suggest = async (rows: Array<{ belopp: number; date?: string }>) => {
+    const list = makeSupabase()
+    list.enqueue({ data: SEED_RULES })
+    list.enqueue({ data: { entity_type: 'aktiebolag', employer_registered: false } })
+    return attachBookingSuggestions(
+      list.supabase as unknown as SupabaseClient,
+      'company-1',
+      rows.map((r) => ({
+        transaktionstext: endedText,
+        belopp_skatteverket: r.belopp,
+        journal_entry_id: null,
+        status: 'booked',
+        transaktionsdatum: r.date ?? '2026-10-05',
+      })),
+    )
+  }
+
+  it('debits 2852 when 2852 holds the anstånd on the event date', async () => {
+    sumAccountBalanceMock.mockResolvedValue(-48000)
+
+    const { supabase, match } = await guessWithSeeds(-48000)
+
+    expect(match).toEqual({ account: '2852', label: deferralName })
+    expect(sumAccountBalanceMock).toHaveBeenCalledWith(supabase, 'company-1', '2852', { cutoffDate: '2026-10-05' })
+    const [row] = await suggest([{ belopp: -48000 }])
+    expect(row.booking_suggestion).toMatchObject({ account: '2852', account_name: deferralName })
+    expect(row.booking_gate).toBeUndefined()
+  })
+
+  it('clears 2852 when it holds more than the amount: the anstånd ends in parts', async () => {
+    sumAccountBalanceMock.mockResolvedValue(-90000)
+    expect((await guessWithSeeds(-48000)).match?.account).toBe('2852')
+  })
+
+  it('says no booking is needed when 2852 holds no anstånd', async () => {
+    for (const balance of [0, 500]) {
+      sumAccountBalanceMock.mockResolvedValue(balance)
+      expect((await guessWithSeeds(-48000)).match, `2852 at ${balance}`).toBeNull()
+      const [row] = await suggest([{ belopp: -48000 }])
+      expect(row, `2852 at ${balance}`).toMatchObject({ booking_suggestion: null, booking_gate: 'deferral_not_booked' })
+    }
+  })
+
+  it("keeps today's answer (no rule, no hint) when the 2852 read fails", async () => {
+    sumAccountBalanceMock.mockResolvedValue(null)
+    expect((await guessWithSeeds(-48000)).match).toBeNull()
+    const [unread] = await suggest([{ belopp: -48000 }])
+    expect(unread.booking_suggestion).toBeNull()
+    expect(unread.booking_gate).toBeUndefined()
+
+    findOpeningBalanceFloorMock.mockRejectedValue(new Error('statement timeout'))
+    sumAccountBalanceMock.mockResolvedValue(-48000)
+    expect((await guessWithSeeds(-48000)).match).toBeNull()
+    const [noFloor] = await suggest([{ belopp: -48000 }])
+    expect(noFloor.booking_suggestion).toBeNull()
+    expect(noFloor.booking_gate).toBeUndefined()
+  })
+
+  it('leaves it to the user when 2852 covers only part of the amount', async () => {
+    sumAccountBalanceMock.mockResolvedValue(-20000)
+    expect((await guessWithSeeds(-48000)).match).toBeNull()
+    const [row] = await suggest([{ belopp: -48000 }])
+    expect(row.booking_suggestion).toBeNull()
+    expect(row.booking_gate).toBeUndefined()
+  })
+
+  it('does not show two ended anstånd on one page clearing one 2852 balance', async () => {
+    sumAccountBalanceMock.mockResolvedValue(-1000)
+
+    const rows = await suggest([{ belopp: -600 }, { belopp: -600 }, { belopp: -400 }])
+
+    // 1000 on 2852: the first takes 600, the second finds 400 (part of its
+    // 600, left to the user), the third finds the 400 it needs.
+    expect(rows.map((r) => [r.booking_suggestion?.account ?? null, r.booking_gate ?? null])).toEqual([
+      ['2852', null],
+      [null, null],
+      ['2852', null],
+    ])
+    // Once for the event date, once for today: the page shares both.
+    expect(sumAccountBalanceMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('never advises ignoring a row whose anstånd an earlier suggestion on the page takes', async () => {
+    sumAccountBalanceMock.mockResolvedValue(-1000)
+
+    const rows = await suggest([{ belopp: -1000 }, { belopp: -1000 }])
+
+    // The ledger holds the anstånd: the second row is left to the user, not called unbooked.
+    expect(rows.map((r) => [r.booking_suggestion?.account ?? null, r.booking_gate ?? null])).toEqual([
+      ['2852', null],
+      [null, null],
+    ])
+  })
+
+  it('does not clear 2852 twice when an ending dated later was booked first', async () => {
+    // 1000 on 2852 on the event date; a later ending already booked leaves 400 today.
+    sumAccountBalanceMock.mockImplementation(async (_s, _c, _a, opts: { cutoffDate: string }) =>
+      opts.cutoffDate === '2026-10-05' ? -1000 : -400,
+    )
+
+    expect((await guessWithSeeds(-600)).match).toBeNull()
+    expect((await guessWithSeeds(-400)).match?.account).toBe('2852')
+    const [row] = await suggest([{ belopp: -600 }])
+    expect(row.booking_suggestion).toBeNull()
+    expect(row.booking_gate).toBeUndefined()
+  })
+
+  it('reads nothing for a credit, the anstånd fee or a bare anstånd text', async () => {
+    sumAccountBalanceMock.mockResolvedValue(-48000)
+    expect((await guessWithSeeds(48000)).match).toBeNull()
+    expect((await guessWithSeeds(-350, 'Avgift för tillfälligt anstånd')).match).toBeNull()
+    expect((await guessWithSeeds(-48000, 'Anstånd med skattebetalning')).match).toBeNull()
+    expect(sumAccountBalanceMock).not.toHaveBeenCalled()
+  })
+
+  it("keeps a company's own rule for the text, without reading 2852", async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({
+      data: [
+        {
+          id: 'own-1', company_id: 'company-1', priority: 5, pattern: 'betalningsanstånd',
+          amount_min: null, amount_max: null, company_type: 'all',
+          counter_account: '2850', counter_account_ef: null,
+          label: 'Eget anstånd', active: true, requires_employer: false,
+        },
+        ...SEED_RULES,
+      ],
+    })
+    sumAccountBalanceMock.mockResolvedValue(-48000)
+
+    expect(await guess(supabase, -48000)).toEqual({ account: '2850', label: 'Eget anstånd' })
+    expect(sumAccountBalanceMock).not.toHaveBeenCalled()
+  })
+})
+
 // crm#1255: Skatteverket sets a rot/rut payout off on the skattekonto when the
 // company owes tax ("Kvittning av utbetalning för rot- och rutarbeten"). The
 // text contains "utbetalning", so the generic payout rule booked it against
@@ -639,11 +789,26 @@ describe('guessCounterAccount: the avgift draw clears the account the liability 
     expect(findCalls('journal_entries', 'select')).toEqual([])
   })
 
+  // The same booking as get_entries_with_account_lines answers it: its lines on 2731 and 2730 only.
+  const liabilityVerifikat = (account: string, entryDate = '2026-09-25') => ({
+    id: `je-${account}-${entryDate}`,
+    voucher_series: 'A',
+    voucher_number: 1,
+    entry_date: entryDate,
+    description: 'Lön',
+    status: 'posted',
+    source_type: 'manual',
+    source_id: null,
+    reverses_id: null,
+    correction_of_id: null,
+    lines: [{ id: `line-${account}-${entryDate}`, account_number: account, debit_amount: 0, credit_amount: 22319 }],
+  })
+
   it('suggests the same account in the list', async () => {
     const { supabase, enqueue } = makeSupabase()
     enqueue({ data: SEED_RULES })
     enqueue({ data: { entity_type: 'aktiebolag', employer_registered: true } })
-    enqueue({ data: [liabilityBooking('2730')] })
+    enqueue({ data: [liabilityVerifikat('2730')] }) // get_entries_with_account_lines
 
     const [row] = await attachBookingSuggestions(supabase as unknown as SupabaseClient, 'company-1', [
       {
@@ -656,6 +821,323 @@ describe('guessCounterAccount: the avgift draw clears the account the liability 
     ])
 
     expect(row.booking_suggestion).toMatchObject({ account: '2730', label: 'Arbetsgivaravgifter' })
+  })
+
+  it('asks once for every event date of the list, and reads only the days 2731 and 2730 moved', async () => {
+    const dates = ['2026-08-12', '2026-09-14', '2026-10-12']
+    let calls = 0
+    const { supabase, findCalls } = createTableMockSupabase({
+      skattekonto_rules: { data: SEED_RULES },
+      company_settings: { data: { entity_type: 'aktiebolag', employer_registered: true } },
+      'rpc:get_entries_with_account_lines': () => {
+        calls += 1
+        return { data: [liabilityVerifikat('2730', '2026-07-25')] }
+      },
+    })
+
+    const rows = await attachBookingSuggestions(
+      supabase as unknown as SupabaseClient,
+      'company-1',
+      [...dates, dates[0]].map((transaktionsdatum) => ({
+        transaktionstext: drawText,
+        belopp_skatteverket: -22319,
+        journal_entry_id: null,
+        status: 'booked',
+        transaktionsdatum,
+      })),
+    )
+
+    expect(rows.map((r) => r.booking_suggestion?.account)).toEqual(['2730', '2730', '2730', '2730'])
+    expect(calls).toBe(1)
+    // From the earliest date's 13 months back to the latest date.
+    expect(findCalls('rpc:get_entries_with_account_lines', 'rpc')).toEqual([
+      [
+        {
+          p_company_id: 'company-1',
+          p_start: '2025-07-12',
+          p_end: '2026-10-12',
+          p_accounts: ['2731', '2730'],
+          p_statuses: ['posted'],
+          p_all_lines: false,
+        },
+      ],
+    ])
+    expect(findCalls('journal_entries', 'select')).toEqual([])
+  })
+
+  it('asks for every event date at once, one read per date, when the database has no such call', async () => {
+    const dates = ['2026-08-12', '2026-09-14', '2026-10-12']
+    // Every read waits until all three are asked for: read one after another, the first never answers.
+    let reads = 0
+    let release = () => {}
+    const allAsked = new Promise<void>((resolve) => (release = resolve))
+    const { supabase } = createTableMockSupabase({
+      skattekonto_rules: { data: SEED_RULES },
+      company_settings: { data: { entity_type: 'aktiebolag', employer_registered: true } },
+      'rpc:get_entries_with_account_lines': {
+        error: { code: 'PGRST202', message: 'Could not find the function public.get_entries_with_account_lines' },
+      },
+      journal_entries: async () => {
+        reads += 1
+        if (reads === dates.length) release()
+        await allAsked
+        return { data: [liabilityBooking('2730')] }
+      },
+    })
+
+    const rows = await attachBookingSuggestions(
+      supabase as unknown as SupabaseClient,
+      'company-1',
+      [...dates, dates[0]].map((transaktionsdatum) => ({
+        transaktionstext: drawText,
+        belopp_skatteverket: -22319,
+        journal_entry_id: null,
+        status: 'booked',
+        transaktionsdatum,
+      })),
+    )
+
+    expect(rows.map((r) => r.booking_suggestion?.account)).toEqual(['2730', '2730', '2730', '2730'])
+    expect(reads).toBe(3)
+  })
+})
+
+// The seed rule proposes an aktiebolag's preliminärskatt on 2518 since
+// 20261121133000; before, on 2510. A company whose charges sit on 2510 then
+// got Skatteverket's December credit of the year's charges ("Tillgodoförd
+// debiterad preliminärskatt") proposed on 2518: 2510 stayed in debit and 2518
+// went into credit by the same amount, right only in sum. The seed's 2518 now
+// follows the account the company's own latest preliminärskatt verifikat used.
+describe('guessCounterAccount: preliminärskatt follows the account the company books it on', () => {
+  const verifikat = (
+    account: string,
+    entryDate: string,
+    description: string,
+    side: 'debit' | 'credit' = 'debit',
+    extra: Partial<{ source_type: string; reverses_id: string; lines: unknown[] }> = {},
+  ) => ({
+    id: `je-${account}-${entryDate}-${side}`,
+    voucher_series: 'A',
+    voucher_number: 1,
+    entry_date: entryDate,
+    description,
+    status: 'posted',
+    source_type: extra.source_type ?? 'import',
+    source_id: null,
+    reverses_id: extra.reverses_id ?? null,
+    correction_of_id: null,
+    lines: extra.lines ?? [
+      {
+        id: `line-${account}-${entryDate}`,
+        account_number: account,
+        debit_amount: side === 'debit' ? 1571 : 0,
+        credit_amount: side === 'credit' ? 1571 : 0,
+      },
+    ],
+  })
+  // Books like the reported company's: every charge and last year's credit on 2510.
+  const historyOn2510 = [
+    verifikat('2510', '2026-09-14', 'Skattekonto: Debiterad preliminärskatt'),
+    verifikat('2510', '2026-08-17', 'Skattekonto: Debiterad preliminärskatt'),
+    verifikat('2510', '2025-12-06', 'Tillgodoförd debiterad preliminärskatt - Skattekonto', 'credit'),
+  ]
+  const guess = (supabase: unknown, text: string, belopp: number, date = '2026-12-05', entityType: 'aktiebolag' | 'enskild_firma' = 'aktiebolag') =>
+    guessCounterAccount(supabase as SupabaseClient, 'company-1', text, entityType, belopp, false, date)
+
+  it("credits last year's preliminärskatt back to 2510 when the charges sit there (regression)", async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    enqueue({ data: historyOn2510 }) // get_entries_with_account_lines
+
+    expect(await guess(supabase, 'Tillgodoförd debiterad preliminärskatt', 18852)).toEqual({
+      account: '2510',
+      label: 'Preliminär skatt',
+    })
+    // Read up to the event date, 13 months back: the credit follows what was booked before it.
+    expect(supabase.rpc).toHaveBeenCalledWith('get_entries_with_account_lines', {
+      p_company_id: 'company-1',
+      p_start: '2025-11-05',
+      p_end: '2026-12-05',
+      p_accounts: ['2510', '2518'],
+      p_statuses: ['posted'],
+      p_all_lines: true,
+    })
+  })
+
+  it('charges the month on 2510 too', async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    enqueue({ data: historyOn2510 })
+
+    expect((await guess(supabase, 'Debiterad preliminärskatt', -1571, '2026-10-12'))?.account).toBe('2510')
+  })
+
+  it('keeps 2518 when the company books it on 2518', async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    enqueue({ data: [verifikat('2518', '2026-11-12', 'Skattekonto: Debiterad preliminärskatt'), ...historyOn2510] })
+
+    expect((await guess(supabase, 'Debiterad preliminärskatt', -1571))?.account).toBe('2518')
+  })
+
+  // The seed moved to 2518 in November: a company on 2510 whose November
+  // charge was booked after that has one 2518 charge, but last year's charges,
+  // the ones the December credit closes, all sit on 2510.
+  it("credits last year's charges back to 2510 though the latest charge went to 2518", async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    enqueue({ data: [verifikat('2518', '2026-11-12', 'Skattekonto: Debiterad preliminärskatt'), ...historyOn2510, verifikat('2510', '2025-11-12', 'Debiterad preliminärskatt')] })
+
+    expect((await guess(supabase, 'Tillgodoförd debiterad preliminärskatt', 18852))?.account).toBe('2510')
+  })
+
+  // A positive row that is not the tillgodoförd credit is a debitering lowered
+  // during the year: it moves this year's charges, so it follows the newest
+  // charge, not the oldest one in its window.
+  it("credits a lowered debitering to this year's account, not last year's", async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    enqueue({
+      data: [
+        verifikat('2518', '2027-03-12', 'Skattekonto: Debiterad preliminärskatt'),
+        verifikat('2518', '2027-02-12', 'Skattekonto: Debiterad preliminärskatt'),
+        verifikat('2510', '2026-09-14', 'Skattekonto: Debiterad preliminärskatt'),
+        verifikat('2510', '2026-08-17', 'Skattekonto: Debiterad preliminärskatt'),
+      ],
+    })
+
+    expect((await guess(supabase, 'Debiterad preliminärskatt', 3000, '2027-04-12'))?.account).toBe('2518')
+  })
+
+  it('keeps 2518 when nothing in the books is a preliminärskatt booking', async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    // The tax provision and a slutlig skatt on 2510 say nothing about where F-skatt goes.
+    enqueue({
+      data: [
+        verifikat('2510', '2026-11-30', 'Slutlig skatt', 'debit'),
+        verifikat('2510', '2025-12-31', 'Skatt på årets resultat', 'credit'),
+      ],
+    })
+
+    expect((await guess(supabase, 'Debiterad preliminärskatt', -1571))?.account).toBe('2518')
+  })
+
+  it('keeps 2518 when the read fails or the database has no such call', async () => {
+    for (const failure of [
+      { error: { message: 'timeout' } },
+      { error: { code: 'PGRST202', message: 'Could not find the function' } },
+    ]) {
+      const { supabase, enqueue } = makeSupabase()
+      enqueue({ data: SEED_RULES })
+      enqueue(failure)
+
+      expect((await guess(supabase, 'Debiterad preliminärskatt', -1571))?.account).toBe('2518')
+    }
+  })
+
+  it('passes over a storno and a move between the two accounts', async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    enqueue({
+      data: [
+        // The newest charge, on 2518, and its storno: cancelled, it does not decide.
+        verifikat('2518', '2026-11-20', 'Storno: Debiterad preliminärskatt', 'credit', {
+          source_type: 'storno',
+          reverses_id: 'je-2518-2026-11-18-debit',
+        }),
+        verifikat('2518', '2026-11-18', 'Skattekonto: Debiterad preliminärskatt'),
+        verifikat('2510', '2026-11-15', 'Omföring betald F-skatt', 'debit', {
+          lines: [
+            { id: 'l1', account_number: '2510', debit_amount: 18852, credit_amount: 0 },
+            { id: 'l2', account_number: '2518', debit_amount: 0, credit_amount: 18852 },
+          ],
+        }),
+        ...historyOn2510,
+      ],
+    })
+
+    expect((await guess(supabase, 'Debiterad preliminärskatt', -1571))?.account).toBe('2510')
+  })
+
+  it('keeps 2518 when the newest date holds bookings on both accounts', async () => {
+    const { supabase, enqueue } = makeSupabase()
+    enqueue({ data: SEED_RULES })
+    enqueue({
+      data: [
+        verifikat('2510', '2026-11-12', 'Debiterad preliminärskatt'),
+        verifikat('2518', '2026-11-12', 'Debiterad preliminärskatt'),
+      ],
+    })
+
+    expect((await guess(supabase, 'Debiterad preliminärskatt', -1571))?.account).toBe('2518')
+  })
+
+  it("keeps a company's own rule and an enskild firma's 2013: nothing is read", async () => {
+    const own = makeSupabase()
+    own.enqueue({
+      data: [
+        {
+          id: 'own-1', company_id: 'company-1', priority: 5, pattern: 'preliminärskatt',
+          amount_min: null, amount_max: null, company_type: 'all',
+          counter_account: '2518', counter_account_ef: null,
+          label: 'Egen F-skatteregel', active: true, requires_employer: false,
+        },
+        ...SEED_RULES,
+      ],
+    })
+    own.enqueue({ data: historyOn2510 })
+    expect((await guess(own.supabase, 'Debiterad preliminärskatt', -1571))?.account).toBe('2518')
+    expect(own.supabase.rpc).not.toHaveBeenCalled()
+
+    const ef = makeSupabase()
+    ef.enqueue({ data: SEED_RULES })
+    ef.enqueue({ data: historyOn2510 })
+    expect((await guess(ef.supabase, 'Debiterad preliminärskatt', -1571, '2026-12-05', 'enskild_firma'))?.account).toBe('2013')
+    expect(ef.supabase.rpc).not.toHaveBeenCalled()
+  })
+
+  it('asks once for every event date of the list, on 2518 and 2510 only', async () => {
+    let calls = 0
+    const { supabase, findCalls } = createTableMockSupabase({
+      skattekonto_rules: { data: SEED_RULES },
+      company_settings: { data: { entity_type: 'aktiebolag', employer_registered: true } },
+      'rpc:get_entries_with_account_lines': () => {
+        calls += 1
+        return { data: historyOn2510 }
+      },
+    })
+
+    const rows = await attachBookingSuggestions(
+      supabase as unknown as SupabaseClient,
+      'company-1',
+      [
+        ['Debiterad preliminärskatt', -1571, '2026-10-12'],
+        ['Debiterad preliminärskatt', -1571, '2026-11-12'],
+        ['Tillgodoförd debiterad preliminärskatt', 18852, '2026-12-05'],
+      ].map(([transaktionstext, belopp, transaktionsdatum]) => ({
+        transaktionstext: transaktionstext as string,
+        belopp_skatteverket: belopp as number,
+        journal_entry_id: null,
+        status: 'booked',
+        transaktionsdatum: transaktionsdatum as string,
+      })),
+    )
+
+    expect(rows.map((r) => r.booking_suggestion?.account)).toEqual(['2510', '2510', '2510'])
+    expect(calls).toBe(1)
+    expect(findCalls('rpc:get_entries_with_account_lines', 'rpc')).toEqual([
+      [
+        {
+          p_company_id: 'company-1',
+          p_start: '2025-09-12',
+          p_end: '2026-12-05',
+          p_accounts: ['2510', '2518'],
+          p_statuses: ['posted'],
+          p_all_lines: true,
+        },
+      ],
+    ])
   })
 })
 
@@ -720,4 +1202,26 @@ describe('one counter-account resolver: guess and suggestion agree', () => {
       expect(row.booking_suggestion?.account ?? null).toBe(c.expected)
     })
   }
+})
+
+describe('loadRuleContext: a failed company settings read stops instead of reading as no employer', () => {
+  it('attachBookingSuggestions throws when company_settings cannot be read', async () => {
+    const { supabase } = createTableMockSupabase({
+      skattekonto_rules: { data: SEED_RULES },
+      company_settings: { data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } },
+      'rpc:get_entries_with_account_lines': { data: [] },
+    })
+
+    await expect(
+      attachBookingSuggestions(supabase as unknown as SupabaseClient, 'company-1', [
+        {
+          transaktionstext: 'Arbetsgivaravgift sept 2026',
+          belopp_skatteverket: -22319,
+          journal_entry_id: null,
+          status: 'booked',
+          transaktionsdatum: '2026-10-12',
+        },
+      ]),
+    ).rejects.toMatchObject({ code: '57014' })
+  })
 })

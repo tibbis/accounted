@@ -1,8 +1,9 @@
 'use client'
 
+import dynamic from 'next/dynamic'
 import { useEffect, useState, type Dispatch, type SetStateAction } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
-import { CheckIcon, DocumentMagnifyingGlassIcon, PaperClipIcon } from '@/components/icons'
+import { DocumentMagnifyingGlassIcon, PaperClipIcon } from '@/components/icons'
 import { InboxArrivalProvenance } from '@/components/extensions/general/InboxArrivalProvenance'
 import { PurchaseCategoryChip } from '@/components/inbox/PurchaseCategoryChip'
 import BookingWhy from '@/components/bookkeeping/BookingWhy'
@@ -26,17 +27,22 @@ import { useCapability } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
 import type { SellerRegion } from '@/lib/vat/seller-country'
 import { FocusDecision, type DecisionDone, type SuggestedBooking } from './FocusDecision'
-import { useBookingPlan, type OneClickBooking } from './use-booking-plan'
+import { PLAN_WAIT_MS, useBookingPlan, type OneClickBooking } from './use-booking-plan'
 import { FocusDocumentFields } from './FocusDocumentFields'
 import { FocusDocumentPreview, useDocumentMeta } from './FocusDocumentPreview'
 import { Fold } from './motion'
 import { useBookingFoldMemory } from './use-booking-fold-memory'
 import { useDoorName } from './door-icon'
+import { useAffarContext } from './use-affar-context'
+import { FOCUS_SHEET_CLASS, FocusDesk } from './FocusDesk'
+
+// Loaded on demand: the section reads its facts after the item, so it never has to be in the first view's bundle.
+const WhatWeKnow = dynamic(() => import('./WhatWeKnow').then((mod) => mod.WhatWeKnow), { ssr: false })
 
 const ITEM_URL = (id: string) => `/api/extensions/ext/invoice-inbox/items/${id}`
 
 /** The questions a first decision asks: what one click can answer, so its plan is read for them. */
-const FIRST_DECISION: ReadonlySet<DecisionQuestion> = new Set(['already_paid', 'invoice_paid', 'who_paid', 'book_purchase'])
+const FIRST_DECISION: ReadonlySet<DecisionQuestion> = new Set(['already_paid', 'invoice_paid', 'who_paid', 'company_card', 'book_purchase'])
 
 const SELLER_REGIONS: readonly SellerRegion[] = ['se', 'eu', 'non_eu']
 
@@ -61,14 +67,17 @@ type DetailState = { key: string; detail: ItemDetail | null; readingFailed: bool
  * The item's detail read: the one reading (?include=reading) and what it
  * bought. When the reading cannot be assembled the route answers 500 for the
  * whole read, so the plain read follows and only the field list says it
- * failed.
+ * failed. `waiting` is `loading` for PLAN_WAIT_MS at most: the editors that
+ * wait for the plan, which is read after this, must not wait on a read that hangs.
  */
-function useItemDetail(itemId: string, revision: number): { detail: ItemDetail | null; loading: boolean; readingFailed: boolean } {
+function useItemDetail(itemId: string, revision: number): { detail: ItemDetail | null; loading: boolean; waiting: boolean; readingFailed: boolean } {
   const key = `${itemId}:${revision}`
   const [answer, setAnswer] = useState<DetailState | null>(null)
+  const [lateKey, setLateKey] = useState<string | null>(null)
 
   useEffect(() => {
     let cancelled = false
+    const late = setTimeout(() => setLateKey(key), PLAN_WAIT_MS)
     ;(async () => {
       const read = async (url: string) => {
         const res = await fetch(url)
@@ -89,11 +98,12 @@ function useItemDetail(itemId: string, revision: number): { detail: ItemDetail |
     })()
     return () => {
       cancelled = true
+      clearTimeout(late)
     }
   }, [itemId, key])
 
   const current = answer?.key === key ? answer : null
-  return { detail: current?.detail ?? null, loading: current === null, readingFailed: current?.readingFailed ?? false }
+  return { detail: current?.detail ?? null, loading: current === null, waiting: current === null && lateKey !== key, readingFailed: current?.readingFailed ?? false }
 }
 
 /** The proposal for a matched purchase, read only while the item asks to book one. */
@@ -192,7 +202,7 @@ export function FocusStage({
   const { meta: receiptMeta, state: receiptDocState } = useDocumentMeta(showingReceipt ? receiptDocumentId : null, docGeneration)
   const meta = showingReceipt ? receiptMeta : invoiceMeta
   const docState = showingReceipt ? receiptDocState : invoiceDocState
-  const { detail, loading: detailLoading, readingFailed } = useItemDetail(item.id, revision)
+  const { detail, loading: detailLoading, waiting: detailWaiting, readingFailed } = useItemDetail(item.id, revision)
   // A document nobody read gets "Läs igen" only where the server would read it (retry-extraction needs ai).
   const canRead = useCapability(CAPABILITY.ai)
   // Until the detail lands, the match the list read carried: the question does not change under the person.
@@ -209,13 +219,15 @@ export function FocusStage({
   // What one click books, read after the detail (whose read checks the bank first), and again for each answer.
   const [answers, setAnswers] = useState<{ itemId: string; category: number; seller: SellerRegion | null }>({ itemId: item.id, category: 0, seller: null })
   const answered = answers.itemId === item.id ? answers : { itemId: item.id, category: 0, seller: null }
-  const bookingPlan = useBookingPlan(
+  const { bookingPlan, pending: planPending } = useBookingPlan(
     item.id,
     !detailLoading && FIRST_DECISION.has(decision.question),
     `${item.id}:${revision}:${answered.category}:${detail?.bank_match?.transaction_id ?? ''}`,
     answered.seller ? { seller_country: answered.seller } : {},
   )
   const plan = bookingPlan?.plan ?? null
+  // What we know about the affär, read after the item's own detail: never in the item's way.
+  const affar = useAffarContext('inbox_item_id', item.id, !detailLoading, revision)
   const headline = itemHeadline(item)
   const account = plan?.costAccount ?? bookedOnAccount(suggestion?.lines)
 
@@ -240,11 +252,13 @@ export function FocusStage({
   ]
   const metaParts = metaFacts.filter((part): part is { text: string; sender?: boolean } => Boolean(part.text))
 
-  // The company's own invoice bought nothing, and a letter about the skattekonto is no purchase: no category is asked for.
+  // The company's own invoice bought nothing, a letter about the skattekonto is no purchase, and a purchase
+  // booked already (payment_booked) is categorised on its verifikat: no category is asked for.
   const category =
     item.extracted_data &&
     !isOwnIssuedInvoice(item.extracted_data) &&
     decision.evidence?.kind !== 'tax_account' &&
+    decision.evidence?.kind !== 'payment_booked' &&
     detail?.purchase_category !== undefined ? (
       <PurchaseCategoryChip
         itemId={item.id}
@@ -287,15 +301,15 @@ export function FocusStage({
   ) : null
 
   return (
-    <div className="relative">
-      {/* The sheet takes its width from its height (A4), so the document fills it; the answers take the rest. */}
-      <div className="flex flex-col gap-8 lg:grid lg:grid-cols-[auto_minmax(0,1fr)] lg:items-start lg:gap-10">
-        <div className="order-2 space-y-3 lg:order-1">
+    <FocusDesk
+      finishing={finishing}
+      sheet={
+        <>
           <FocusDocumentPreview
             meta={meta}
             state={docState}
             onRetry={() => setDocGeneration((g) => g + 1)}
-            className="aspect-[210/297] lg:h-[calc(100vh-12rem)] lg:w-auto lg:max-w-[40rem]"
+            className={FOCUS_SHEET_CLASS}
             paper
           />
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
@@ -311,140 +325,141 @@ export function FocusStage({
             )}
             <InboxArrivalProvenance documentId={item.document_id} mailProvider={item.channel_context?.mail_provider ?? null} variant="original_link" />
           </div>
-        </div>
-
-        <div className="@container order-1 min-w-0 space-y-6 lg:order-2 lg:max-w-[36rem]">
-          <header className="flex items-start gap-3 border-b-hairline pb-6">
-            {headline.name ? (
-              <BrandMark name={headline.name} variant="mark" size={40} logoUrl={item.logo_url} />
-            ) : (
-              <GlyphMark size={40}>
-                <DocumentMagnifyingGlassIcon aria-hidden="true" className="h-5 w-5 text-muted-foreground" />
-              </GlyphMark>
-            )}
-            <div className="min-w-0 flex-1">
-              {/* Sized by the column, not the window: the large step only where the name and the amount fit side by side. */}
-              <h2 data-ph-mask="" className="text-2xl leading-8 tracking-[-0.02em] [overflow-wrap:anywhere] @lg:text-3xl @lg:leading-9">
-                {headline.name ?? t('row_unknown')}
-              </h2>
-              <p className="mt-1 text-xs text-muted-foreground">
-                {metaParts.map((part, i) => (
-                  <span
-                    key={i}
-                    data-ph-mask={part.sender ? '' : undefined}
-                    className={part.sender ? '[overflow-wrap:anywhere]' : 'whitespace-nowrap'}
-                  >
-                    {i > 0 && ' · '}
-                    {part.text}
-                  </span>
-                ))}
-              </p>
-              {/* A narrow column puts the amount under the name instead of squeezing the name beside it. */}
-              {headline.amount != null && (
-                <p data-ph-mask="" className="mt-2 font-display text-2xl leading-8 tracking-[-0.02em] tabular-nums @lg:hidden">
-                  {formatCurrency(headline.amount, headline.currency)}
-                </p>
-              )}
-            </div>
-            {headline.amount != null && (
-              <p data-ph-mask="" className="hidden shrink-0 pt-1 font-display text-3xl leading-9 tracking-[-0.02em] tabular-nums @lg:block">
-                {formatCurrency(headline.amount, headline.currency)}
-              </p>
-            )}
-          </header>
-
-          {/* What the sender wrote with the document (a partner's delivery note), read before deciding. */}
-          <InboxArrivalProvenance documentId={item.document_id} variant="note" />
-
-          {companion && (
-            <CompanionReceipt
-              receipt={companion}
-              showing={showingReceipt}
-              onToggle={receiptDocumentId ? () => setReceiptShownFor(showingReceipt ? null : item.id) : undefined}
-            />
+        </>
+      }
+    >
+      <header className="flex items-start gap-3 border-b-hairline pb-6">
+        {headline.name ? (
+          <BrandMark name={headline.name} variant="mark" size={40} logoUrl={item.logo_url} />
+        ) : (
+          <GlyphMark size={40}>
+            <DocumentMagnifyingGlassIcon aria-hidden="true" className="h-5 w-5 text-muted-foreground" />
+          </GlyphMark>
+        )}
+        <div className="min-w-0 flex-1">
+          {/* Sized by the column, not the window: the large step only where the name and the amount fit side by side. */}
+          <h2 data-ph-mask="" className="text-2xl leading-8 tracking-[-0.02em] [overflow-wrap:anywhere] @lg:text-3xl @lg:leading-9">
+            {headline.name ?? t('row_unknown')}
+          </h2>
+          <p className="mt-1 text-xs text-muted-foreground">
+            {metaParts.map((part, i) => (
+              <span
+                key={i}
+                data-ph-mask={part.sender ? '' : undefined}
+                className={part.sender ? '[overflow-wrap:anywhere]' : 'whitespace-nowrap'}
+              >
+                {i > 0 && ' · '}
+                {part.text}
+              </span>
+            ))}
+          </p>
+          {/* A narrow column puts the amount under the name instead of squeezing the name beside it. */}
+          {headline.amount != null && (
+            <p data-ph-mask="" className="mt-2 font-display text-2xl leading-8 tracking-[-0.02em] tabular-nums @lg:hidden">
+              {formatCurrency(headline.amount, headline.currency)}
+            </p>
           )}
-
-          <FocusDecision
-            item={item}
-            decision={decision}
-            suggestion={suggestion}
-            documentMeta={invoiceMeta}
-            bookingLine={bookingLine}
-            onDone={onDone}
-            ownerAccount={ownerAccount}
-            paymentAccounts={paymentAccounts}
-            matchedSupplierId={detail?.matched_supplier_id ?? null}
-            onBack={onBack}
-            bookingPlan={bookingPlan}
-            answers={answered.seller ? { seller_country: answered.seller } : {}}
-            onBook={onBook}
-            canWrite={canWrite}
-            openEditor={openEditor}
-            noMatchReason={detail?.bank_match_no_match_reason ?? null}
-          />
-
-          <div className="border-t-hairline">
-            <Fold
-              className="border-b-hairline"
-              label={t('fine_booking')}
-              open={finePrint.booking}
-              onToggle={toggleBookingFold}
-            >
-              <div className="space-y-3 pb-4">
-                {plan && plan.lines.length > 0 ? (
-                  <ProposalLines lines={plan.lines} />
-                ) : (
-                  suggestion && suggestion.lines.length > 0 && <ProposalLines lines={suggestion.lines} />
-                )}
-                {whyEntryId && <BookingWhy journalEntryId={whyEntryId} variant="inline" />}
-                {/* Where it came from, read off its arrivals; the rail's own chrome is flattened here. */}
-                <div className="[&>div]:border-b-0 [&>div]:px-0 [&>div]:py-0">
-                  <InboxArrivalProvenance
-                    documentId={item.document_id}
-                    mailProvider={item.channel_context?.mail_provider ?? null}
-                    withNote={false}
-                    formatDate={(iso) => shortDate(iso, locale)}
-                    fallback={
-                      item.email_from || item.email_subject ? (
-                        <p data-ph-mask="" className="text-xs text-muted-foreground">
-                          {[item.email_from, item.email_subject].filter(Boolean).join(' · ')}
-                        </p>
-                      ) : null
-                    }
-                  />
-                </div>
-              </div>
-            </Fold>
-            <Fold
-              className="border-b-hairline"
-              label={t('fine_fields')}
-              open={finePrint.fields}
-              onToggle={(fields) => onFinePrint((current) => ({ ...current, fields }))}
-            >
-              <div className="pb-4">
-                <FocusDocumentFields
-                  itemId={item.id}
-                  reading={detail?.reading ?? null}
-                  loading={detailLoading}
-                  failed={!detailLoading && readingFailed}
-                  locked={!!item.created_supplier_invoice_id || !canWrite}
-                  onChanged={() => void onDone({ leaves: false })}
-                />
-              </div>
-            </Fold>
-          </div>
         </div>
-      </div>
+        {headline.amount != null && (
+          <p data-ph-mask="" className="hidden shrink-0 pt-1 font-display text-3xl leading-9 tracking-[-0.02em] tabular-nums @lg:block">
+            {formatCurrency(headline.amount, headline.currency)}
+          </p>
+        )}
+      </header>
 
-      {finishing && (
-        <div className="absolute inset-0 flex items-start justify-center bg-background/70 pt-12 animate-fade-in" aria-live="polite">
-          <span className="flex items-center gap-2 rounded-md border border-border bg-background px-4 py-2 text-[13px] font-medium">
-            <CheckIcon aria-hidden="true" className="h-4 w-4" />
-            {t('done')}
-          </span>
-        </div>
+      {/* What the sender wrote with the document (a partner's delivery note), read before deciding. */}
+      <InboxArrivalProvenance documentId={item.document_id} variant="note" />
+
+      {companion && (
+        <CompanionReceipt
+          receipt={companion}
+          showing={showingReceipt}
+          onToggle={receiptDocumentId ? () => setReceiptShownFor(showingReceipt ? null : item.id) : undefined}
+        />
       )}
-    </div>
+
+      <FocusDecision
+        item={item}
+        decision={decision}
+        suggestion={suggestion}
+        documentMeta={invoiceMeta}
+        bookingLine={bookingLine}
+        onDone={onDone}
+        ownerAccount={ownerAccount}
+        paymentAccounts={paymentAccounts}
+        matchedSupplierId={detail?.matched_supplier_id ?? null}
+        onBack={onBack}
+        bookingPlan={bookingPlan}
+        planPending={detailWaiting || planPending}
+        answers={answered.seller ? { seller_country: answered.seller } : {}}
+        onBook={onBook}
+        canWrite={canWrite}
+        openEditor={openEditor}
+        noMatchReason={detail?.bank_match_no_match_reason ?? null}
+      />
+
+      <WhatWeKnow
+        context={affar}
+        shows={{
+          view: 'document',
+          question: decision.question,
+          // The bank row card and "Kopplad till köpet" show the bank row already.
+          bankRowShown: decision.evidence?.kind === 'bank_match' || decision.evidence?.kind === 'linked_purchase',
+        }}
+        mailProvider={item.channel_context?.mail_provider ?? null}
+      />
+
+      <div className="border-t-hairline">
+        <Fold
+          className="border-b-hairline"
+          label={t('fine_booking')}
+          open={finePrint.booking}
+          onToggle={toggleBookingFold}
+        >
+          <div className="space-y-3 pb-4">
+            {plan && plan.lines.length > 0 ? (
+              <ProposalLines lines={plan.lines} />
+            ) : (
+              suggestion && suggestion.lines.length > 0 && <ProposalLines lines={suggestion.lines} />
+            )}
+            {whyEntryId && <BookingWhy journalEntryId={whyEntryId} variant="inline" />}
+            {/* Where it came from, read off its arrivals; the rail's own chrome is flattened here. */}
+            <div className="[&>div]:border-b-0 [&>div]:px-0 [&>div]:py-0">
+              <InboxArrivalProvenance
+                documentId={item.document_id}
+                mailProvider={item.channel_context?.mail_provider ?? null}
+                withNote={false}
+                formatDate={(iso) => shortDate(iso, locale)}
+                fallback={
+                  item.email_from || item.email_subject ? (
+                    <p data-ph-mask="" className="text-xs text-muted-foreground">
+                      {[item.email_from, item.email_subject].filter(Boolean).join(' · ')}
+                    </p>
+                  ) : null
+                }
+              />
+            </div>
+          </div>
+        </Fold>
+        <Fold
+          className="border-b-hairline"
+          label={t('fine_fields')}
+          open={finePrint.fields}
+          onToggle={(fields) => onFinePrint((current) => ({ ...current, fields }))}
+        >
+          <div className="pb-4">
+            <FocusDocumentFields
+              itemId={item.id}
+              reading={detail?.reading ?? null}
+              loading={detailLoading}
+              failed={!detailLoading && readingFailed}
+              locked={!!item.created_supplier_invoice_id || !canWrite}
+              onChanged={() => void onDone({ leaves: false })}
+            />
+          </div>
+        </Fold>
+      </div>
+    </FocusDesk>
   )
 }
 

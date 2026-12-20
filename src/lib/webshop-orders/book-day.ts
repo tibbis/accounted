@@ -3,7 +3,7 @@ import { checkPeriodLock } from '@/lib/api/v1/check-period-lock'
 import { findUnresolvableAccounts } from '@/lib/bookkeeping/account-validation'
 import { isLedgerCurrency, sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import { findFiscalPeriod, validateBalance } from '@/lib/bookkeeping/engine'
-import { toEntryPreview } from '@/lib/bookkeeping/entry-preview'
+import { toEntryPreviewWithSeries } from '@/lib/bookkeeping/entry-preview'
 import { AccountsNotInChartError, FiscalPeriodNotFoundError, isBookkeepingError } from '@/lib/bookkeeping/errors'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { uploadDocument } from '@/lib/core/documents/document-service'
@@ -29,6 +29,7 @@ import { isCancelledWithoutRefund, whereWebshopOrderBooked } from './booking-sta
 import { ensureWebshopPrefillAccounts } from './ensure-accounts'
 import { readCompanyReleasedWebshopBookings, type ReleasedWebshopBooking } from './released-booking'
 import { deriveUnattendedOrderLines } from './unattended-lines'
+import { readSameOrderRefusals, sameOrderSourceOf, type SameOrderRefusal } from './same-order'
 
 /**
  * Book a store's orders and refunds of one day and one payment method as ONE
@@ -363,6 +364,7 @@ async function archiveDaySummary(
 ): Promise<string | null> {
   try {
     const { buildDayUnderlagModel, renderWebshopDayUnderlagPdf } = await import('./day-underlag')
+    // read-error-ignored: the company name and org number only head the day summary, which is valid without them (as the order underlag's header)
     const { data: settings } = await ctx.supabase
       .from('company_settings')
       .select('company_name, org_number')
@@ -571,7 +573,7 @@ export async function bookWebshopDay(
         lines_sha256: linesSha256,
         booked,
         skipped,
-        journal_entry: toEntryPreview(entryInput),
+        journal_entry: await toEntryPreviewWithSeries(supabase, companyId, entryInput),
         warnings: skippedWarning.map((w) => w.code),
         will: 'post one verifikat (source_type webshop_order) for these orders, link every order to it, and archive the dagssammanställning on it',
       },
@@ -687,12 +689,35 @@ export async function bookWebshopDay(
       : { ok: false, code: 'WEBSHOP_DAY_CHANGED', details: { webshop_order_ids: changed } }
   }
 
+  // The same order from Kustom and the shop's feed (./same-order.ts), read
+  // again with every row claimed: a row of the other source posted since the
+  // derivation, or claimed at the same moment, loses the day.
+  const sameOrderSource = sameOrderSourceOf(input.platform)
+  if (sameOrderSource) {
+    let refusals: Map<string, SameOrderRefusal>
+    try {
+      refusals = await readSameOrderRefusals(supabase, companyId, sameOrderSource, included.map(({ order }) => order.order_number))
+    } catch (err) {
+      log.error('webshop day same-order check failed', err as Error, { entryId: draft.id })
+      await releaseClaims()
+      await cancelDraft()
+      return { ok: false, code: 'WEBSHOP_DAY_BOOKING_FAILED' }
+    }
+    const bookedElsewhere = included.filter(({ order }) => refusals.has(order.order_number)).map(({ order }) => order.id)
+    if (bookedElsewhere.length > 0) {
+      await releaseClaims()
+      await cancelDraft()
+      return { ok: false, code: 'WEBSHOP_DAY_CHANGED', details: { webshop_order_ids: bookedElsewhere } }
+    }
+  }
+
   let committed: JournalEntry | null
   try {
     committed = await postingPort.commitJournalEntry({ supabase, companyId, userId, entryId: draft.id })
   } catch (err) {
     // A commit whose answer was lost may still have posted: a posted voucher
     // keeps its links (the freeze trigger refuses the unlink anyway).
+    // read-error-ignored: an unread verifikat is undone as unposted, which is safe either way: the cancel touches only a draft and the freeze trigger refuses releasing an order from a posted one
     const { data: landed } = await supabase
       .from('journal_entries')
       .select('id, status, voucher_series, voucher_number')

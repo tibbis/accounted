@@ -7,6 +7,7 @@ import {
   FAKE_COLLECTIONS_FEATURES,
   FAKE_PROVIDER_PROFILE,
 } from '../adapters/fake'
+import { eventBus } from '@/lib/events/bus'
 import type { CatalogueCapabilityEntry } from '../catalogue'
 import { isLostApplication, LOST_APPLICATION_AFTER_MS } from '../connection'
 import {
@@ -473,7 +474,10 @@ describe('ending a connection', () => {
       { id: 'batch-1', company_id: COMPANY_ID, operation_type: 'collections_daily_batch', status: 'pending' },
       { id: 'other-1', company_id: COMPANY_ID, operation_type: 'create_invoice', status: 'pending' },
     ])
+    const rejected: unknown[] = []
+    const off = eventBus.on('pending_operation.rejected', (payload) => void rejected.push(payload))
     const ended = await endConnection(deps(), 'disconnect')
+    off()
     expect(ended.state).toBe('disconnected')
     expect(disconnect).toHaveBeenCalledTimes(1)
     // It can no longer be approved, so it is withdrawn rather than left in Att göra.
@@ -481,6 +485,11 @@ describe('ending a connection', () => {
       expect.objectContaining({ id: 'batch-1', status: 'rejected', result_data: { auto_rejected: true, reason: 'connection_ended' } }),
       expect.objectContaining({ id: 'other-1', status: 'pending' }),
     ])
+    // Withdrawn, not a commit that was refused: nobody approved it.
+    expect(rejected).toEqual([
+      expect.objectContaining({ operationId: 'batch-1', taskState: 'cancelled', rejectionCategory: 'superseded', userId: ADMIN_ID }),
+    ])
+    expect(db.rows('pending_operations')[0]).toMatchObject({ rejection_category: 'superseded' })
   })
 
   it('cancels locally when this installation can no longer reach the provider, but never disconnects blind', async () => {
@@ -634,5 +643,41 @@ describe('idempotency keys', () => {
     const context = await loadActivationContext(db.client, COMPANY_ID)
     const input = { row, body: onboardingBody(), context, consentedByName: 'Ada Admin', requireLadderChoice: true, now: NOW }
     expect(buildOnboardingRequest(input).request).toEqual(buildOnboardingRequest(input).request)
+  })
+})
+
+describe('a read that fails', () => {
+  const TIMEOUT = { message: 'canceling statement due to statement timeout', code: '57014' }
+
+  it('stops the activation context instead of reading the company as outside the VAT register', async () => {
+    db.failures.set('company_settings:select', TIMEOUT)
+    await expect(loadActivationContext(db.client, COMPANY_ID)).rejects.toThrow(/company_settings lookup failed/)
+  })
+
+  it('stops the activation context instead of reading no payee account', async () => {
+    db.failures.set('invoice_payee_defaults:select', TIMEOUT)
+    await expect(loadActivationContext(db.client, COMPANY_ID)).rejects.toThrow(/invoice_payee_defaults lookup failed/)
+  })
+
+  it('sends no application with the user id in place of the name of who consented', async () => {
+    const onboard = vi.spyOn(adapter, 'onboard')
+    await consent()
+    db.failures.set('profiles:select', TIMEOUT)
+    await expect(submitOnboarding(deps(), onboardingBody())).rejects.toThrow(/profiles lookup failed/)
+    expect(onboard).not.toHaveBeenCalled()
+  })
+
+  it('answers success for an application the provider took when a later name read would fail', async () => {
+    const send = adapter.onboard.bind(adapter)
+    vi.spyOn(adapter, 'onboard').mockImplementation(async (...args) => {
+      const sent = await send(...args)
+      db.failures.set('profiles:select', TIMEOUT)
+      return sent
+    })
+    const terms = vi.spyOn(adapter, 'acceptTerms')
+    await consent()
+    const submitted = await submitOnboarding(deps(), onboardingBody())
+    expect(submitted.connection_handle).toBeTruthy()
+    expect(terms.mock.calls[0]![1]).toMatchObject({ acceptedByName: 'Ada Admin' })
   })
 })

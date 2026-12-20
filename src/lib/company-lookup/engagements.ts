@@ -4,7 +4,8 @@ import type { EnrichmentCompanyRole } from './types'
 /**
  * BankID engagements: the companies a person holds a registered position in,
  * from TIC's CompanyRoles enrichment of Bolagsverket's register. Fetched at
- * every BankID login and stored per user in `bankid_enrichment`.
+ * every BankID login, and when BankID is linked, and stored per user in
+ * `bankid_enrichment`.
  *
  * The register keeps a position for as long as the company keeps it, and a
  * company that is struck off, merged away or dissolved keeps its last board
@@ -50,9 +51,66 @@ export function isCeasedCompanyStatus(status: string | null | undefined): boolea
 }
 
 /**
+ * An engagement as the company picker gets it: the fields it shows, searches
+ * and picks by. The picker is a client component, so a page passes it these
+ * and no others.
+ */
+export type AddableEngagement = Pick<
+  EnrichmentCompanyRole,
+  | 'companyId'
+  | 'companyRegistrationNumber'
+  | 'legalName'
+  | 'legalEntityType'
+  | 'positionTypes'
+  | 'positionDescriptions'
+>
+
+/**
+ * The person's position in an engagement as one line, the register's
+ * descriptions where it has them ("Styrelseledamot · Verkställande
+ * direktör"), else its position codes, else empty.
+ */
+export function engagementPositionLabel(role: Pick<AddableEngagement, 'positionTypes' | 'positionDescriptions'>): string {
+  const descs = role.positionDescriptions?.filter(Boolean)
+  if (descs && descs.length > 0) return descs.join(' · ')
+  const types = role.positionTypes?.filter(Boolean)
+  if (types && types.length > 0) return types.join(' · ')
+  return ''
+}
+
+/**
+ * An engagement as the app names it outside the picker (the company switcher,
+ * the getting-started block on Hem): what a row shows and picks by. No registration number: a
+ * sole trader's is the owner's personnummer, and these ride along with every
+ * page of the app.
+ */
+export type OfferedCompany = Pick<AddableEngagement, 'companyId' | 'legalName' | 'positionTypes' | 'positionDescriptions'>
+
+/** The addable engagements as the app names them outside the picker (OfferedCompany). */
+export function toOfferedCompanies(addable: readonly AddableEngagement[]): OfferedCompany[] {
+  return addable.map(({ companyId, legalName, positionTypes, positionDescriptions }) => ({
+    companyId,
+    legalName,
+    positionTypes,
+    positionDescriptions,
+  }))
+}
+
+/**
+ * How many of the person's other companies the company switcher names; the
+ * rest are one click away under "Lägg till företag".
+ */
+export const OFFERED_COMPANIES_SHOWN = 3
+
+/** Where picking an engagement leads: the journey, prefilled from the register (one Lens lookup there). */
+export function pickEngagementHref(companyId: AddableEngagement['companyId']): string {
+  return `/onboarding?pick=${encodeURIComponent(String(companyId))}`
+}
+
+/**
  * The engagements worth offering under "Lägg till företag": positions still
  * held, in companies that still exist, that are not among the user's own
- * companies yet.
+ * companies yet. Each comes back as the picker gets it (AddableEngagement).
  *
  * `memberOrgNumbers` are the org numbers of the user's non-archived companies
  * as stored. Both sides go through the shared key, because a sole trader's
@@ -65,7 +123,7 @@ export function isCeasedCompanyStatus(status: string | null | undefined): boolea
 export function addableEngagements(
   roles: unknown,
   memberOrgNumbers: ReadonlyArray<string | null | undefined>,
-): EnrichmentCompanyRole[] {
+): AddableEngagement[] {
   if (!Array.isArray(roles)) return []
 
   const memberKeys = new Set(
@@ -74,7 +132,7 @@ export function addableEngagements(
       .filter((key): key is string => !!key),
   )
 
-  return (roles as EnrichmentCompanyRole[]).filter((role) => {
+  const addable = (roles as EnrichmentCompanyRole[]).filter((role) => {
     // Loose `== null` on purpose: TIC has been observed returning
     // `undefined` for an open-ended position, which `=== null` would miss.
     if (role.positionEnd != null) return false
@@ -82,6 +140,14 @@ export function addableEngagements(
     const key = registrationNumberKey(role.companyRegistrationNumber)
     return !key || !memberKeys.has(key)
   })
+  return addable.map((role) => ({
+    companyId: role.companyId,
+    companyRegistrationNumber: role.companyRegistrationNumber,
+    legalName: role.legalName,
+    legalEntityType: role.legalEntityType,
+    positionTypes: role.positionTypes,
+    positionDescriptions: role.positionDescriptions,
+  }))
 }
 
 /**

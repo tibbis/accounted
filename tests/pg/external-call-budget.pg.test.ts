@@ -124,6 +124,33 @@ describe('reserve_external_call.pg', () => {
     expect((await calls(provider, 'composer')) + (await calls(provider, 'refresh'))).toBe(cap)
   })
 
+  it('holds the total and each subject\'s day when callers with different total caps overlap', async () => {
+    // The shape the assistant's reads ahead of people use
+    // (src/lib/agent/categorize/read-budget.ts): one purpose, the company as
+    // the subject, and a lower total for the rows that leave room for others.
+    const provider = freshProvider()
+    const results = await Promise.all(
+      Array.from({ length: 24 }, async (_, i) => {
+        const client = await getClient()
+        try {
+          const res = await client.query<{ r: Reservation }>(
+            `SELECT public.reserve_external_call($1, $2::date, 'ahead', NULL, $3, $4, 3) AS r`,
+            [provider, CYCLE, i % 2 === 0 ? 7 : 4, `company-${i % 3}`],
+          )
+          return res.rows[0]!.r
+        } finally {
+          client.release()
+        }
+      }),
+    )
+    const granted = results.filter((r) => r.ok).length
+    expect(granted).toBe(7)
+    expect(await calls(provider, '_total')).toBe(granted)
+    for (const company of ['company-0', 'company-1', 'company-2']) {
+      expect(await subjectCalls(provider, 'ahead', company)).toBeLessThanOrEqual(3)
+    }
+  })
+
   it('refuses _total as a purpose', async () => {
     await expect(reserve(freshProvider(), '_total', null, 100)).rejects.toMatchObject({ code: '22023' })
   })
@@ -150,6 +177,20 @@ describe('reserve_external_call.pg', () => {
         withUserContext(userId, (client) => client.query(`SELECT * FROM public.${table} LIMIT 1`)),
       ).rejects.toMatchObject({ code: '42501' })
     }
+  })
+
+  it("counts a byrå team's register reads on its own, and leaves room for the next team", async () => {
+    // As lib/clients/register-allowance.ts asks: one purpose per team in the cycle.
+    const provider = freshProvider()
+    const team = () => `team_${randomUUID().replaceAll('-', '')}`
+    const [first, second] = [team(), team()]
+    const answers: Reservation[] = []
+    for (let i = 0; i < 4; i++) answers.push(await reserve(provider, first, 2, 5))
+    expect(answers.map((r) => r.ok)).toEqual([true, true, false, false])
+    expect(answers[2]?.scope).toBe('purpose')
+    expect((await reserve(provider, second, 2, 5)).ok).toBe(true)
+    // What was refused counts nowhere: three reads of the five every team shares.
+    expect([await calls(provider, first), await calls(provider, second), await calls(provider, '_total')]).toEqual([2, 1, 3])
   })
 
   it('lets service_role use the response cache table', async () => {

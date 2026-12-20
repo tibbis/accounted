@@ -16,6 +16,7 @@
  * returns undefined: the same no-attribution default as a server call
  * outside a runWithActor() scope.
  */
+import type { ConnectionLimits } from '@/lib/permissions/connection-limits'
 import { globalSingleton } from '@/lib/global-singleton'
 
 export interface CommitActor {
@@ -37,6 +38,13 @@ export interface CommitActor {
    */
   userId?: string
   /**
+   * A scheduled run only: the person who set up what it carries out, whom the
+   * issue of its customer invoice may open the next räkenskapsår for
+   * (lib/bookkeeping/next-fiscal-year.ts). Not who acts: the run is still
+   * recorded as the job. Set by the recurring invoice run and no other job.
+   */
+  opensFiscalYearFor?: string
+  /**
    * SEK ceiling on what this credential may commit WITHOUT human approval,
    * or null/undefined for no limit. Read from api_keys by
    * validate_and_increment_api_key, which is the one place the database itself
@@ -49,6 +57,13 @@ export interface CommitActor {
    * and the cookie-session routes cannot reach the check that reads it.
    */
   unattendedCommitLimit?: number | null
+  /**
+   * What the byrå lets this credential do at its clients, by company
+   * (lib/permissions/connection-limits.ts). Set for a key credential only, by
+   * the same validation as the ceiling above, and read where a staged
+   * operation is committed: a connection that may only propose never approves.
+   */
+  connectionLimits?: ConnectionLimits | null
   /**
    * The person booked without seeing the booking's review: a row's one
    * click, the Inkorg's one click, a bulk booking. Such a commit is never

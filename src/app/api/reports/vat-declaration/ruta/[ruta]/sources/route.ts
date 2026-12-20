@@ -9,6 +9,9 @@ import {
 import { fetchDynamicVatAccounts } from '@/lib/reports/vat-revenue-accounts'
 import type { ReportSourceLine } from '@/lib/reports/source-lines'
 import type { VatDeclarationRutor, VatPeriodType } from '@/types'
+import { readReportPeriod } from '@/lib/reports/report-period'
+import { roundOre } from '@/lib/money'
+import { ISO_DATE_RE } from '@/lib/invariants/iso-date'
 
 /**
  * GET /api/reports/vat-declaration/ruta/[ruta]/sources
@@ -100,15 +103,7 @@ export const GET = withRouteContext<{ params: Promise<{ ruta: string }> }>(
     start = dates.start
     end = dates.end
   } else if (fiscalPeriodId) {
-    const { data: period } = await supabase
-      .from('fiscal_periods')
-      .select('period_start, period_end')
-      .eq('id', fiscalPeriodId)
-      .eq('company_id', companyId)
-      .maybeSingle()
-    if (!period) {
-      return NextResponse.json({ error: 'Period saknas' }, { status: 404 })
-    }
+    const period = await readReportPeriod(supabase, companyId, fiscalPeriodId)
     start = period.period_start
     end = period.period_end
   } else {
@@ -135,7 +130,7 @@ export const GET = withRouteContext<{ params: Promise<{ ruta: string }> }>(
       !validShape ||
       !validIds ||
       !cd ||
-      !/^\d{4}-\d{2}-\d{2}$/.test(cd) ||
+      !ISO_DATE_RE.test(cd) ||
       isNaN(cursorVoucherNum)
     ) {
       return NextResponse.json({ error: 'Invalid cursor' }, { status: 400 })
@@ -190,8 +185,8 @@ export const GET = withRouteContext<{ params: Promise<{ ruta: string }> }>(
     voucher_series: row.voucher_series || 'A',
     date: row.entry_date,
     description: row.description || '',
-    debit: Math.round((Number(row.debit_amount) || 0) * 100) / 100,
-    credit: Math.round((Number(row.credit_amount) || 0) * 100) / 100,
+    debit: roundOre(Number(row.debit_amount) || 0),
+    credit: roundOre(Number(row.credit_amount) || 0),
   }))
 
   let next_cursor: string | null = null

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { BAS_REFERENCE } from '@/lib/bookkeeping/bas-data'
 import { LEGAL_FORMS, PLANNED_LEGAL_FORMS } from '@/lib/company/forms'
 import type { LegalFormProfile } from '@/lib/company/forms'
+import type { EntityType } from '@/types'
 import {
   ENTITY_TYPES,
   ENTITY_TYPE_LABELS_SV,
@@ -11,19 +12,27 @@ import {
   companyLaw,
   creationFlagReader,
   filesIncomeReturn,
+  fiscalYearLockedToCalendar,
   hasK3ArsredovisningDocument,
   hasOwners,
+  incomeReturnDependsOnIncome,
   isEntityTypeCreatable,
+  keepsShareRegister,
   legalFormGlossary,
   legalFormProfile,
   maintenanceFundAccount,
+  paysSportsCompensation,
   plannedLegalForms,
   preparesForenklatArsbokslut,
   requiresHousingKeyRatios,
   supportsAccountingFramework,
   supportsCorporateTaxDispositions,
   templateAccountForForm,
+  usesInk2,
+  usesPersonnummerAsOrgNumber,
+  writesArsredovisningUnderEfl,
 } from '@/lib/company/entity-type'
+import { skattekontoMayStayOutsideBooks } from '@/lib/company/skattekonto-in-books'
 
 const forms = [...ENTITY_TYPES]
 const basNumbers = new Set(BAS_REFERENCE.map((a) => a.account_number))
@@ -48,6 +57,7 @@ function leaves(profile: LegalFormProfile): Record<string, unknown> {
     'equity.maintenanceFund': profile.equity.maintenanceFund,
     'equity.shareRegister': profile.equity.shareRegister,
     'filings.incomeReturn': profile.filings.incomeReturn,
+    'filings.incomeReturnDependsOnIncome': profile.filings.incomeReturnDependsOnIncome,
     'filings.booksCurrentTax': profile.filings.booksCurrentTax,
     'filings.corporateTaxDispositions': profile.filings.corporateTaxDispositions,
     'filings.arsredovisning': profile.filings.arsredovisning,
@@ -59,6 +69,7 @@ function leaves(profile: LegalFormProfile): Record<string, unknown> {
     'filings.revisorspateckningLagrum': profile.filings.revisorspateckningLagrum,
     'filings.cashFlowStatement': profile.filings.cashFlowStatement,
     'filings.housingKeyRatios': profile.filings.housingKeyRatios,
+    'payroll.sportsCompensation': profile.payroll.sportsCompensation,
   }
 }
 
@@ -125,6 +136,12 @@ describe('legal forms: capability readers', () => {
     expect(filesIncomeReturn('aktiebolag')).toBe('INK2')
     expect(filesIncomeReturn('enskild_firma')).toBe('NE')
     expect(filesIncomeReturn('ideell_forening')).toBe('INK3')
+    // SFL 30 kap. 4 §: an ideell förening files only as its income says
+    // (2-4); an aktiebolag or ekonomisk förening whatever its income (1).
+    expect(incomeReturnDependsOnIncome('ideell_forening')).toBe(true)
+    for (const form of ['aktiebolag', 'ekonomisk_forening', 'bostadsrattsforening', 'enskild_firma'] as const) {
+      expect(incomeReturnDependsOnIncome(form), form).toBe(false)
+    }
     expect(booksCurrentTax('aktiebolag')).toBe(true)
     expect(booksCurrentTax('ideell_forening')).toBe(false)
     expect(supportsCorporateTaxDispositions('aktiebolag')).toBe(true)
@@ -172,6 +189,12 @@ describe('legal forms: capability readers', () => {
     expect(preparesForenklatArsbokslut('enskild_firma')).toBeNull()
   })
 
+  it('offer idrottsersättning to an ideell förening only (SAL 2 kap. 19 §)', () => {
+    expect(forms.filter((form) => paysSportsCompensation(form))).toEqual(['ideell_forening'])
+    expect(paysSportsCompensation(null)).toBe(false)
+    expect(paysSportsCompensation('handelsbolag')).toBe(false)
+  })
+
   it('know that a förening has members, not owners', () => {
     expect(hasOwners('enskild_firma')).toBe(true)
     expect(hasOwners('aktiebolag')).toBe(true)
@@ -190,6 +213,53 @@ describe('legal forms: capability readers', () => {
     expect(templateAccountForForm('ideell_forening', '2018', undefined)).toBe('2890')
     expect(templateAccountForForm('ideell_forening', '6991', '6991')).toBe('6991')
     expect(templateAccountForForm('ideell_forening', undefined, undefined)).toBeUndefined()
+  })
+})
+
+describe('legal forms: the capabilities the former literal call sites read', () => {
+  // Each column replaced an `entity_type === '<form>'` at a call site. The
+  // expected row per form is what that literal answered, so a form's
+  // behaviour did not move when the site started reading the profile.
+  const expected: Record<EntityType, {
+    eflArsredovisning: boolean
+    filesNe: boolean
+    underAbl: boolean
+    calendarOnly: boolean
+    personnummer: boolean
+    shareRegister: boolean
+    k3Document: boolean
+    offersK2: boolean
+    ink2: boolean
+    sharesOwnersSkattekonto: boolean
+  }> = {
+    aktiebolag: { eflArsredovisning: false, filesNe: false, underAbl: true, calendarOnly: false, personnummer: false, shareRegister: true, k3Document: true, offersK2: true, ink2: true, sharesOwnersSkattekonto: false },
+    enskild_firma: { eflArsredovisning: false, filesNe: true, underAbl: false, calendarOnly: true, personnummer: true, shareRegister: false, k3Document: false, offersK2: false, ink2: false, sharesOwnersSkattekonto: true },
+    ideell_forening: { eflArsredovisning: false, filesNe: false, underAbl: false, calendarOnly: false, personnummer: false, shareRegister: false, k3Document: false, offersK2: false, ink2: false, sharesOwnersSkattekonto: false },
+    ekonomisk_forening: { eflArsredovisning: true, filesNe: false, underAbl: false, calendarOnly: false, personnummer: false, shareRegister: false, k3Document: false, offersK2: true, ink2: true, sharesOwnersSkattekonto: false },
+    // eflArsredovisning stays false: the skills do not settle whether its
+    // årsredovisning takes the EFL wording, so it keeps the one it had.
+    bostadsrattsforening: { eflArsredovisning: false, filesNe: false, underAbl: false, calendarOnly: false, personnummer: false, shareRegister: false, k3Document: false, offersK2: false, ink2: false, sharesOwnersSkattekonto: false },
+  }
+
+  it.each(forms)('%s answers each as the literal did', (form) => {
+    expect({
+      eflArsredovisning: writesArsredovisningUnderEfl(form),
+      filesNe: filesIncomeReturn(form) === 'NE',
+      underAbl: companyLaw(form) === 'ABL',
+      calendarOnly: fiscalYearLockedToCalendar(form),
+      personnummer: usesPersonnummerAsOrgNumber(form),
+      shareRegister: keepsShareRegister(form),
+      k3Document: hasK3ArsredovisningDocument(form),
+      offersK2: supportsAccountingFramework(form, 'K2'),
+      ink2: usesInk2(form),
+      sharesOwnersSkattekonto: skattekontoMayStayOutsideBooks(form),
+    }).toEqual(expected[form])
+  })
+
+  it('reads an unset or corrupt stored form as the aktiebolag wording of the årsredovisning', () => {
+    expect(writesArsredovisningUnderEfl('unknown')).toBe(false)
+    expect(writesArsredovisningUnderEfl(null)).toBe(false)
+    expect(writesArsredovisningUnderEfl(undefined)).toBe(false)
   })
 })
 

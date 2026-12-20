@@ -50,8 +50,8 @@ export interface UsagePrice {
  * documents included in all, not 3 a month.
  * Billo is included. An annual report's
  * signing is not counted (counters.ts), so it is always included. Documents
- * our AI read are counted against the published 25 a month but not billed:
- * no price here.
+ * our AI read are always included, without a limit (Emil, 2026-12-16):
+ * counted and shown, never stopped or billed.
  *
  * The bank payments figure is BANK_PAYMENTS_INCLUDED_PER_MONTH: written out
  * here because lib/payments/usage.ts reads this file, and a test pins the two
@@ -71,7 +71,7 @@ export const USAGE_PRICES: Readonly<Record<UsageKind, UsagePrice>> = Object.free
   billo_send: { includedPerMonth: null, unitPriceOre: 0 },
   signing: { includedPerMonth: null, includedOnce: 3, unitPriceOre: 1000 },
   bank_account: { includedPerMonth: 2, unitPriceOre: 2000 },
-  ai_document: { includedPerMonth: 25, unitPriceOre: null },
+  ai_document: { includedPerMonth: null, unitPriceOre: 0 },
   peppol_addon: { includedPerMonth: 0, unitPriceOre: 4900 },
 })
 
@@ -99,10 +99,24 @@ export const USAGE_UNITS_SV: Readonly<Record<UsageKind, string>> = Object.freeze
   peppol_addon: 'Peppol-tillägg',
 })
 
+/** What turning a kind on gives, in a Swedish sentence ("Anna Berg slog på fler signeringar"). */
+export const USAGE_MORE_SV: Readonly<Record<UsageKind, string>> = Object.freeze({
+  bank_payment: 'fler bankbetalningar',
+  peppol_send: 'fler e-fakturor via Peppol',
+  kivra_send: 'utskick till Kivra',
+  billo_send: 'utskick till Billo',
+  signing: 'fler signeringar',
+  bank_account: 'fler bankkonton',
+  ai_document: 'fler underlag lästa med AI',
+  peppol_addon: 'e-faktura via Peppol',
+})
+
 /**
- * The kinds whose paid action stops at the included amount until the
- * company asks for more and an operator opens the charge for it
- * (lib/usage/gate.ts and requests.ts; bank payments in
+ * The kinds whose paid action stops at the included amount until the charge
+ * is open for the company: an owner or an admin of a company with a payer
+ * opens it with the press that states the price, and any other member or a
+ * company without a payer asks and an operator opens it (lib/usage/gate.ts
+ * and requests.ts; bank payments in
  * lib/payments/allowance.ts; bank accounts where accounts are switched on;
  * the Peppol add-on in lib/invoices/peppol-plan-rule.ts, which switches
  * Peppol on only once the charge is open).
@@ -203,6 +217,16 @@ export function usageLine(
  * runs, the first of the next month.
  */
 export const USAGE_GAUGE_KINDS: ReadonlySet<UsageKind> = new Set<UsageKind>(['bank_account', 'peppol_addon'])
+
+/**
+ * Whether the company turns the charge off with a press. Not for a kind
+ * counted as a state: a connected bank account or Peppol goes on costing
+ * until the account or Peppol itself is gone, so turning only the charge off
+ * would leave the service running unbilled.
+ */
+export function canTurnUsageChargeOff(kind: UsageKind): boolean {
+  return USAGE_GATED_KINDS.has(kind) && !USAGE_GAUGE_KINDS.has(kind)
+}
 
 /** "2,00 kr" for 200 öre: the invoice line's unit price, without a float. */
 export function formatOre(ore: number): string {

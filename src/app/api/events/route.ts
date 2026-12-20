@@ -24,6 +24,8 @@ import { isMembershipActive } from '@/lib/entitlements/multi-user'
 import { createLogger } from '@/lib/logger'
 import { roleAllowsScope } from '@/lib/auth/invoicer-role'
 import { mapWithConcurrency } from '@/lib/concurrency'
+import { limitRefusal, limitsAt } from '@/lib/permissions/connection-limits'
+import { scopeDoorSpec } from '@/lib/permissions/doors'
 
 const log = createLogger('api/events')
 
@@ -197,10 +199,11 @@ export async function GET(request: Request) {
   let keyCompanyId: string | null = null
   let keyMode: ApiKeyMode = 'live'
   // The scoped event families (SCOPED_EVENT_FAMILIES: payroll:read for
-  // salary_run.* and agi.*, agent:read for company_question.*) need their
-  // scope on an API key, the same gate webhook registration applies: the pull
-  // feed must never hand out what the push surface withholds. A session user
-  // reads them as in the app.
+  // salary_run.* and agi.*, agent:read for company_question.*,
+  // pending_operations:read for pending_operation.*) need their scope on an
+  // API key, the same gate webhook registration applies: the pull feed must
+  // never hand out what the push surface withholds. A session user reads them
+  // as in the app.
   let holdsFamilyScope: (scope: ScopedEventFamily['scope']) => boolean = () => true
 
   const token = extractBearerToken(request)
@@ -227,7 +230,18 @@ export async function GET(request: Request) {
     userId = authResult.userId
     keyCompanyId = authResult.companyId
     const keyScopes = authResult.scopes
-    holdsFamilyScope = (scope) => hasScope(keyScopes, scope)
+    // The feed serves the key's own company and never reads the allowlist, so
+    // a pause by the byrå is answered here.
+    const home = authResult.companyId?.toLowerCase()
+    if (home && authResult.pausedCompanyIds?.includes(home)) {
+      return errorResponseFromCode('CONNECTION_PAUSED', log, { details: { companyId: authResult.companyId } })
+    }
+    // Payroll events need the permission as well as the scope, where the byrå limits it.
+    const limits = home ? limitsAt(authResult.connectionLimits, home) : null
+    holdsFamilyScope = (scope) => {
+      const door = scopeDoorSpec(scope, true)
+      return hasScope(keyScopes, scope) && limitRefusal(limits, door && { ...door, stageable: false }) === null
+    }
     // Guard 3: test keys. A test key is simulation-only for WRITES (the v1
     // wrapper forces dry-run and blocks non-simulatable mutations with
     // TEST_KEY_WRITE_BLOCKED). This endpoint has no write path at all, so the

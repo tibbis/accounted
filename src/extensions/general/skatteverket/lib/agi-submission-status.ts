@@ -1,6 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { AgiSubmissionState } from '@/lib/salary/agi-submission-state'
 import { readAgiKvittensReceipts } from './agi-kvittens-history'
+import { dbError } from '@/lib/errors/db-error'
 
 /**
  * The AGI submission record the run page renders, read from the two places
@@ -49,8 +50,39 @@ export function parseCachedAgiSubmission(cached: unknown): AgiSubmissionState | 
     const parsed = JSON.parse(cached) as unknown
     return parsed && typeof parsed === 'object' ? (parsed as AgiSubmissionState) : null
   } catch {
+    // A corrupt cache reads as no record; the receipt still comes from agi_declarations (below).
     return null
   }
+}
+
+/**
+ * The extension_data key of the period's inlämning that Accounted read into
+ * Skatteverket's Eget utrymme and has not seen signed (agi-submit.ts takes it
+ * out again before a new underlag). Apart from `agi_submission_{period}`:
+ * the signing step rewrites that record and an unlock (lasUpp) clears it,
+ * while the draft stays in Eget utrymme.
+ */
+export function agiInlamningKey(period: string): string {
+  return `agi_inlamning_${period}`
+}
+
+/** A tracked inlämning: what "Ta bort sparad inlämning" addresses it by. */
+export interface TrackedAgiInlamning {
+  inlamningId: number
+  /** The 12-digit arbetsgivare it was read in for. */
+  arbetsgivare: string
+  /** YYYYMM. */
+  period: string
+}
+
+/** The tracked inlämning stored under agiInlamningKey; anything else reads as none. */
+export function parseTrackedAgiInlamning(value: unknown): TrackedAgiInlamning | null {
+  if (!value || typeof value !== 'object') return null
+  const { inlamningId, arbetsgivare, period } = value as Partial<Record<keyof TrackedAgiInlamning, unknown>>
+  if (typeof inlamningId !== 'number' || !Number.isSafeInteger(inlamningId) || inlamningId < 1) return null
+  if (typeof arbetsgivare !== 'string' || !/^\d{12}$/.test(arbetsgivare)) return null
+  if (typeof period !== 'string' || !PERIOD_RE.test(period)) return null
+  return { inlamningId, arbetsgivare, period }
 }
 
 /**
@@ -115,13 +147,15 @@ export async function readAgiSubmissionStatus(
   if (fromCache) {
     record = { ...fromCache, source: 'cache' }
   } else {
-    const { data } = await supabase
+    const { data, error } = await supabase
       .from('agi_declarations')
       .select('salary_run_id, status, kvittensnummer, submitted_at, response_data')
       .eq('company_id', companyId)
       .eq('period_year', periodYear)
       .eq('period_month', periodMonth)
       .maybeSingle()
+    // An unread declaration is not "never filed": the panel would offer to file a filed period again.
+    if (error) throw dbError(error, 'agi_declarations read failed')
     record = agiSubmissionFromDeclaration((data as AgiDeclarationReceiptRow | null) ?? null)
   }
 

@@ -4,8 +4,23 @@ import { validateQuery } from '@/lib/api/validate'
 import { PendingOperationsQuerySchema } from '@/lib/api/schemas'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { withPeriodLocks } from '@/lib/pending-operations/period-lock'
+import { waitsForPersonApproval, withPayeeAccountsInFull } from '@/lib/payments/orders/person-approval'
+import { getCompanyRole } from '@/lib/auth/require-write'
+import { isBookkeepingWriterRole } from '@/lib/auth/invoicer-role'
 import { resolveHandledProposals } from '@/lib/pending-operations/resolve-handled'
 import type { PendingOperation } from '@/types'
+
+/**
+ * A proposed SIE import without its file and its account mappings: the
+ * approval reads them from the row, no view shows them, and a page of mailed
+ * files (lib/import/sie-mail-proposal.ts) would be more than the platform
+ * sends in one answer.
+ */
+function withoutFile(op: PendingOperation): PendingOperation {
+  if (op.operation_type !== 'import_sie' || !op.params) return op
+  const { file_base64: _bytes, file_content: _text, mappings: _mappings, ...params } = op.params
+  return { ...op, params }
+}
 
 /**
  * GET /api/pending-operations
@@ -15,7 +30,7 @@ import type { PendingOperation } from '@/types'
  */
 export const GET = withRouteContext(
   'pending_operation.list',
-  async (request, { supabase, companyId }) => {
+  async (request, { supabase, companyId, user, role }) => {
     const result = validateQuery(request, PendingOperationsQuerySchema)
     if (!result.success) return result.response
     const { status, limit, offset, order } = result.data
@@ -47,8 +62,9 @@ export const GET = withRouteContext(
         .order('id', { ascending: order === 'asc' })
         .range(offset, offset + limit - 1)
 
-    // The queue never shows a proposal whose bank row is already booked
-    // another way: those on this page are closed first, and the page is read
+    // The queue never shows a proposal whose work was done another way (its
+    // bank row booked, its account added, its underlag booked, its rows
+    // linked): those on this page are closed first, and the page is read
     // again without them (lib/pending-operations/resolve-handled.ts).
     let firstRead: Awaited<ReturnType<typeof readList>> | null = null
     if (status === 'pending') {
@@ -96,8 +112,20 @@ export const GET = withRouteContext(
     // click (preview_data.period_status), read here and never stored: the
     // lock may come or go while the proposal waits (crm#1923).
     const rows = (data ?? []) as PendingOperation[]
-    const listed = status === 'pending' ? await withPeriodLocks(supabase, companyId, rows) : rows
+    const locked = status === 'pending' ? await withPeriodLocks(supabase, companyId, rows) : rows
+    // A person's approval of payments to an account nobody confirmed shows
+    // each account in full to whoever may decide it: owner, admin and member,
+    // the roles the approval's own route lets through. Everyone else sees the
+    // staged preview, which masks an employee's account. Read here and never
+    // stored, like the period lock.
+    const mayDecide = async () => {
+      const resolved = await getCompanyRole(supabase, user.id, { companyId, role })
+      return resolved.ok && isBookkeepingWriterRole(resolved.role)
+    }
+    const listed = locked.some(waitsForPersonApproval) && (await mayDecide())
+      ? await withPayeeAccountsInFull(supabase, companyId, locked)
+      : locked
 
-    return NextResponse.json({ data: listed, count, counts })
+    return NextResponse.json({ data: listed.map(withoutFile), count, counts })
   },
 )

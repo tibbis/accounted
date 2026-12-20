@@ -23,6 +23,16 @@ export const PAYMENT_ORDER_STATUS_BADGE: Partial<Record<PaymentOrderStatus, Stat
   cancelled: 'secondary',
 }
 
+/**
+ * The status a Betalningar row reads as. A payment that waits at the bank
+ * unsigned with nobody in its signing (sign_again, beside which the row
+ * offers Signera igen) is not on its way: the bank pays nothing unsigned, so
+ * it reads as waiting for its signature and not as I betalning.
+ */
+export function listedStatus(order: { status: PaymentOrderStatus; sign_again?: boolean }): PaymentOrderStatus {
+  return order.sign_again ? 'awaiting_signature' : order.status
+}
+
 /** The Betalningar page sections, in reading order. */
 export type PaymentOrderSection = 'to_approve' | 'to_sign' | 'in_progress' | 'planned' | 'paid' | 'closed'
 
@@ -128,6 +138,31 @@ export function canCancel(order: { status: PaymentOrderStatus; outcome_unknown_a
 }
 
 /**
+ * The bank's reasons that are about the payment itself. A cancelled order
+ * shows one: the bank refused the payment in a signing and closed it. The
+ * other codes an order can hold say how a BankID ended, which is no reason
+ * once the order is closed.
+ */
+const PAYMENT_REFUSAL_CODES: ReadonlySet<string> = new Set([
+  'FORMAT_ERROR',
+  'CREDITOR_ACCOUNT_INVALID',
+  'DEBTOR_ACCOUNT_INVALID',
+  'FUNDS_NOT_AVAILABLE',
+  'OCR_REF_REQUIRED',
+  'PAYMENT_DUPLICATES_EXISTS',
+  'EXECUTION_DATE_INVALID',
+  'EXECUTION_DATE_INVALID_PAST',
+])
+
+/** The bank's reason to show beside an order the bank did not carry out; null when it has none to show. */
+export function shownRefusalCode(order: { status: PaymentOrderStatus; provider_error_code: string | null }): string | null {
+  const code = order.provider_error_code
+  if (!code) return null
+  if (order.status === 'failed' || order.status === 'rejected') return code
+  return order.status === 'cancelled' && PAYMENT_REFUSAL_CODES.has(code) ? code : null
+}
+
+/**
  * Signera igen on a row: the order waits unsigned at the bank in a signing
  * nobody is in (sign_again, decided by the server with isSignableAgain). The
  * restart signs its whole signing, so the dialog shows every order of that
@@ -147,6 +182,41 @@ export function signAgainOrders<T extends { id: string; batch_id: string | null;
  */
 export function signsAnew(view: { status: string; sign_anew?: readonly string[] }): boolean {
   return view.status === 'failed' && (view.sign_anew?.length ?? 0) > 0
+}
+
+/**
+ * A later answer of the same flow keeps what a signing start said about who
+ * signs (account_holder_signs): the polls and a restart of payments already
+ * at the bank do not repeat it, and the payments on screen are the same.
+ */
+export function keepsAccountHolderSigns<V extends { account_holder_signs?: boolean }>(prev: { account_holder_signs?: boolean } | null, view: V): V {
+  return view.account_holder_signs === undefined && prev?.account_holder_signs === true ? { ...view, account_holder_signs: true } : view
+}
+
+/**
+ * Whether the signing screen says that the account's holder has to sign: the
+ * server said the bank waits for the BankID of the holder of a private
+ * account and the person at the screen is not known to be the holder
+ * (account_holder_signs), and the signing waits for that BankID. Never for
+ * another signatory's signature.
+ */
+export function saysAccountHolderSigns(view: { status: string; account_holder_signs?: boolean } | null, secondSignature: boolean): boolean {
+  return !secondSignature && view?.status === 'awaiting_signature' && view.account_holder_signs === true
+}
+
+/**
+ * Whether the signing shows the personnummer field: when no number is known
+ * for the person (signerKnown, signerKnownFor), for another signatory, and
+ * once the server answered a start that it needs one (numberRequired), so a
+ * dialog that guessed wrong never ends where nothing can be typed.
+ */
+export function asksForPersonalNumber(input: { signerKnown: boolean; secondSignature: boolean; numberRequired: boolean }): boolean {
+  return !input.signerKnown || input.secondSignature || input.numberRequired
+}
+
+/** A refused start that says a number is needed: the field is shown, to type it (asksForPersonalNumber). */
+export function refusalAsksForNumber(code: string | null): boolean {
+  return code === 'PAYMENT_SIGNER_PERSONAL_NUMBER_REQUIRED'
 }
 
 /**

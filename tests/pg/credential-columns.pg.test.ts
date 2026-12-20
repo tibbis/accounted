@@ -26,6 +26,7 @@ const WITHHELD: Record<string, readonly string[]> = {
   skatteverket_tokens: ['access_token', 'refresh_token'],
   shopify_connections: ['client_id_encrypted', 'client_secret_encrypted'],
   woocommerce_connections: ['consumer_key_encrypted', 'consumer_secret_encrypted'],
+  nyehandel_connections: ['client_id_encrypted', 'client_secret_encrypted'],
   zettle_connections: ['refresh_token_encrypted'],
   bolagsverket_subscriptions: ['auth_secret'],
 }
@@ -47,6 +48,8 @@ const READABLE_NOT_CREDENTIALS: Record<string, string> = {
     'which kind of key a rule for automatic booking applies to (any, api_key, service_account): a label that grants nothing',
   'collection_payment_forwards.lease_token':
     'the forwarding drain\'s lease marker; finish_collection_forward runs on the service role only, so it grants a member nothing',
+  'salary_runs.save_token':
+    'marks the calculation whose save holds the run (begin_salary_run_save); approval waits while it is set, and it grants nothing',
 }
 
 const TABLES = Object.keys(WITHHELD)
@@ -183,6 +186,10 @@ describe('credential columns: a company member through the API role', () => {
       consumer_key_encrypted: `enc-ck-${tag}`,
       consumer_secret_encrypted: `enc-cs-${tag}`,
     },
+    nyehandel_connections: {
+      client_id_encrypted: `enc-nyehandel-id-${tag}`,
+      client_secret_encrypted: `enc-nyehandel-secret-${tag}`,
+    },
     zettle_connections: { refresh_token_encrypted: `enc-zettle-refresh-${tag}` },
     bolagsverket_subscriptions: { auth_secret: `bv-delivery-secret-${tag}` },
   }
@@ -243,6 +250,18 @@ describe('credential columns: a company member through the API role', () => {
         `https://w-${companyId.slice(0, 8)}.example.test`,
         SEEDED.woocommerce_connections.consumer_key_encrypted,
         SEEDED.woocommerce_connections.consumer_secret_encrypted,
+      ],
+    )
+    await pool.query(
+      `INSERT INTO public.nyehandel_connections
+         (company_id, user_id, store_identifier, client_id_encrypted, client_secret_encrypted, status)
+       VALUES ($1, $2, $3, $4, $5, 'active')`,
+      [
+        companyId,
+        ownerId,
+        `n-${companyId.slice(0, 8)}`,
+        SEEDED.nyehandel_connections.client_id_encrypted,
+        SEEDED.nyehandel_connections.client_secret_encrypted,
       ],
     )
     await pool.query(

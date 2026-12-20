@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { OPEN_EXPENSE_REPORT_STATUSES } from '@/lib/documents/expense-report-hold'
 
 export interface DashboardNavFlags {
-  /** An active WooCommerce/Shopify connection or already-imported webshop orders. */
+  /** An active WooCommerce/Shopify/Nyehandel/Zettle connection or already-imported webshop orders. */
   hasWebshop: boolean
   /** Existing mileage trips (created via UI, API or MCP). */
   hasMileageTrips: boolean
@@ -91,14 +92,24 @@ async function probeSpendConnections(supabase: SupabaseClient, companyId: string
   return !error && (data?.length ?? 0) > 0
 }
 
+/**
+ * Whether the company has anything on the Utlägg page: a registered claim,
+ * or an expense an employee reported through their own login that waits for
+ * a decision there (the first utlägg of a company can arrive that way).
+ */
 async function probeExpenseClaims(supabase: SupabaseClient, companyId: string): Promise<boolean> {
-  const { data, error } = await supabase
-    .from('expense_claims')
-    .select('id')
-    .eq('company_id', companyId)
-    .limit(1)
-  // A failed probe hides the row; the page and API work regardless.
-  return !error && (data?.length ?? 0) > 0
+  const [claims, reports] = await Promise.all([
+    supabase.from('expense_claims').select('id').eq('company_id', companyId).limit(1),
+    supabase
+      .from('employee_expense_reports')
+      .select('id')
+      .eq('company_id', companyId)
+      .in('status', [...OPEN_EXPENSE_REPORT_STATUSES])
+      .limit(1),
+  ])
+  // A failed probe (or a database without the table yet) counts for nothing; the page and API work regardless.
+  const found = (probe: { data: unknown[] | null; error: unknown }) => !probe.error && (probe.data?.length ?? 0) > 0
+  return found(claims) || found(reports)
 }
 
 /** The pre-RPC implementation, kept verbatim as the fallback. */
@@ -106,9 +117,10 @@ export async function getDashboardNavFlagsViaProbes(
   supabase: SupabaseClient,
   companyId: string,
 ): Promise<Omit<DashboardNavFlags, 'hasExpenseClaims' | 'hasPosSales' | 'hasSpend'>> {
-  const [woo, shopify, zettle, orders, trips] = await Promise.all([
+  const [woo, shopify, nyehandel, zettle, orders, trips] = await Promise.all([
     supabase.from('woocommerce_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1),
     supabase.from('shopify_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1),
+    supabase.from('nyehandel_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1),
     supabase.from('zettle_connections').select('id').eq('company_id', companyId).eq('status', 'active').limit(1),
     supabase.from('webshop_orders').select('id').eq('company_id', companyId).limit(1),
     supabase.from('mileage_trips').select('id').eq('company_id', companyId).limit(1),
@@ -117,6 +129,7 @@ export async function getDashboardNavFlagsViaProbes(
     hasWebshop:
       (woo.data?.length ?? 0) > 0 ||
       (shopify.data?.length ?? 0) > 0 ||
+      (nyehandel.data?.length ?? 0) > 0 ||
       (zettle.data?.length ?? 0) > 0 ||
       (orders.data?.length ?? 0) > 0,
     hasMileageTrips: (trips.data?.length ?? 0) > 0,

@@ -14,7 +14,7 @@ export type WebshopOrderBookingStatus =
 /**
  * The row status of an order the store cancelled. WooCommerce sends it as
  * its own order status; the Shopify sync writes it when the order carries a
- * cancelledAt (lib/order-sync there).
+ * cancelledAt (lib/order-sync there), the Nyehandel sync for its canceled.
  */
 export const WEBSHOP_ORDER_CANCELLED_STATUS = 'cancelled'
 
@@ -85,6 +85,15 @@ export function isHideable(
     order.invoice_id === null &&
     order.manually_booked_at === null
   )
+}
+
+/**
+ * Whether the row can be marked as booked outside the integration (Markera
+ * som bokförd): the same open row Dölj takes, paid or not. The write checks
+ * it again (./mark-booked.ts).
+ */
+export function isMarkable(order: Parameters<typeof isHideable>[0]): boolean {
+  return isHideable(order)
 }
 
 /**

@@ -1,24 +1,22 @@
 'use client'
 
-import { useState, type ReactNode } from 'react'
+import { type ReactNode } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
-import { BuildingLibraryIcon } from '@/components/icons'
-import { AiConnectorDialog } from '@/components/onboarding/AiConnectorDialog'
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from '@/components/ui/dropdown-menu'
+import { AgentConnectMenu } from './AgentConnectMenu'
+import { SendClientLink, useOffersClientLink } from '@/components/client-link/SendClientLink'
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import { useBranding } from '@/lib/branding/brand-context'
+import { unfinishedBank, unfinishedBankHref, type CompanyBankState } from '@/lib/bank-sync/company-bank-state'
+import { bankLogoUrl } from '@/lib/cash-accounts/bank-logos'
+import { POPULAR_BANKS } from '@/lib/cash-accounts/popular-banks'
 import { useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
-import { AI_CLIENTS, agentChipView, aiConnectAction, aiPrefilledChatLink, openAiConnector, type AiClient, type AiConnection } from '@/lib/onboarding/ai-clients'
+import { AI_CLIENTS, agentChipView, aiPrefilledChatLink, openAiConnector, type AiClient, type AiConnection } from '@/lib/onboarding/ai-clients'
 import { useOmbudAppointWithToasts } from '@/components/skatteverket/ombud-appoint'
 import { trackInstructions } from '@/components/skills/track'
+import { cn } from '@/lib/utils'
 
 /**
  * Kopplingar: the three things Att göra can be wired to (an AI agent, the
@@ -43,7 +41,9 @@ export function KopplingarChips({
   aiConnection,
   firstTask = null,
   firstTaskOnly = false,
+  agentAsked = false,
   hasBank,
+  bankState = null,
   hasSkatteverket,
   skvOmbudEnabled = false,
   skvOmbudWaiting = false,
@@ -53,7 +53,11 @@ export function KopplingarChips({
   firstTask?: AiClient | null
   /** Only that chip: while the checklist is open it carries the connect offers. */
   firstTaskOnly?: boolean
+  /** Hem's next step already asks for the AI (HemNextStep): one ask, never two on a page. */
+  agentAsked?: boolean
   hasBank: boolean
+  /** How far the bank connection has come: a started one says where it stopped and goes on there. */
+  bankState?: CompanyBankState | null
   hasSkatteverket: boolean
   /**
    * Accounted can be the company's ombud (system auth on): the pill appoints
@@ -68,12 +72,13 @@ export function KopplingarChips({
   skvOmbudWaiting?: boolean
 }) {
   const t = useTranslations('dashboard')
+  const tBankState = useTranslations('bank_state')
+  const tClients = useTranslations('clients')
   const { appName } = useBranding()
   const hasBankingExtension = ENABLED_EXTENSION_IDS.has('enable-banking')
   const skvExtension = ENABLED_EXTENSION_IDS.has('skatteverket')
   const skvCapability = useCapability(CAPABILITY.skatteverket)
   const isSandbox = useCompanyOptional()?.isSandbox ?? false
-  const [connectAction, setConnectAction] = useState<ReturnType<typeof aiConnectAction> | null>(null)
   const router = useRouter()
   // Every finished check re-renders: granted hides the chip, a wait shows it.
   const ombud = useOmbudAppointWithToasts(() => router.refresh())
@@ -86,19 +91,17 @@ export function KopplingarChips({
   // connected through a client we cannot name still reads as connected. Off,
   // the chip shows the three connectable logos.
   const agentChip = agentChipView(aiConnection)
-  const showAgent = !firstTaskOnly && !agentChip.on
+  const showAgent = !firstTaskOnly && !agentAsked && !agentChip.on
   const agentLogos = AI_CLIENTS.filter((c) => agentChip.logos.includes(c.id))
   // Connecting the bank or Skatteverket is a write: not offered to a read-only member.
   const canWrite = useCompanyOptional()?.role !== 'viewer'
   const showBank = canWrite && !firstTaskOnly && !hasBank
+  const unfinished = unfinishedBank(bankState)
+  // In a byrå's client the bank is the client's to sign for, so the link stands beside connecting it here.
+  const linkOffered = useOffersClientLink(bankState) && hasBankingExtension
+  const connectBankHref = hasBankingExtension ? '/import?mode=psd2' : '/import?mode=bank'
   const showSkvChip = canWrite && !firstTaskOnly && showSkv && !hasSkatteverket
   const firstTaskAgent = AI_CLIENTS.find((c) => c.id === firstTask)
-
-  function connect(client: AiClient) {
-    const action = aiConnectAction(client, { origin: window.location.origin, appName })
-    if (action.copy) setConnectAction(action)
-    else openAiConnector(action.open)
-  }
 
   function askFirstQuestion(client: AiClient) {
     trackInstructions('instructions_start_clicked', { item: 'first_task', kind: 'workflow', client, surface: 'hem', target: 'web' })
@@ -110,7 +113,6 @@ export function KopplingarChips({
   return (
     // No padding of its own: Hem's section rhythm (32px) spaces it like every other block.
     <div>
-      <AiConnectorDialog action={connectAction} onClose={() => setConnectAction(null)} />
       <ul aria-label={t('kopplingar_title')} className="flex flex-wrap items-center gap-2">
         {showAgent && (
           <Chip
@@ -118,29 +120,18 @@ export function KopplingarChips({
               <span className="flex items-center -space-x-1">
                 {agentLogos.map((c) => (
                   // eslint-disable-next-line @next/next/no-img-element
-                  <img key={c.id} src={c.logo} alt="" className="h-4 w-4 rounded-full bg-background ring-1 ring-background" />
+                  <img key={c.id} src={c.logo} alt="" className="h-4 w-4 rounded-full bg-background ring-1 ring-background dark:bg-white" />
                 ))}
               </span>
             }
             name={t('kopplingar_agent')}
             status={t('kopplingar_agent_off')}
             action={
-              <DropdownMenu>
-                <DropdownMenuTrigger asChild>
-                  <button type="button" className={pillClass} aria-label={t('kopplingar_agent_aria')}>
-                    {t('kopplingar_agent_connect')}
-                  </button>
-                </DropdownMenuTrigger>
-                <DropdownMenuContent align="start">
-                  {AI_CLIENTS.map((c) => (
-                    <DropdownMenuItem key={c.id} onSelect={() => connect(c.id)}>
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img src={c.logo} alt="" className="mr-2 h-4 w-4" />
-                      {c.name}
-                    </DropdownMenuItem>
-                  ))}
-                </DropdownMenuContent>
-              </DropdownMenu>
+              <AgentConnectMenu>
+                <button type="button" className={pillClass} aria-label={t('kopplingar_agent_aria')}>
+                  {t('kopplingar_agent_connect')}
+                </button>
+              </AgentConnectMenu>
             }
           />
         )}
@@ -165,23 +156,48 @@ export function KopplingarChips({
         )}
         {showBank && (
           <Chip
-            icon={<BuildingLibraryIcon className="h-[13px] w-[13px] text-muted-foreground" aria-hidden />}
+            icon={
+              // The three banks companies here connect most. Side by side, not
+              // stacked like the agents' round marks: an overlap cuts SEB's name.
+              <span className={cn('flex items-center gap-1', unfinished && linkOffered && 'max-sm:hidden')} aria-hidden="true">
+                {POPULAR_BANKS.slice(0, 3).map((bank) => (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img key={bank.bic} src={bankLogoUrl(bank.name) ?? undefined} alt="" className="h-4 w-4 rounded-sm bg-white object-contain" />
+                ))}
+              </span>
+            }
             name={t('kopplingar_bank_short')}
-            status={t('kopplingar_bank_off')}
+            status={unfinished ? tBankState(`status_${unfinished.kind}`) : t('kopplingar_bank_off')}
             action={
-              <Link
-                href={hasBankingExtension ? '/import?mode=psd2' : '/import?mode=bank'}
-                className={pillClass}
-                aria-label={t('kopplingar_bank_aria')}
-              >
-                {t('kopplingar_connect')}
-              </Link>
+              <span className="flex items-center whitespace-nowrap">
+                {unfinished ? (
+                  <Link href={unfinishedBankHref(unfinished, connectBankHref)} className={pillClass}>
+                    {tBankState(`action_${unfinished.kind}`)}
+                  </Link>
+                ) : (
+                  <Link href={connectBankHref} className={pillClass} aria-label={t('kopplingar_bank_aria')}>
+                    {t('kopplingar_connect')}
+                  </Link>
+                )}
+                {linkOffered && (
+                  <SendClientLink
+                    trigger={(open) => (
+                      <button type="button" onClick={open} className={pillClass} aria-label={tClients('connect_send_to_client')}>
+                        {tClients('connect_send')}
+                      </button>
+                    )}
+                  />
+                )}
+              </span>
             }
           />
         )}
         {showSkvChip && (
           <Chip
-            icon={<BuildingLibraryIcon className="h-[13px] w-[13px] text-muted-foreground" aria-hidden />}
+            icon={
+              // eslint-disable-next-line @next/next/no-img-element
+              <img src="/logos/skatteverket_color.svg" alt="" className="h-[13px] w-[13px] rounded-sm dark:bg-white" />
+            }
             name={t('kopplingar_skv_short')}
             status={skvOmbudEnabled && skvOmbudWaiting ? t('kopplingar_skv_waiting') : t('kopplingar_skv_off')}
             action={skvOmbudEnabled ? (

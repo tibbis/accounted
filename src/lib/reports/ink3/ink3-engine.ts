@@ -2,7 +2,26 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { sumOre, truncateToWholeKronor } from '@/lib/money'
+import {
+  agreesInBooks,
+  checkBalanceWarning,
+  checkResultWarning,
+  class9Warning,
+  closingAccountWarning,
+  emptiedIncomeStatementWarning,
+  partialTransferWarning,
+  resultLeftWarning,
+  ROUNDING_TOLERANCE_KR,
+} from '@/lib/reports/declaration-tie'
 import { schablonintaktForTaxYear } from '@/lib/reports/ink2/schablonintakt'
+import {
+  BAS_EQUITY_ACCOUNTS,
+  emptiedIncomeStatement,
+  loadEquityVerifikat,
+  resultInEquity,
+  resultMovedToEquity,
+  type EquityVerifikat,
+} from '@/lib/reports/result-in-equity'
 import {
   SIGN_RECLASSIFICATION_RULES,
   selectReclassifiedAccounts,
@@ -20,7 +39,7 @@ import {
   type ExistingFond,
 } from '@/lib/bokslut/reserves/periodiseringsfond-service'
 import type { TrialBalanceRow } from '@/types'
-import { ink3Beskattningsperiod, resolveInk3FieldTable, type Ink3FieldTable } from './field-table'
+import { ink3Beskattningsperiod, resolveInk3FieldTable, type Ink3Blankett, type Ink3FieldTable } from './field-table'
 import {
   INK3R_COMPANY_COUPLED_INCOME_CODES,
   INK3R_SERVICE_FEES,
@@ -32,12 +51,16 @@ import {
   INK3_DERIVED_CODES,
   INK3_EXCLUSIVE_PAIRS,
   INK3R_BOOKKEEPING_RESULT,
+  INK3R_EQUITY,
   INK3R_TAXABLE_RESULT,
   INK3S_CARRIED_RESULT,
   INK3S_PFOND_SCHABLON,
   INK3S_SURPLUS,
+  INK3SUF_FROM_INK3R,
 } from './layout'
 import { loadInk3Inputs } from './inputs'
+import { computeInk3FirstPage } from './first-page'
+import { ink3kWarning, outsideUnderlagWarnings } from './outside-underlag'
 import type {
   Ink3AccountLine,
   Ink3ClassifiableAccount,
@@ -49,14 +72,17 @@ import type {
   Ink3Treatment,
   Ink3Underlag,
 } from './types'
+import { requireFiscalPeriod } from '@/lib/bookkeeping/fiscal-period-row'
 
 /**
  * INK3 underlag (Inkomstdeklaration 3, ideell förening): per-ruta values for
  * INK3R (balance sheet and both income statement columns), INK3S and
- * INK3SUF, for the user to type into Skatteverket's e-tjänst. Nothing is
- * filed from here and no SRU file is built (product decision 2026-10-15,
- * delivery path (a)); the `filing` map is the shape an SRU bilaga would
- * reuse later.
+ * INK3SUF, for the user to type into Skatteverket's e-tjänst. Where
+ * Skatteverket's Inkomstdeklaration 2-4 API is switched on, the skatteverket
+ * extension also sends it as XBRL (buildInk3Xbrl) to the förening's eget
+ * utrymme, for a representative to sign on Mina sidor. No SRU file is built
+ * (product decision 2026-10-15, delivery path (a)); the `filing` map is the
+ * shape an SRU bilaga would reuse later.
  *
  * What is filled from the books and what is the user's:
  *   - INK3R balance sheet (5.1-5.21): the closed books, BAS INK3R coupling,
@@ -70,11 +96,16 @@ import type {
  *   - 6.20, 6.21, 7.1, 7.2, 7.9 and 7.10 are the blankett's own sums.
  *   - 7.5a: the schablonintäkt on the periodiseringsfonder at the start of the
  *     year, from the same service and rate table as INK2S 4.6a.
- *   - Everything else on INK3S, and all of INK3SUF, is entered by the user.
+ *   - INK3SUF 4.1, 4.2 and 4.5: the exempt accounts of INK3R 6.1, 6.3 and
+ *     6.4, the rows Skatteverket defines in the same words (INK3SUF_FROM_INK3R).
+ *   - Everything else on INK3S and INK3SUF is entered by the user.
  *   - Any ruta except the sums can be overridden.
  *
  * Whether the förening is allmännyttig is the user's statement, never the
- * product's; it decides only whether INK3SUF belongs in the underlag.
+ * product's. It decides whether INK3SUF is filed, and with the per-account
+ * treatment whether INK3R and INK3S are: an allmännyttig förening with only
+ * tax-exempt activity files the first page and INK3SUF alone (Skatteverket,
+ * "Deklarera och betala skatt i en ideell förening eller ett trossamfund").
  */
 
 export class Ink3WrongLegalFormError extends Error {
@@ -96,9 +127,6 @@ export const INK3R_SIGN_RECLASSIFICATION_ROUTES: Record<SignReclassificationId, 
   vat_liability_debit_to_receivable: { from: '8743', to: '8728' },
 }
 
-/** Truncation residue allowed before two whole-krona totals disagree (SFL 22 kap. 1 §). */
-const ROUNDING_TOLERANCE_KR = 2
-
 interface Contribution {
   accountNumber: string
   accountName: string
@@ -118,18 +146,15 @@ function toSignedBalances(rows: TrialBalanceRow[]): Map<string, number> {
   return balances
 }
 
-/** The result still on the result accounts, credit-positive (profit positive). */
-function resultOnResultAccounts(rows: TrialBalanceRow[]): number {
-  return sumOre(
-    rows
-      .filter((row) => row.account_number >= '3' && row.account_number < '9')
-      .map((row) => (Number(row.closing_credit) || 0) - (Number(row.closing_debit) || 0)),
-  )
-}
-
 function isNonZero(amount: number): boolean {
   return Math.abs(amount) >= 0.005
 }
+
+/** The accounts of 5.12 Eget kapital, the row årets resultat belongs on. */
+const EQUITY_ROW_ACCOUNTS = BAS_EQUITY_ACCOUNTS.filter((account) => {
+  const target = ink3AccountTarget(account)
+  return target?.kind === 'field' && target.code === INK3R_EQUITY
+})
 
 /** Add an amount and its account line to a box. */
 function addTo(
@@ -161,6 +186,8 @@ export interface Ink3EngineInput {
   periodEnd: string
   isClosed: boolean
   hasLinkedClosingEntry: boolean
+  /** The year's verifikat on eget kapital (loadEquityVerifikat), null when not read. */
+  equityVerifikat: EquityVerifikat[] | null
   /**
    * Each account's SRU code in the company's chart. An income account whose
    * code names one of the rows 6.1-6.5 goes to that row (account-mapping.ts).
@@ -171,11 +198,17 @@ export interface Ink3EngineInput {
 export interface Ink3EngineResult {
   fields: Ink3Field[]
   filing: Record<string, number | string>
+  firstPage: Ink3Underlag['firstPage']
   accounts: Ink3ClassifiableAccount[]
   totals: Ink3Underlag['totals']
   complete: boolean
   sufApplicable: boolean
+  blanketter: Ink3Blankett[]
   warnings: string[]
+  blockers: string[]
+  resultNotInEquity: number
+  /** The closing account does not hold årets resultat, the income statement may be emptied, or 899x holds part of a transfer: `equityVerifikat` say which. */
+  needsEquityVerifikat: boolean
 }
 
 /**
@@ -186,6 +219,8 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
   const { table, inputs } = input
   const layout = ink3Layout(table)
   const warnings: string[] = []
+  // Why INK3R, as it would be filed, does not tie to the books.
+  const ink3rBlockers: string[] = []
 
   const balanceSheetBalances = toSignedBalances(input.closedRows)
   const incomeBalances = toSignedBalances(input.preClosingRows)
@@ -243,10 +278,18 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
   // ── Books: balance sheet and the bookkeeping column ──────────────────
   const bookSums = new Map<string, number>()
   const bookLines = new Map<string, Ink3AccountLine[]>()
+  // The same lines before the öre are dropped, for the INK3SUF rutor that
+  // sum them again (INK3SUF_FROM_INK3R): a sum of truncated lines can fall
+  // short of the INK3R ruta it comes from.
+  const bookRawLines = new Map<string, Array<{ accountNumber: string; accountName: string; amount: number; treatment: Ink3Treatment | null }>>()
+  const addToBook = (code: string, line: { accountNumber: string; accountName: string; amount: number; treatment: Ink3Treatment | null }) => {
+    addTo(bookSums, bookLines, code, line)
+    bookRawLines.set(code, [...(bookRawLines.get(code) ?? []), line])
+  }
   const assets = new Set(layout.assetCodes)
   for (const [code, list] of balanceContributions) {
     for (const c of list) {
-      addTo(bookSums, bookLines, code, {
+      addToBook(code, {
         accountNumber: c.accountNumber,
         accountName: c.accountName,
         amount: assets.has(code) ? c.balance : -c.balance,
@@ -284,7 +327,7 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
       const amount = signOf.get(code) === '-' ? account.balance : -account.balance
       const twin = layout.taxableTwin.get(code) ?? null
       const line = { accountNumber: account.accountNumber, accountName: account.accountName, amount, treatment: twin ? treatment : null }
-      addTo(bookSums, bookLines, code, line)
+      addToBook(code, line)
       if (twin && alwaysTaxable) {
         addTo(taxSums, taxLines, twin, line)
       } else if (twin) {
@@ -311,7 +354,7 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
       : `${rutaOf(group.plusCode)}/${rutaOf(group.minusCode)}`
     for (const m of group.members) {
       const treatment = inputs.accountTreatments[m.accountNumber] ?? null
-      addTo(bookSums, bookLines, bookCode, {
+      addToBook(bookCode, {
         accountNumber: m.accountNumber,
         accountName: m.accountName,
         amount: toPlus ? -m.balance : m.balance,
@@ -336,6 +379,23 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
             treatment: 'taxable',
           })
         }
+      }
+    }
+  }
+
+  // ── INK3SUF from the exempt accounts (INK3SUF_FROM_INK3R) ────────────
+  const sufSources = new Map(INK3SUF_FROM_INK3R.filter(([suf, book]) => table.byCode.has(suf) && table.byCode.has(book)))
+  const sufSums = new Map<string, number>()
+  const sufLines = new Map<string, Ink3AccountLine[]>()
+  const sufWaiting = new Map<string, Ink3NeedsInputReason>()
+  for (const [sufCode, bookCode] of sufSources) {
+    // 6.1 has no taxable column: medlemsavgifter are never taxed.
+    const exemptByLaw = !layout.taxableTwin.get(bookCode)
+    for (const line of bookRawLines.get(bookCode) ?? []) {
+      if (exemptByLaw || line.treatment === 'exempt') addTo(sufSums, sufLines, sufCode, line)
+      else if (line.treatment === null) sufWaiting.set(sufCode, 'unclassified_account')
+      else if (line.treatment === 'shared' && sufWaiting.get(sufCode) !== 'unclassified_account') {
+        sufWaiting.set(sufCode, 'shared_account')
       }
     }
   }
@@ -417,6 +477,11 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
       computed = schablon
       source = 'computed'
       waiting = schablon === null ? 'not_computable' : null
+    } else if (sufSources.has(def.code)) {
+      computed = truncateToWholeKronor(sufSums.get(def.code) ?? 0)
+      accounts = sufLines.get(def.code) ?? []
+      source = 'books'
+      waiting = sufWaiting.get(def.code) ?? null
     } else if (INK3_DERIVED_CODES.has(def.code)) {
       source = 'computed'
       computed = 0 // filled below, once the parts are known
@@ -479,38 +544,80 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
   const totalEquityLiabilities = layout.equityLiabilityCodes.reduce((sum, code) => sum + valueOf(code), 0)
 
   // The result the books give, before any override, for the balance and
-  // årets resultat checks.
-  const booksResult = layout.incomeStatement.reduce((sum, row) => {
-    const amount = truncateToWholeKronor(bookSums.get(row.code) ?? 0)
-    return sum + (row.sign === '+' ? amount : -amount)
-  }, 0)
-  const unclosedResult = resultOnResultAccounts(input.closedRows)
-  const resultTransferred = Math.abs(resultOnResultAccounts(input.preClosingRows) - unclosedResult) >= 0.01
+  // årets resultat checks: from the rows as they are filed, and from the same
+  // rows with their öre, which is what the checks compare.
+  const resultOf = (amountOf: (code: string) => number): number =>
+    layout.incomeStatement.reduce((sum, row) => sum + (row.sign === '+' ? amountOf(row.code) : -amountOf(row.code)), 0)
+  const bookSum = (code: string): number => bookSums.get(code) ?? 0
+  const booksResult = resultOf((code) => truncateToWholeKronor(bookSum(code)))
+  const booksResultWithOre = resultOf(bookSum)
+  // A row as it is filed, with its öre: the books' amount and what a figure
+  // the user entered changes it by. Entered in whole kronor, it changes no öre.
+  const rowWithOre = (code: string): number => bookSum(code) + valueOf(code) - truncateToWholeKronor(bookSum(code))
+  const { unclosedResult, resultTransferred, partTransferred, needsEquityVerifikat } = resultInEquity(
+    input.closedRows,
+    input.preClosingRows,
+    input.equityVerifikat,
+  )
   const resultClosedIntoEquity =
     Math.abs(unclosedResult) <= ROUNDING_TOLERANCE_KR && (resultTransferred || input.hasLinkedClosingEntry)
+  const resultNotInEquity = resultTransferred ? unclosedResult : booksResultWithOre
   const adjustedEquityLiabilities = resultTransferred
     ? totalEquityLiabilities + truncateToWholeKronor(unclosedResult)
     : totalEquityLiabilities + booksResult
 
   if (!input.isClosed) {
     warnings.push('Räkenskapsåret är inte stängt; underlaget kan tas fram, men siffrorna kan ändras om fler bokföringar görs.')
+  } else if (partTransferred === null) {
+    const resultLeft = resultLeftWarning(unclosedResult)
+    if (resultLeft) warnings.push(resultLeft)
   }
   if (input.closedRows.every((r) => !isNonZero((Number(r.closing_debit) || 0) - (Number(r.closing_credit) || 0)))
     && input.preClosingRows.every((r) => !isNonZero((Number(r.closing_debit) || 0) - (Number(r.closing_credit) || 0)))) {
     warnings.push('Inga bokförda transaktioner hittades för perioden.')
   }
-  const balanceDiff = Math.abs(totalAssets - adjustedEquityLiabilities)
-  if (balanceDiff > ROUNDING_TOLERANCE_KR && (totalAssets > 0 || adjustedEquityLiabilities > 0)) {
-    warnings.push(
-      `Balansräkningen är inte i balans. Tillgångar: ${totalAssets} kr, Eget kapital och skulder: ${adjustedEquityLiabilities} kr (differens: ${balanceDiff} kr).`,
-    )
+  const emptied = emptiedIncomeStatement(input.preClosingRows, input.equityVerifikat)
+  const emptiedWarning = emptiedIncomeStatementWarning(emptied, input.closingAccount)
+  if (emptiedWarning) warnings.push(emptiedWarning)
+  // A resultatavslut that moved another amount than the result: the balance
+  // sheet ties on what it left, so this says what is wrong, open year or not.
+  if (partTransferred !== null) {
+    const partialTransfer = partialTransferWarning(partTransferred, unclosedResult)
+    warnings.push(partialTransfer)
+    ink3rBlockers.push(partialTransfer)
   }
-  if (resultClosedIntoEquity) {
-    const booked = truncateToWholeKronor(-(balanceSheetBalances.get(input.closingAccount) ?? 0))
-    if (Math.abs(booked - booksResult) > ROUNDING_TOLERANCE_KR) {
-      warnings.push(
-        `Årets resultat enligt resultaträkningen (${booksResult} kr) stämmer inte med det bokförda resultatet på konto ${input.closingAccount} (${booked} kr).`,
-      )
+  const balanceWarning = checkBalanceWarning(
+    layout.assetCodes.reduce((sum, code) => sum + rowWithOre(code), 0),
+    layout.equityLiabilityCodes.reduce((sum, code) => sum + rowWithOre(code), 0) + resultNotInEquity,
+  )
+  if (balanceWarning) {
+    // Only with the stop: a figure the user entered can have put right what class 9 holds.
+    const class9 = class9Warning(input.closedRows)
+    if (class9) {
+      warnings.push(class9)
+      ink3rBlockers.push(class9)
+    }
+    warnings.push(balanceWarning)
+    ink3rBlockers.push(balanceWarning)
+  }
+  const booked = -(balanceSheetBalances.get(input.closingAccount) ?? 0)
+  // 6.20 as filed, the user's own figures included: they can put right
+  // what the accounts alone miss, or break what they give.
+  const resultFiled = resultOf(rowWithOre)
+  const resultWarning = resultClosedIntoEquity ? checkResultWarning(resultFiled, booked, input.closingAccount) : null
+  if (resultWarning) {
+    // 5.12 is one row for all of eget kapital, so a result booked to 2067, or
+    // to a 2069 that still holds last year's, is filed right all the same. An
+    // emptied income statement lacks amounts, wherever the result went.
+    const moved =
+      input.equityVerifikat && !emptied
+        ? resultMovedToEquity(input.equityVerifikat, { closingAccount: input.closingAccount, equityAccounts: EQUITY_ROW_ACCOUNTS })
+        : null
+    if (moved !== null && agreesInBooks(resultFiled, moved)) {
+      warnings.push(closingAccountWarning(resultFiled, booked, input.closingAccount))
+    } else {
+      warnings.push(resultWarning)
+      ink3rBlockers.push(resultWarning)
     }
   }
 
@@ -552,19 +659,59 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
   }
 
   const sufApplicable = inputs.allmannyttig === true
-  const waitingFields = [...fields.values()].filter((f) => f.needsInput)
+  // Taxable activity: an account in the taxable column (6.2 always), an
+  // account not classified exempt, periodiseringsfonder, or an amount the
+  // user entered on INK3S, in the taxable column or on 6.2 (serviceavgifter
+  // are always taxed). Until every account is classified the answer is not
+  // known, so INK3R and INK3S stay.
+  const serviceFees = fields.get(INK3R_SERVICE_FEES)?.value
+  const taxableActivity =
+    [...taxLines.values()].some((lines) => lines.length > 0)
+    || (typeof serviceFees === 'number' && serviceFees !== 0)
+    || classifiable.some((a) => a.treatment !== 'exempt')
+    || input.fonder.some((f) => f.opening_balance > 0)
+    || [...fields.values()].some(
+      (f) =>
+        (f.blankett === 'INK3S' || f.column === 'skattepliktig')
+        && (f.source === 'input' || f.source === 'override')
+        && typeof f.value === 'number'
+        && f.value !== 0,
+    )
+  // "Om föreningen eller trossamfundet uppfyller kraven för att vara
+  // allmännyttig och bara har skattefri verksamhet ska du bara lämna in
+  // bilagan särskild uppgift tillsammans med deklarationens första sida."
+  const onlyExemptActivity = sufApplicable && !taxableActivity
+  const blanketter: Ink3Blankett[] = onlyExemptActivity
+    ? ['INK3SUF']
+    : sufApplicable
+      ? ['INK3R', 'INK3S', 'INK3SUF']
+      : ['INK3R', 'INK3S']
+  const filed = (field: Ink3Field) => blanketter.includes(field.blankett)
+
+  // What the förening has left to fill in.
+  const incomplete: string[] = []
+  const waitingFields = [...fields.values()].filter((f) => f.needsInput && filed(f))
   if (waitingFields.length > 0) {
-    warnings.push(
+    incomplete.push(
       `${waitingFields.length} ${waitingFields.length === 1 ? 'ruta behöver' : 'rutor behöver'} din bedömning: konton som är delade eller inte klassade, eller ett belopp som inte kan räknas fram.`,
     )
   }
   if (inputs.allmannyttig === null) {
-    warnings.push('Ange om föreningen är allmännyttig. Bedömningen är föreningens egen; den avgör om INK3SUF ska lämnas.')
+    incomplete.push('Ange om föreningen är allmännyttig. Bedömningen är föreningens egen; den avgör om INK3SUF ska lämnas.')
+  }
+
+  // INK3SUF: "Här fyller du i föreningen eller trossamfundets ändamål enligt
+  // stadgarna. Du kan fylla i ett eller flera alternativ."
+  const purposeStated = table.fields.some(
+    (f) => f.blankett === 'INK3SUF' && f.datatyp === 'Str_X' && fields.get(f.code)?.value === true,
+  )
+  if (sufApplicable && !purposeStated) {
+    incomplete.push('Kryssa i föreningens ändamål enligt stadgarna på särskild uppgift (INK3SUF).')
   }
 
   const filing: Record<string, number | string> = {}
   for (const field of fields.values()) {
-    if (field.blankett === 'INK3SUF' && !sufApplicable) continue
+    if (!filed(field)) continue
     if (typeof field.value === 'number' && field.value !== 0) filing[field.code] = field.value
     else if (field.value === true) filing[field.code] = 'X'
     else if (typeof field.value === 'string' && field.value.trim() !== '') filing[field.code] = field.value
@@ -572,9 +719,24 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
 
   classifiable.sort((a, b) => a.accountNumber.localeCompare(b.accountNumber))
 
+  const firstPage = computeInk3FirstPage({
+    edition: input.table.beskattningsperiod,
+    surplus: { profit: fields.get(INK3S_SURPLUS.profit), loss: fields.get(INK3S_SURPLUS.loss) },
+    preClosingRows: input.preClosingRows,
+    entered: inputs.firstPage ?? {},
+  })
+  warnings.push(...firstPage.warnings)
+  warnings.push(...outsideUnderlagWarnings(input.closedRows, input.preClosingRows, firstPage.fields))
+  const ink3k = ink3kWarning([...fields.values()])
+  if (ink3k) warnings.push(ink3k)
+
+  // INK3SUF alone carries no balance sheet or result to hold to the books.
+  const blockers = [...(blanketter.includes('INK3R') ? ink3rBlockers : []), ...incomplete]
+
   return {
     fields: [...fields.values()],
     filing,
+    firstPage: firstPage.fields,
     accounts: classifiable,
     totals: {
       totalAssets,
@@ -583,9 +745,14 @@ export function computeInk3Underlag(input: Ink3EngineInput): Ink3EngineResult {
       taxableResult,
       taxableSurplus,
     },
-    complete: inputs.allmannyttig !== null && waitingFields.length === 0,
+    complete: incomplete.length === 0,
     sufApplicable,
-    warnings,
+    blanketter,
+    // What stops the send comes first, as on the INK2.
+    warnings: [...blockers, ...warnings.filter((warning) => !blockers.includes(warning))],
+    blockers,
+    resultNotInEquity: sumOre([resultNotInEquity]),
+    needsEquityVerifikat: resultWarning !== null || emptied !== null || needsEquityVerifikat,
   }
 }
 
@@ -595,13 +762,13 @@ export async function generateInk3Underlag(
   companyId: string,
   fiscalPeriodId: string,
 ): Promise<Ink3Underlag> {
-  const { data: period, error: periodError } = await supabase
+  const periodRead = await supabase
     .from('fiscal_periods')
-    .select('id, name, period_start, period_end, is_closed, closing_entry_id')
+    .select('id, name, period_start, period_end, is_closed, closing_entry_id, opening_balance_entry_id')
     .eq('id', fiscalPeriodId)
     .eq('company_id', companyId)
     .single()
-  if (periodError || !period) throw new Error('Fiscal period not found')
+  const period = requireFiscalPeriod(periodRead)
 
   const { data: settings } = await supabase
     .from('company_settings')
@@ -628,7 +795,7 @@ export async function generateInk3Underlag(
     ),
   ])
 
-  const result = computeInk3Underlag({
+  const input: Ink3EngineInput = {
     table,
     inputs,
     closedRows: closed.rows,
@@ -641,8 +808,13 @@ export async function generateInk3Underlag(
     periodEnd: period.period_end as string,
     isClosed: Boolean(period.is_closed),
     hasLinkedClosingEntry: Boolean(period.closing_entry_id),
+    equityVerifikat: null,
     accountSruCodes: new Map(chartAccounts.map((a) => [a.account_number, a.sru_code])),
-  })
+  }
+  let result = computeInk3Underlag(input)
+  if (result.needsEquityVerifikat) {
+    result = computeInk3Underlag({ ...input, equityVerifikat: await loadEquityVerifikat(supabase, companyId, period) })
+  }
 
   return {
     fiscalYear: {
@@ -663,12 +835,16 @@ export async function generateInk3Underlag(
     },
     allmannyttig: inputs.allmannyttig,
     sufApplicable: result.sufApplicable,
+    blanketter: result.blanketter,
     fields: result.fields,
     filing: result.filing,
+    firstPage: result.firstPage,
     accounts: result.accounts,
     totals: result.totals,
     complete: result.complete,
     warnings: result.warnings,
+    blockers: result.blockers,
+    resultNotInEquity: result.resultNotInEquity,
   }
 }
 

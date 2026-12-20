@@ -30,6 +30,7 @@ import {
 } from '@/lib/bookkeeping/account-search'
 import { formatAccountWithName } from '@/lib/bookkeeping/client-account-names'
 import { isCounterpartyTemplateId } from '@/lib/bookkeeping/counterparty-template-format'
+import { slateAccount } from '@/lib/bookkeeping/proposal'
 import { convertLibraryToBookingTemplate, LIBRARY_TEMPLATE_PREFIX, isLibraryTemplateId } from '@/lib/bookkeeping/template-library'
 import { GROUP_LABEL_KEYS, GROUP_ORDER, libraryTemplateGroup } from '@/lib/bookkeeping/template-groups'
 import { getAccountName } from '@/lib/bookkeeping/client-account-names'
@@ -493,7 +494,7 @@ export default function TemplatePicker({
   )
 
   const bumpLibraryMru = (libraryId: string) => {
-    fetch(`/api/settings/booking-templates/${libraryId}/touch`, { method: 'POST' }).catch(() => {})
+    fetch(`/api/settings/booking-templates/${libraryId}/touch`, { method: 'POST' }).catch(() => {}) // ordering only: the pick itself is not affected
   }
 
   const handleSelect = (template: BookingTemplate) => {
@@ -544,9 +545,9 @@ export default function TemplatePicker({
   const resolvedSuggestions = useMemo(() => {
     if (!suggestedTemplates) return []
     // A clearing proposal is no template, and neither is the company's own
-    // earlier booking, nor a saved fact's account that books through no
-    // template: the row and its review carry them.
-    return suggestedTemplates.filter(s => !isCounterpartyTemplateId(s.template_id) && s.source !== 'assistant' && s.source !== 'clearing' && s.source !== 'precedent' && !(s.source === 'memory' && s.booking.kind !== 'template'))
+    // earlier booking, a transfer between own accounts, nor a saved fact's
+    // account that books through no template: the row and its review carry them.
+    return suggestedTemplates.filter(s => !isCounterpartyTemplateId(s.template_id) && s.source !== 'assistant' && s.source !== 'clearing' && s.source !== 'precedent' && s.source !== 'transfer' && !(s.source === 'memory' && s.booking.kind !== 'template'))
   }, [suggestedTemplates])
   const hasCounterparty = counterpartySuggestions.length > 0 && !!onSelectCounterparty
   const hasSuggestions = resolvedSuggestions.length > 0
@@ -659,7 +660,7 @@ export default function TemplatePicker({
                     <DenseRow
                       key={s.template_id}
                       name={s.name_sv}
-                      account={s.line_pattern?.find((lp) => lp.type === 'business')?.account ?? categoryAccount(s.debit_account, s.credit_account)}
+                      account={slateAccount(s)}
                       note={s.description_sv}
                       onClick={() => onSelectCounterparty!(s.template_id)}
                     />

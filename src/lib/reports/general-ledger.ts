@@ -4,6 +4,7 @@ import { equalOre, roundOre } from '@/lib/money'
 import { dbError } from '@/lib/errors/db-error'
 import { getOpeningBalances } from './opening-balances'
 import { arrangeLedgerRows, type LedgerRowSort } from './general-ledger-rows'
+import { requireFiscalPeriod } from '@/lib/bookkeeping/fiscal-period-row'
 
 export interface GeneralLedgerLine {
   date: string
@@ -120,16 +121,7 @@ export async function generateGeneralLedger(
       : undefined
 
   // Get fiscal period dates and opening_balance_entry_id
-  const { data: period } = await supabase
-    .from('fiscal_periods')
-    .select('period_start, period_end, opening_balance_entry_id')
-    .eq('id', periodId)
-    .eq('company_id', companyId)
-    .single()
-
-  if (!period) {
-    return { accounts: [], period: { start: '', end: '' } }
-  }
+  const period = await fetchLedgerPeriod(supabase, companyId, periodId)
 
   // ── Opening balances (IB) ──────────────────────────────────────
   const { balances: openingByAccount, obEntryId } = await getOpeningBalances(
@@ -234,12 +226,12 @@ export async function generateGeneralLedger(
       return a.voucher_number - b.voucher_number
     })
 
-    const opening = Math.round((effectiveOpening.get(accNum) || 0) * 100) / 100
+    const opening = roundOre(effectiveOpening.get(accNum) || 0)
     let runningBalance = opening
 
     for (const line of accLines) {
       runningBalance += line.debit - line.credit
-      line.balance = Math.round(runningBalance * 100) / 100
+      line.balance = roundOre(runningBalance)
     }
 
     const totalDebit = accLines.reduce((sum, l) => sum + l.debit, 0)
@@ -250,9 +242,9 @@ export async function generateGeneralLedger(
       account_name: accountNameMap.get(accNum) || `Konto ${accNum}`,
       opening_balance: opening,
       lines: accLines,
-      closing_balance: Math.round((opening + totalDebit - totalCredit) * 100) / 100,
-      total_debit: Math.round(totalDebit * 100) / 100,
-      total_credit: Math.round(totalCredit * 100) / 100,
+      closing_balance: roundOre(opening + totalDebit - totalCredit),
+      total_debit: roundOre(totalDebit),
+      total_credit: roundOre(totalCredit),
     })
   }
 
@@ -670,14 +662,14 @@ async function fetchLedgerPeriod(
   supabase: SupabaseClient,
   companyId: string,
   periodId: string,
-): Promise<{ period_start: string; period_end: string; opening_balance_entry_id: string | null } | null> {
-  const { data } = await supabase
+): Promise<{ period_start: string; period_end: string; opening_balance_entry_id: string | null }> {
+  const periodRead = await supabase
     .from('fiscal_periods')
     .select('period_start, period_end, opening_balance_entry_id')
     .eq('id', periodId)
     .eq('company_id', companyId)
     .single()
-  return data ?? null
+  return requireFiscalPeriod(periodRead)
 }
 
 function dimensionScope(options?: LedgerScopeOptions): Record<string, string> | undefined {
@@ -704,9 +696,6 @@ export async function generateGeneralLedgerOverview(
 ): Promise<GeneralLedgerOverview> {
   const dimensionFilter = dimensionScope(options)
   const period = await fetchLedgerPeriod(supabase, companyId, periodId)
-  if (!period) {
-    return { accounts: [], period: { start: '', end: '' }, lines_included: true }
-  }
   const window = { start: options?.fromDate ?? period.period_start, end: options?.toDate ?? period.period_end }
 
   const { balances: openingByAccount, obEntryId } = await getOpeningBalances(
@@ -851,7 +840,6 @@ export async function generateGeneralLedgerAccountPage(
 ): Promise<GeneralLedgerAccountPage> {
   const dimensionFilter = dimensionScope(options)
   const period = await fetchLedgerPeriod(supabase, companyId, periodId)
-  if (!period) return { lines: [], next: null }
 
   const { balances: openingByAccount, obEntryId } = await getOpeningBalances(
     supabase, companyId, period, { dimensions: dimensionFilter }

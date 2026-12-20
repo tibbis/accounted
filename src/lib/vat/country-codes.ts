@@ -278,6 +278,27 @@ export function getCountryOptions(locale: 'sv' | 'en' = 'sv'): CountryOption[] {
   })
 }
 
+/**
+ * Every assigned code, for a picker whose answer decides the VAT (where an
+ * invoice's goods go): COUNTRY_OPTIONS leaves countries out, and a seller to
+ * one of those could not answer truthfully. Names outside COUNTRY_OPTIONS
+ * come from the runtime's CLDR data, the code itself where it has none.
+ */
+export function getAllCountryOptions(locale: 'sv' | 'en' = 'sv'): Array<{ code: string; name: string }> {
+  const region = new Intl.DisplayNames([locale], { type: 'region' })
+  const nameOf = (code: string) => {
+    // XI is a VAT area, not an ISO country, so CLDR may not name it.
+    if (code === 'XI') return locale === 'en' ? 'Northern Ireland' : 'Nordirland'
+    const option = OPTION_BY_CODE.get(code)
+    if (option) return locale === 'en' ? option.nameEn : option.name
+    return region.of(code) ?? code
+  }
+  const collator = new Intl.Collator(locale)
+  return [...ASSIGNED_COUNTRY_CODES]
+    .map((code) => ({ code, name: nameOf(code) }))
+    .sort((a, b) => Number(b.code === 'SE') - Number(a.code === 'SE') || collator.compare(a.name, b.name))
+}
+
 // ---------------------------------------------------------------------------
 // Country vs customer type
 // ---------------------------------------------------------------------------
@@ -388,6 +409,16 @@ export function defaultCountryForParty(
   }
   if (partyType === 'non_eu_business') return null
   return 'SE'
+}
+
+/**
+ * Whether the buyer is in Sweden. One with no country stated is when it is a
+ * private person or a Swedish business; a country stated but not recognised
+ * is not read as Sweden.
+ */
+export function buyerInSweden(customer: { customer_type?: string | null; country?: string | null }): boolean {
+  if (customer.country?.trim()) return normalizeCountryCode(customer.country) === 'SE'
+  return customer.customer_type === 'individual' || customer.customer_type === 'swedish_business'
 }
 
 /**

@@ -1,5 +1,6 @@
 import type { BASAccount } from '@/types'
 import { RC_BASIS_BOXES, isReverseChargeBasisAccount } from '@/lib/bookkeeping/vat-entries'
+import { isNotVatRegistered, isRateBearing, type VatRegistration } from '@/lib/bookkeeping/vat-registration'
 import {
   defaultRateForVatTreatment,
   resolveVatTreatmentRuta,
@@ -7,6 +8,7 @@ import {
   vatRateFromLabel,
   type AccountVatTreatment,
 } from '@/lib/vat/account-vat-treatment'
+import { revenueAccountNeedsVatCode } from '@/lib/reports/vat-revenue-accounts'
 import { rcBasisPairFinding, type RcBasisPairFinding } from './rc-basis-pairs'
 import type { AccountMapping } from './types'
 
@@ -432,16 +434,56 @@ export function enrichChangedAccountMappingWithVat(
 }
 
 /**
+ * Whether the row is a sales account the file books with utgående moms while
+ * it stands without a momskod the momsdeklaration could read it by. Imported
+ * like that, its sales reach no ruta although their moms reaches rutor 10-12,
+ * so ruta 05 comes out too low. The declaration's own rule
+ * (revenueAccountNeedsVatCode), read on the account the import creates. The
+ * file says that the account sells with moms, not which momskod it has: that
+ * answer, a deliberate "ingen momskod" included, is the user's.
+ */
+export function needsMomskodChoice(mapping: AccountMapping): boolean {
+  return mapping.soldWithOutputVat === true
+    && mapping.targetAccount === mapping.sourceAccount
+    && revenueAccountNeedsVatCode({
+      account_number: mapping.targetAccount,
+      account_name: mapping.sourceName,
+      default_vat_rate: mapping.defaultVatRate ?? null,
+      default_vat_treatment: mapping.defaultVatTreatment ?? null,
+    })
+}
+
+/**
+ * Whether "Bekräfta alla" settles the row: it awaits review and is not a
+ * sales account whose momskod only the user can name (needsMomskodChoice).
+ */
+export function confirmedByReviewAll(mapping: AccountMapping): boolean {
+  return Boolean(mapping.requiresVatTreatmentReview) && !mapping.vatTreatmentReviewed && !needsMomskodChoice(mapping)
+}
+
+/**
  * Accept the suggested VAT treatment for every mapping still awaiting review,
- * in one action. Exactly the per-row "Bekräfta" semantics batched: each row
- * keeps its current suggested default (or null when there is none) and is
- * marked reviewed. Added because a Fortnox chart routinely puts 70+ class 3/4
+ * in one action. The per-row "Bekräfta" semantics batched: each row keeps its
+ * current suggested default (or null when there is none) and is marked
+ * reviewed. Added because a Fortnox chart routinely puts 70+ class 3/4
  * accounts behind the review gate, and clicking them one by one across
  * paginated pages was an observed migration dead end (2026-08-18).
+ *
+ * A sales account the file books with moms and nothing suggests a momskod for
+ * stays in review: nobody has looked at it, and confirmed here it was stored
+ * as "ingen momskod" and left its sales out of ruta 05.
+ *
+ * Only a row the company was asked about (vatReviewForRegistration) is
+ * confirmed. The others are returned as they are, so a registration that
+ * changes afterwards still asks about them.
  */
-export function applyVatTreatmentReviewAll(mappings: AccountMapping[]): AccountMapping[] {
-  return mappings.map((mapping) =>
-    mapping.requiresVatTreatmentReview && !mapping.vatTreatmentReviewed
+export function applyVatTreatmentReviewAll(
+  mappings: AccountMapping[],
+  vatRegistered?: VatRegistration,
+): AccountMapping[] {
+  const asked = vatReviewForRegistration(mappings, vatRegistered)
+  return mappings.map((mapping, index) =>
+    confirmedByReviewAll(asked[index])
       ? {
           ...mapping,
           vatTreatmentSuggested: false,
@@ -449,4 +491,43 @@ export function applyVatTreatmentReviewAll(mappings: AccountMapping[]): AccountM
         }
       : mapping
   )
+}
+
+/**
+ * The mappings as a company outside the VAT register has to review them.
+ *
+ * A momskod says which ruta of the momsdeklaration an account reaches, and
+ * every booking resolves a rate-bearing momskod to exempt for a company that
+ * is not registered (vatTreatmentForRegistration). A row whose suggestion is
+ * such a momskod, or none at all, therefore has no question to answer: it
+ * leaves the review with no momskod and unreviewed, so buildSIEVatDefaults
+ * writes nothing for it onto the kontoplan.
+ *
+ * Still asked: a momskod the registration does not settle. That is reverse
+ * charge, which a buyer outside the register can owe too (ML 16 kap. 9 §),
+ * momsfri, which fits the company and would be read by its BAS number into
+ * ruta 05 if it was lost and the company registers later, and the others that
+ * pass through the same rule. So is an account the file itself books with
+ * utgående moms (soldWithOutputVat), where the file contradicts the setting.
+ * A row the user answered keeps its answer.
+ *
+ * Apply it where the rows are read, not where they are stored: a setting that
+ * loads or changes after the file then still counts.
+ */
+export function vatReviewForRegistration(
+  mappings: AccountMapping[],
+  vatRegistered: VatRegistration,
+): AccountMapping[] {
+  if (!isNotVatRegistered(vatRegistered)) return mappings
+  return mappings.map((mapping) => {
+    if (!mapping.requiresVatTreatmentReview || mapping.vatTreatmentReviewed || mapping.soldWithOutputVat) return mapping
+    if (mapping.defaultVatTreatment && !isRateBearing(mapping.defaultVatTreatment)) return mapping
+    return {
+      ...mapping,
+      defaultVatTreatment: null,
+      defaultVatRate: null,
+      vatTreatmentSuggested: false,
+      requiresVatTreatmentReview: false,
+    }
+  })
 }

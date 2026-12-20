@@ -29,8 +29,10 @@
  * the digital mailbox channel reads it to address the mailbox, in
  * send-digital-mailbox.ts, and keeps it there.
  */
+import { dbError } from '@/lib/errors/db-error'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
-import { getEmailService } from '@/lib/email/service'
+import { getEmailService, type SendEmailResult } from '@/lib/email/service'
+import { sendOutcome } from '@/lib/email/send-outcome'
 import { getSenderForCompany, getBaseUrlForBrand } from '@/lib/email/brand-sender'
 import { rotateLinkForEmployee } from '@/lib/salary/payslips/links'
 import { buildPayslipLinkEmail } from '@/lib/salary/payslips/email-template'
@@ -45,6 +47,7 @@ import {
   issuePayslipSections,
   type IssuableRun,
 } from '@/lib/salary/payslips/section-snapshot'
+import { PAYSLIP_SEND_UNCONFIRMED } from '@/lib/salary/payslips/delivery-status'
 import { deliverPayslipsToMailbox, payslipMailboxBlock } from '@/lib/salary/payslips/send-digital-mailbox'
 import type { DigitalMailboxProviderId } from '@/lib/digital-mailboxes/types'
 
@@ -72,7 +75,10 @@ export interface PayslipDeliveryResult {
 export interface SendPayslipsResult {
   sent: number
   skipped: number
+  /** Every send not known to have gone out, `unconfirmed` included. */
   failed: number
+  /** Of those, the emails that may have arrived all the same; absent when there are none. */
+  unconfirmed?: number
   total: number
   /** "<name>: <reason>" per failed send, as the dashboard has always shown them. */
   errors: string[]
@@ -119,13 +125,14 @@ export async function sendPayslips(
     return { ok: false, code: 'SALARY_PAYSLIPS_SEND_SANDBOX' }
   }
 
-  const { data: run } = await supabase
+  const { data: run, error: runError } = await supabase
     .from('salary_runs')
     .select('id, status, period_year, period_month, payment_date, payslip_sections_issued_at, payslip_show_employer_cost, payslip_show_breakdown')
     .eq('id', salaryRunId)
     .eq('company_id', companyId)
-    .single()
+    .maybeSingle()
 
+  if (runError) return { ok: false, code: 'INTERNAL_ERROR', error: dbError(runError, 'Salary run') }
   if (!run) return { ok: false, code: 'SALARY_RUN_NOT_FOUND' }
   const runRow = run as IssuableRun & { period_year: number; period_month: number; payment_date: string }
   if (!(PAYSLIP_SENDABLE_STATUSES as readonly string[]).includes(runRow.status)) {
@@ -144,18 +151,19 @@ export async function sendPayslips(
     }
   }
 
-  const { data: company } = await supabase
+  const { data: company, error: companyError } = await supabase
     .from('companies')
     .select('name, org_number')
     .eq('id', companyId)
-    .single()
+    .maybeSingle()
+  if (companyError) return { ok: false, code: 'INTERNAL_ERROR', error: dbError(companyError, 'Company') }
   if (!company) return { ok: false, code: 'COMPANY_NOT_FOUND' }
 
   // Email employer name follows the current company name
   // (company_settings.company_name), not the frozen onboarding companies.name.
   const displayName = await getCompanyDisplayName(supabase, companyId)
 
-  const { data: runEmployeesData } = mailbox && !options.dryRun
+  const { data: runEmployeesData, error: rosterError } = mailbox && !options.dryRun
     ? await supabase
         .from('salary_run_employees')
         .select('employee_id, employee:employees(first_name, last_name, email, phone, personnummer)')
@@ -167,6 +175,9 @@ export async function sendPayslips(
         .eq('salary_run_id', salaryRunId)
         .eq('company_id', companyId)
 
+  // An unread roster is not an empty run: refuse with the database's error,
+  // not as a run without employees.
+  if (rosterError) return { ok: false, code: 'INTERNAL_ERROR', error: dbError(rosterError, 'Salary run roster') }
   const roster = (runEmployeesData ?? []) as unknown as RunEmployeeRow[]
   if (roster.length === 0) {
     return { ok: false, code: 'SALARY_PAYSLIPS_NO_EMPLOYEES' }
@@ -348,7 +359,7 @@ export async function sendPayslips(
         url: `${appUrl}/payslip/${token}`,
       })
 
-      const sendResult = await emailService.sendEmail({
+      const sendResult: SendEmailResult = await emailService.sendEmail({
         to: emp.email,
         subject: email.subject,
         html: email.html,
@@ -356,11 +367,25 @@ export async function sendPayslips(
         fromName: sender.fromName ?? undefined,
         fromAddress: sender.fromAddress ?? undefined,
         replyTo: sender.replyTo ?? undefined,
-      })
+      }).catch((err: unknown) => ({
+        // Thrown while the request was out: the provider may have taken it.
+        success: false,
+        error: err instanceof Error ? err.message : String(err),
+        outcomeUnknown: true,
+      }))
 
-      if (!sendResult.success) {
-        if (sendResult.outcomeUnknown === false) await releaseFreeEmails(claimed.claim)
-        const msg = sendResult.error || 'E-postleverantör returnerade ett fel'
+      const outcome = sendOutcome(sendResult)
+      if (outcome !== 'sent') {
+        if (outcome === 'refused') await releaseFreeEmails(claimed.claim)
+        else {
+          result.unconfirmed = (result.unconfirmed ?? 0) + 1
+          log.warn('payslip email got no clear answer from the provider', {
+            salaryRunId,
+            employeeId: sre.employee_id,
+            error: sendResult.error,
+          })
+        }
+        const msg = outcome === 'unknown' ? PAYSLIP_SEND_UNCONFIRMED : sendResult.error || 'E-postleverantör returnerade ett fel'
         result.failed++
         result.errors.push(`${emp.first_name} ${emp.last_name}: ${msg}`)
         await supabase.from('salary_payslip_deliveries').insert({

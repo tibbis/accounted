@@ -136,6 +136,7 @@ export interface AttestBatchPageData {
 type BatchInvoiceRow = {
   id: string
   user_id: string
+  supplier_id: string
   status: string
   approved_at: string | null
   is_credit_note: boolean | null
@@ -170,6 +171,7 @@ export async function describeAttestBatch(
   const companyId = batch.company_id
   const attesterId = batch.attester_user_id
   const ids = batch.invoice_ids
+  // read-error-ignored: the company's name on the page only; unread, a neutral name stands in
   const [{ policy, projects }, limits, members, { data: settingsRow, error: settingsError }, { data: companyRow }, { data: invoiceRows, error: invoiceError }, attestations] =
     await Promise.all([
       loadAttestPolicyWithProjects(service, companyId, ids),
@@ -180,7 +182,7 @@ export async function describeAttestBatch(
       service
         .from('supplier_invoices')
         .select(
-          'id, user_id, status, approved_at, is_credit_note, currency, total, total_sek, exchange_rate, supplier_invoice_number, arrival_number, invoice_date, due_date, remaining_amount, document_id, supplier:suppliers(name)',
+          'id, user_id, supplier_id, status, approved_at, is_credit_note, currency, total, total_sek, exchange_rate, supplier_invoice_number, arrival_number, invoice_date, due_date, remaining_amount, document_id, supplier:suppliers(name)',
         )
         .eq('company_id', companyId)
         .in('id', ids),
@@ -194,7 +196,7 @@ export async function describeAttestBatch(
   )
   const invoices = new Map(rows.map((row) => [row.id, row]))
   const actsFor = new Map<string, string>()
-  const people = await loadAttestPeople(service, [
+  const people = await loadAttestPeople(service, companyId, [
     attesterId,
     ...rows.map((i) => i.user_id),
     ...(policy.substitutes ?? []).filter((s) => s.substitute_user_id === attesterId).map((s) => s.user_id),

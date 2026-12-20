@@ -9,6 +9,9 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createTableMockSupabase } from '@/tests/helpers'
 import { eventBus } from '@/lib/events/bus'
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({ unlinkedVerifikatRefusal: vi.fn(async () => null) }))
+
 vi.mock('@/lib/bookkeeping/engine', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/bookkeeping/engine')>()),
   findFiscalPeriod: vi.fn(),
@@ -46,6 +49,8 @@ vi.mock('@/lib/vat/voucher-filed-period-warning', () => ({ filedPeriodVoucherWar
 
 const { cancelOrphanedEntry, createJournalEntry, findFiscalPeriod, reverseEntry } = await import('@/lib/bookkeeping/engine')
 const { logMatchEvent } = await import('@/lib/invoices/match-log')
+const { resolveSettlementAccount } = await import('@/lib/bookkeeping/settlement-account')
+const { unlinkedVerifikatRefusal } = await import('@/lib/invoices/unlinked-verifikat')
 const { bookCustomerBankMatch } = await import('../book-customer-bank-match')
 
 const COMPANY = 'company-1'
@@ -266,6 +271,23 @@ describe('bookCustomerBankMatch: the row\'s own underlag', () => {
   })
 })
 
+describe('bookCustomerBankMatch: a verifikat posted for the payment that the invoice does not name', () => {
+  it('refuses with the verifikat and books nothing', async () => {
+    const refusal = { code: 'VOUCHER_POSTED_NOT_LINKED' as const, details: { journal_entry_id: 'je-cash', voucher: 'A7', invoice_id: INVOICE_ID } }
+    vi.mocked(unlinkedVerifikatRefusal).mockResolvedValueOnce(refusal)
+    const { supabase, calls } = world()
+    expect(await book(supabase)).toEqual({ ok: false, ...refusal })
+    expect(updatesOf(calls, 'transactions')).toEqual([])
+    expect(createJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('refuses when the books cannot be read', async () => {
+    vi.mocked(unlinkedVerifikatRefusal).mockRejectedValueOnce(new Error('statement timeout'))
+    expect(await book(world().supabase)).toMatchObject({ ok: false, code: 'BANK_ROW_READ_FAILED' })
+    expect(createJournalEntry).not.toHaveBeenCalled()
+  })
+})
+
 describe('bookCustomerBankMatch: what every door now gets', () => {
   const candidate = {
     journal_entry_id: 'je-manual',
@@ -427,3 +449,55 @@ describe('bookCustomerBankMatch: a match nobody confirmed (crm#2226)', () => {
     expect(createJournalEntry).not.toHaveBeenCalled()
   })
 })
+
+describe('bookCustomerBankMatch: the bank account', () => {
+  it('is looked up in the row\'s own currency', async () => {
+    const { supabase } = world({
+      row: { currency: 'EUR', exchange_rate: 11.5, amount_sek: 17250 },
+      invoice: { currency: 'EUR', exchange_rate: 11.5 },
+    })
+
+    expect((await book(supabase)).ok).toBe(true)
+    expect(vi.mocked(resolveSettlementAccount).mock.calls[0]![4]).toBe('EUR')
+  })
+
+  it('refuses with the lookup\'s own code, and writes nothing, when the account is in another currency', async () => {
+    vi.mocked(resolveSettlementAccount).mockRejectedValueOnce(Object.assign(new Error('other currency'), { code: 'BANK_BOOKING_CURRENCY_MISMATCH' }))
+    const { supabase, calls } = world()
+
+    expect(await book(supabase)).toMatchObject({ ok: false, code: 'BANK_BOOKING_CURRENCY_MISMATCH' })
+    expect(createJournalEntry).not.toHaveBeenCalled()
+    expect(updatesOf(calls, 'transactions')).toEqual([])
+  })
+})
+
+describe('bookCustomerBankMatch: a failed read', () => {
+  const TIMEOUT = { code: '57014', message: 'canceling statement due to statement timeout' }
+
+  it('of the bank row answers BANK_ROW_READ_FAILED, not "no such transaction", and books nothing', async () => {
+    const { supabase, calls } = createTableMockSupabase({ transactions: { data: null, error: TIMEOUT } })
+    const outcome = await book(supabase)
+    expect(outcome).toMatchObject({ ok: false, code: 'BANK_ROW_READ_FAILED', details: { read: 'transactions' } })
+    expect(createJournalEntry).not.toHaveBeenCalled()
+    expect(calls.filter((c) => ['insert', 'update'].includes(c.method))).toEqual([])
+  })
+
+  it('of the invoice answers BANK_ROW_READ_FAILED, not MATCH_INVOICE_NOT_FOUND, and books nothing', async () => {
+    const { supabase, calls } = createTableMockSupabase({
+      transactions: { data: ROW },
+      invoices: { data: null, error: TIMEOUT },
+    })
+    const outcome = await book(supabase)
+    expect(outcome).toMatchObject({ ok: false, code: 'BANK_ROW_READ_FAILED', details: { read: 'invoices' } })
+    expect(createJournalEntry).not.toHaveBeenCalled()
+    expect(calls.filter((c) => ['insert', 'update'].includes(c.method))).toEqual([])
+  })
+
+  it('a missing transaction or invoice is still not found', async () => {
+    const noRow = createTableMockSupabase({ transactions: { data: null } })
+    expect(await book(noRow.supabase)).toMatchObject({ ok: false, code: 'TX_CATEGORIZE_TX_NOT_FOUND' })
+    const noInvoice = createTableMockSupabase({ transactions: { data: ROW }, invoices: { data: null } })
+    expect(await book(noInvoice.supabase)).toMatchObject({ ok: false, code: 'MATCH_INVOICE_NOT_FOUND' })
+  })
+})
+

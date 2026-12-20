@@ -76,6 +76,23 @@ describe('SIE durable input boundaries', () => {
     expect(whole.options).not.toHaveProperty('onlyUsedAccounts')
   })
 
+  it('seals a file that came by mail as a mailed file, and leaves every other input as it was', async () => {
+    // The database marks the import sie_imports.mailed_file from the sealed
+    // input (migration 20261214000500): a mailed register file is no migration.
+    vi.stubEnv('SIE_IMPORT_JOBS', 'true')
+    const source = '#RAR 0 20260101 20261231\n' + content
+    const submit = async (via: 'email' | 'app' | 'mcp' | null) => {
+      const { supabase, enqueueMany } = createQueuedMockSupabase()
+      enqueueMany([{ data: { id: 'period-1' } }, { data: null }, { data: { id: 'import-1', job_state: 'queued' } }])
+      await submitSIEJob(supabase as unknown as SupabaseClient, 'company-1', 'user-1', source, mappings, options, undefined,
+        'sie_file', via ? { source: 'sie', via, fetchedBy: { type: 'user', user_id: 'user-1', label: `${via}-approval` } } : undefined)
+      return vi.mocked(supabase.rpc).mock.calls[0][1].p_manifest.input
+    }
+
+    expect(await submit('email')).toMatchObject({ mailedFile: true })
+    for (const via of ['app', 'mcp', null] as const) expect(await submit(via)).not.toHaveProperty('mailedFile')
+  })
+
   it('retains an empty target for accounts the import will treat as unmapped', () => {
     const unmapped = { ...mappings[0], targetAccount: '', targetName: '' }
     expect(SIEJobMappingsSchema.parse([unmapped])).toEqual([unmapped])
@@ -110,11 +127,29 @@ describe('SIE durable input boundaries', () => {
       .toThrow(/^SIE-filen har 150\s001 verifikationer, fler än de 150\s000 som en import tar emot\. Hör av dig till supporten/)
   })
 
+  it('reads a file of line separators before its vouchers in no time: anyone can mail one', () => {
+    // U+2028 and U+2029 end a line for ^ in a multiline pattern, and \s (or
+    // [^\S\r\n]) takes them too, so a pattern that let blanks run over them
+    // read 60 000 of them in seconds: every one starts a line.
+    for (const separator of [' ', ' ']) {
+      const source = '#RAR 0 20260101 20261231\n' + separator.repeat(60_000) + '\n' + content
+      const started = performance.now()
+      expect(() => validateSIEJobInput(source, parseSIEFile(source), mappings, options)).not.toThrow()
+      expect(performance.now() - started).toBeLessThan(500)
+    }
+  })
+
   it('lets a line-less voucher dated outside the fiscal year through: it is skipped as empty, never posted', () => {
     // One #BTRANS-only voucher dated in the previous year refused the same
     // file three times (reported 2026-09-16).
     const source = '#RAR 0 20260101 20261231\n' + content +
       '\n#VER "LESSLIE" 2 20250102 "Tomt verifikat"\n{\n#BTRANS 1930 {} 100 20250102\n}'
+    expect(() => validateSIEJobInput(source, parseSIEFile(source), mappings, options)).not.toThrow()
+  })
+
+  it('takes a verifikat dated 29 February when the file writes its leap-year end as 28 February', () => {
+    const source = '#RAR 0 20230301 20240228\n' +
+      '#VER "A" 1 20240229 "Skottdagen"\n{\n#TRANS 1930 {} 100\n#TRANS 3001 {} -100\n}'
     expect(() => validateSIEJobInput(source, parseSIEFile(source), mappings, options)).not.toThrow()
   })
 
@@ -397,7 +432,14 @@ describe('SIE durable input boundaries', () => {
   it('names an oversized voucher before any ledger write', () => {
     const withYear = '#RAR 0 20260101 20261231\n'+content
     const parsed = parseSIEFile(withYear)
-    parsed.vouchers[0].lines = Array.from({length:2001},()=>parsed.vouchers[0].lines[0])
-    expect(()=>validateSIEJobInput(withYear,parsed,mappings,options)).toThrow('2 000 rader')
+    parsed.vouchers[0].lines = Array.from({length:20_001},()=>parsed.vouchers[0].lines[0])
+    expect(()=>validateSIEJobInput(withYear,parsed,mappings,options)).toThrow(/är för stor: den har 20\s001 rader/)
+  })
+  it('takes a voucher larger than one write chunk', () => {
+    const rows = Array.from({length:2_500},(_,i)=>`#TRANS 1930 {} ${i+1}\n#TRANS 3001 {} -${i+1}`).join('\n')
+    const file = `#RAR 0 20260101 20261231\n#FLAGGA 0\n#SIETYP 4\n#VER "E" "1" 20260201 "Summary"\n{\n${rows}\n}`
+    const parsed = parseSIEFile(file)
+    expect(parsed.vouchers[0].lines).toHaveLength(5_000)
+    expect(()=>validateSIEJobInput(file,parsed,mappings,options)).not.toThrow()
   })
 })

@@ -40,13 +40,19 @@ export const SE_BOSTADSRATTSFORENING: LegalFormProfile = {
   filings: {
     ...SE_EKONOMISK_FORENING.filings,
     incomeReturn: null,
+    incomeReturnDependsOnIncome: false,
     booksCurrentTax: false,
     corporateTaxDispositions: false,
     frameworks: ['K3'],
     // K3 kapitel 38 (the key ratios, the disclosures, a kassaflödesanalys
     // every year) is not in the K3 document yet.
     k3Document: false,
+    // Kept at the aktiebolag wording the document has had: the repo's skills
+    // do not say whether a bostadsrättsförening's årsredovisning takes the
+    // EFL wording and member disclosures, so that waits for a decision.
+    eflArsredovisning: false,
     cashFlowStatement: 'always',
     housingKeyRatios: true,
   },
+  payroll: { sportsCompensation: false },
 }

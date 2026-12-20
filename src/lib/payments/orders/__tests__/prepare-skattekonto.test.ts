@@ -136,6 +136,25 @@ describe('prepareSkattekontoPaymentOrder', () => {
     }
   })
 
+  it('makes no payment for a day further ahead than the bank takes, and never moves it to another day', async () => {
+    // The last month of next year's preliminary tax, laid out in December: due 17 January 2028, so out on Friday the 14th.
+    const ask = (executionDate: string, dryRun = false) =>
+      prepareSkattekontoPaymentOrder(ctx, { cashAccountId: 'acct-1', amount: 1716, executionDate, today: '2026-12-17', dryRun })
+
+    for (const dryRun of [true, false]) {
+      expect(await ask('2028-01-14', dryRun)).toEqual({
+        ok: false,
+        code: 'PAYMENT_DATE_TOO_FAR_AHEAD',
+        details: { execution_date: '2028-01-14', latest_execution_date: '2027-12-17' },
+      })
+    }
+    expect(db.findCall('rpc:create_skattekonto_payment_order', 'rpc')).toBeUndefined()
+
+    // The month before it is within twelve months and is prepared as asked.
+    expect(await ask('2027-12-10')).toMatchObject({ ok: true })
+    expect(rpcArgs()).toMatchObject({ p_requested_execution_date: '2027-12-10' })
+  })
+
   it('refuses when nothing is due and no amount is entered, and pays an entered amount on the earliest day', async () => {
     db.setTable('extension_data', snapshot(20000))
 
@@ -152,6 +171,25 @@ describe('prepareSkattekontoPaymentOrder', () => {
     expect(rpcArgs()).toMatchObject({ p_amount: 500, p_requested_execution_date: '2026-10-19' })
   })
 
+  it('pays in a saldo standing below zero on the earliest day the bank takes, with no draw to be late for', async () => {
+    db.setTable('skattekonto_transactions', { data: [] })
+    db.setTable('extension_data', snapshot(-12345))
+
+    const preview = await prepareSkattekontoPaymentOrder(ctx, { cashAccountId: 'acct-1', today: TODAY, dryRun: true })
+    expect(preview).toMatchObject({
+      ok: true,
+      preview: {
+        amount: 12345,
+        requested_execution_date: '2026-10-19',
+        warnings: [],
+        due: { kind: 'negative_balance', date: TODAY, charge: 0, balance: -12345, amount: 12345 },
+      },
+    })
+
+    await prepareSkattekontoPaymentOrder(ctx, { cashAccountId: 'acct-1', today: TODAY })
+    expect(rpcArgs()).toMatchObject({ p_amount: 12345, p_requested_execution_date: '2026-10-19', p_reference: OCR })
+  })
+
   it('subtracts a payment executed since the saldo was fetched from the default amount', async () => {
     db.setTable('payment_orders', paymentOrders([], [{ id: 'paid-1', status: 'executed', amount: 6000, executed_at: '2026-10-15T09:00:00Z' }]))
     await prepareSkattekontoPaymentOrder(ctx, { cashAccountId: 'acct-1', today: TODAY })
@@ -165,6 +203,37 @@ describe('prepareSkattekontoPaymentOrder', () => {
     expect(result.ok).toBe(true)
     expect(rpcArgs().p_reference).toBe('1980037401181')
   })
+
+  it('prepares nothing when the OCR Skatteverket reported cannot be read: the derived one may be another skattekonto', async () => {
+    db.setTable('skattekonto_transactions', { data: [] })
+    // The saldo is read first, from the same row; the read of the OCR is the one that fails.
+    db.setTable('extension_data', [snapshot(4000), { error: { message: 'canceling statement due to statement timeout', code: '57014' } }])
+    await expect(prepareSkattekontoPaymentOrder(ctx, { cashAccountId: 'acct-1', amount: 500, today: TODAY })).rejects.toMatchObject({
+      name: 'ReportedOcrUnreadError',
+      code: '57014',
+    })
+    expect(db.findCall('rpc:create_skattekonto_payment_order', 'rpc')).toBeUndefined()
+  })
+
+  it.each(['payment_orders', 'extension_data', 'skattekonto_transactions'])(
+    'sizes no payment when %s cannot be read once: a covered charge, or one already being paid, would be paid again',
+    async (table) => {
+      // Fails the first time only, as a timeout does; every later read of it answers.
+      let failed = false
+      const answers: Record<string, unknown> = {
+        payment_orders: [],
+        extension_data: snapshot(4000, '1655446688087').data,
+        skattekonto_transactions: UPCOMING,
+      }
+      db.setTable(table, () => {
+        if (failed) return { data: answers[table] }
+        failed = true
+        return { error: { message: 'canceling statement due to statement timeout', code: '57014' } }
+      })
+      await expect(prepareSkattekontoPaymentOrder(ctx, { cashAccountId: 'acct-1', today: TODAY })).rejects.toMatchObject({ code: '57014' })
+      expect(db.findCall('rpc:create_skattekonto_payment_order', 'rpc')).toBeUndefined()
+    },
+  )
 
   it('refuses without an OCR number, and uses the one Skatteverket reported when the company has no org number', async () => {
     db.setTable('companies', { data: { org_number: null, entity_type: 'aktiebolag' } })
@@ -224,7 +293,7 @@ describe('prepareSkattekontoPaymentOrder', () => {
         currency: 'SEK',
         requested_execution_date: '2026-11-11',
         date_moved_from: null,
-        due: { date: DUE, charge: 15000, balance: 4000, amount: 11000 },
+        due: { kind: 'charge', date: DUE, charge: 15000, balance: 4000, amount: 11000 },
         payee: { type: 'bankgiro', label: 'BG 5050-1055', name: 'Skatteverket' },
         reference: { type: 'ocr', value: OCR },
         warnings: [],

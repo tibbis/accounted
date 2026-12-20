@@ -1,8 +1,9 @@
 import { isSlpPensionAccount, SLP_RATE } from '@/lib/bookkeeping/slp-lines'
-import { roundOre, sumOre, truncateToWholeKronor } from '@/lib/money'
+import { multiplyOre, sumOre, truncateToWholeKronor } from '@/lib/money'
 import type { TrialBalanceRow } from '@/types'
 import { BOOKED_SLP_ACCOUNTS, BOOKED_SLP_TOLERANCE_KR, isBookedSlpAccount } from './slp-booked-accounts'
 import { fileInEtjanstInstead } from './filing-path'
+import { isPensionCostAccount } from './pension-cost-accounts'
 
 /**
  * INK2 1.4 (SRU 7132) and 1.5 (7133): the underlag för särskild löneskatt på
@@ -53,7 +54,7 @@ export function computeSarskildLoneskattUnderlag(
   )
   const otherPensionAccounts = incomeStatementRows.filter(
     (row) =>
-      /^74\d\d$/.test(row.account_number)
+      isPensionCostAccount(row.account_number)
       && !isSlpPensionAccount(row.account_number)
       && Math.abs(netDebit(row)) >= 0.005,
   )
@@ -62,7 +63,7 @@ export function computeSarskildLoneskattUnderlag(
   const underlag = base > 0 ? truncateToWholeKronor(base) : 0
   const negativtUnderlag = base < 0 ? truncateToWholeKronor(-base) : 0
 
-  const expectedSlp = roundOre(Math.max(0, base) * SLP_RATE)
+  const expectedSlp = multiplyOre(Math.max(0, base), SLP_RATE)
   if (Math.abs(bookedSlp - expectedSlp) > BOOKED_SLP_TOLERANCE_KR) {
     warnings.push(
       `Bokförd särskild löneskatt på konto ${BOOKED_SLP_ACCOUNTS_TEXT} är ${truncateToWholeKronor(bookedSlp)} kr, men 24,26 % av pensionskostnaderna på konto 7410-7419 (${underlag} kr, punkt 1.4) är ${truncateToWholeKronor(expectedSlp)} kr. Kontrollera att bokslutet har bokat skatten och att underlaget i punkt 1.4 tar med samma pensionskostnader.`,

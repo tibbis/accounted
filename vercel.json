@@ -3,7 +3,8 @@
   "regions": ["arn1"],
   "git": {
     "deploymentEnabled": {
-      "gh-readonly-queue/**": false
+      "gh-readonly-queue/**": false,
+      "main": false
     }
   },
   "crons": [
@@ -18,6 +19,10 @@
     {
       "path": "/api/deadlines/status/cron",
       "schedule": "0 6 * * *"
+    },
+    {
+      "path": "/api/salary/auto-runs/cron",
+      "schedule": "0 5 * * *"
     },
     {
       "path": "/api/signing-requests/reminders/cron",
@@ -56,6 +61,10 @@
       "schedule": "30 6 * * *"
     },
     {
+      "path": "/api/clients/connect-link/reminders/cron",
+      "schedule": "15 * * * *"
+    },
+    {
       "path": "/api/bank/open-payments/unended-consents/cron",
       "schedule": "5 4 * * *"
     },
@@ -72,12 +81,20 @@
       "schedule": "15 3 * * *"
     },
     {
+      "path": "/api/extensions/nyehandel/orders/cron",
+      "schedule": "50 3 * * *"
+    },
+    {
       "path": "/api/extensions/zettle/orders/cron",
       "schedule": "30 3 * * *"
     },
     {
       "path": "/api/pos-sales/cron",
       "schedule": "25 * * * *"
+    },
+    {
+      "path": "/api/webshop-orders/payment-feeds/cron",
+      "schedule": "*/10 * * * *"
     },
     {
       "path": "/api/spend/cron",
@@ -136,6 +153,14 @@
       "schedule": "30 */2 * * *"
     },
     {
+      "path": "/api/extensions/skatteverket/income-tax/status/cron",
+      "schedule": "40 */2 * * *"
+    },
+    {
+      "path": "/api/extensions/skatteverket/declaration-reminders/cron",
+      "schedule": "15 6-9 * * *"
+    },
+    {
       "path": "/api/extensions/bolagsverket/arelle-validator/cron",
       "schedule": "8-59/15 * * * *"
     },
@@ -154,6 +179,10 @@
     {
       "path": "/api/extensions/invoice-inbox/sweep/cron",
       "schedule": "*/2 * * * *"
+    },
+    {
+      "path": "/api/extensions/mail/reader/cron",
+      "schedule": "*/15 * * * *"
     },
     {
       "path": "/api/extensions/invoice-inbox/underlag-reconcile/cron",
@@ -288,8 +317,20 @@
       "schedule": "15 6 * * *"
     },
     {
+      "path": "/api/salary/employee-reports/waiting-mail/cron",
+      "schedule": "40 6 * * 1-5"
+    },
+    {
+      "path": "/api/salary/employee-absence/back-question-mail/cron",
+      "schedule": "35 5 * * 1-5"
+    },
+    {
       "path": "/api/health/cron-runs/cron",
       "schedule": "7-59/10 * * * *"
+    },
+    {
+      "path": "/api/commitments/group-map/prefetch/cron",
+      "schedule": "23 * * * *"
     }
   ]
 }

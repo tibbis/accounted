@@ -147,10 +147,48 @@ function carriedTo(result: Awaited<ReturnType<typeof upsert>>): Record<string, s
   return result.ok && Object.fromEntries(result.plan.carriedTo)
 }
 
+describe('draftReaderRunIds: the drafts whose approval would lock the days', () => {
+  const draftReaders = async (dates: string[], carriedToRunId?: string) => {
+    const result = await upsert(dates, { carriedToRunId })
+    return result.ok && result.plan.draftReaderRunIds
+  }
+
+  it('names the draft whose window holds a new day, and no other draft', async () => {
+    mock.enqueue({ data: [DRAFT_NOVEMBER, DRAFT_DECEMBER] })
+    mock.enqueue({ data: [] })
+    expect(await draftReaders(['2026-11-10'])).toEqual(['run-nov'])
+  })
+
+  it('names every draft a range reaches', async () => {
+    mock.enqueue({ data: [DRAFT_NOVEMBER, DRAFT_DECEMBER] })
+    mock.enqueue({ data: [] })
+    expect(await draftReaders(['2026-11-30', '2026-12-01'])).toEqual(['run-nov', 'run-dec'])
+  })
+
+  it('names none for a day no run reads yet', async () => {
+    mock.enqueue({ data: [DRAFT_NOVEMBER] })
+    mock.enqueue({ data: [] })
+    expect(await draftReaders(['2026-12-10'])).toEqual([])
+  })
+
+  it('names the draft a late day is carried to, whose window does not hold it', async () => {
+    mock.enqueue({ data: [BOOKED_OCTOBER, DRAFT_NOVEMBER, DRAFT_DECEMBER] })
+    mock.enqueue({ data: [] })
+    mock.enqueue(payslips(['run-nov'], ['run-oct']))
+    expect(await draftReaders(['2026-10-19'], 'run-nov')).toEqual(['run-nov'])
+  })
+
+  it('names the draft a registered day is already carried to', async () => {
+    mock.enqueue({ data: [BOOKED_OCTOBER, DRAFT_NOVEMBER, DRAFT_DECEMBER] })
+    mock.enqueue({ data: [{ absence_date: '2026-10-19', carried_to_run_id: 'run-dec' }] })
+    expect(await draftReaders(['2026-10-19'])).toEqual(['run-dec'])
+  })
+})
+
 describe('planRegisterUpsert: the window locks', () => {
   it('never queries for an empty date list', async () => {
     const result = await upsert([])
-    expect(result).toEqual({ ok: true, plan: { carriedTo: new Map(), carriedReaderRunIds: [] } })
+    expect(result).toEqual({ ok: true, plan: { carriedTo: new Map(), carriedReaderRunIds: [], draftReaderRunIds: [] } })
     expect(fromCalls()).toEqual([])
   })
 
@@ -745,6 +783,36 @@ describe('planRegisterUpsert: late days', () => {
     })
   })
 
+  it.each([
+    ['paid by the hour in October: refused', 'hourly', false],
+    ['paid monthly in October too: taken', 'monthly', true],
+  ] as const)(
+    "judges a late sick day carried to a correction by the pay type the corrected month was paid on, monthly, not the employee's hourly pay today (%s)",
+    async (_label, october, taken) => {
+      mock.enqueue({
+        data: [
+          BOOKED_OCTOBER,
+          { ...DRAFT_NOVEMBER, status: 'corrected' },
+          { ...DRAFT_NOVEMBER, id: 'run-nov-correction', corrects_run_id: 'run-nov' },
+        ],
+      })
+      mock.enqueue({ data: [] })
+      mock.enqueue({
+        data: [
+          { salary_run_id: 'run-nov-correction', salary_type: 'monthly', employee: { salary_type: 'hourly' } },
+          { salary_run_id: 'run-oct', salary_type: october, employee: { salary_type: 'hourly' } },
+        ],
+      })
+      mock.enqueue({ data: { status: 'generated' } }) // the period's declaration
+      mock.enqueue({ data: [{ is_completed: false }] }) // its AGI deadline
+      mock.enqueue(HAND_DEDUCTION) // the paid November's payslip
+      mock.enqueue({ data: { salary_calculation_policy: {} } })
+      const result = await upsert(['2026-10-19'], { carriedToRunId: 'run-nov-correction', absenceType: 'sick' })
+      if (taken) expect(carriedTo(result)).toEqual({ '2026-10-19': 'run-nov-correction' })
+      else expect(result).toMatchObject({ ok: false, details: { reason: 'pay_type_changed', period_salary_run: { salary_run_id: 'run-oct' } } })
+    },
+  )
+
   it('refuses late absence from a period that paid the employee nothing, and takes the hours worked then', async () => {
     mock.enqueue({ data: [BOOKED_OCTOBER, DRAFT_NOVEMBER] })
     mock.enqueue({ data: [] })
@@ -1091,7 +1159,7 @@ describe('checkRegisterRangeDelete', () => {
 
   it('a range with nothing registered deletes nothing and reads no runs', async () => {
     mock.enqueue({ data: [] })
-    expect(await del('2026-10-01', '2026-10-31')).toEqual({ ok: true, carriedReaderRunIds: [] })
+    expect(await del('2026-10-01', '2026-10-31')).toEqual({ ok: true, carriedReaderRunIds: [], draftReaderRunIds: [] })
     expect(fromCalls()).toEqual(['salary_absence_days'])
   })
 
@@ -1114,7 +1182,11 @@ describe('checkRegisterRangeDelete', () => {
   it('deletes a late day carried to a draft, inside a booked window', async () => {
     mock.enqueue({ data: [{ work_date: '2026-10-19', carried_to_run_id: 'run-nov' }] })
     mock.enqueue({ data: [BOOKED_OCTOBER, DRAFT_NOVEMBER] })
-    expect(await del('2026-10-19', '2026-10-19', 'worked')).toEqual({ ok: true, carriedReaderRunIds: ['run-nov'] })
+    expect(await del('2026-10-19', '2026-10-19', 'worked')).toEqual({
+      ok: true,
+      carriedReaderRunIds: ['run-nov'],
+      draftReaderRunIds: ['run-nov'],
+    })
   })
 
   it('refuses a late day whose run is booked', async () => {

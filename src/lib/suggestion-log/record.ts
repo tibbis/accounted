@@ -17,6 +17,7 @@ import {
   type BankLineFinal,
   type LoggedRead,
 } from './classify'
+import { carriesBasisPair } from './business-account'
 import type { DecisionCheck } from './checks'
 import type { DirectBookingSwitch } from './bank-line-suggestions'
 import { bankLineInputHash, reasoningSha256, withProgramVersion } from './provenance'
@@ -110,28 +111,34 @@ export async function snapshotSuggestions(
   supabase: SupabaseClient,
   companyId: string,
   transactionIds: string[],
+  /** The rows as the caller just read them, whole (select '*'): not read a second time. */
+  rows?: Transaction[],
 ): Promise<SuggestionSnapshot> {
   const snapshot: SuggestionSnapshot = { companyId, byTransaction: new Map() }
   if (transactionIds.length === 0) return snapshot
   try {
-    const { data, error } = await supabase
-      .from('transactions')
-      .select('*')
-      .eq('company_id', companyId)
-      .in('id', transactionIds)
-    if (error) throw new Error(error.message)
-    const transactions = (data ?? []) as Transaction[]
-    const [entityType, proposed] = await Promise.all([
+    let transactions = rows
+    if (!transactions) {
+      const { data, error } = await supabase
+        .from('transactions')
+        .select('*')
+        .eq('company_id', companyId)
+        .in('id', transactionIds)
+      if (error) throw new Error(error.message)
+      transactions = (data ?? []) as Transaction[]
+    }
+    // Three reads of their own, side by side.
+    const [entityType, proposed, hashes] = await Promise.all([
       resolveCompanyEntityType(supabase, companyId),
       BANK_LINE_SUGGESTIONS.propose(supabase, companyId, transactions),
+      documentHashes(
+        supabase,
+        companyId,
+        [...new Set(transactions.map((tx) => tx.document_id).filter((id): id is string => !!id))],
+      ),
     ])
     snapshot.entityType = entityType
     snapshot.directBooking = proposed.direct_booking
-    const hashes = await documentHashes(
-      supabase,
-      companyId,
-      [...new Set(transactions.map((tx) => tx.document_id).filter((id): id is string => !!id))],
-    )
     for (const tx of transactions) {
       const proposals = proposed.proposals[tx.id] ?? []
       const read = proposed.assistant_reads[tx.id] ?? null
@@ -286,7 +293,9 @@ export function finalFromCategorize(input: {
 /**
  * What a door that posts explicit lines booked (book route, bulk-book). The
  * row's settlement ledger, when given, is left out of the business account
- * like 19xx is: a card row's 2890 is its bank leg.
+ * like 19xx is: a card row's 2890 is its bank leg. The moms is read off the
+ * lines only where they say it outright, on a reverse charge with its basis
+ * pair: a suggestion of the same account with another moms was not followed.
  */
 export function finalFromLines(
   journalEntryId: string,
@@ -297,7 +306,7 @@ export function finalFromLines(
     journal_entry_id: journalEntryId,
     booking: null,
     account: businessAccountOfLines(lines, settlementLedgers),
-    vat_treatment: null,
+    vat_treatment: carriesBasisPair(lines) ? 'reverse_charge' : null,
     lines,
   }
 }

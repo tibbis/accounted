@@ -8,7 +8,8 @@
  * rows to book. The rule and the selection live in
  * lib/transactions/previous-system-rows.ts.
  *
- * GET answers how many there are, for the attention line on Transaktioner.
+ * GET answers how many there are, for the attention line on Transaktioner,
+ * and which, for a list that gathers them into one row (Inkorg).
  * POST marks them with the ignore flag, given the cut-off the person saw: a
  * cut-off that has moved since (an import undone or replaced) writes nothing
  * and answers 409, as does a mark while the bank sweep after an import is
@@ -37,6 +38,8 @@ export const GET = withRouteContext('transaction.previous_system_rows', async (r
     data: {
       cutoff: found.cutoff,
       count: found.ids.length,
+      // The rows themselves, so a list can gather them into one line of its own (Inkorg).
+      transaction_ids: found.ids,
       first_date: found.first_date,
       last_date: found.last_date,
       accounts: found.accounts,
@@ -46,12 +49,13 @@ export const GET = withRouteContext('transaction.previous_system_rows', async (r
 
 export const POST = withRouteContext(
   'transaction.previous_system_rows_mark',
-  async (request, { supabase, companyId, log, requestId }) => {
+  async (request, { supabase, companyId, user, log, requestId }) => {
     const validation = await validateBody(request, MarkPreviousSystemRowsSchema)
     if (!validation.success) return validation.response
 
     const outcome = await markPreviousSystemRows(supabase, companyId, validation.data.cutoff, {
       cashAccountId: validation.data.cash_account_id,
+      userId: user.id,
     })
     if (!outcome.ok) {
       return errorResponseFromCode('CONFLICT', log, {
@@ -77,9 +81,11 @@ export const POST = withRouteContext(
     log.info('bank rows marked as booked in the previous system', {
       cutoff: outcome.cutoff,
       count: outcome.transaction_ids.length,
+      linked: outcome.linked,
+      suggested: outcome.suggested,
     })
     return NextResponse.json({
-      data: { cutoff: outcome.cutoff, transaction_ids: outcome.transaction_ids },
+      data: { cutoff: outcome.cutoff, transaction_ids: outcome.transaction_ids, linked: outcome.linked, suggested: outcome.suggested },
     })
   },
   { requireWrite: true },

@@ -1,11 +1,13 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { CollectionsFeatures } from '@accounted/connect-contract'
+import { ofLiveCompanies } from '@/lib/company/live-company'
 import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { createLogger, type Logger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
 import { ID_READ_CHUNK } from '@/lib/supabase/read-in-slices'
 import { chunk } from '@/lib/utils'
 import { expireStaleDailyBatches, resolveDailyBatchOwner } from '@/lib/pending-operations/daily-batch-staging'
+import { emitProposalsCreated } from '@/lib/pending-operations/events'
 import { getRiskLevel } from '@/lib/pending-operations/risk-tiers'
 import { traceIdColumn, writeWithTraceId } from '@/lib/observability/trace-column'
 import { loadCollectionsGateFacts } from './availability'
@@ -437,13 +439,14 @@ export async function stageDailyBatch(db: Pick<SupabaseClient, 'from'>, input: S
       ...traceIdColumn(traceId),
       created_at: now.toISOString(),
     })
-    .select('id')
+    .select('id, company_id, user_id, operation_type, risk_level, actor_type, actor_id, created_at')
     .single()))
   if (insertError) {
     // Another run staged it first (one pending batch per company, one per day).
     if ((insertError as { code?: string }).code === '23505') return { status: 'already_staged', expired }
     throw new Error(`collections batch staging failed: ${insertError.message}`)
   }
+  await emitProposalsCreated([inserted])
   return {
     status: 'staged',
     operationId: (inserted as { id: string }).id,
@@ -548,9 +551,9 @@ export async function runLadderCron(deps: LadderCronDeps): Promise<LadderCronSum
   // connection or the ladder setting no longer let it be approved.
   summary.expired += await expireStaleBatches(deps.db, null, deps.now ? deps.now() : new Date())
 
-  const { data, error } = await deps.db
-    .from('collection_connections')
-    .select('*')
+  // Not an archived company's: nobody is left who can open the batch. Its
+  // cases already at the provider are followed by the sync (sync.ts).
+  const { data, error } = await ofLiveCompanies(deps.db.from('collection_connections').select('*, companies!inner(archived_at)'))
     .eq('state', 'active')
     .eq('ladder_mode', 'staged')
   if (error) throw new Error(`collection_connections lookup failed: ${error.message}`)

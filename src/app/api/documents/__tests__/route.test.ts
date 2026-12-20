@@ -2,7 +2,9 @@
  * Tests for POST /api/documents (upload to the WORM archive).
  *
  * Covers: 401, 400 (no file, unsupported type, content validation, locked
- * period), 500 on a storage failure, and the happy path. The happy path pins
+ * period), 500 on a storage failure, the happy path, and a självfaktura's own
+ * document (self_billed_invoice_id) stored onto its registration verifikat.
+ * The happy path pins
  * the contract this route has with uploadDocument: the response is the stored
  * row, and document.uploaded subscribers run after the response rather than
  * inside it (they include a model call that measured p50 14 s on production).
@@ -16,7 +18,7 @@ import {
   parseJsonResponse,
 } from '@/tests/helpers'
 
-const { supabase, reset, enqueue, findCall } = createQueuedMockSupabase()
+const { supabase, reset, enqueue, findCall, findCalls } = createQueuedMockSupabase()
 
 const requireAuthMock = vi.fn()
 vi.mock('@/lib/auth/require-auth', () => ({
@@ -55,9 +57,15 @@ vi.mock('@/lib/auth/api-keys', async () => {
   }
 })
 
+import { computeSHA256 } from '@/lib/core/documents/document-service'
 import { POST } from '../route'
 
 const JE_ID = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+const LINE_ID = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+
+/** The verifikat the upload names is one of the company's, and so is the line of it. */
+const verifikatFound = () => enqueue({ data: { id: JE_ID } })
+const lineFound = () => enqueue({ data: { id: LINE_ID } })
 
 function pdf(name = 'kvitto.pdf', type = 'application/pdf'): File {
   return new File([new TextEncoder().encode('%PDF-1.4\nreceipt\n%%EOF\n')], name, { type })
@@ -96,6 +104,20 @@ describe('POST /api/documents', () => {
     expect(uploadDocumentMock).not.toHaveBeenCalled()
   })
 
+  it('returns 400, not 500, when the body is not readable multipart', async () => {
+    const unreadable = new Request('http://localhost/api/documents', {
+      method: 'POST',
+      headers: { 'content-type': 'multipart/form-data' },
+      body: 'not a form',
+    })
+    const res = await POST(unreadable as never, createMockRouteParams({}))
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
+
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('REQUEST_FORM_UNREADABLE')
+    expect(uploadDocumentMock).not.toHaveBeenCalled()
+  })
+
   it('returns 400 for a file type the archive does not accept', async () => {
     const res = await POST(makeRequest({ file: pdf('run.exe', 'application/x-msdownload') }) as never, createMockRouteParams({}))
     const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
@@ -129,6 +151,7 @@ describe('POST /api/documents', () => {
   })
 
   it('returns 400 when the target verifikat sits in a locked period', async () => {
+    verifikatFound()
     uploadDocumentMock.mockRejectedValue(new Error('Cannot attach to a locked/closed fiscal period'))
 
     const res = await POST(makeRequest({ file: pdf(), journal_entry_id: JE_ID }) as never, createMockRouteParams({}))
@@ -136,6 +159,56 @@ describe('POST /api/documents', () => {
 
     expect(status).toBe(400)
     expect(body.error.code).toBe('DOC_UPLOAD_PERIOD_LOCKED')
+  })
+
+  it("returns 404 for a verifikat that is not one of the company's, and stores nothing", async () => {
+    enqueue({ data: null })
+
+    const res = await POST(
+      makeRequest({ upload_id: '33333333-3333-4333-8333-333333333333', file_name: 'kvitto.pdf', mime_type: 'application/pdf', journal_entry_id: JE_ID }) as never,
+      createMockRouteParams({}),
+    )
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
+
+    expect(status).toBe(404)
+    expect(body.error.code).toBe('JOURNAL_ENTRY_NOT_FOUND')
+    expect(findCalls('journal_entries', 'eq')).toEqual([
+      ['id', JE_ID],
+      ['company_id', 'company-1'],
+    ])
+    // The file staged in Storage is still there for the next attempt.
+    expect(stagedDownload).not.toHaveBeenCalled()
+    expect(uploadDocumentMock).not.toHaveBeenCalled()
+  })
+
+  it.each<[string, Record<string, string>, () => void]>([
+    ['is not on the verifikat', { journal_entry_id: JE_ID, journal_entry_line_id: LINE_ID }, () => { verifikatFound(); enqueue({ data: null }) }],
+    ['comes without its verifikat', { journal_entry_line_id: LINE_ID }, () => {}],
+  ])('returns 404 for a line that %s, and stores nothing', async (_label, target, answers) => {
+    answers()
+
+    const res = await POST(makeRequest({ file: pdf(), ...target }) as never, createMockRouteParams({}))
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
+
+    expect(status).toBe(404)
+    expect(body.error.code).toBe('NOT_FOUND')
+    expect(uploadDocumentMock).not.toHaveBeenCalled()
+    // The line is looked up on the verifikat that was found, never by its id alone.
+    if ('journal_entry_id' in target) {
+      expect(findCalls('journal_entry_lines', 'eq')).toEqual([
+        ['id', LINE_ID],
+        ['journal_entry_id', JE_ID],
+      ])
+    }
+  })
+
+  it('answers 500 and stores nothing when the verifikat cannot be read', async () => {
+    enqueue({ data: null, error: { message: 'connection reset' } })
+
+    const res = await POST(makeRequest({ file: pdf(), journal_entry_id: JE_ID }) as never, createMockRouteParams({}))
+
+    expect(res.status).toBe(500)
+    expect(uploadDocumentMock).not.toHaveBeenCalled()
   })
 
   it('returns 500 with a generic code when storage fails, without leaking the raw message', async () => {
@@ -150,6 +223,7 @@ describe('POST /api/documents', () => {
   })
 
   it('stores the file, returns the row, and leaves document.uploaded subscribers for after the response', async () => {
+    verifikatFound()
     const stored = makeDocumentAttachment({ id: 'doc-1', file_name: 'kvitto.pdf', journal_entry_id: JE_ID })
     uploadDocumentMock.mockResolvedValue(stored)
 
@@ -230,8 +304,10 @@ describe('POST /api/documents', () => {
 
   it.each([
     ['a verifikat', { journal_entry_id: JE_ID }],
-    ['a line', { journal_entry_line_id: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb' }],
+    ['a line', { journal_entry_id: JE_ID, journal_entry_line_id: LINE_ID }],
   ])('never dedupes an upload that names %s: the same underlag sits on several verifikat as one copy each', async (_label, target) => {
+    verifikatFound()
+    lineFound()
     uploadDocumentMock.mockResolvedValue(makeDocumentAttachment({ id: 'doc-4', journal_entry_id: JE_ID }))
 
     await POST(makeRequest({ file: pdf(), dedupe_by_content: 'true', ...target }) as never, createMockRouteParams({}))
@@ -265,6 +341,7 @@ describe('POST /api/documents', () => {
     const bytes = new TextEncoder().encode('%PDF-1.4\nbig scan\n%%EOF\n')
     stagedDownload.mockResolvedValue({ data: new Blob([bytes]), error: null })
     stagedRemove.mockResolvedValue({ data: [], error: null })
+    verifikatFound()
     uploadDocumentMock.mockResolvedValue(makeDocumentAttachment({ id: 'doc-big', journal_entry_id: JE_ID }))
 
     const res = await POST(
@@ -292,5 +369,172 @@ describe('POST /api/documents', () => {
     expect(status).toBe(404)
     expect(body.error.code).toBe('DOCUMENT_UPLOAD_NOT_FOUND')
     expect(uploadDocumentMock).not.toHaveBeenCalled()
+  })
+
+  // The Underlag upload on a självfaktura (lib/invoices/self-billed-document.ts):
+  // the file is the invoice's own document, so it is born on the verifikat the
+  // registration posted and Arkiv never files it in the Inkorg.
+  describe("a självfaktura's own document (self_billed_invoice_id)", () => {
+    const INVOICE_ID = '44444444-4444-4444-8444-444444444444'
+    const REGISTRATION = '55555555-5555-4555-8555-555555555555'
+    const invoiceRead = (over: Record<string, unknown> = {}) =>
+      enqueue({
+        data: { id: INVOICE_ID, is_self_billed: true, document_type: 'invoice', status: 'sent', journal_entry_id: REGISTRATION, ...over },
+      })
+    /** The credit notes standing against the invoice: none unless a row is given. */
+    const creditsRead = (rows: unknown[] = []) => enqueue({ data: rows })
+    const ownDocument = (fields: Record<string, string | File> = {}) =>
+      makeRequest({ file: pdf('sjalvfaktura.pdf'), upload_source: 'file_upload', dedupe_by_content: 'true', self_billed_invoice_id: INVOICE_ID, ...fields })
+
+    it('stores the file onto the registration verifikat as a person-created link the rule placed, never deduped', async () => {
+      invoiceRead()
+      creditsRead()
+      enqueue({ data: [] }) // nothing of these bytes on the verifikat yet
+      uploadDocumentMock.mockResolvedValue(makeDocumentAttachment({ id: 'doc-sf', journal_entry_id: REGISTRATION }))
+
+      const res = await POST(ownDocument() as never, createMockRouteParams({}))
+      const { status, body } = await parseJsonResponse<{ data: Record<string, unknown> }>(res)
+
+      expect(status).toBe(200)
+      expect(body.data).toMatchObject({ id: 'doc-sf', journal_entry_id: REGISTRATION })
+      expect(body.data).not.toHaveProperty('deduplicated')
+      // The invoice is read as the company's, never by its id alone, and so
+      // are the credit notes standing against it (an undone one is cancelled).
+      expect(findCalls('invoices', 'eq')).toEqual([
+        ['id', INVOICE_ID],
+        ['company_id', 'company-1'],
+        ['company_id', 'company-1'],
+        ['credited_invoice_id', INVOICE_ID],
+      ])
+      expect(findCall('invoices', 'neq')).toEqual(['status', 'cancelled'])
+      expect(uploadDocumentMock).toHaveBeenCalledOnce()
+      expect(uploadDocumentMock.mock.calls[0][4]).toEqual({
+        upload_source: 'file_upload',
+        journal_entry_id: REGISTRATION,
+        journal_entry_line_id: undefined,
+        // Nobody picked the verifikat among others: the person added the document, the rule placed it.
+        linkBasis: { link_basis: 'user_created', link_evidence: { rule_id: 'self_billed_own_document' } },
+        deferUploadedEvent: true,
+      })
+    })
+
+    it('answers the copy of these bytes already on the verifikat instead of storing a second one', async () => {
+      const file = pdf('sjalvfaktura.pdf')
+      const sha = await computeSHA256(await file.arrayBuffer())
+      invoiceRead()
+      creditsRead()
+      enqueue({ data: [makeDocumentAttachment({ id: 'doc-on-je', journal_entry_id: REGISTRATION, sha256_hash: sha })] })
+
+      const res = await POST(ownDocument({ file }) as never, createMockRouteParams({}))
+      const { status, body } = await parseJsonResponse<{ data: Record<string, unknown> }>(res)
+
+      expect(status).toBe(200)
+      expect(body.data).toMatchObject({ id: 'doc-on-je', deduplicated: true, duplicate_of: 'doc-on-je' })
+      expect(uploadDocumentMock).not.toHaveBeenCalled()
+      expect(findCalls('document_attachments', 'eq')).toEqual([
+        ['company_id', 'company-1'],
+        ['journal_entry_id', REGISTRATION],
+        ['sha256_hash', sha],
+        ['is_current_version', true],
+      ])
+      // A struck row is not the verifikat's underlag: only an unstruck one answers.
+      expect(findCall('document_attachments', 'is')).toEqual(['link_struck_at', null])
+    })
+
+    it.each<[string, Record<string, unknown>]>([
+      ['kontantmetoden, where the registration posted no verifikat', { journal_entry_id: null }],
+      ['a credited registration', { status: 'credited' }],
+      ['an invoice that is not a självfaktura', { is_self_billed: false }],
+    ])('uploads an ordinary document for %s, deduped as asked', async (_label, over) => {
+      invoiceRead(over)
+      uploadDocumentMock.mockResolvedValue(makeDocumentAttachment({ id: 'doc-ref', journal_entry_id: null }))
+
+      const res = await POST(ownDocument() as never, createMockRouteParams({}))
+
+      expect(res.status).toBe(200)
+      expect(uploadDocumentMock.mock.calls[0][4]).toEqual(
+        expect.objectContaining({
+          journal_entry_id: undefined,
+          dedupeByContent: true,
+          linkBasis: { link_basis: 'user_confirmed', link_evidence: null },
+        }),
+      )
+      expect(findCall('document_attachments', 'select')).toBeUndefined()
+      // The rule names no verifikat from the row alone: no credit note is read.
+      expect(findCalls('invoices', 'eq')).toHaveLength(2)
+    })
+
+    it("uploads an ordinary document while a credit note stands against it: a partial credit leaves the status as it was", async () => {
+      invoiceRead({ status: 'paid' })
+      creditsRead([{ id: 'credit-1' }])
+      uploadDocumentMock.mockResolvedValue(makeDocumentAttachment({ id: 'doc-ref', journal_entry_id: null }))
+
+      const res = await POST(ownDocument() as never, createMockRouteParams({}))
+
+      expect(res.status).toBe(200)
+      expect(uploadDocumentMock.mock.calls[0][4]).toEqual(
+        expect.objectContaining({ journal_entry_id: undefined, dedupeByContent: true }),
+      )
+      expect(findCall('document_attachments', 'select')).toBeUndefined()
+    })
+
+    it('returns 500 and stores nothing when the credit notes cannot be read', async () => {
+      invoiceRead()
+      enqueue({ data: null, error: { message: 'connection reset' } })
+
+      const res = await POST(ownDocument() as never, createMockRouteParams({}))
+
+      expect(res.status).toBe(500)
+      expect(uploadDocumentMock).not.toHaveBeenCalled()
+    })
+
+    it('refuses a locked year with its reason, and stores nothing elsewhere instead', async () => {
+      invoiceRead()
+      creditsRead()
+      enqueue({ data: [] })
+      uploadDocumentMock.mockRejectedValue(new Error('Cannot attach to a locked/closed fiscal period'))
+
+      const res = await POST(ownDocument() as never, createMockRouteParams({}))
+      const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
+
+      expect(status).toBe(400)
+      expect(body.error.code).toBe('DOC_UPLOAD_PERIOD_LOCKED')
+      // No second try as a free document: that one would reach the Inkorg.
+      expect(uploadDocumentMock).toHaveBeenCalledOnce()
+    })
+
+    it.each<[string, string, boolean]>([
+      ["an invoice that is not the company's", INVOICE_ID, true],
+      ['an id that is no uuid', 'not-a-uuid', false],
+    ])('returns 404 for %s, and stores nothing', async (_label, invoiceId, looksUp) => {
+      enqueue({ data: null })
+
+      const res = await POST(ownDocument({ self_billed_invoice_id: invoiceId }) as never, createMockRouteParams({}))
+      const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
+
+      expect(status).toBe(404)
+      expect(body.error.code).toBe('INVOICE_NOT_FOUND')
+      expect(findCall('invoices', 'select') !== undefined).toBe(looksUp)
+      expect(uploadDocumentMock).not.toHaveBeenCalled()
+    })
+
+    it('returns 500 and stores nothing when the invoice cannot be read', async () => {
+      enqueue({ data: null, error: { message: 'connection reset' } })
+
+      const res = await POST(ownDocument() as never, createMockRouteParams({}))
+
+      expect(res.status).toBe(500)
+      expect(uploadDocumentMock).not.toHaveBeenCalled()
+    })
+
+    it('refuses a verifikat named beside it, before anything is read', async () => {
+      const res = await POST(ownDocument({ journal_entry_id: JE_ID }) as never, createMockRouteParams({}))
+      const { status, body } = await parseJsonResponse<{ error: { code: string } }>(res)
+
+      expect(status).toBe(400)
+      expect(body.error.code).toBe('VALIDATION_ERROR')
+      expect(findCall('invoices', 'select')).toBeUndefined()
+      expect(uploadDocumentMock).not.toHaveBeenCalled()
+    })
   })
 })

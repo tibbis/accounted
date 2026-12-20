@@ -33,6 +33,8 @@ import { touchesJamkning, validateJamkning, type JamkningFields } from '@/lib/sa
 import { touchesExtraTax, validateExtraTax, type ExtraTaxFields } from '@/lib/salary/extra-tax'
 import { validateEmployeeBankAccount } from '@/lib/payments/bank-account'
 import { touchesForaMarkup, validateForaMarkup } from '@/lib/salary/fora/markup'
+import { workplaceAnswerIssue, type WorkplaceAnswer } from '@/lib/salary/agi/workplace'
+import { needsTaxTable } from '@/lib/salary/tax-table-rule'
 
 export interface EmployeeUpdateIssue {
   field: string
@@ -134,7 +136,7 @@ export function validateEmployeeUpdate(
   if (merged.salary_type === 'hourly' && !isPositive(merged.hourly_rate)) {
     issues.push({ field: 'hourly_rate', message: HOURLY_RATE_REQUIRED })
   }
-  if (merged.f_skatt_status === 'a_skatt' && !merged.is_sidoinkomst && !merged.tax_table_number) {
+  if (needsTaxTable(merged) && !merged.tax_table_number) {
     issues.push({ field: 'tax_table_number', message: TAX_TABLE_REQUIRED })
   }
   if (merged.vaxa_stod_eligible && !merged.vaxa_stod_start) {
@@ -153,6 +155,14 @@ export function validateEmployeeUpdate(
 
   if (touchesJamkning(sent)) {
     for (const issue of validateJamkning(merged as JamkningFields)) issues.push(issue)
+  }
+
+  // The tjänsteställe answer as the row will hold it (AGI fält 245 and 246,
+  // S_186 and S_187): gated on the patch naming one of its keys, like the
+  // rules above.
+  if ('workplace_street' in sent || 'workplace_city' in sent || 'workplace_several' in sent) {
+    const workplaceIssue = workplaceAnswerIssue(merged as WorkplaceAnswer)
+    if (workplaceIssue) issues.push({ field: workplaceIssue.path[0], message: workplaceIssue.message })
   }
 
   if (touchesExtraTax(sent)) {

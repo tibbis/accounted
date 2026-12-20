@@ -13,7 +13,7 @@
  *
  * No DB or Supabase dependency: all inputs are plain data.
  */
-import { InvoiceFxRateMissingError } from './invoice-accounts'
+import { InvoiceForeignVatRateError, InvoiceFxRateMissingError } from './invoice-accounts'
 import {
   buildCreditNoteLines,
   buildInvoiceRegistrationLines,
@@ -39,14 +39,14 @@ export interface ProposeSendLinesInput {
    * The öresavrundning the issue books (IssueOreRounding), as the server
    * decides it: for an invoice its own choice, else the company setting; for
    * a full kreditfaktura { mirror } with exactly the öre its original's issue
-   * verifikat booked (creditNoteIssueOre). Absent: the exact total, no 3740
-   * row.
+   * verifikat booked (creditNoteIssueOre). Absent: the stated total, and a
+   * 3740 row only for öre that total already holds (headerOreRounding).
    */
   oreRounding?: IssueOreRounding
 }
 
 function toFormAmount(n: number): string {
-  const rounded = Math.round(n * 100) / 100
+  const rounded = roundOre(n)
   return rounded === 0 ? '' : rounded.toString()
 }
 
@@ -59,7 +59,8 @@ function toFormAmount(n: number): string {
  * Debit  1513 Skatteverket   [ROT/RUT per item]
  * Credit 30xx Försäljning    [subtotal per rate and account]
  * Credit 26xx Utgående moms  [VAT per rate]
- * Cr/Dr  3740 Öresavrundning [the rounding, when input.oreRounding books it]
+ * Cr/Dr  3740 Öresavrundning [the rounding, when input.oreRounding books it or
+ *                             the total already holds it (headerOreRounding)]
  */
 export function proposeSendLines(input: ProposeSendLinesInput): FormLine[] {
   const { invoice, entityType } = input
@@ -88,7 +89,9 @@ export function proposeSendLines(input: ProposeSendLinesInput): FormLine[] {
     // proposal: the dialog then hides the journal preview instead of showing
     // fabricated amounts. `editable` is SEK-only, so an empty proposal cannot
     // disable the submit button either.
-    if (err instanceof InvoiceFxRateMissingError) return []
+    // A line at a foreign VAT rate is refused the same way (issuable,
+    // INVOICE_BOOKING_FOREIGN_VAT_RATE).
+    if (err instanceof InvoiceFxRateMissingError || err instanceof InvoiceForeignVatRateError) return []
     throw err
   }
 

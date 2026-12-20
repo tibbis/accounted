@@ -1,3 +1,4 @@
+import { dbError } from '@/lib/errors/db-error'
 import { openAesGcm, sealAesGcm, sha256Key } from '@/lib/crypto/aes-gcm'
 import { type SupabaseClient } from '@supabase/supabase-js'
 import { createServiceRoleClient } from '@/lib/supabase/service-client'
@@ -134,7 +135,10 @@ export async function getTokens(
     .eq('company_id', companyId)
     .maybeSingle()
 
-  if (error || !data) return null
+  // A failed read is not "not connected": told that, the person is asked to
+  // connect again with BankID. It throws with its SQLSTATE.
+  if (error) throw dbError(error, 'skatteverket_tokens read failed')
+  if (!data) return null
 
   // Distinguish three states:
   //   1. No row → caller treats as NOT_CONNECTED (return null above)
@@ -167,6 +171,30 @@ export async function getTokens(
     corrupted.tokenRow = { userId, version: { rowId: data.id, refreshCount: data.refresh_count ?? 0 } }
     throw corrupted
   }
+}
+
+/**
+ * The scope Skatteverket granted the user's stored token for the company, as
+ * the token answer stated it (oauth.ts stores `data.scope`; a refresh keeps
+ * the stored one). Null when there is no row or no scope was recorded: then
+ * nobody can tell, and the call itself is the test. Skatteverket drops a
+ * scope its client is not registered for without an error, so this is the
+ * only place a missing one shows before a call is refused: "Svaret
+ * innehåller också det eller de scope du har begärt. Det är bra om du
+ * verifierar att det stämmer med anropet du skickade." (skatteverket.se,
+ * Authorization Code Grant). Throws when the row could not be read.
+ */
+export async function getStoredScope(userId: string, companyId: string): Promise<string | null> {
+  const db = getServiceClient()
+  const { data, error } = await db
+    .from('skatteverket_tokens')
+    .select('scope')
+    .eq('user_id', userId)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (error) throw new Error(`Failed to read the Skatteverket token scope: ${error.message}`)
+  const scope = (data as { scope?: unknown } | null)?.scope
+  return typeof scope === 'string' && scope.trim() !== '' ? scope : null
 }
 
 /**
@@ -265,7 +293,8 @@ export async function getTokenHealth(
     .eq('user_id', userId)
     .eq('company_id', companyId)
     .maybeSingle()
-  if (error || !data) return null
+  if (error) throw dbError(error, 'skatteverket_tokens read failed')
+  if (!data) return null
   return {
     status: (data.status as string | null) ?? 'active',
     last_error_code: (data.last_error_code as string | null) ?? null,

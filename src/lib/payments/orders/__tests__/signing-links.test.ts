@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createTableMockSupabase } from '@/tests/helpers'
 import type { OperationContext } from '@/lib/operations/types'
 import { hashInviteToken } from '@/lib/bank-feed/invites'
-import { COMPANY, order, USER } from './fixtures'
+import { COMPANY, EXECUTION_DAY, order, USER } from './fixtures'
 
 const mock = vi.hoisted(() => ({ supabase: null as unknown }))
 vi.mock('@/lib/supabase/server', () => ({ createServiceClient: () => mock.supabase }))
@@ -60,6 +60,30 @@ function linkRow(overrides: Partial<PaymentSigningLinkRow> = {}): PaymentSigning
 }
 
 const inserted = () => db.payloads('payment_signing_links', 'insert') as Array<Record<string, unknown>>
+
+/** A Nordea personkonto number: the holder's personnummer, after clearing 3300. */
+const PERSONKONTO = '9001012385'
+
+/** An employee's net pay, to the account on the employee card. */
+function employeeOrder(id: string) {
+  return order(id, {
+    purpose: 'salary',
+    supplier_invoice_id: null,
+    salary_run_id: 'run-1',
+    employee_id: `emp-${id}`,
+    payee_type: 'bank_account',
+    payee_bankgiro: null,
+    payee_clearing: '3300',
+    payee_account: PERSONKONTO,
+    payee_name: 'Anna Exempel',
+    payee_source: 'employee',
+    reference_type: 'message',
+    reference: 'Lön 2026-10',
+  })
+}
+
+/** A supplier paid to a bank account. */
+const SUPPLIER_ACCOUNT = { payee_type: 'bank_account', payee_bankgiro: null, payee_clearing: '6000', payee_account: '123456789', payee_source: 'supplier', reference_type: 'message', reference: 'F-1001' } as const
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -117,6 +141,17 @@ describe('issuePaymentSigningLink', () => {
     const failed = await issuePaymentSigningLink(ctx, { orderIds: ['o1', 'o2'], recipientEmail: 'anna@example.se' })
     expect(failed.ok && !failed.dryRun && failed.data.email_sent).toBe(false)
     expect(failed.ok && !failed.dryRun && failed.data.url).toContain('/betala/')
+  })
+
+  it("mails the number of payments and the total, never an employee's account", async () => {
+    db.setTable('payment_orders', { data: [employeeOrder('o1'), employeeOrder('o2')] })
+    db.setTable('payment_signing_links', [{ data: [] }, { data: { id: LINK_ID } }, { data: null }])
+    const result = await issuePaymentSigningLink(ctx, { orderIds: ['o1', 'o2'], recipientEmail: 'anna@example.se' })
+    expect(result.ok && !result.dryRun && result.data.email_sent).toBe(true)
+    // The mail is made from these alone (send-payment-signing-request.ts), and it may be forwarded with the link.
+    const [params] = mail.sendPaymentSigningRequestMail.mock.calls[0]!
+    expect(params).toMatchObject({ orderCount: 2, totalAmount: 1475 })
+    expect(JSON.stringify(params)).not.toContain(PERSONKONTO)
   })
 
   it('covers approved orders only', async () => {
@@ -211,6 +246,18 @@ describe('issuePaymentSigningLink', () => {
     expect(await issuePaymentSigningLink(ctx, { orderIds: ['o1', 'o2'] })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
     db.setTable('company_members', { data: null })
     expect(await issuePaymentSigningLink(ctx, { orderIds: ['o1', 'o2'] })).toMatchObject({ ok: false, code: 'FORBIDDEN' })
+  })
+
+  it('sends no link over a payment further ahead than the bank takes, naming it', async () => {
+    db.setTable('payment_orders', { data: [order('o1', { requested_execution_date: '2027-12-10' }), order('o2', { requested_execution_date: '2028-01-14' })] })
+    expect(await issuePaymentSigningLink(ctx, { orderIds: ['o1', 'o2'], now: Date.parse('2026-12-17T09:00:00Z') })).toEqual({
+      ok: false,
+      code: 'PAYMENT_DATE_TOO_FAR_AHEAD',
+      details: { execution_date: '2028-01-14', latest_execution_date: '2027-12-17', payment_order_ids: ['o2'] },
+      messageSv: expect.stringContaining('efter 2027-12-17 kan inte signeras än'),
+      messageEn: expect.stringContaining('after 2027-12-17 cannot be signed yet'),
+    })
+    expect(inserted()).toEqual([])
   })
 
   it('refuses orders another open link already covers', async () => {
@@ -396,6 +443,20 @@ describe('describePaymentSigningLink', () => {
     expect(JSON.stringify(page)).not.toContain('SE3550000000054910000003')
   })
 
+  it("shows an employee's account as Betalningar does, the clearing number and the last four digits, and a supplier's in full", async () => {
+    db.setTable('payment_orders', { data: [employeeOrder('o1'), order('o2', SUPPLIER_ACCOUNT)] })
+    const page = await describePaymentSigningLink(db.supabase as never, linkRow())
+    expect(page.orders).toEqual([
+      expect.objectContaining({ payment_order_id: 'o1', payee_name: 'Anna Exempel', payee_label: '3300-****2385', reference: 'Lön 2026-10' }),
+      expect.objectContaining({ payment_order_id: 'o2', payee_label: '6000 123456789' }),
+    ])
+    // Nothing a link holder reads carries the personnummer the personkonto number is.
+    expect(JSON.stringify(page)).not.toContain(PERSONKONTO)
+    expect(JSON.stringify(page)).not.toContain(PERSONKONTO.slice(0, 6))
+    // The table mock answers every column: the read itself must name the one the mask is decided by.
+    expect(db.findCall('payment_orders', 'select')?.[0]).toContain('payee_source')
+  })
+
   it('names, for the payments to the skattekonto in the basket, the other payments of their amount, each other among them', async () => {
     const tax = order('o1', { purpose: 'skattekonto', amount: 30568, created_at: '2026-11-23T08:44:29Z' })
     const taxAgain = order('o2', { purpose: 'skattekonto', amount: 30568, created_at: '2026-11-23T08:48:12Z', requested_execution_date: '2031-10-20' })
@@ -405,7 +466,7 @@ describe('describePaymentSigningLink', () => {
       if (select.includes('signing:payment_order_batches')) {
         return {
           data: [
-            { id: 'o1', status: 'approved', amount: '30568.00', requested_execution_date: '2031-10-21', executed_at: null, created_at: '2026-11-23T08:50:00+00:00', signing: null },
+            { id: 'o1', status: 'approved', amount: '30568.00', requested_execution_date: EXECUTION_DAY, executed_at: null, created_at: '2026-11-23T08:50:00+00:00', signing: null },
             { id: 'o2', status: 'approved', amount: '30568.00', requested_execution_date: '2031-10-20', executed_at: null, created_at: '2026-11-23T08:50:00+00:00', signing: null },
             { id: 'signed-elsewhere', status: 'accepted', amount: '30568.00', requested_execution_date: '2031-10-19', executed_at: null, created_at: '2026-11-23T08:50:00+00:00', signing: null },
           ],
@@ -420,7 +481,7 @@ describe('describePaymentSigningLink', () => {
     expect(page.possible_duplicates).toEqual([
       { code: 'possible_duplicate', payment_order_id: 'signed-elsewhere', status: 'accepted', requested_execution_date: '2031-10-19', executed_at: null, pays_declaration: true },
       { code: 'possible_duplicate', payment_order_id: 'o2', status: 'approved', requested_execution_date: '2031-10-20', executed_at: null, pays_declaration: false },
-      { code: 'possible_duplicate', payment_order_id: 'o1', status: 'approved', requested_execution_date: '2031-10-21', executed_at: null, pays_declaration: false },
+      { code: 'possible_duplicate', payment_order_id: 'o1', status: 'approved', requested_execution_date: EXECUTION_DAY, executed_at: null, pays_declaration: false },
     ])
     expect(db.findCalls('payment_orders', 'eq')).toEqual(expect.arrayContaining([['purpose', 'skattekonto']]))
     // The basket and one duplicate read for both of its payments.

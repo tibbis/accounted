@@ -68,7 +68,7 @@ const API_KEY_PATTERN = /gnubok_(?:sk|inv|rt|ck)_[A-Za-z0-9_-]+/g
 const SE_IBAN_PATTERN = /\bSE(?:\s?\d){22}\b/g
 // Pragmatic email shape: enough to catch real addresses in log lines without
 // matching package specs like "pkg@1.2.3" (the domain must end in a TLD).
-const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
+export const EMAIL_PATTERN = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g
 
 export function redactString(value: string): string {
   // Strip UUIDs first to avoid false-positive personnummer matches
@@ -94,11 +94,14 @@ export function redactString(value: string): string {
  */
 const IDENTITY_QUERY_KEYS = new Set(['org_number', 'orgnr', 'personal_number', 'pnr'])
 
-function decodeQueryPart(part: string): string {
+/** The decoded part, or null when its percent-encoding is malformed. */
+function decodeQueryPart(part: string): string | null {
   try {
     return decodeURIComponent(part.replace(/\+/g, ' '))
   } catch {
-    return part
+    // Fails closed: the caller redacts a part it cannot decode, since the
+    // patterns and the key denylist only see decoded text.
+    return null
   }
 }
 
@@ -117,10 +120,12 @@ export function redactRequestPath(path: string): string {
   const pairs = query.split('&').map((pair) => {
     const eq = pair.indexOf('=')
     const key = decodeQueryPart(eq === -1 ? pair : pair.slice(0, eq))
+    if (key === null) return REDACTED
     if (eq === -1) return redactString(key)
     const lower = key.toLowerCase()
     if (REDACT_KEYS.has(lower) || IDENTITY_QUERY_KEYS.has(lower)) return `${key}=${REDACTED}`
-    return `${key}=${redactString(decodeQueryPart(pair.slice(eq + 1)))}`
+    const value = decodeQueryPart(pair.slice(eq + 1))
+    return `${key}=${value === null ? REDACTED : redactString(value)}`
   })
   return `${pathname}?${pairs.join('&')}`
 }

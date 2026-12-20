@@ -37,10 +37,10 @@
 import type { AisParty } from '@accounted/connect-contract'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { normalizeSignerPersonalNumber, signerPersonalNumberOnFile } from '@/lib/auth/bankid-signer'
-import { isEntityType, usesPersonnummerAsOrgNumber } from '@/lib/company/entity-type'
 import { companyOrgNumber } from '@/lib/company/org-number'
 import { storedConnectionPsu, type ConnectionPsuSource } from '@/lib/auth/resource-psu'
 import type { OperationOutcome } from '@/lib/operations/types'
+import { privateAccountHolder } from './private-account-holder'
 import { psuAuthoriserIdFor } from './psu-authoriser'
 
 export interface BankFeedSignerInput {
@@ -102,22 +102,6 @@ export type PartyResult =
     }
   | { ok: false; outcome: Extract<OperationOutcome<never>, { ok: false }> }
 
-/**
- * The holder of a private-account consent when the company's
- * organisationsnummer is its owner's personnummer (an enskild firma): that
- * personnummer, 12 digits. The bank waits for the holder's BankID, and the
- * person starting the connection may be someone else (a consultant at a
- * byrå), whose own number would name the wrong BankID (crm#1298). Null for a
- * corporate agreement and every other form.
- */
-async function privateAccountHolder(supabase: SupabaseClient, companyId: string, orgNumber: string, accountContext: AisParty['accountContext']): Promise<string | null> {
-  if (accountContext !== 'private') return null
-  const { data } = await supabase.from('companies').select('entity_type').eq('id', companyId).maybeSingle()
-  const entityType = (data as { entity_type?: unknown } | null)?.entity_type
-  if (!isEntityType(entityType) || !usesPersonnummerAsOrgNumber(entityType)) return null
-  return normalizeSignerPersonalNumber(orgNumber)
-}
-
 export async function buildBankFeedParty(supabase: SupabaseClient, input: PartyInput): Promise<PartyResult> {
   const orgNumber = await companyOrgNumber(supabase, input.companyId)
   if (!orgNumber) return { ok: false, outcome: { ok: false, code: 'BANK_CONSENT_ORG_NUMBER_MISSING', details: { field: 'org_number', reason: 'missing' } } }
@@ -128,7 +112,7 @@ export async function buildBankFeedParty(supabase: SupabaseClient, input: PartyI
   const accountContext = accountContextOf(input.psuType)
   const stored = input.connectionId && !input.coSigner ? await storedConnectionPsu(input.connectionId) : null
   const holder = !stored && !typed && !input.coSigner ? await privateAccountHolder(supabase, input.companyId, orgNumber, accountContext) : null
-  const onFile = !stored && !typed && !holder && input.userId && input.signer.lookupOnFile !== false ? await signerPersonalNumberOnFile(input.userId) : null
+  const onFile = !stored && !typed && !holder && input.userId && input.signer.lookupOnFile !== false ? await signerPersonalNumberOnFile(input.userId, input.companyId) : null
   const personalNumber = stored?.personalNumber ?? typed ?? holder ?? onFile
   if (input.requireSigner && !personalNumber) return { ok: false, outcome: { ok: false, code: 'BANK_CONSENT_PERSONAL_NUMBER_REQUIRED' } }
   const source: ConnectionPsuSource | null = stored

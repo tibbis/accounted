@@ -92,6 +92,7 @@ vi.mock('@/lib/events', async (importOriginal) => ({
 vi.mock('@/lib/salary/invalidate-calculation', async (original) => ({
   ...(await original<typeof import('@/lib/salary/invalidate-calculation')>()),
   invalidateRunCalculation: vi.fn(async () => null),
+  invalidateRunCalculationAgain: vi.fn(async () => undefined),
 }))
 
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
@@ -440,7 +441,7 @@ describe('POST /salary-runs/:id/send-payslips', () => {
         ok: false,
         code: 'USAGE_LIMIT_REACHED',
         details: { kind: 'kivra_send', period: '2026-11', used: 0, included: 0, requested: 2, unit_price_ore: 300 },
-        messageSv: 'Utskick till Kivra kostar 3,00 kr st. Begär det under Inställningar, Abonnemang, Användning, så öppnar vi.',
+        messageSv: 'Utskick till Kivra kostar 3,00 kr st. En ägare eller administratör kan slå på det under Inställningar, Abonnemang, Användning.',
       })
       const c = client()
       mockServiceClient.mockReturnValue(c)
@@ -465,7 +466,7 @@ describe('POST /salary-runs/:id/send-payslips', () => {
   })
 
   it('a provider failure is logged and reported without stopping the batch', async () => {
-    mocks.sendEmail.mockResolvedValue({ success: false, error: 'rate limited' })
+    mocks.sendEmail.mockResolvedValue({ success: false, error: 'rate limited', outcomeUnknown: false })
     const c = client()
     mockServiceClient.mockReturnValue(c)
     const res = await post()
@@ -473,6 +474,15 @@ describe('POST /salary-runs/:id/send-payslips', () => {
     const body = await res.json()
     expect(body.data).toMatchObject({ sent: 0, failed: 1, skipped: 1 })
     expect(body.data.deliveries[0]).toMatchObject({ status: 'failed', error: 'rate limited' })
+    expect(body.data.unconfirmed).toBeUndefined()
+  })
+
+  it('an email with no clear answer is counted as unconfirmed, and its delivery says it may have arrived', async () => {
+    mocks.sendEmail.mockResolvedValue({ success: false, error: 'timeout', outcomeUnknown: true })
+    mockServiceClient.mockReturnValue(client())
+    const body = await (await post()).json()
+    expect(body.data).toMatchObject({ sent: 0, failed: 1, unconfirmed: 1, skipped: 1 })
+    expect(body.data.deliveries[0]).toMatchObject({ status: 'failed', error: expect.stringContaining('kan ha kommit fram') })
   })
 })
 
@@ -667,7 +677,7 @@ describe('POST /salary-runs/:id/unapprove', () => {
 
   it('404 SALARY_RUN_NOT_FOUND', async () => {
     mockServiceClient.mockReturnValue(
-      makeClient({ company_members: MEMBER, salary_runs: { data: null, error: { code: 'PGRST116', message: 'no rows' } } }),
+      makeClient({ company_members: MEMBER, salary_runs: { data: null, error: null } }),
     )
     const res = await post()
     expect(res.status).toBe(404)
@@ -720,9 +730,30 @@ describe('POST /salary-runs/:id/unapprove', () => {
       payment_file_generated_at: APPROVED.payment_file_generated_at,
       payslips_already_sent: 2,
     })
+    // Counted by the one rule of what went out (PAYSLIP_SENT_STATUSES), never a failed or skipped one.
+    expect(writesTo(c, 'salary_payslip_deliveries', 'in').map((call) => call.args)).toEqual([['status', ['sent', 'delivered']]])
     expect(body.data.preview.warnings).toHaveLength(2)
     expect(wrote(c)).toBe(false)
     expect(mocks.emit).not.toHaveBeenCalled()
+  })
+
+  it('a dry run warns of a payslip that may have arrived when none is known to be sent', async () => {
+    const c = makeClient({
+      company_members: MEMBER,
+      salary_runs: { data: { ...APPROVED, payment_file_generated_at: null }, error: null },
+      agi_declarations: { data: [], error: null },
+      salary_payslip_deliveries: [
+        { data: null, error: null, count: 0 },
+        { data: null, error: null, count: 1 },
+      ],
+    })
+    mockServiceClient.mockReturnValue(c)
+    const res = await post('?dry_run=true')
+    expect(res.status).toBe(200)
+    const { preview } = (await res.json()).data
+    expect(preview.payslips_already_sent).toBe(0)
+    expect(preview.warnings).toEqual([expect.stringContaining('may already have the link')])
+    expect(wrote(c)).toBe(false)
   })
 
   it('200: back to review, approval and payment-file tracking cleared, stale AGI deleted, event emitted', async () => {
@@ -910,6 +941,8 @@ describe('POST /salary-runs/:id/employees/:employeeId/expense-claims', () => {
           account_number: '2820',
         },
       ],
+      // No attest policy here: no claim waits for its attest.
+      awaiting_attest_count: 0,
     })
     const [insert] = writesTo(c, 'salary_line_items', 'insert')
     expect(insert.args[0]).toEqual([

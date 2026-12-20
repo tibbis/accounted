@@ -17,6 +17,14 @@ beforeAll(() => {
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||= 'test-anon-key'
 })
 
+// The restore of an unbooked draft asks the books on the service role first:
+// here they hold no verifikat for the invoice.
+vi.mock('@/lib/supabase/server', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/supabase/server')>()),
+  createServiceClient: () => noBooks.supabase,
+}))
+const noBooks = createRowsMockSupabase({ journal_entries: [] })
+
 vi.mock('@/lib/auth/api-keys', async () => {
   const actual = await vi.importActual<typeof import('@/lib/auth/api-keys')>('@/lib/auth/api-keys')
   return {
@@ -146,7 +154,7 @@ import { InvoicePDF } from '@/lib/invoices/pdf-template'
 import { validateApiKey, createServiceClientNoCookies } from '@/lib/auth/api-keys'
 import { ensureInvoiceNumber as mockedEnsureInvoiceNumber } from '@/lib/invoices/ensure-invoice-number'
 import { POST as sendInvoice } from '../route'
-import { createTableMockSupabase } from '@/tests/helpers'
+import { createRowsMockSupabase, createTableMockSupabase } from '@/tests/helpers'
 
 const mockValidate = validateApiKey as ReturnType<typeof vi.fn>
 const mockServiceClient = createServiceClientNoCookies as ReturnType<typeof vi.fn>
@@ -887,7 +895,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
 
   it('returns 502 INVOICE_SEND_ISSUED_NOT_DELIVERED when the email fails after the journal entry posted', async () => {
     const { uploadDocument } = await import('@/lib/core/documents/document-service')
-    mockSendEmail.mockResolvedValue({ success: false, error: 'rate_limited' })
+    mockSendEmail.mockResolvedValue({ success: false, error: 'rate_limited', outcomeUnknown: false })
     const mock = createTableMockSupabase({
       company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
       invoices: [
@@ -922,7 +930,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
   })
 
   it('returns 502 INVOICE_SEND_PROVIDER_FAILED with the draft restored when nothing was booked (kontantmetoden)', async () => {
-    mockSendEmail.mockResolvedValue({ success: false, error: 'rate_limited' })
+    mockSendEmail.mockResolvedValue({ success: false, error: 'rate_limited', outcomeUnknown: false })
     const mock = createTableMockSupabase({
       company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
       invoices: [
@@ -944,6 +952,35 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send', () => {
     const body = await res.json()
     expect(body.error.code).toBe('INVOICE_SEND_PROVIDER_FAILED')
     expect(mock.payloads('invoices', 'update')).toEqual([{ status: 'sent' }, { status: 'draft' }])
+  })
+
+  it.each([
+    ['booked', COMPANY_SETTINGS, 'jjjjjjjj-jjjj-4jjj-8jjj-jjjjjjjjjjjj'],
+    ['not booked (kontantmetoden)', { ...COMPANY_SETTINGS, accounting_method: 'cash' }, null],
+  ])('returns 502 INVOICE_SEND_UNCONFIRMED with the invoice still issued when the provider gave no clear answer: %s', async (_, settings, entryId) => {
+    mockSendEmail.mockResolvedValue({ success: false, error: 'timeout', outcomeUnknown: true })
+    const mock = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: [
+        { data: DRAFT_INVOICE, error: null },
+        { data: { invoice_number: '2026-0042' }, error: null },
+        { data: [{ id: INVOICE_ID }], error: null }, // issue: status flip draft -> sent
+        { data: null, error: null }, // journal_entry_id link
+      ],
+      company_settings: { data: settings, error: null },
+    })
+    mockServiceClient.mockReturnValue(mock.supabase)
+
+    const res = await sendInvoice(
+      makeRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(502)
+    const body = await res.json()
+    expect(body.error.code).toBe('INVOICE_SEND_UNCONFIRMED')
+    expect(body.error.details).toMatchObject({ status: 'sent', journal_entry_id: entryId })
+    expect(mock.payloads('invoices', 'update')).not.toContainEqual({ status: 'draft' })
   })
 
   it('never emails an invoice whose journal entry the engine refuses: the engine error, the draft restored', async () => {
@@ -1381,5 +1418,54 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/send honours defer_invo
     const body = await res.json()
     expect(body.data.preview.would_create_journal_entry).toBe(false)
     expect(body.data.preview.accounting_method).toBe('accrual')
+  })
+
+  // An EU sale is reported for its invoice's period whatever the method (ML
+  // 7 kap. 29-30 §§), so under kontantmetoden it is the sale that books at issue.
+  const EU_DRAFT_INVOICE = {
+    ...DRAFT_INVOICE,
+    vat_amount: 0,
+    total: 10000,
+    vat_treatment: 'reverse_charge',
+    moms_ruta: '39',
+    customer: {
+      ...DRAFT_INVOICE.customer,
+      name: 'Beispiel GmbH',
+      address_line1: 'Hauptstrasse 1',
+      postal_code: '10115',
+      city: 'Berlin',
+      country: 'DE',
+      vat_number: 'DE123456789',
+    },
+    items: [{ ...DRAFT_INVOICE.items[0], vat_rate: 0, vat_amount: 0 }],
+  }
+
+  it.each([
+    ['a domestic sale books at payment', DRAFT_INVOICE, false],
+    ['an EU sale books at issue', EU_DRAFT_INVOICE, true],
+  ])('dry-run under kontantmetoden: %s', async (_label, invoice, expected) => {
+    mockServiceClient.mockReturnValue(
+      createTableMockSupabase({
+        company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+        invoices: { data: invoice, error: null },
+        company_settings: {
+          data: { ...COMPANY_SETTINGS, accounting_method: 'cash' },
+          error: null,
+        },
+      }).supabase,
+    )
+
+    const res = await sendInvoice(
+      makeRequest(
+        `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/send?dry_run=true`,
+        {},
+      ),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.preview.would_create_journal_entry).toBe(expected)
+    expect(body.data.preview.accounting_method).toBe('cash')
   })
 })

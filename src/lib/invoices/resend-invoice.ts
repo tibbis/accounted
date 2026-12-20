@@ -1,5 +1,7 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { dbError } from '@/lib/errors/db-error'
 import type { EmailService } from '@/lib/email/service'
+import { sendOutcome } from '@/lib/email/send-outcome'
 import type { Logger } from '@/lib/logger'
 import { InvoiceSenderDomainError, resolveInvoiceSender } from '@/lib/email/invoice-sender'
 import {
@@ -94,7 +96,8 @@ export async function resendInvoiceEmail(args: {
     .eq('company_id', companyId)
     .maybeSingle()
 
-  if (invoiceError || !invoice) return fail('INVOICE_NOT_FOUND')
+  if (invoiceError && invoiceError.code !== '22P02') throw dbError(invoiceError, 'Failed to read the invoice to send again')
+  if (!invoice) return fail('INVOICE_NOT_FOUND')
 
   if (!isInvoiceResendEligible(invoice as Invoice)) {
     return fail('INVOICE_RESEND_NOT_ELIGIBLE', { currentStatus: (invoice as Invoice).status })
@@ -145,8 +148,9 @@ export async function resendInvoiceEmail(args: {
     .from('company_settings')
     .select('*')
     .eq('company_id', companyId)
-    .single()
-  if (companyError || !company) return fail('INVOICE_SEND_COMPANY_SETTINGS_MISSING')
+    .maybeSingle()
+  if (companyError) throw dbError(companyError, 'Failed to read the company settings to send the invoice again')
+  if (!company) return fail('INVOICE_SEND_COMPANY_SETTINGS_MISSING')
 
   const recipients = resolveInvoiceEmailRecipients({
     to: customer.email,
@@ -231,12 +235,16 @@ export async function resendInvoiceEmail(args: {
     })
   }
 
-  if (!result.success) {
+  const outcome = sendOutcome(result)
+  if (outcome !== 'sent') {
     log.error('resend: email provider failed', new Error(result.error || 'Unknown'), {
       deliveryId: result.deliveryId,
       trackingWarning: result.trackingWarning,
+      outcome,
     })
-    return fail('INVOICE_SEND_PROVIDER_FAILED', { retryable: true })
+    return outcome === 'unknown'
+      ? fail('INVOICE_SEND_UNCONFIRMED')
+      : fail('INVOICE_SEND_PROVIDER_FAILED', { retryable: true })
   }
 
   if (result.trackingWarning) {

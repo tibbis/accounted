@@ -42,6 +42,9 @@
  *      502 INVOICE_SEND_ISSUED_NOT_DELIVERED: the invoice stays issued (a
  *      posted verifikat is never undone), its PDF is archived as underlag,
  *      and it is delivered another way.
+ *      No clear answer from the provider (a timeout, a lost reply) → 502
+ *      INVOICE_SEND_UNCONFIRMED: the mail may have arrived, so the invoice
+ *      stays issued, booked or not, and step 10 runs as after a delivery.
  *  10. After delivery, best-effort: PDF link to the journal entry and the
  *      invoice.sent event; failures surface as `warnings`.
  *
@@ -63,6 +66,7 @@ import { invoicePartiesVerdict, simplifiedInvoiceWarning } from '@/lib/invoices/
 import { applyPaymentLinkToInvoice } from '@/lib/extensions/payment-links'
 import { getEmailService } from '@/lib/email/service'
 import { invoiceSenderDomainMessages, takeInvoiceSender } from '@/lib/email/invoice-sender'
+import { sendOutcome } from '@/lib/email/send-outcome'
 import {
   generateInvoiceEmailHtml,
   generateInvoiceEmailSubject,
@@ -78,7 +82,7 @@ import {
   markInvoiceSentAndBook,
   restoreUnbookedDraft,
 } from '@/lib/invoices/issue-and-book-invoice'
-import { booksInvoicesOnIssue } from '@/lib/bookkeeping/booking-mode'
+import { issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
 import { linkToJournalEntry } from '@/lib/core/documents/document-service'
 import { ensureInvoiceNumber, invoiceNumberingFailure } from '@/lib/invoices/ensure-invoice-number'
 import { invoicePdfFilename } from '@/lib/invoices/pdf-filename'
@@ -156,9 +160,9 @@ registerEndpoint({
   path: '/api/v1/companies/:companyId/invoices/:id/send',
   summary: 'Send a draft invoice to the customer by email.',
   description:
-    'The full send pipeline: preflight PDF render → allocate F-series number atomically → final PDF render → issue: flip status to sent and post the journal entry (real invoice, unless kontantmetoden or defer_invoice_booking; a deferred invoice is booked afterwards with POST /invoices/{id}/book) BEFORE the email, fail closed → email via the email extension (Resend or SMTP; the PDF, then the invoice\'s own attachments, copy to company) → archive PDF as underlag → emit invoice.sent. A refused journal entry returns the engine\'s error and nothing is sent; post-email failures surface as warnings.',
+    'The full send pipeline: preflight PDF render → allocate F-series number atomically → final PDF render → issue: flip status to sent and post the journal entry (real invoice, unless defer_invoice_booking or kontantmetoden, where only an EU sale with vat_treatment reverse_charge books at issue; a deferred invoice is booked afterwards with POST /invoices/{id}/book) BEFORE the email, fail closed → email via the email extension (Resend or SMTP; the PDF, then the invoice\'s own attachments, copy to company) → archive PDF as underlag → emit invoice.sent. A refused journal entry returns the engine\'s error and nothing is sent; post-email failures surface as warnings.',
   useWhen:
-    'You want Accounted to deliver the invoice to the customer via email. Peppol e-invoices go through POST /invoices/{id}/send-peppol (check readiness first with GET /invoices/{id}/peppol; per-company access grant requested with POST /peppol/access-request or under Inställningar > Kopplingar > E-faktura via Peppol (Settings > Connections > E-invoicing via Peppol); senders whose org number is not a personnummer (every legal form except enskild firma), standard invoices only, Swedish org-number buyers whose org number is not a personnummer, SEK with taxable Swedish VAT at 6/12/25 % only, no ROT/RUT deductions). A successful Peppol send issues the invoice itself, so do not call :mark-sent after it; only if it reports that the invoice was sent via Peppol but could not be marked as sent (issuance.ok=false) does :mark-sent complete the issuance. For invoices delivered through another channel (an external e-invoice provider, postal, own SMTP) use :mark-sent instead.',
+    'You want Accounted to deliver the invoice to the customer via email. Kivra and Billo go through POST /invoices/{id}/send-digital-mailbox. Peppol e-invoices go through POST /invoices/{id}/send-peppol (check readiness first with GET /invoices/{id}/peppol; per-company access grant requested with POST /peppol/access-request or under Inställningar > Kopplingar > E-faktura via Peppol (Settings > Connections > E-invoicing via Peppol); senders whose org number is not a personnummer (every legal form except enskild firma), standard invoices only, Swedish org-number buyers whose org number is not a personnummer, SEK with taxable Swedish VAT at 6/12/25 % only, no ROT/RUT deductions). A successful Peppol send issues the invoice itself, so do not call :mark-sent after it; only if it reports that the invoice was sent via Peppol but could not be marked as sent (issuance.ok=false) does :mark-sent complete the issuance. For invoices delivered through another channel (an external e-invoice provider, postal, own SMTP) use :mark-sent instead.',
   doNotUseFor:
     'Re-sending an already-sent invoice (returns 409 INVOICE_UPDATE_NOT_DRAFT). Sending a delivery note (400 INVOICE_SEND_DELIVERY_NOTE: it is marked sent with :mark-sent, never emailed). Sending a credit note (use the :credit endpoint to issue the kreditfaktura, then deliver its PDF yourself).',
   pitfalls: [
@@ -168,8 +172,9 @@ registerEndpoint({
     'A faktura states the seller\'s and the buyer\'s name and address (ML 17 kap 24 §): 400 INVOICE_SEND_SELLER_ADDRESS_MISSING or INVOICE_SEND_BUYER_ADDRESS_MISSING before a number is allocated, on the same rule as :mark-sent. A förenklad faktura (at most 4 000 kr including VAT, or any amount from a seller outside the VAT register; never where the buyer in another EU country pays the VAT) may leave them out and is sent with warning SELLER_ADDRESS_MISSING or BUYER_ADDRESS_MISSING, but it must still identify the seller (name, organisationsnummer or VAT number), or it is refused with INVOICE_SEND_SELLER_ADDRESS_MISSING. An invoice to a private person needs neither unless it is construction work (a ROT or grön teknik line), and neither does a domestic sale without VAT from a VAT-registered company (an exempt supply, ML 17 kap 12 §).',
     'An invoice without a customer (customer_id null, e.g. its customer was deleted) is refused with 409 INVOICE_CUSTOMER_MISSING before anything changes. Set customer_id on the draft or delete it.',
     'A cancelled invoice is rejected (400 INVOICE_SEND_CANCELLED): its F-series number is preserved for compliance but the document is not a valid faktura.',
-    'The journal entry is posted before the email leaves: a refusal (400 MANDATORY_DIMENSION_MISSING or DIMENSION_VALIDATION_FAILED, a locked period, ...) returns the engine\'s error, the invoice stays in `draft` and no email is sent. No fiscal year covering the invoice date is 400 INVOICE_BOOK_NO_FISCAL_PERIOD (details.invoiceDate): create the fiscal year (POST /fiscal-periods) or change the invoice date. Fix the cause and send again with a new Idempotency-Key (a 4xx is cached under the old one).',
+    'The journal entry is posted before the email leaves: a refusal (400 MANDATORY_DIMENSION_MISSING or DIMENSION_VALIDATION_FAILED, a locked period, ...) returns the engine\'s error, the invoice stays in `draft` and no email is sent. An invoice date in the fiscal year right after the latest one, at most three months ahead, creates that year with the booking, unless the latest is the company\'s first, is shorter than twelve months and can be extended. Any other date that no fiscal year covers is 400 INVOICE_BOOK_NO_FISCAL_PERIOD (details.invoiceDate): create the fiscal year (POST /fiscal-periods), extend the first one (PATCH /fiscal-periods/{id}) or change the invoice date. Fix the cause and send again with a new Idempotency-Key (a 4xx is cached under the old one).',
     'Email failure with nothing booked (kontantmetoden, deferred booking, proforma) returns 502 INVOICE_SEND_PROVIDER_FAILED with the invoice back in `draft`; the F-series number stays consumed (same orphan window as :mark-sent). Email failure after the journal entry posted returns 502 INVOICE_SEND_ISSUED_NOT_DELIVERED: the invoice stays issued (`sent`, booked, PDF archived) and must be delivered another way; do not call :send again.',
+    'Both of those mean that no email went out. 502 INVOICE_SEND_UNCONFIRMED means that the provider gave no clear answer, so the customer may already have the invoice: it stays issued (`sent`, details.journal_entry_id when booked), :send refuses it from then on. Ask the customer; if it did not arrive, deliver the PDF another way.',
     'After the email succeeds, archive-link/event failures become warnings on the response.',
     'additional_cc and additional_bcc require the API key user to be an owner or admin of the company.',
     'The deprecated cc response field contains only the first address. Use cc_addresses for the complete CC list.',
@@ -217,6 +222,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       try {
         rawBody = JSON.parse(bodyText)
       } catch {
+        // A body that cannot be read as JSON is the caller's error: answered as a 400.
         return v1ErrorResponseFromCode('VALIDATION_ERROR', ctx.log, {
           requestId: ctx.requestId,
           details: { field: 'body', message: 'Body is not valid JSON.' },
@@ -534,9 +540,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
           would_cc: recipients.cc[0] ?? null,
           would_cc_addresses: recipients.cc,
           would_attach: attachments.value.map((a) => a.file_name),
-          would_create_journal_entry:
-            (!typed.document_type || typed.document_type === 'invoice') &&
-            booksInvoicesOnIssue(settings),
+          would_create_journal_entry: issueBooksDocument(typed, settings),
           accounting_method: settings.accounting_method ?? 'accrual',
           preflight_pdf_render: 'ok',
         },
@@ -809,7 +813,8 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       )
     }
 
-    if (!result.success) {
+    const outcome = sendOutcome(result)
+    if (outcome === 'refused') {
       if (result.trackingWarning) {
         ctx.log.warn('invoices.send: failed delivery snapshot not reconciled', {
           invoiceId,
@@ -830,7 +835,9 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     }
 
     // ── POINT OF NO RETURN ────────────────────────────────────────────
-    // Email has been delivered. Subsequent failures surface as warnings.
+    // The email has left, or may have: with no clear answer from the provider
+    // the invoice stays issued and is finished the same way, and the answer
+    // says so at the end. Subsequent failures surface as warnings.
     if (result.trackingWarning) {
       ctx.log.warn('invoices.send: delivery snapshot not finalized', {
         invoiceId,
@@ -890,6 +897,22 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       warnings.push({
         code: 'EVENT_EMIT_FAILED',
         message: 'invoice.sent event did not reach the bus; downstream subscribers may miss this transition.',
+      })
+    }
+
+    if (outcome === 'unknown') {
+      ctx.log.error('invoices.send: email provider gave no clear answer', new Error(result.error ?? 'unknown'), {
+        invoiceId,
+        companyId: ctx.companyId,
+        deliveryId: result.deliveryId,
+      })
+      return v1ErrorResponseFromCode('INVOICE_SEND_UNCONFIRMED', ctx.log, {
+        requestId: ctx.requestId,
+        details: {
+          status: 'sent',
+          journal_entry_id: journalEntryId,
+          ...(warnings.length > 0 ? { warnings } : {}),
+        },
       })
     }
 

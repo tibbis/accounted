@@ -29,6 +29,13 @@ import { requireWritePermission } from '@/lib/auth/require-write'
 vi.mock('@/lib/salary/invalidate-calculation', async (original) => ({
   ...(await original<typeof import('@/lib/salary/invalidate-calculation')>()),
   invalidateRunCalculation: vi.fn(async () => null),
+  invalidateRunCalculationAgain: vi.fn(async () => undefined),
+}))
+
+// The attest of utlägg has its own suites (lib/salary/__tests__/expense-claim-lines.test.ts,
+// lib/supplier-invoices/__tests__/expense-claim-attest.test.ts): here no claim waits for it.
+vi.mock('@/lib/composition/payment-attest-gate', () => ({
+  PAYMENT_ATTEST_GATE: { blockedExpenseClaimIds: vi.fn(async () => new Set<string>()), expenseClaimLinksByServer: vi.fn(async () => false) },
 }))
 
 const mockUser = { id: 'user-1', email: 'test@test.se' }
@@ -104,6 +111,7 @@ describe('POST /api/salary/runs/[id]/employees/[employeeId]/expense-claims', () 
         ],
       },
       { data: [] }, // nothing scheduled elsewhere
+      { data: [] }, // in no bank payment
       { data: [{ id: 'li-1', source_expense_claim_id: 'c-a', amount: 250.5 }] },
     ])
 

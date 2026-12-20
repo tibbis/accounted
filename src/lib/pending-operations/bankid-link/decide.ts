@@ -6,10 +6,11 @@
  * poll that sees the signing complete is the one that decides.
  *
  * The link alone grants nothing. The poll that sees a completed signature:
- *   1. checks that it binds this link, this proposal, this decision, the
- *      invoice, its supplier and both accounts as they are now (./subject.ts),
- *      so a signature made while anything changed decides nothing (checked
- *      again just before the commit);
+ *   1. checks that it binds this link, this proposal, this decision and
+ *      what it decides as it is now (./subject.ts: the invoice, its supplier
+ *      and both accounts; or each payment's payee, account, amount, paying
+ *      account and day), so a signature made while anything changed decides
+ *      nothing (checked again just before the commit);
  *   2. finds the person's own account by the personnummer hash of their
  *      BankID login (bankid_identities, a proven address), in the app: the
  *      personnummer is never logged or answered, and kept in no field of its
@@ -28,10 +29,8 @@
  */
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { hashPersonalNumber } from '@/lib/auth/bankid'
-import { isBookkeepingWriterRole } from '@/lib/auth/invoicer-role'
 import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
-import { readLiveMembership } from '@/lib/company/company-access'
-import { isMembershipActive } from '@/lib/entitlements/multi-user'
+import { approvalStanding } from '@/lib/pending-operations/approval-standing'
 import { maskPersonnummer } from '@/lib/invariants/personal-number-shape'
 import type { Logger } from '@/lib/logger'
 import type { OperationOutcome } from '@/lib/operations/types'
@@ -41,6 +40,7 @@ import type { PendingOperation } from '@/types'
 import { commitPendingOperation } from '../commit'
 import { recordAppApproval } from '../record-app-approval'
 import { rejectPendingOperations } from '../reject'
+import { BANKID_LINK_REJECTION_REASON } from '../rejection-categories'
 import { bankIdLinkExpired, type BankIdLinkDecision, type BankIdLinkRow } from './links'
 import { decisionPayload, decisionVisibleText, loadDecisionSubject, settledOutcome } from './subject'
 
@@ -50,9 +50,6 @@ type Failure = Extract<OperationOutcome<never>, { ok: false }>
 const POLL_LEASE_MS = 10_000
 /** Two starts this close are one click twice: the second is refused. */
 const START_COOLDOWN_MS = 3_000
-
-/** The rejection reason the proposal records (pending_operations.rejection_reason). */
-const REJECTION_REASON = 'Avvisat med BankID.'
 
 export interface BankIdLinkScope {
   service: SupabaseClient
@@ -92,22 +89,6 @@ export async function accountForBankId(service: SupabaseClient, personalNumber: 
   const row = data as { user_id: string; email_verified_at: string | null } | null
   // A signup whose address was never proven signs nobody in: it is nobody here either.
   return row?.user_id && row.email_verified_at ? row.user_id : null
-}
-
-export type ApprovalStanding = 'may_approve' | 'not_member' | 'read_only' | 'dormant'
-
-/**
- * Whether this person may approve a proposal of the company in Accounted
- * today: a membership of a company that is not archived, a role that keeps
- * the books (a viewer reads, an invoicer invoices), and a seat that is not
- * dormant. The same gates the app's approval route passes.
- */
-export async function approvalStanding(service: SupabaseClient, companyId: string, userId: string): Promise<ApprovalStanding> {
-  const membership = await readLiveMembership(service, userId, companyId)
-  if (!membership) return 'not_member'
-  if (!isBookkeepingWriterRole(membership.role)) return 'read_only'
-  if (!(await isMembershipActive(service, companyId, membership.role))) return 'dormant'
-  return 'may_approve'
 }
 
 /**
@@ -215,9 +196,9 @@ type Decided = { outcome: 'committed' | 'rejected' | 'refused'; code: string | n
 
 /**
  * Approve the proposal as the person: the app's single approval, its approval
- * record with BankID as the way. The proposal is read again first: when the
- * invoice, its supplier or an account is no longer what the signature binds
- * (`signedPayload`), nothing is approved.
+ * record with BankID as the way. The proposal is read again first: when what
+ * it decides (the invoice, its supplier and accounts, or the payments) is no
+ * longer what the signature binds (`signedPayload`), nothing is approved.
  */
 async function approveAsPerson(scope: BankIdLinkScope, userId: string, signedPayload: string): Promise<Decided> {
   const { service, link, log } = scope
@@ -264,7 +245,7 @@ async function rejectAsPerson(scope: BankIdLinkScope, userId: string): Promise<D
       companyId: link.company_id,
       ids: [link.pending_operation_id],
       category: 'other',
-      reason: REJECTION_REASON,
+      reason: BANKID_LINK_REJECTION_REASON,
       actor: { userId, type: 'user' },
       channel: 'bankid_link',
     }),
@@ -414,7 +395,8 @@ export async function pollBankIdLinkDecision(scope: BankIdLinkScope, now: number
 
 /** How the proposal ended when deciding it threw: read from its status, never assumed. */
 async function outcomeAfterFailure(service: SupabaseClient, link: BankIdLinkRow, decision: BankIdLinkDecision): Promise<Decided> {
-  const { data } = await service.from('pending_operations').select('status').eq('id', link.pending_operation_id).maybeSingle()
+  const { data, error } = await service.from('pending_operations').select('status').eq('id', link.pending_operation_id).maybeSingle()
+  if (error) return { outcome: 'refused', code: 'INTERNAL_ERROR' }
   const status = (data as { status?: string } | null)?.status
   if (decision === 'approve' && status === 'committed') return { outcome: 'committed', code: null }
   if (decision === 'reject' && status === 'rejected') return { outcome: 'rejected', code: null }

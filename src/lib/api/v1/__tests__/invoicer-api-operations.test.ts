@@ -53,6 +53,7 @@ import { POST as cancel } from '@/app/api/v1/companies/[companyId]/invoices/[id]
 import { GET as peppolReadiness } from '@/app/api/v1/companies/[companyId]/invoices/[id]/peppol/route'
 import { GET as peppolDeliveries } from '@/app/api/v1/companies/[companyId]/invoices/[id]/peppol/deliveries/route'
 import { POST as sendPeppol } from '@/app/api/v1/companies/[companyId]/invoices/[id]/send-peppol/route'
+import { POST as sendDigitalMailbox } from '@/app/api/v1/companies/[companyId]/invoices/[id]/send-digital-mailbox/route'
 import { GET as latePaymentInterest } from '@/app/api/v1/companies/[companyId]/invoices/late-payment-interest/route'
 import {
   GET as listRecurring,
@@ -101,6 +102,7 @@ const HANDLERS: Record<string, Handler> = {
   'invoices.peppol-readiness': peppolReadiness as Handler,
   'invoices.peppol-deliveries': peppolDeliveries as Handler,
   'invoices.send-peppol': sendPeppol as Handler,
+  'invoices.send-digital-mailbox': sendDigitalMailbox as Handler,
   'invoices.late-payment-interest.get': latePaymentInterest as Handler,
   'recurring-invoice-schedules.list': listRecurring as Handler,
   'recurring-invoice-schedules.create': createRecurring as Handler,
@@ -386,6 +388,7 @@ describe("the v1 endpoints the role's scopes reach", () => {
         // refused in the handler: mark-sent's paid_at_issue
         // (roleMayIssueInvoicePaid), create's is_self_billed and
         // link-credit-note's journal_entry_id (INVOICER_API_INPUT_ROUTES).
+        'articles.create',
         'articles.list',
         'customers.bulk-create',
         'customers.create',

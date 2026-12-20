@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import type { AbsenceType } from './absence-types'
 import type { PayrollConfig } from './payroll-config'
 import { daysBetweenIso } from '@/lib/dates/iso'
-import { roundOre } from '@/lib/money'
+import { multiplyDivideOre, multiplyOre, roundOre } from '@/lib/money'
 import type { SalaryCalculationPolicy } from './calculation-policy'
 import { calendarLeaveDeduction } from './calendar-leave'
 import { payslipLineFlags, type PayslipLineFlags } from './line-item-roles'
@@ -9,6 +10,7 @@ import { scheduledHoursPerDay } from './work-schedule'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { isSwedishHolidayISO } from '@/lib/tax/swedish-holidays'
 import { CALENDAR_PRICED_ABSENCE_TYPES, FRANVARO_ABSENCE_TYPES } from './late-days'
+import { vacationWeekDates, type VacationWeekRow } from './register-vacation-days'
 
 /**
  * Derive payroll line items from per-day absence records.
@@ -113,16 +115,6 @@ import { CALENDAR_PRICED_ABSENCE_TYPES, FRANVARO_ABSENCE_TYPES } from './late-da
  * prices parental leave, unpaid leave and sick day 15+ per calendar day once
  * an episode exceeds five working days (lib/salary/calendar-leave.ts).
  */
-
-export type AbsenceType =
-  | 'sick'
-  | 'vab'
-  | 'parental'
-  | 'pregnancy'
-  | 'care_relative'
-  | 'study'
-  | 'unpaid_leave'
-  | 'other_leave'
 
 export interface AbsenceDay {
   absence_date: string // YYYY-MM-DD
@@ -385,7 +377,7 @@ export function calculateVabDeduction(
   totalVabDaysThisYear: number = 0,
   dailyDivisor: number = 21
 ): { deduction: number; semesterGrundande: boolean; steps: AbsenceStep[] } {
-  const r = (x: number) => Math.round(x * 100) / 100
+  const r = (x: number) => roundOre(x)
   const dailyRate = r(monthlySalary / dailyDivisor)
   const deduction = r(dailyRate * vabDays)
   const semesterGrundande = totalVabDaysThisYear + vabDays <= 120
@@ -413,7 +405,7 @@ export function calculateParentalLeaveDeduction(
   totalParentalDaysThisPregnancy: number = 0,
   dailyDivisor: number = 21
 ): { deduction: number; semesterGrundande: boolean; steps: AbsenceStep[] } {
-  const r = (x: number) => Math.round(x * 100) / 100
+  const r = (x: number) => roundOre(x)
   const dailyRate = r(monthlySalary / dailyDivisor)
   const deduction = r(dailyRate * parentalDays)
   const semesterGrundande = totalParentalDaysThisPregnancy + parentalDays <= 120
@@ -449,8 +441,15 @@ export interface DeriveInput {
    *  how hourly sick pay differs. */
   salaryType?: 'monthly' | 'hourly'
   /** employees.hourly_rate. Required when salaryType is 'hourly' and the
-   *  period has sick rows. */
+   *  period has sick rows, unless amountsUnused. */
   hourlyRate?: number | null
+  /**
+   * The caller reads the counts, the flags, the qualifying hours and how the
+   * rows split at the 120-day cap, never the amounts: a run whose pay lines
+   * are given (external-pay-lines.ts) has its absence money sent. Hourly
+   * sick rows without a timlön then price 0 instead of refusing.
+   */
+  amountsUnused?: boolean
   payrollConfig: PayrollConfig
   /** Absence rows in the pay period being calculated. */
   periodDays: AbsenceDay[]
@@ -512,7 +511,9 @@ export interface DeriveInput {
 export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
   const { monthlySalary, payrollConfig, periodDays } = input
   const lineItems: DerivedLineItem[] = []
-  const r = (x: number) => Math.round(x * 100) / 100
+  const r = (x: number) => roundOre(x)
+  // Day and hour counts on the lines: quantities with two decimals, not money.
+  const roundQuantity = (x: number) => Math.round(x * 100) / 100
   const hoursPerDay =
     typeof input.hoursPerDay === 'number' && Number.isFinite(input.hoursPerDay) && input.hoursPerDay > 0
       ? input.hoursPerDay
@@ -573,7 +574,7 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
   // The timlön of the per-hour conventions (sick_rate and short_leave_rate =
   // annual_hourly): månadslön × 12 / (52 × veckoarbetstid), priced per
   // absent hour.
-  const hourlyRate = r((monthlySalary * 12) / (52 * hoursPerWeek))
+  const hourlyRate = multiplyDivideOre(monthlySalary, 12, 52 * hoursPerWeek)
   const hourlyShortLeave = policy?.short_leave_rate === 'annual_hourly'
   /** A leave deduction priced per working day (dailyAmount), or under
    *  short_leave_rate = annual_hourly per absent hour: the weighted days ×
@@ -621,8 +622,9 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
 
     // Hourly pay prices each sick row by its own hours. Without a timlön or
     // without the hours the sjuklön would silently be 0 kr, so refuse.
-    const hourlyWage = hourlyPay ? Number(input.hourlyRate) : 0
-    if (hourlyPay && !(Number.isFinite(hourlyWage) && hourlyWage > 0)) {
+    const givenWage = hourlyPay ? Number(input.hourlyRate) : 0
+    const hourlyWage = Number.isFinite(givenWage) ? givenWage : 0
+    if (hourlyPay && !input.amountsUnused && !(hourlyWage > 0)) {
       throw new AbsenceInputError(
         'Timlön saknas: sjuklön för en timavlönad beräknas på timlönen. Ange timlön på den anställde och beräkna om.',
       )
@@ -688,12 +690,12 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
     const weeklyRate = r(monthlySalary * 12 / 52 * payrollConfig.sjuklonRate)
     // Hourly pay: a week's sjuklön is 80 % of timlön × the weekly hours.
     const karensAmount = hourlyPay
-      ? r(r(hourlyWage * hoursPerWeek * payrollConfig.sjuklonRate) * payrollConfig.karensavdragFactor)
-      : r(weeklyRate * payrollConfig.karensavdragFactor)
+      ? multiplyOre(r(hourlyWage * hoursPerWeek * payrollConfig.sjuklonRate), payrollConfig.karensavdragFactor)
+      : multiplyOre(weeklyRate, payrollConfig.karensavdragFactor)
     // sick_rate = annual_hourly (Fortnox): the timlön above, priced per
     // absent hour; sjuklön per timme is the 80 % of that, rounded to öre
     // before it is multiplied.
-    const sickHourlyRate = r(hourlyRate * payrollConfig.sjuklonRate)
+    const sickHourlyRate = multiplyOre(hourlyRate, payrollConfig.sjuklonRate)
     /** Pay lost for a number of scheduled days (dagavdrag or timavdrag).
      *  Monthly pay only: an hourly employee's lost hours were never paid. */
     const lostPayFor = (dayCount: number) =>
@@ -795,8 +797,8 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
       // unit the row is priced in.
       lineItems.push({
         item_type: 'sick_day2_14',
-        description: `Sjuklön dag 1-14 (${day2_14Dates} dagar, ${r(day2_14CountTotal)} tim)`,
-        quantity: r(day2_14CountTotal),
+        description: `Sjuklön dag 1-14 (${day2_14Dates} dagar, ${roundQuantity(day2_14CountTotal)} tim)`,
+        quantity: roundQuantity(day2_14CountTotal),
         amount: sickPayFor(day2_14CountTotal),
         // Pay for qualifying days stays out of the base, which gets the
         // hours at full timlön instead (qualifyingAbsenceHours).
@@ -809,8 +811,8 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
         // item_type kept for schema and report compatibility; the row covers
         // days 1-14 since day one also receives sjuklön.
         item_type: 'sick_day2_14',
-        description: `Sjuklön dag 1-14 (${r(day2_14CountTotal)} dagar)`,
-        quantity: r(day2_14CountTotal),
+        description: `Sjuklön dag 1-14 (${roundQuantity(day2_14CountTotal)} dagar)`,
+        quantity: roundQuantity(day2_14CountTotal),
         // Net deduction vs full pay = lostPay - sjuklon (employer pays 80%).
         amount: -r(lostPay - sjuklon),
         // Qualifying sick days: the base keeps the full monthly salary, the
@@ -846,8 +848,8 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
         : r(dailyRate * day15PlusCountTotal)
       lineItems.push({
         item_type: 'sick_day15_plus',
-        description: `Sjukfrånvaro dag 15+ (FK) (${r(day15PlusCountTotal)} dagar)`,
-        quantity: r(day15PlusCountTotal),
+        description: `Sjukfrånvaro dag 15+ (FK) (${roundQuantity(day15PlusCountTotal)} dagar)`,
+        quantity: roundQuantity(day15PlusCountTotal),
         // Employer pays nothing: full daily rate deducted.
         amount: -lostPay,
         ...payslipLineFlags('sick_day15_plus'),
@@ -877,7 +879,7 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
       lineItems.push({
         item_type: 'vab',
         description: `VAB (${priced.length} dagar${vacationBasisSuffix(part.qualifies)})`,
-        quantity: r(vabEquivalentDays),
+        quantity: roundQuantity(vabEquivalentDays),
         amount: -shortLeaveDeduction(vabEquivalentDays, vab.deduction),
         ...payslipLineFlags('vab'),
         is_vacation_basis: !part.qualifies,
@@ -913,7 +915,7 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
       lineItems.push({
         item_type: 'parental_leave',
         description: `Föräldraledighet (${priced.length} dagar${vacationBasisSuffix(part.qualifies)})`,
-        quantity: r(parentalEquivalentDays),
+        quantity: roundQuantity(parentalEquivalentDays),
         amount: -(calendarParental ? calendarParental[idx] : shortLeaveDeduction(parentalEquivalentDays, parental.deduction)),
         ...payslipLineFlags('parental_leave'),
         is_vacation_basis: !part.qualifies,
@@ -939,7 +941,7 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
     lineItems.push({
       item_type: 'unpaid_leave',
       description: `Tjänstledighet utan lön (${unpaidPriced.length} dagar)`,
-      quantity: r(unpaidEquivalentDays),
+      quantity: roundQuantity(unpaidEquivalentDays),
       amount: -deduction,
       ...payslipLineFlags('unpaid_leave'),
     })
@@ -955,7 +957,7 @@ export function deriveAbsenceLineItems(input: DeriveInput): DeriveResult {
     },
     flagFkReporting,
     flagLakarintyg,
-    qualifyingAbsenceHours: r(qualifyingAbsenceHours),
+    qualifyingAbsenceHours: roundQuantity(qualifyingAbsenceHours),
   }
 }
 
@@ -1154,6 +1156,51 @@ export async function loadRunAbsence(
 }
 
 /**
+ * The other rows that counting vacation from the calendar needs, per employee
+ * (register-vacation-days.ts vacationWeekDates): the rest of a week two runs
+ * share, and what an earlier run read on the date of a late day. Which of
+ * them the run itself reads is loadRunAbsence's answer; these only complete
+ * the week. Nobody needs them, no read.
+ */
+export async function loadVacationWeekRows(
+  supabase: SupabaseClient,
+  args: {
+    companyId: string
+    employees: ReadonlyArray<{ id: string; workdaysPerWeek: number | null | undefined }>
+    absence: ReadonlyMap<string, Pick<EmployeeAbsenceRows, 'periodDays' | 'lateDays'>>
+  },
+): Promise<Map<string, VacationWeekRow[]>> {
+  const byEmployee = new Map<string, VacationWeekRow[]>()
+  const datesByEmployee = new Map<string, Set<string>>()
+  for (const employee of args.employees) {
+    const rows = args.absence.get(employee.id)
+    const dates = rows ? vacationWeekDates(rows, employee.workdaysPerWeek) : []
+    if (dates.length > 0) datesByEmployee.set(employee.id, new Set(dates))
+  }
+  if (datesByEmployee.size === 0) return byEmployee
+  const loaded = await fetchAllRows<VacationWeekRow & { employee_id: string }>(({ from, to }) =>
+    supabase
+      .from('salary_absence_days')
+      .select('employee_id, absence_date, absence_type, hours, carried_to_run_id, created_at')
+      .eq('company_id', args.companyId)
+      .in('employee_id', [...datesByEmployee.keys()])
+      .in('absence_date', [...new Set([...datesByEmployee.values()].flatMap((dates) => [...dates]))].sort())
+      // Unique together: a total order for paging.
+      .order('employee_id')
+      .order('absence_date')
+      .order('absence_type')
+      .range(from, to),
+  )
+  for (const { employee_id, ...row } of loaded) {
+    if (!datesByEmployee.get(employee_id)?.has(row.absence_date)) continue
+    const list = byEmployee.get(employee_id)
+    if (list) list.push(row)
+    else byEmployee.set(employee_id, [row])
+  }
+  return byEmployee
+}
+
+/**
  * Why the late days among `rows` cannot be priced as the run's own days, in
  * Swedish for the person running payroll, or null when they can. Two cases
  * the engine has no state for, refused by name rather than priced wrong:
@@ -1233,6 +1280,11 @@ export function deriveEmployeeAbsence(params: {
   salaryType?: 'monthly' | 'hourly'
   /** See DeriveInput.hourlyRate. */
   hourlyRate?: number | null
+  /**
+   * See DeriveInput.amountsUnused. A late day is then no refusal either:
+   * nothing is repriced, the other system sent the money.
+   */
+  amountsUnused?: boolean
   payrollConfig: PayrollConfig
   periodStart: string
   periodEnd: string
@@ -1250,7 +1302,7 @@ export function deriveEmployeeAbsence(params: {
   calculationPolicy?: SalaryCalculationPolicy
 }): DeriveResult {
   const rows = params.rows ?? NO_ABSENCE
-  const lateRefusal = lateAbsenceRefusal(rows, {
+  const lateRefusal = params.amountsUnused ? null : lateAbsenceRefusal(rows, {
     calendarLongLeave: params.calculationPolicy?.long_leave === 'calendar_after_five_workdays',
     workdaysPerWeek: params.workdaysPerWeek,
     noDeduction: params.salaryType === 'hourly' ? 'hourly' : params.monthlySalary > 0 ? null : 'no_salary',
@@ -1260,6 +1312,7 @@ export function deriveEmployeeAbsence(params: {
     monthlySalary: params.monthlySalary,
     salaryType: params.salaryType,
     hourlyRate: params.hourlyRate,
+    amountsUnused: params.amountsUnused,
     payrollConfig: params.payrollConfig,
     periodDays: rows.periodDays,
     lookbackSickDates: rows.lookbackSickDays.map(r => r.absence_date),

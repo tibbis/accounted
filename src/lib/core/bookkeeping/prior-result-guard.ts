@@ -1,6 +1,7 @@
 import { roundOre, ORE_TOLERANCE } from '@/lib/bokslut/rounding'
 import { isAretsResultatAccount } from '@/lib/bookkeeping/bas-data/result-accounts'
-import type { TrialBalanceRow } from '@/types'
+import { formatCurrency } from '@/lib/utils'
+import type { ResultAppropriationPreview, TrialBalanceRow } from '@/types'
 
 /**
  * Year-end guards on the form's "årets resultat" account (aktiebolag 2099,
@@ -103,6 +104,67 @@ export function resultAccountResidual(
 export function overDisposedAmount(overMoved: number, residual: number): number {
   if (overMoved === 0 || residual === 0 || Math.sign(overMoved) !== Math.sign(residual)) return 0
   return Math.abs(residual) < Math.abs(overMoved) ? residual : overMoved
+}
+
+/**
+ * Whether the result account still holds exactly what is left to move of the
+ * prior result: `remaining` (remainingCarry) against `residual`
+ * (resultAccountResidual), both credit-positive. They differ when part of the
+ * result left the account without touching the carry or balanserat resultat (a
+ * dividend booked Dr 2099 / Cr 2898), which movedOffCarry does not count. An
+ * omföring of `remaining` would then move more than is there, and this year's
+ * result would close onto the difference.
+ */
+export function carryStandsOnAccount(remaining: number, residual: number): boolean {
+  return Math.abs(roundOre(remaining - residual)) < ORE_TOLERANCE
+}
+
+/**
+ * What a year's own verifikat booked on the result account, credit-positive:
+ * the ingående balans is left out, and so is the year's result closed onto the
+ * account by hand through 899x (resultAccountResidual). Null when no verifikat
+ * touches the account.
+ */
+export function bookedOnResultAccount(
+  rows: Pick<TrialBalanceRow, 'account_number' | 'period_debit' | 'period_credit'>[],
+  resultAccount: string,
+): number | null {
+  const row = rows.find((r) => r.account_number === resultAccount)
+  if (!row?.period_debit && !row?.period_credit) return null
+  return resultAccountResidual(
+    rows.map((r) => ({
+      account_number: r.account_number,
+      closing_debit: r.period_debit,
+      closing_credit: r.period_credit,
+    })),
+    resultAccount,
+  )
+}
+
+/**
+ * Why the close refuses an omföring the next year's result account will not
+ * hold (ResultAppropriationPreview.mismatch), with the amounts and the way
+ * out; null when it holds it. The way out is the BAS order: the result goes
+ * 2099 to 2098 at year start and is disposed of from there (a dividend 2098 to
+ * 2898), so once the booking goes against the carry account the omföring moves
+ * the right amount (swedish-year-end-closing, closing-process.md, AB equity
+ * flow).
+ */
+export function resultMismatchSentences(
+  omforing: Pick<ResultAppropriationPreview, 'from_account' | 'to_account' | 'amount' | 'mismatch'>,
+): { sv: string; en: string } | null {
+  const { from_account: from, to_account: to, amount, mismatch } = omforing
+  if (!mismatch) return null
+  return {
+    sv:
+      `Bokslutet flyttar ${formatCurrency(amount)} från konto ${from} Årets resultat till ${to} i nästa räkenskapsår, men kontot visar då ${formatCurrency(mismatch.on_account)}. ` +
+      `${formatCurrency(mismatch.booked_directly)} är redan bokfört direkt mot ${from} i det året, till exempel som utdelning. ` +
+      `Rätta den bokningen så att den går mot ${to} i stället för ${from}, och gör sedan bokslutet. Du hittar den i huvudboken för konto ${from}.`,
+    en:
+      `The year-end closing moves ${amount} SEK from account ${from} to ${to} in the next fiscal year, but the account will then show ${mismatch.on_account} SEK. ` +
+      `${mismatch.booked_directly} SEK is already booked straight against ${from} in that year, for example as a dividend. ` +
+      `Correct that voucher so that it goes against ${to} instead of ${from}, then run the closing. It is in the general ledger of account ${from}.`,
+  }
 }
 
 /** One live journal entry in the period, with its lines on the equity accounts. */

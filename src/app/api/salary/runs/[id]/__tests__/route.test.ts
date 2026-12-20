@@ -6,6 +6,7 @@ import {
   parseJsonResponse,
   createMockRouteParams,
 } from '@/tests/helpers'
+import { PAYSLIP_SEND_UNCONFIRMED } from '@/lib/salary/payslips/delivery-status'
 
 // Route path ids are uuids: the route answers its 404 to anything else before it reads.
 const RUN_1 = 'ebdc9458-7643-58fb-bdd9-6b0e8334baa0'
@@ -41,6 +42,7 @@ import { invalidateRunCalculation } from '@/lib/salary/invalidate-calculation'
 vi.mock('@/lib/salary/invalidate-calculation', async (original) => ({
   ...(await original<typeof import('@/lib/salary/invalidate-calculation')>()),
   invalidateRunCalculation: vi.fn(async () => null),
+  invalidateRunCalculationAgain: vi.fn(async () => undefined),
 }))
 
 // ── Test data ────────────────────────────────────────────────
@@ -135,6 +137,57 @@ describe('DELETE /api/salary/runs/[id]', () => {
       ['avgifter_entry_id', null],
       ['vacation_entry_id', null],
     ])
+  })
+
+  it('answers 409 with the registry code when late days carried to the draft refuse its delete', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    vi.mocked(requireAuth).mockResolvedValue({
+      user: mockUser as never,
+      supabase: supabase as never,
+      error: null,
+    })
+
+    enqueueMany([
+      { data: { id: RUN_1, status: 'draft' } }, // salary_runs lookup
+      {
+        data: null,
+        error: {
+          code: '23503',
+          message:
+            'update or delete on table "salary_runs" violates foreign key constraint "salary_absence_days_carried_to_run_fkey" on table "salary_absence_days"',
+          details: null,
+          hint: null,
+        },
+      },
+    ])
+
+    const request = createMockRequest(`/api/salary/runs/${RUN_1}`, { method: 'DELETE' })
+    const response = await DELETE(request, createMockRouteParams({ id: RUN_1 }))
+    const { status, body } = await parseJsonResponse<{ error: { code: string; message: string; details: Record<string, unknown> } }>(response)
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('SALARY_RUN_DELETE_BLOCKED_BY_LATE_DAYS')
+    expect(body.error.message).toContain('sent kända dagar')
+    expect(body.error.details).toMatchObject({ salary_run_id: RUN_1, referenced_by: 'salary_absence_days' })
+  })
+
+  it('still answers 500 for a database failure that is not a refused delete', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    vi.mocked(requireAuth).mockResolvedValue({
+      user: mockUser as never,
+      supabase: supabase as never,
+      error: null,
+    })
+
+    enqueueMany([
+      { data: { id: RUN_1, status: 'draft' } }, // salary_runs lookup
+      { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout', details: null, hint: null } },
+    ])
+
+    const request = createMockRequest(`/api/salary/runs/${RUN_1}`, { method: 'DELETE' })
+    const response = await DELETE(request, createMockRouteParams({ id: RUN_1 }))
+
+    expect(response.status).toBe(500)
   })
 
   it('deletes a draft run and returns success', async () => {
@@ -452,6 +505,28 @@ describe('GET /api/salary/runs/[id] — additive detail fields', () => {
     expect(body.data.payslip_deliveries_summary).toMatchObject({ sent: 0, failed: 0, skipped: 0 })
   })
 
+  it('fails when the payslip deliveries cannot be read, instead of showing none sent', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    authed(supabase)
+
+    enqueueMany([
+      { data: GET_RUN },
+      { data: [] },
+      { data: null }, // settings
+      { data: null }, // no previous booked run
+      { data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } }, // deliveries
+    ])
+
+    const response = await GET(
+      createMockRequest(`/api/salary/runs/${RUN_2}`),
+      createMockRouteParams({ id: RUN_2 }),
+    )
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(response)
+
+    expect(status).toBe(503)
+    expect(body.error.code).toBe('TRANSIENT_ERROR')
+  })
+
   it('returns previous_run null on the first-ever run', async () => {
     const { supabase, enqueueMany } = createQueuedMockSupabase()
     authed(supabase)
@@ -584,6 +659,9 @@ describe('GET /api/salary/runs/[id] — additive detail fields', () => {
           { employee_id: 'emp-1', status: 'sent', sent_at: '2026-07-01T10:00:00Z' },
           { employee_id: 'emp-1', status: 'failed', sent_at: '2026-06-30T10:00:00Z' },
           { employee_id: 'emp-2', status: 'skipped', sent_at: '2026-07-01T10:00:00Z' },
+          // May have arrived, and a refusal: both failed in the table.
+          { employee_id: 'emp-3', status: 'failed', sent_at: '2026-07-01T10:00:00Z', error_message: PAYSLIP_SEND_UNCONFIRMED },
+          { employee_id: 'emp-4', status: 'failed', sent_at: '2026-07-01T10:00:00Z', error_message: 'rejected' },
         ],
       },
     ])
@@ -604,7 +682,8 @@ describe('GET /api/salary/runs/[id] — additive detail fields', () => {
     // Latest attempt per employee: emp-1 sent (failure superseded), emp-2 skipped
     expect(body.data.payslip_deliveries_summary).toMatchObject({
       sent: 1,
-      failed: 0,
+      failed: 2,
+      unconfirmed: 1,
       skipped: 1,
     })
   })

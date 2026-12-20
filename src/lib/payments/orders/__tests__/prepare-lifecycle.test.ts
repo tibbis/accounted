@@ -15,7 +15,7 @@ const mock = vi.hoisted(() => ({ supabase: null as unknown }))
 vi.mock('@/lib/supabase/server', () => ({ createServiceClient: () => mock.supabase }))
 
 import { preparePaymentOrders } from '../prepare'
-import { approvePaymentOrders } from '../lifecycle'
+import { agentMayApprove, approvePaymentOrders } from '../lifecycle'
 
 const COMPANY = 'company-1'
 const ACCOUNT = {
@@ -188,6 +188,25 @@ describe('preparePaymentOrders', () => {
     expect(args.p_orders[0]).not.toHaveProperty('payee_check')
   })
 
+  it('leaves out an invoice due further ahead than the bank takes, and refuses such a day asked for all of them', async () => {
+    db.setTable('supplier_invoices', { data: [invoice('a'), invoice('far', { due_date: '2027-10-15' })] })
+    db.setTable('rpc:create_payment_orders', { data: { ok: true, orders: [{ id: 'order-a', supplier_invoice_id: 'a' }] } })
+    const ask = (executionDate?: string) => preparePaymentOrders(ctx, { supplierInvoiceIds: ['a', 'far'], cashAccountId: 'acct-1', today: '2026-09-30', executionDate })
+
+    expect(await ask('2027-10-15')).toEqual({
+      ok: false,
+      code: 'PAYMENT_DATE_TOO_FAR_AHEAD',
+      details: { execution_date: '2027-10-15', latest_execution_date: '2027-09-30' },
+    })
+    expect(db.findCall('rpc:create_payment_orders', 'rpc')).toBeUndefined()
+
+    const result = await ask()
+    if (!result.ok || result.dryRun) throw new Error('unexpected')
+    expect(result.data.skipped).toEqual([{ supplier_invoice_id: 'far', reason: 'payment_date_too_far_ahead' }])
+    const [args] = db.findCall('rpc:create_payment_orders', 'rpc') as [{ p_orders: Array<Record<string, unknown>> }]
+    expect(args.p_orders.map((o) => o.supplier_invoice_id)).toEqual(['a'])
+  })
+
   it('leaves out an invoice the attest policy still waits on, and keeps the attested one (attest_required)', async () => {
     db.setTable('company_attest_policies', { data: { company_id: COMPANY, enabled: true, threshold_amount: 500, mode: 'any', attesters: ['anna'], preparer_may_attest: false, updated_by: null, updated_at: null } })
     db.setTable('company_settings', { data: { accounting_method: 'accrual' } })
@@ -330,6 +349,17 @@ describe('preparePaymentOrders', () => {
     expect(result).toMatchObject({ ok: false, code: 'PAYMENT_ORDERS_INELIGIBLE' })
     expect(db.findCall('rpc:create_payment_orders', 'rpc')).toBeUndefined()
   })
+
+  it.each(['supplier_payment_batch_items', 'payment_orders'])(
+    'proposes nothing when %s cannot be read: the dry run never meets the check the database makes',
+    async (table) => {
+      db.setTable('supplier_invoices', { data: [invoice('a')] })
+      db.setTable(table, { error: { message: 'canceling statement due to statement timeout' } })
+      await expect(
+        preparePaymentOrders(ctx, { supplierInvoiceIds: ['a'], cashAccountId: 'acct-1', today: '2026-09-30', dryRun: true }),
+      ).rejects.toMatchObject({ message: 'canceling statement due to statement timeout' })
+    },
+  )
 
   it('replaces a draft nobody approved instead of refusing the invoice', async () => {
     db.setTable('supplier_invoices', { data: [invoice('a')] })
@@ -497,6 +527,16 @@ describe('preparePaymentOrders', () => {
   })
 })
 
+describe('agentMayApprove', () => {
+  it('lets an agent approve an account paid before, which a skattekonto order is from the start, and nothing a person has not checked', () => {
+    expect(agentMayApprove({ payee_check: 'known' })).toBe(true)
+    expect(agentMayApprove({ payee_check: 'new' })).toBe(false)
+    expect(agentMayApprove({ payee_check: 'changed' })).toBe(false)
+    // An employee account no salary has gone to yet: an agent may stage a change of the employee card.
+    expect(agentMayApprove({ payee_check: 'unchecked' })).toBe(false)
+  })
+})
+
 describe('approvePaymentOrders', () => {
   it('requires each invoice with a changed or new account to be confirmed, one by one', async () => {
     db.setTable('payment_orders', {
@@ -554,6 +594,105 @@ describe('approvePaymentOrders', () => {
     // The key's user stays the approver on record.
     const [patch] = db.findCall('payment_orders', 'update') as [Record<string, unknown>]
     expect(patch).toMatchObject({ status: 'approved', approved_by: 'user-1' })
+  })
+
+  it('refuses a staged approval whose order changed after it was pinned, before anything is written, and approves one that did not', async () => {
+    const row = {
+      id: 'k1', status: 'draft', payee_check: 'known', payee_source: 'skatteverket', supplier_invoice_id: null, purpose: 'skattekonto',
+      amount: 52000, currency: 'SEK', cash_account_id: 'acc-1', requested_execution_date: '2099-01-12',
+    }
+    // Staged at 10 000 kr; the AGI due the same day was added to the draft before the approval.
+    const pin = { payment_order_id: 'k1', amount: 10000, currency: 'SEK', cash_account_id: 'acc-1', requested_execution_date: '2099-01-12' }
+    db.setTable('payment_orders', { data: [row] })
+    expect(await approvePaymentOrders(ctx, { orderIds: ['k1'], byAgent: true, expected: [pin] })).toMatchObject({
+      ok: false,
+      code: 'PAYMENT_ORDERS_CHANGED_SINCE_STAGED',
+      details: { orders: [{ id: 'k1', amount: 52000, currency: 'SEK', cash_account_id: 'acc-1', requested_execution_date: '2099-01-12' }] },
+    })
+    // An order the pins leave out is refused too.
+    expect(await approvePaymentOrders(ctx, { orderIds: ['k1'], byAgent: true, expected: [] })).toMatchObject({ ok: false, code: 'PAYMENT_ORDERS_CHANGED_SINCE_STAGED' })
+    expect(db.findCalls('payment_orders', 'update')).toHaveLength(0)
+    expect(db.findCalls('payment_order_events', 'insert')).toHaveLength(0)
+
+    db.setTable('payment_orders', [{ data: [row] }, { data: [{ id: 'k1' }] }])
+    expect(await approvePaymentOrders(ctx, { orderIds: ['k1'], byAgent: true, expected: [{ ...pin, amount: 52000 }] })).toMatchObject({
+      ok: true,
+      data: { approved: ['k1'] },
+    })
+  })
+
+  it('refuses a person\'s staged approval when the invoice, the payee or the account the pin names changed, and approves one that did not', async () => {
+    const row = {
+      id: 'p1', status: 'draft', payee_check: 'new', payee_source: 'invoice', supplier_invoice_id: 'a', purpose: 'supplier',
+      amount: 4200, currency: 'SEK', cash_account_id: 'acc-1', requested_execution_date: '2099-01-12', payee_name: 'Northwind Traders',
+      payee_type: 'bankgiro', payee_bankgiro: '5050-1055', payee_plusgiro: null, payee_clearing: null, payee_account: null, payee_iban: null,
+    }
+    const pin = {
+      payment_order_id: 'p1', amount: 4200, currency: 'SEK', cash_account_id: 'acc-1', requested_execution_date: '2099-01-12',
+      supplier_invoice_id: 'a', payee_name: 'Northwind Traders', payee_account: 'BG 5050-1055',
+    }
+    for (const changed of [
+      { supplier_invoice_id: 'b' },
+      { payee_name: 'Northwind Trading' },
+      { payee_bankgiro: '9020-0007' },
+      { payee_type: 'bank_account', payee_clearing: '3300', payee_account: '1234567' },
+    ]) {
+      db.setTable('payment_orders', { data: [{ ...row, ...changed }] })
+      expect(await approvePaymentOrders(ctx, { orderIds: ['p1'], confirmedPayeeInvoiceIds: ['a', 'b'], expected: [pin] })).toMatchObject({
+        ok: false,
+        code: 'PAYMENT_ORDERS_CHANGED_SINCE_STAGED',
+      })
+    }
+    expect(db.findCalls('payment_orders', 'update')).toHaveLength(0)
+
+    db.setTable('payment_orders', [{ data: [row] }, { data: [{ id: 'p1' }] }])
+    expect(await approvePaymentOrders(ctx, { orderIds: ['p1'], confirmedPayeeInvoiceIds: ['a'], expected: [pin] })).toMatchObject({
+      ok: true,
+      data: { approved: ['p1'] },
+    })
+  })
+
+  it('refuses an agent\'s approval of any order a person has not checked, confirmation or not, and writes nothing', async () => {
+    db.setTable('payment_orders', {
+      data: [
+        { id: 'o1', status: 'draft', payee_check: 'known', payee_source: 'supplier', supplier_invoice_id: 'a' },
+        { id: 'o2', status: 'draft', payee_check: 'new', payee_source: 'invoice', supplier_invoice_id: 'b' },
+        { id: 's1', status: 'draft', payee_check: 'unchecked', payee_source: 'employee', supplier_invoice_id: null },
+      ],
+    })
+    const result = await approvePaymentOrders(ctx, { orderIds: ['o1', 'o2', 's1'], confirmedPayeeInvoiceIds: ['b'], confirmedPayeeOrderIds: ['s1'], byAgent: true })
+    expect(result).toMatchObject({
+      ok: false,
+      code: 'PAYMENT_ORDERS_PAYEE_CONFIRMATION_REQUIRED',
+      details: {
+        orders: [
+          { id: 'o2', supplier_invoice_id: 'b', payee_check: 'new' },
+          { id: 's1', supplier_invoice_id: null, payee_check: 'unchecked' },
+        ],
+      },
+    })
+    expect(db.findCalls('payment_orders', 'update')).toHaveLength(0)
+    expect(db.findCalls('payment_order_events', 'insert')).toHaveLength(0)
+  })
+
+  it('approves an agent\'s known orders, a skattekonto order among them, and links each history row to the proposal it approved', async () => {
+    db.setTable('payment_orders', [
+      {
+        data: [
+          { id: 'o1', status: 'draft', payee_check: 'known', payee_source: 'supplier', supplier_invoice_id: 'a' },
+          { id: 'k1', status: 'draft', payee_check: 'known', payee_source: 'skatteverket', supplier_invoice_id: null },
+        ],
+      },
+      { data: [{ id: 'o1' }, { id: 'k1' }] },
+    ])
+    const result = await approvePaymentOrders({ ...ctx, pendingOperationId: 'pending-9' }, { orderIds: ['o1', 'k1'], byAgent: true })
+    expect(result).toMatchObject({ ok: true, data: { approved: ['o1', 'k1'] } })
+    const [events] = db.findCall('payment_order_events', 'insert') as [Array<Record<string, unknown>>]
+    expect(events).toHaveLength(2)
+    for (const event of events) {
+      expect(event).toMatchObject({ event_type: 'approved', actor_user_id: 'user-1', detail: { pending_operation_id: 'pending-9' } })
+      expect(event.detail).not.toHaveProperty('confirmed_payee')
+    }
   })
 
   it('moves a draft dated on a weekend to the next banking day as it approves, and says so', async () => {

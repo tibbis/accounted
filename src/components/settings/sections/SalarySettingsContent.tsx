@@ -18,6 +18,8 @@ import {
 import { TaxTableStatus } from '@/components/salary/TaxTableStatus'
 import { VacationYearSettings } from '@/components/settings/sections/VacationYearSettings'
 import { ShiftPremiumRulesPanel } from '@/components/salary/premium-rules/ShiftPremiumRulesPanel'
+import { PayTypesPanel } from '@/components/salary/pay-types/PayTypesPanel'
+import { PayCodeMapsPanel } from '@/components/salary/pay-import/PayCodeMapsPanel'
 import { VacationLiabilitySettings } from '@/components/settings/sections/VacationLiabilitySettings'
 import { Switch } from '@/components/ui/switch'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
@@ -50,6 +52,26 @@ function readPolicyFromForm(formData: FormData): SalaryCalculationPolicy {
   }
   return policy as SalaryCalculationPolicy
 }
+
+/**
+ * The company's tjänsteställe (agi_workplace_street, agi_workplace_city):
+ * sent only when it changed, as a pair (both or neither, S_186 and S_187),
+ * so an unrelated save never writes the columns. Empty clears both.
+ */
+function companyWorkplaceUpdates(
+  formData: FormData,
+  stored: { street: string | null; city: string | null },
+): Record<string, string | null> {
+  if (!formData.has('agi_workplace_street')) return {}
+  const street = ((formData.get('agi_workplace_street') as string | null) ?? '').trim() || null
+  const city = ((formData.get('agi_workplace_city') as string | null) ?? '').trim() || null
+  if (street === stored.street && city === stored.city) return {}
+  return { agi_workplace_street: street, agi_workplace_city: city }
+}
+
+
+/** How many days before payday the month's draft run may be created by itself. */
+const AUTO_RUN_DAY_CHOICES = [3, 5, 7, 10, 14] as const
 
 export function SalarySettingsContent() {
   const t = useTranslations('settings_salary')
@@ -104,11 +126,16 @@ export function SalarySettingsContent() {
     ...(settings.salary_calculation_policy ?? {}),
   }
 
+  // The company's tjänsteställe as stored, for the save to send only a change.
+  const storedWorkplace = { street: settings.agi_workplace_street ?? null, city: settings.agi_workplace_city ?? null }
+
   function handleSave(formData: FormData) {
     const payDayRaw = parseInt((formData.get('salary_pay_day') as string) || '25', 10)
     const payDay = Number.isFinite(payDayRaw) ? Math.min(28, Math.max(1, payDayRaw)) : 25
     const paymentFormat = (formData.get('preferred_payment_format') as string) || 'pain001'
     const deviationRaw = formData.get('salary_deviation_period') as string | null
+    const autoRunRaw = parseInt((formData.get('salary_auto_run_days_before') as string) || '', 10)
+    const autoRunDays = Number.isFinite(autoRunRaw) ? Math.min(20, Math.max(1, autoRunRaw)) : null
     const deviationPeriod = deviationRaw === 'previous_month' ? 'previous_month' : 'same_month'
 
     const updates: Record<string, unknown> = {
@@ -119,10 +146,12 @@ export function SalarySettingsContent() {
       salary_payslip_show_breakdown: effectiveShowBreakdown,
       salary_regional_support: effectiveRegionalSupport,
       salary_deviation_period: deviationPeriod,
+      salary_auto_run_days_before: autoRunDays,
       ...employer.updates,
       // All six conventions travel together: the internal settings route
       // stores the object as a whole.
       salary_calculation_policy: readPolicyFromForm(formData),
+      ...companyWorkplaceUpdates(formData, storedWorkplace),
     }
 
     return {
@@ -205,6 +234,22 @@ export function SalarySettingsContent() {
               defaultValue={settings.salary_pay_day ?? 25}
               className="max-w-24 flex-none tabular-nums"
             />
+          </SettingsRow>
+          {/* The month's draft run created by itself before payday
+              (lib/salary/auto-run.ts): off, or so many days ahead. */}
+          <SettingsRow label={t('auto_run_label')} htmlFor="salary_auto_run_days_before" help={t('auto_run_help')}>
+            <SettingsSelect
+              id="salary_auto_run_days_before"
+              name="salary_auto_run_days_before"
+              defaultValue={settings.salary_auto_run_days_before == null ? '' : String(settings.salary_auto_run_days_before)}
+            >
+              <option value="">{t('auto_run_off')}</option>
+              {AUTO_RUN_DAY_CHOICES.map((days) => (
+                <option key={days} value={String(days)}>
+                  {t('auto_run_days', { count: days })}
+                </option>
+              ))}
+            </SettingsSelect>
           </SettingsRow>
           <SettingsRow
             label={t('format_label')}
@@ -305,8 +350,9 @@ export function SalarySettingsContent() {
         </SettingsGroup>
 
         {/* Regionalt stöd (lib/salary/regional-support.ts): the company
-            attests work at a fast driftställe in a stödområde; runs
-            calculated afterwards declare FK471/FK476 and book the avdrag. */}
+            attests a fast driftställe in a stödområde, and the employee page
+            who works there; runs calculated afterwards declare FK471/FK476
+            and book the avdrag. */}
         <SettingsGroup label={t('avgifter_heading')}>
           <SettingsRow label={t('regional_support_label')} help={t('regional_support_help')}>
             <Switch
@@ -317,6 +363,32 @@ export function SalarySettingsContent() {
             />
           </SettingsRow>
         </SettingsGroup>
+
+        {/* The company's tjänsteställe for the arbetsgivardeklaration (fält
+            245 and 246, lib/salary/agi/workplace.ts): the answer for an
+            employee without one of their own. Stated by the company, never
+            assumed. Shown once the row has the columns (migration
+            20261211152913), so a save never sends what the database lacks. */}
+        {'agi_workplace_street' in settings && (
+          <SettingsGroup label={t('agi_workplace_heading')} help={t('agi_workplace_help')}>
+            <SettingsRow label={t('agi_workplace_street_label')} htmlFor="agi_workplace_street">
+              <SettingsInput
+                id="agi_workplace_street"
+                name="agi_workplace_street"
+                defaultValue={settings.agi_workplace_street ?? ''}
+                maxLength={50}
+              />
+            </SettingsRow>
+            <SettingsRow label={t('agi_workplace_city_label')} htmlFor="agi_workplace_city">
+              <SettingsInput
+                id="agi_workplace_city"
+                name="agi_workplace_city"
+                defaultValue={settings.agi_workplace_city ?? ''}
+                maxLength={50}
+              />
+            </SettingsRow>
+          </SettingsGroup>
+        )}
 
         {/* What the employee's copy of the payslip prints (crm#202). The
             employer's own view always prints both sections
@@ -396,6 +468,14 @@ export function SalarySettingsContent() {
       {/* OB and overtime rules: their own list and editor dialog, outside
           the form so the dirty-form save bar never reacts to them. */}
       <ShiftPremiumRulesPanel />
+
+      {/* The company's own pay types (löneartsregister): their own list and
+          dialog, outside the form like the premium rules. */}
+      <PayTypesPanel />
+
+      {/* The codes other systems' files carry, mapped to the pay types by the
+          file import; shown once a file has been read in. */}
+      <PayCodeMapsPanel />
       </>
       ) : null}
     </div>

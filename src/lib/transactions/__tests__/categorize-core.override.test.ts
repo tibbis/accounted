@@ -36,6 +36,7 @@ vi.mock('@/lib/transactions/inbox-underlag', () => ({
 }))
 vi.mock('@/lib/bookkeeping/counterparty-templates', () => ({
   upsertCounterpartyTemplate: vi.fn().mockResolvedValue(undefined),
+  paysLearnedInvoices: vi.fn().mockResolvedValue(false),
 }))
 vi.mock('@/lib/transactions/link-journal-entry', () => ({
   hasLiveJournalEntryLink: vi.fn().mockResolvedValue(false),
@@ -60,7 +61,7 @@ vi.mock('@/lib/api/v1/check-period-lock', () => ({
 
 import { categorizeMatchedTransaction, categorizeTransaction } from '../categorize-core'
 import { saveUserMappingRule } from '@/lib/bookkeeping/mapping-engine'
-import { upsertCounterpartyTemplate } from '@/lib/bookkeeping/counterparty-templates'
+import { paysLearnedInvoices, upsertCounterpartyTemplate } from '@/lib/bookkeeping/counterparty-templates'
 
 const TX_ID = '00000000-0000-4000-8000-0000000000cc'
 
@@ -383,6 +384,28 @@ describe('categorizeMatchedTransaction: accountOverride', () => {
     )
   })
 
+  it.each([
+    ['matched no row', { data: [] }],
+    ['errored', { data: null, error: { code: '42501', message: 'permission denied' } }],
+  ])('names the verifikat that stands when the link %s and the storno failed too', async (_case, link) => {
+    mockReverseOrphanedJE.mockResolvedValue('stands')
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: txRow() })
+    enqueue({ data: [] }) // the gate: no posted verifikat booked from the row (#203)
+    enqueue({ data: settingsRow })
+    enqueue({ data: [] }) // resolveSettlementAccount: no enabled cash accounts -> 1930
+    enqueue({ data: [{ id: 'fp-1' }] })
+    enqueue(link)
+
+    const result = await categorizeMatchedTransaction(supabase as never, 'user-1', 'company-1', TX_ID, { category: 'private' })
+
+    expect(result).toMatchObject({
+      status: 409,
+      errorCode: 'VOUCHER_POSTED_NOT_LINKED',
+      data: { journal_entry_id: 'je-override-1' },
+    })
+  })
+
   it('uses a company-scoped CAS and stornos a concurrent loser', async () => {
     const { supabase, enqueue, calls } = createQueuedMockSupabase()
     enqueue({ data: txRow() })
@@ -463,6 +486,48 @@ describe('categorizeTransaction: an unattended booking', () => {
     expect(findCalls('transactions', 'update')).toContainEqual([expect.objectContaining({ link_basis: 'user_created' })])
     expect(vi.mocked(recordDecisions)).toHaveBeenCalledTimes(1)
     expect(vi.mocked(saveUserMappingRule)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(upsertCounterpartyTemplate)).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('categorizeTransaction: the payment of invoices the counterpart was learned from', () => {
+  async function book(account: string) {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: txRow({ merchant_name: 'ZQXW VRPT' }) })
+    enqueue({ data: [] }) // the gate: no posted verifikat booked from the row (#203)
+    enqueue({ data: settingsRow })
+    enqueue({ data: [] }) // resolveSettlementAccount: no enabled cash accounts -> 1930
+    enqueue({ data: { account_number: account, account_class: Number(account[0]), is_active: true } })
+    enqueue({ data: [{ id: 'fp-1' }] })
+    enqueue({ data: [{ id: TX_ID }] })
+    const outcome = await categorizeTransaction(
+      supabase as never,
+      'user-1',
+      'company-1',
+      TX_ID,
+      { is_business: true, category: 'expense_other', account_override: account, vat_treatment: 'exempt' },
+      { onBooked: 'refuse', invoiceMatchIntercept: false },
+    )
+    expect(outcome.ok).toBe(true)
+  }
+
+  it('books on the payable and teaches neither a rule nor a template', async () => {
+    vi.mocked(paysLearnedInvoices).mockResolvedValueOnce(true)
+    await book('2440')
+    expect(vi.mocked(paysLearnedInvoices)).toHaveBeenCalledWith(expect.anything(), 'company-1', expect.objectContaining({ id: TX_ID }), '2440')
+    expect(vi.mocked(saveUserMappingRule)).not.toHaveBeenCalled()
+    expect(vi.mocked(upsertCounterpartyTemplate)).not.toHaveBeenCalled()
+  })
+
+  it('a payable booked for any other counterpart is learned as before', async () => {
+    await book('2440')
+    expect(vi.mocked(saveUserMappingRule)).toHaveBeenCalledTimes(1)
+    expect(vi.mocked(upsertCounterpartyTemplate)).toHaveBeenCalledTimes(1)
+  })
+
+  it('a booking on any other account never asks', async () => {
+    await book('5410')
+    expect(vi.mocked(paysLearnedInvoices)).not.toHaveBeenCalled()
     expect(vi.mocked(upsertCounterpartyTemplate)).toHaveBeenCalledTimes(1)
   })
 })

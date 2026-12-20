@@ -3,6 +3,7 @@ import {
   ArchiveBoxIcon,
   ArrowPathIcon,
   ArrowTrendingUpIcon,
+  ArrowDownTrayIcon,
   ArrowUpTrayIcon,
   ArrowsRightLeftIcon,
   BanknotesIcon,
@@ -42,6 +43,7 @@ import {
   QueueListIcon,
   ReceiptRefundIcon,
   RectangleGroupIcon,
+  ShieldCheckIcon,
   ShoppingBagIcon,
   ShoppingCartIcon,
   SparklesIcon,
@@ -120,6 +122,10 @@ export interface NavV3SettingsLink {
   href: string
   /** The settings_nav message key of the section the link opens. */
   labelKey: string
+  /** Only where the decision inbox is on (the page then opens inside Att göra). */
+  requiresDecisionInbox?: boolean
+  /** Not where the decision inbox is on. */
+  hiddenWithDecisionInbox?: boolean
 }
 
 export interface NavV3Area {
@@ -167,14 +173,31 @@ export const NAV_V3_AREAS: NavV3Area[] = [
         items: [
           // Hem lists what needs the person (it took over Behöver dig), and counts it.
           { href: '/', module: 'platform', labelKey: 'home', icon: HomeIcon, match: ['/onboarding/books', '/arkiv/granska'] },
+          // Inkorg, where it is switched on: one decision inbox of what the three rows below gather.
+          { href: '/att-gora', module: 'platform', labelKey: 'v3_decision_inbox', icon: InboxIcon, requiresDecisionInbox: true },
           // One list of what waits to be booked, beside the queues it gathers, while the booking screen rolls out.
-          { href: '/att-bokfora', module: 'platform', labelKey: 'v3_to_book', icon: InboxStackIcon, requiresBookingScreen: true },
-          { href: '/pending', module: 'platform', labelKey: 'v3_routine', icon: ArrowPathIcon },
-          { href: '/questions', module: 'platform', labelKey: 'v3_questions', icon: QuestionMarkCircleIcon, requiresCompanyQuestions: true },
+          { href: '/att-bokfora', module: 'platform', labelKey: 'v3_to_book', icon: InboxStackIcon, requiresBookingScreen: true, hiddenWithDecisionInbox: true },
+          { href: '/pending', module: 'platform', labelKey: 'v3_routine', icon: ArrowPathIcon, hiddenWithDecisionInbox: true },
+          {
+            href: '/questions',
+            module: 'platform',
+            labelKey: 'v3_questions',
+            icon: QuestionMarkCircleIcon,
+            requiresCompanyQuestions: true,
+            hiddenWithDecisionInbox: true,
+          },
           { href: '/?vy=gjort', module: 'platform', labelKey: 'v3_done', icon: CheckIcon },
         ],
       },
     ],
+    // Where money and underlag come in from: Källor. Where the decision
+    // inbox is on it opens inside Att göra, beside the Inkorg it fills.
+    settings: [
+      { href: '/att-gora/kallor', labelKey: 'ways_in', requiresDecisionInbox: true },
+      { href: '/settings/ways-in', labelKey: 'ways_in', hiddenWithDecisionInbox: true },
+    ],
+    // Källor inside Att göra lights the area without lighting the Inkorg row above it.
+    owns: ['/att-gora/kallor'],
   },
   {
     id: 'money',
@@ -234,7 +257,8 @@ export const NAV_V3_AREAS: NavV3Area[] = [
     labelKey: 'v2_purchases',
     icon: ShoppingCartIcon,
     rail: 1,
-    create: [{ href: '/supplier-invoices/new', module: 'supplier-invoices', labelKey: 'v3_create_supplier_invoice' }],
+    // The list opens its registration dialog on ?new=1; /supplier-invoices/new only redirects there.
+    create: [{ href: '/supplier-invoices?new=1', module: 'supplier-invoices', labelKey: 'v3_create_supplier_invoice' }],
     groups: [
       {
         items: [
@@ -265,8 +289,11 @@ export const NAV_V3_AREAS: NavV3Area[] = [
       {
         items: [
           // Inkommande is the company's one inbox: the new Inkorg page inside
-          // its rollout, the Underlag workspace outside it. Never both.
-          { href: '/inkorg', module: 'inbox', labelKey: 'v3_incoming', icon: InboxIcon, requiresInkorgV2: true },
+          // its rollout, the Underlag workspace outside it. Never both. Where
+          // the decision inbox is on, Inkorg under Att göra is that inbox
+          // (what waits there, what is handled in Hanterat) and /inkorg leads
+          // there, so the row goes.
+          { href: '/inkorg', module: 'inbox', labelKey: 'v3_incoming', icon: InboxIcon, requiresInkorgV2: true, hiddenWithDecisionInbox: true },
           { href: '/e/general/invoice-inbox', module: 'inbox', labelKey: 'v3_incoming', icon: InboxIcon, hiddenWithInkorgV2: true },
           { href: '/arkiv', module: 'inbox', labelKey: 'v3_archive', icon: ArchiveBoxIcon, requiresArkiv: true },
           { href: '/arkiv/historik', module: 'inbox', labelKey: 'arkiv_history', icon: ClockIcon, requiresArkiv: true },
@@ -274,10 +301,8 @@ export const NAV_V3_AREAS: NavV3Area[] = [
         ],
       },
     ],
-    settings: [
-      { href: '/settings/mail', labelKey: 'mail' },
-      { href: '/settings/whatsapp', labelKey: 'whatsapp' },
-    ],
+    // Vägar in holds every door, Gmail and WhatsApp included.
+    settings: [{ href: '/settings/ways-in', labelKey: 'ways_in' }],
   },
   {
     id: 'ledger',
@@ -305,6 +330,7 @@ export const NAV_V3_AREAS: NavV3Area[] = [
             match: ['/reports/ink2-declaration', '/reports/ne-declaration', '/reports/ink3-declaration'],
           },
           { href: '/import', module: 'import', labelKey: 'v3_import', icon: ArrowUpTrayIcon },
+          { href: '/export', module: 'import', labelKey: 'v3_export', icon: ArrowDownTrayIcon },
         ],
       },
     ],
@@ -341,10 +367,13 @@ export const NAV_V3_AREAS: NavV3Area[] = [
     groups: [
       {
         items: [
+          // Nyckeltal first, so the area opens on the company's overview
+          // (result, cash, what is owed both ways, VAT), each figure linking
+          // to the report it comes from.
+          { href: '/kpi', module: 'ledger', labelKey: 'kpi', icon: ArrowTrendingUpIcon },
           { href: '/reports/resultatrapport', module: 'ledger', labelKey: 'v3_report_result', icon: ChartBarIcon },
           { href: '/reports/balansrapport', module: 'ledger', labelKey: 'v3_report_balance', icon: TableCellsIcon },
           { href: '/reports/huvudbok', module: 'ledger', labelKey: 'v3_report_ledger', icon: BookOpenIcon },
-          { href: '/kpi', module: 'ledger', labelKey: 'kpi', icon: ArrowTrendingUpIcon },
           { href: '/budget', module: 'ledger', labelKey: 'budget', icon: CalculatorIcon },
           { href: '/reports', module: 'ledger', labelKey: 'v3_more_reports', icon: DocumentChartBarIcon },
         ],
@@ -363,6 +392,8 @@ export const NAV_V3_AREAS: NavV3Area[] = [
         items: [
           { href: '/salary', module: 'payroll', labelKey: 'v2_salary_runs', icon: BanknotesIcon },
           { href: '/salary/employees', module: 'payroll', labelKey: 'employees', icon: UsersIcon },
+          // The pay-input register: rows a time system's file, the API or an agent sent (lib/salary/pay-inputs.ts).
+          { href: '/salary/pay-inputs', module: 'payroll', labelKey: 'salary_pay_inputs', icon: QueueListIcon },
         ],
       },
     ],
@@ -384,6 +415,8 @@ export const NAV_V3_AREAS: NavV3Area[] = [
       {
         items: [
           { href: '/bolaget', module: 'corporate', labelKey: 'v3_overview', icon: BuildingOfficeIcon, requiresBolagetHub: true },
+          // The group map: the companies and who owns them (lib/commitments/group-map.ts), gated like Avtal.
+          { href: '/bolaget/koncern', module: 'corporate', labelKey: 'v3_group', icon: RectangleGroupIcon, requiresCommitments: true },
           { href: '/parties', module: 'parties', labelKey: 'v2_parties', icon: UsersIcon },
         ],
       },
@@ -496,8 +529,11 @@ export const NAV_V3_AREAS: NavV3Area[] = [
         items: [
           { href: '/byra', module: 'byra', labelKey: 'home', icon: HomeIcon },
           { href: '/clients', module: 'byra', labelKey: 'clients', icon: FolderOpenIcon },
+          { href: '/byra/activity', module: 'byra', labelKey: 'byra_activity', icon: QueueListIcon },
+          { href: '/byra/access', module: 'byra', labelKey: 'byra_access', icon: ShieldCheckIcon, byraManagersOnly: true },
           { href: '/byra/tasks', module: 'byra', labelKey: 'tasks', icon: ClipboardDocumentCheckIcon },
-          { href: '/byra/automations', module: 'byra', labelKey: 'automations', icon: BoltIcon },
+          // No menu shows it until the first automation works; the page keeps its address.
+          { href: '/byra/automations', module: 'byra', labelKey: 'automations', icon: BoltIcon, hidden: true },
           { href: '/byra/kpi', module: 'byra', labelKey: 'kpi', icon: ArrowTrendingUpIcon },
         ],
       },
@@ -545,6 +581,9 @@ export function gateAreas(areas: NavV3Area[], passes: (item: NavGateFlags) => bo
   return areas.map((area) => ({
     ...area,
     create: area.create?.filter(passes).slice(0, 1),
+    settings: area.settings?.filter((link) =>
+      passes({ href: link.href, module: 'platform', requiresDecisionInbox: link.requiresDecisionInbox, hiddenWithDecisionInbox: link.hiddenWithDecisionInbox }),
+    ),
     groups: area.groups
       .map((g) => ({ ...g, items: g.items.filter(passes) }))
       .filter((g) => g.items.length > 0),

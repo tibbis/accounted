@@ -6,6 +6,7 @@ import {
   categorizeArgsFor,
   categorizeBodyFor,
   proposalFromTemplate,
+  readFitsBox,
   slateAccount,
   whyKeyFor,
   whyTextSv,
@@ -43,6 +44,48 @@ describe('accountProposal', () => {
     const p = accountProposal({ id: 'account:3001', source: 'manual', account: '3001', label: 'Försäljning', category: 'income_services', vat_treatment: 'standard_25', amount: 1000 })
     expect(businessAccount(p)).toBe('3001')
     expect(p.credit_account).toBe('3001')
+  })
+})
+
+describe('a transfer between two own accounts', () => {
+  const aside = (over: Partial<BookingProposal> = {}): BookingProposal => ({
+    template_id: 'counterparty:t1',
+    source: 'counterparty',
+    booking: { kind: 'counterparty', counterparty_template_id: 't1' },
+    name_sv: 'Buffert',
+    name_en: 'Buffert',
+    group: 'counterparty',
+    debit_account: '1935',
+    credit_account: '1930',
+    transfer_account: '1935',
+    confidence: 0.8,
+    description_sv: '',
+    risk_level: 'LOW',
+    requires_review: false,
+    ...over,
+  })
+
+  it('is booked on the other account, never the row\'s own, whichever leg it is', () => {
+    expect(businessAccount(aside())).toBe('1935')
+    expect(slateAccount(aside())).toBe('1935')
+    expect(categorizeArgsFor(aside())).toMatchObject({ account_override: '1935', vat_treatment: 'exempt' })
+    const back = aside({ debit_account: '1930', credit_account: '1935' })
+    expect(businessAccount(back)).toBe('1935')
+    expect(categorizeArgsFor(back, undefined)).toMatchObject({ account_override: '1935' })
+  })
+
+  it('an account booking says so when its account is a bank account, and not otherwise', () => {
+    const own = (account: string, amount: number) =>
+      accountProposal({ id: 'x', source: 'precedent', account, label: 'x', category: 'expense_other', vat_treatment: 'exempt', amount })
+    expect(own('1935', -100).transfer_account).toBe('1935')
+    expect(businessAccount(own('1935', -100))).toBe('1935')
+    expect(businessAccount(own('1935', 100))).toBe('1935')
+    expect(own('6110', -100)).not.toHaveProperty('transfer_account')
+  })
+
+  it('the person\'s own account takes its place', () => {
+    expect(businessAccount(withAccount(aside(), '6110', 'standard_25', -100))).toBe('6110')
+    expect(businessAccount(withAccount(aside(), '1940', 'exempt', -100))).toBe('1940')
   })
 })
 
@@ -244,6 +287,17 @@ describe('the basis box of a reverse charge in the review', () => {
   })
 })
 
+describe('readFitsBox: where the seller is against the box booked', () => {
+  it('a seller in another EU country fits goods and services, one outside the EU only ruta 22', () => {
+    expect(readFitsBox('eu_services', 'eu_goods')).toBe(true)
+    expect(readFitsBox('eu_services', 'eu_services')).toBe(true)
+    expect(readFitsBox('eu_services', 'non_eu_services')).toBe(false)
+    expect(readFitsBox('non_eu_services', 'non_eu_services')).toBe(true)
+    expect(readFitsBox('non_eu_services', 'eu_goods')).toBe(false)
+    expect(readFitsBox('non_eu_services', 'eu_services')).toBe(false)
+  })
+})
+
 describe('categorizeBodyFor', () => {
   it('sends a template by id', () => {
     expect(categorizeBodyFor(proposalFromTemplate(mobile, 'catalog'), { dimensions: { '1': 'KS01' } })).toEqual({
@@ -309,6 +363,37 @@ describe('categorizeArgsFor', () => {
   it('spells the box a catalog template books, so an agent books a non-EU template in ruta 22 (accounted#37)', () => {
     expect(categorizeArgsFor(proposalFromTemplate(getTemplateById('it_saas_non_eu')!, 'catalog'))?.vat_treatment).toBe('reverse_charge_non_eu_services')
     expect(categorizeArgsFor(proposalFromTemplate(getTemplateById('it_saas_eu')!, 'catalog'))?.vat_treatment).toBe('reverse_charge')
+  })
+  // Leasing or hiring a personbil: half the moms is ingående moms (ML 2023:200
+  // 13 kap. 22 §). The tool's account and rate would book all of it, so the
+  // arguments state the half as vat_amount, and book what the template books.
+  it('states the deductible half of a personbil hire template as vat_amount, so an agent books what the app books', () => {
+    const leasing = proposalFromTemplate(getTemplateById('vehicle_leasing')!, 'catalog')
+    const args = categorizeArgsFor(leasing, 'aktiebolag', undefined, { amount: -1250.05, vatRegistered: true })
+    expect(args).toMatchObject({ account_override: '5615', vat_treatment: 'standard_25', vat_amount: 125.01, proposal_id: 'vehicle_leasing' })
+
+    const tx = { amount: -1250.05, currency: 'SEK', amount_sek: null, exchange_rate: null, description: 'Leasing' } as unknown as Transaction
+    const booked = buildMappingResultFromCategory(args!.category, tx, true, 'aktiebolag', 'standard_25', args!.vat_amount, true)
+    expect(booked.vat_lines).toEqual([expect.objectContaining({ account_number: '2641', debit_amount: 125.01 })])
+
+    expect(categorizeArgsFor(proposalFromTemplate(getTemplateById('vehicle_rental')!, 'catalog'), 'aktiebolag', undefined, { amount: -1000, vatRegistered: null })?.vat_amount).toBe(100)
+  })
+  it('states no vat_amount for a company that is not VAT-registered, money in, or a template that deducts all its moms', () => {
+    const leasing = proposalFromTemplate(getTemplateById('vehicle_leasing')!, 'catalog')
+    expect(categorizeArgsFor(leasing, 'aktiebolag', undefined, { amount: -1250, vatRegistered: false })).not.toHaveProperty('vat_amount')
+    expect(categorizeArgsFor(leasing, 'aktiebolag', undefined, { amount: 1250, vatRegistered: true })).not.toHaveProperty('vat_amount')
+    expect(categorizeArgsFor(leasing, 'aktiebolag')).not.toHaveProperty('vat_amount')
+    expect(categorizeArgsFor(proposalFromTemplate(mobile, 'catalog'), 'aktiebolag', undefined, { amount: -1250, vatRegistered: true })).not.toHaveProperty('vat_amount')
+  })
+  it('hands no arguments for a personbil hire when the VAT registration could not be read', () => {
+    const leasing = proposalFromTemplate(getTemplateById('vehicle_leasing')!, 'catalog')
+    expect(categorizeArgsFor(leasing, 'aktiebolag', undefined, { amount: -1250, vatRegistered: undefined })).toBeNull()
+    expect(categorizeArgsFor(proposalFromTemplate(mobile, 'catalog'), 'aktiebolag', undefined, { amount: -1250, vatRegistered: undefined })).toMatchObject({ vat_treatment: 'standard_25' })
+  })
+  it('books a personbil hire whose half rounds to no öre without moms, never at the whole rate', () => {
+    const args = categorizeArgsFor(proposalFromTemplate(getTemplateById('vehicle_rental')!, 'catalog'), 'aktiebolag', undefined, { amount: -0.02, vatRegistered: true })
+    expect(args).toMatchObject({ account_override: '5820', vat_treatment: 'exempt' })
+    expect(args).not.toHaveProperty('vat_amount')
   })
 })
 

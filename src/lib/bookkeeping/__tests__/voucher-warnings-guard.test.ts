@@ -4,7 +4,7 @@
  * lib/composition/voucher-block-warnings.ts). The plausibility and duplicate
  * halves have their own tests.
  */
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { Logger } from '@/lib/logger'
 
@@ -14,7 +14,7 @@ vi.mock('@/lib/composition/voucher-block-warnings', () => ({
 }))
 vi.mock('../voucher-duplicate-check', () => ({ detectVoucherDuplicates: vi.fn().mockResolvedValue([]) }))
 
-import { runVoucherWarningsGuard } from '../voucher-warnings-guard'
+import { confirmVoucherWarnings, runVoucherWarningsGuard } from '../voucher-warnings-guard'
 
 const supabase = {} as SupabaseClient
 const log = { warn: vi.fn(), error: vi.fn(), info: vi.fn() } as unknown as Logger
@@ -100,5 +100,67 @@ describe('runVoucherWarningsGuard: the blocks\' warnings', () => {
     if (!halfConfirmed.ok) {
       expect(halfConfirmed.details.warnings.map((w) => w.code)).toEqual(['REVERSE_CHARGE_ONE_SIDED', 'VAT_PERIOD_ALREADY_FILED'])
     }
+  })
+})
+
+describe('runVoucherWarningsGuard: a date ahead and a personbil lease with all its moms', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-12-14T11:00:00Z'))
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  const leased = [
+    { account_number: '5615', debit_amount: 1000, credit_amount: 0 },
+    { account_number: '2641', debit_amount: 250, credit_amount: 0 },
+    { account_number: '2440', debit_amount: 0, credit_amount: 1250 },
+  ]
+
+  it('asks the person to confirm both, then passes them on as acknowledged', async () => {
+    const input = { entry_date: '2027-01-20', description: 'Billeasing', lines: leased }
+
+    const refused = await runVoucherWarningsGuard(supabase, 'c-1', input, log)
+    expect(refused.ok).toBe(false)
+    if (!refused.ok) expect(refused.details.warnings.map((w) => w.code)).toEqual(['PERSONBIL_VAT_ABOVE_HALF', 'VOUCHER_DATED_AHEAD'])
+
+    const confirmed = await runVoucherWarningsGuard(supabase, 'c-1', input, log, {
+      acknowledged: ['PERSONBIL_VAT_ABOVE_HALF', 'VOUCHER_DATED_AHEAD'],
+    })
+    expect(confirmed.ok).toBe(true)
+  })
+
+  it('leaves both to a door that posts without a person (personAdvice false)', async () => {
+    const result = await runVoucherWarningsGuard(supabase, 'c-1', { entry_date: '2027-01-20', description: 'Billeasing', lines: leased }, log, {
+      personAdvice: false,
+    })
+    expect(result).toEqual({ ok: true, acknowledged: [] })
+  })
+
+  it('does not ask again about a rättelse on its original\'s date ahead', async () => {
+    const replaces = { entry_date: '2026-12-31', lines }
+    const result = await runVoucherWarningsGuard(supabase, 'c-1', { entry_date: '', description: '', lines, replaces }, log, {
+      checkDuplicates: false,
+    })
+    expect(result).toEqual({ ok: true, acknowledged: [] })
+  })
+})
+
+// A door with no typed lines judges its own warning (a date after today on a
+// bank row, a samlingsverifikat or a rättelse) and asks it the same way.
+describe('confirmVoucherWarnings', () => {
+  it('refuses until every judged warning is acknowledged, then passes them on', () => {
+    expect(confirmVoucherWarnings([FILED, null])).toEqual({
+      ok: false,
+      code: 'VOUCHER_NEEDS_CONFIRMATION',
+      details: { warnings: [FILED] },
+    })
+    expect(confirmVoucherWarnings([FILED], ['INPUT_VAT_ABOVE_RATE'])).toMatchObject({ ok: false })
+    expect(confirmVoucherWarnings([FILED], ['VAT_PERIOD_ALREADY_FILED'])).toEqual({ ok: true, acknowledged: [FILED] })
+  })
+
+  it('passes with nothing acknowledged when nothing was judged', () => {
+    expect(confirmVoucherWarnings([null, undefined], ['VOUCHER_DATED_AHEAD'])).toEqual({ ok: true, acknowledged: [] })
   })
 })

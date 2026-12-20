@@ -36,9 +36,11 @@ export const SE_ENSKILD_FIRMA: LegalFormProfile = {
   },
   filings: {
     incomeReturn: 'NE',
+    incomeReturnDependsOnIncome: false,
     booksCurrentTax: false,
     corporateTaxDispositions: false,
     arsredovisning: false,
+    eflArsredovisning: false,
     frameworks: ['K1'],
     ixbrl: false,
     k3Document: false,
@@ -48,5 +50,6 @@ export const SE_ENSKILD_FIRMA: LegalFormProfile = {
     cashFlowStatement: null,
     housingKeyRatios: false,
   },
+  payroll: { sportsCompensation: false },
   glossary: { entity: 'firman', owner: 'Ägare', meeting: null },
 }

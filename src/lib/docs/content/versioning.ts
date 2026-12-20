@@ -98,7 +98,7 @@ In an agent loop, generate the key once at the *start* of an attempt and reuse i
 
 Every state-changing endpoint that supports dry-run (\`x-dry-run-supported: true\` in the OpenAPI spec) accepts \`?dry_run=true\` query param **or** \`X-Dry-Run: true\` header. The endpoint executes its full validation pipeline (Zod, business rules, period-lock checks, VAT-rate compatibility, cross-tenant guards, ...) but does NOT commit. A dry-run always returns **HTTP 200** with the \`X-Dry-Run: true\` response header, never the resource's normal success status (201, 204). The body wraps a preview, not the resource itself:
 
-A write without \`x-dry-run-supported\` refuses the flag with \`400 VALIDATION_ERROR\` (\`details.field\` is \`dry_run\`) and runs nothing, so a request sent as a preview never commits. Period lock, close and year-end, bank and SIE imports, match-invoice, generate-agi, document upload, the approval of a pending operation and the webhook test, verify and rotate-secret verbs have no dry run; each reference page says so.
+A write without \`x-dry-run-supported\` refuses the flag with \`400 VALIDATION_ERROR\` (\`details.field\` is \`dry_run\`) and runs nothing, so a request sent as a preview never commits. Period lock, close and year-end, bank file imports, match-invoice, generate-agi, document upload, the approval of a pending operation and the webhook test, verify and rotate-secret verbs have no dry run; each reference page says so.
 
 - All **local** \`validation_error\` shapes that a real commit would produce surface here (Zod, business rules, period locks, cross-tenant guards). Failures that depend on external providers do **not** surface: dry-run skips them (see below), so a VIES/BankID/Skatteverket rejection only appears on the real commit.
 - \`data.preview\` holds the would-be record (same shape as the success response).
@@ -162,7 +162,7 @@ A token is a fingerprint, not a credential: it never passes for another operatio
 
 ## Strict-mode write semantics
 
-A v1 write is validated in full before anything is posted; a refusal returns a structured error code and writes nothing. Where a later step can fail after a verifikat is posted, the endpoint says what stands: \`POST /invoices/{id}/send\` answers \`502 INVOICE_SEND_ISSUED_NOT_DELIVERED\` with the invoice issued and booked (a posted verifikat is never undone; deliver the invoice another way and do not call \`/send\` again), and a \`POST /salary-runs/{id}/book\` that stops partway keeps the vouchers already posted and adopts them on retry.
+A v1 write is validated in full before anything is posted; a refusal returns a structured error code and writes nothing. Where a later step can fail after a verifikat is posted, the endpoint says what stands: \`POST /invoices/{id}/send\` answers \`502 INVOICE_SEND_ISSUED_NOT_DELIVERED\` with the invoice issued and booked (a posted verifikat is never undone; deliver the invoice another way and do not call \`/send\` again) or, when the mail provider gave no clear answer, \`502 INVOICE_SEND_UNCONFIRMED\` with the invoice issued (the customer may already have it, so ask before delivering it again), and a \`POST /salary-runs/{id}/book\` that stops partway keeps the vouchers already posted and adopts them on retry.
 
 When a multi-step write fails:
 
