@@ -180,6 +180,7 @@ export const EXTENSION_PACKAGES: Readonly<Record<string, SwitchablePackageId | n
   // A payment provider's feed into the inbox and payment links on invoices:
   // no package of its own.
   stripe: null,
+  'push-notifications': null,
   'arcim-migration': null,
   'cloud-backup': null,
   email: null,

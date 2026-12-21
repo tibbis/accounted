@@ -12680,7 +12680,10 @@
     "ext_zettle_long_description": "Connect your Zettle account and paid purchases and refunds are fetched automatically every night into the Orders page, with amount, payment method, VAT per rate and line details. Nothing is booked automatically: you book each purchase yourself from the Orders page.",
     "ext_mail_name": "Mailboxes",
     "ext_mail_description": "Receipts and invoices from your mailboxes into the Inbox",
-    "ext_mail_long_description": "Connect one or more mailboxes and Kvittojakten finds receipts for card purchases that lack documentation. With automatic reading, which can be turned off for each mailbox, new receipts and invoices are also read in on their own. Access is read-only: we can never send, change or delete anything in your mail. The mailbox is never copied: only messages that may be receipts or invoices are fetched. What is fetched lands in the Inbox, where you review it before anything is posted."
+    "ext_mail_long_description": "Connect one or more mailboxes and Kvittojakten finds receipts for card purchases that lack documentation. With automatic reading, which can be turned off for each mailbox, new receipts and invoices are also read in on their own. Access is read-only: we can never send, change or delete anything in your mail. The mailbox is never copied: only messages that may be receipts or invoices are fetched. What is fetched lands in the Inbox, where you review it before anything is posted.",
+    "ext_push_notifications_name": "Push notifications",
+    "ext_push_notifications_description": "Event notifications for bookkeeping activity",
+    "ext_push_notifications_long_description": "Get push notifications in the browser when important events happen: new invoices, overdue payments, completed bookkeeping and more."
   },
   "fiscal_year": {
     "label": "Fiscal year",

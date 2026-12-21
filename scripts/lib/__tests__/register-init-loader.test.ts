@@ -138,7 +138,13 @@ console.log('after-register')
 
   it('carries on under --conditions react-server', () => {
     const result = run(['--import', 'tsx', '--conditions', 'react-server'])
-    expect(result.stderr).toBe('')
+    // Node 26 prints DEP0205 for module.register(); the loader itself must stay silent.
+    const stderr = result.stderr
+      .split('\n')
+      .filter((line) => !line.includes('DeprecationWarning') && !line.includes('trace-deprecation'))
+      .join('\n')
+      .trim()
+    expect(stderr).toBe('')
     expect(result.status).toBe(0)
     expect(result.stdout).toContain('after-register')
   }, 60_000)

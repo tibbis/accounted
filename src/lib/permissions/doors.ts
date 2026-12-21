@@ -935,6 +935,8 @@ export const SESSION_DOOR_RULES: Readonly<Record<string, DoorSpec | StagingSpec 
     'PATCH /api/extensions/ext/stripe/balance-account': SETTINGS_LEDGER,
     '/api/extensions/ext/woocommerce': BOOK_HOUSE,
     '/api/extensions/ext/zettle': BOOK_HOUSE,
+    // The browser's own push subscription and the signed-in person's settings.
+    '/api/extensions/ext/push-notifications': OUTSIDE.personal,
     '/api/extensions/ext/skatteverket': TAX,
     // Validates against Skatteverket and files nothing (exempt from requireSkvWriteRole).
     'POST /api/extensions/ext/skatteverket/declaration/validate': READ,

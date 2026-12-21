@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { ofLiveCompanies } from '@/lib/company/live-company'
 import { getWorklistCounts } from './aggregate'
 import type { WorklistCounts } from './types'
 
@@ -44,11 +45,12 @@ export async function listMemberCompanyIds(
   supabase: SupabaseClient,
   userId: string,
 ): Promise<string[]> {
-  const { data, error } = await supabase
-    .from('company_members')
-    .select('company_id, companies!inner(archived_at)')
-    .eq('user_id', userId)
-    .is('companies.archived_at', null)
+  const { data, error } = await ofLiveCompanies(
+    supabase
+      .from('company_members')
+      .select('company_id, companies!inner(archived_at)')
+      .eq('user_id', userId),
+  )
 
   if (error || !data) return []
   return data.map((row) => row.company_id as string)

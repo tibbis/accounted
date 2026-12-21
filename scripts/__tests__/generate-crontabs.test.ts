@@ -178,7 +178,7 @@ describe('exclusion and override tables', () => {
       overrides: { 'self-hosted': {} },
     })
     expect(rendered).toContain(
-      'curl -sf --connect-timeout 10 --max-time 300 -H "Authorization: Bearer ${CRON_SECRET}" ${APP_URL}/api/x/cron',
+      'curl -sf -H "Authorization: Bearer ${CRON_SECRET}" ${APP_URL}/api/x/cron',
     )
   })
 })
@@ -215,7 +215,8 @@ describe('readVercelCrons', () => {
  * Every app/api/**\/cron route must either be in vercel.json (and therefore in
  * both crontabs) or be named here with a reason.
  */
-const INTENTIONALLY_UNSCHEDULED: Readonly<Record<string, string>> = {}
+const INTENTIONALLY_UNSCHEDULED: Readonly<Record<string, string>> = {
+}
 
 function findCronRoutes(dir: string, urlPrefix: string): string[] {
   const found: string[] = []

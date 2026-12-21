@@ -24,7 +24,8 @@ export function isStripeConnectConfigured(): boolean {
 
 /** Whether the platform key runs in live mode (payments affect real money). */
 export function isLiveMode(): boolean {
-  return Boolean(process.env.STRIPE_SECRET_KEY?.startsWith('sk_live_'))
+  const key = process.env.STRIPE_SECRET_KEY ?? ''
+  return key.startsWith('sk_live_') || key.startsWith('rk_live_')
 }
 
 /** Per-request options routing an API call to the connected account. */

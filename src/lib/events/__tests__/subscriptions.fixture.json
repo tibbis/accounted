@@ -126,7 +126,8 @@
   "invoice.sent": [
     "customer-invoice-retro-match",
     "event-log",
-    "webhooks"
+    "webhooks",
+    "ext:push-notifications"
   ],
   "invoice.uncredited": [
     "event-log"
@@ -200,7 +201,8 @@
   ],
   "period.locked": [
     "event-log",
-    "webhooks"
+    "webhooks",
+    "ext:push-notifications"
   ],
   "period.unlocked": [
     "event-log",
@@ -208,7 +210,8 @@
   ],
   "period.year_closed": [
     "event-log",
-    "webhooks"
+    "webhooks",
+    "ext:push-notifications"
   ],
   "pos.connected": [
     "suggestion-detectors"

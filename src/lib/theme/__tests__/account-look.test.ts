@@ -61,12 +61,16 @@ function browser(stored: Record<string, string> = {}) {
         removeItem: (key: string) => void storage.delete(key),
       },
       dispatchEvent: () => true,
+      addEventListener: () => {},
+      removeEventListener: () => {},
     })
     vi.stubGlobal('document', {
       documentElement: { dataset: {} },
       getElementById: () => null,
       createElement: () => ({ id: '', textContent: '', remove: () => {} }),
       head: { appendChild: () => {} },
+      addEventListener: () => {},
+      removeEventListener: () => {},
     })
     const client = await import('@/lib/theme/account-look')
     const { getPaletteState } = await import('@/lib/theme/palette-store')

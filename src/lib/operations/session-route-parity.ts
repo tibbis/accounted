@@ -1299,6 +1299,12 @@ export const SESSION_ROUTE_PARITY: Record<string, ParityEntry> = {
   'POST /api/extensions/ext/zettle/sync': gap('P3', EXT_SYNC),
   'POST /api/extensions/ext/zettle/backfill': covered(['gnubok_backfill_feed']),
   'POST /api/extensions/ext/zettle/transaction-sync': gap('P3', EXT_SYNC_SWITCH),
+
+  // push-notifications: the browser registers its own subscription
+  'POST /api/extensions/ext/push-notifications/subscribe': uiOnly('the browser registers its own push subscription'),
+  'DELETE /api/extensions/ext/push-notifications/subscribe': uiOnly('the browser drops its own push subscription'),
+  'PUT /api/extensions/ext/push-notifications/settings': uiOnly('the signed-in person\'s own push notification settings'),
+  'POST /api/extensions/ext/push-notifications/test': uiOnly('sends a test push to the signed-in person\'s own browser'),
 }
 
 /**

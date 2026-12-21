@@ -267,6 +267,7 @@ jobs:
                 'document-extraction',
                 'enable-banking',
                 'skatteverket',
+                'stripe',
                 'push-notifications',
               ],
             }, indent=2) + '\n'

@@ -76,7 +76,11 @@ vi.mock('@/lib/invoices/recurring-send-way', async (importActual) => ({
   recurringSendWay: async () => 'email',
 }))
 vi.mock('@/lib/email/service', () => ({ getEmailService: async () => ({ isConfigured: () => true }) }))
-vi.mock('@/lib/email/invoice-sender', () => ({ resolveInvoiceSender: async () => undefined }))
+vi.mock('@/lib/email/invoice-sender', () => ({
+  resolveInvoiceSender: async () => undefined,
+  takeInvoiceSender: async () => ({ ok: true, from: undefined }),
+  invoiceSenderDomainMessages: () => ({ messageSv: '', messageEn: '' }),
+}))
 vi.mock('@/lib/email/invoice-templates', () => ({
   generateInvoiceEmailHtml: () => '<p>Faktura</p>',
   generateInvoiceEmailText: () => 'Faktura',

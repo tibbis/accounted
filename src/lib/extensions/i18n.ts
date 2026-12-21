@@ -33,6 +33,7 @@ const TRANSLATED_EXTENSIONS = new Set([
   'nyehandel',
   'zettle',
   'mail',
+  'push-notifications',
 ])
 
 function extensionKey(slug: string, field: 'name' | 'description' | 'long_description'): string | null {

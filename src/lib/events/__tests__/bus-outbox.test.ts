@@ -187,6 +187,7 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
   } as unknown as CoreEvent
   // In the index for invoice.sent, but these tests subscribe only event-log and webhooks.
   const RETRO_MATCH_NOT_RUN = { consumerId: 'customer-invoice-retro-match', inline: 'not_subscribed' }
+  const PUSH_NOTIF_NOT_RUN = { consumerId: 'ext:push-notifications', inline: 'not_subscribed' }
 
   function subscribeInvoiceSent() {
     const eventLog = consumer('event-log', () => undefined)
@@ -206,7 +207,11 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
     expect(eventLog).toHaveBeenCalledTimes(1)
     expect(webhooks).not.toHaveBeenCalled()
     expect(writer).toHaveBeenCalledTimes(1)
-    expect(writer).toHaveBeenCalledWith(invoiceSent, [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'deferred' }])
+    expect(writer).toHaveBeenCalledWith(invoiceSent, [
+      RETRO_MATCH_NOT_RUN,
+      { consumerId: 'webhooks', inline: 'deferred' },
+      PUSH_NOTIF_NOT_RUN,
+    ])
     expect(logMock.warn).not.toHaveBeenCalled()
   })
 
@@ -246,7 +251,11 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
     await eventBus.emit(invoiceSent)
 
     expect(webhooks).toHaveBeenCalledTimes(1)
-    expect(writer).toHaveBeenCalledWith(invoiceSent, [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'ok' }])
+    expect(writer).toHaveBeenCalledWith(invoiceSent, [
+      RETRO_MATCH_NOT_RUN,
+      { consumerId: 'webhooks', inline: 'ok' },
+      PUSH_NOTIF_NOT_RUN,
+    ])
   })
 
   it('decides per emit: flipping the switch back runs the next event inline', async () => {
@@ -260,8 +269,8 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
 
     expect(webhooks).toHaveBeenCalledTimes(1)
     expect(writer.mock.calls.map(([, deliveries]) => deliveries)).toEqual([
-      [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'deferred' }],
-      [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'ok' }],
+      [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'deferred' }, PUSH_NOTIF_NOT_RUN],
+      [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'ok' }, PUSH_NOTIF_NOT_RUN],
     ])
   })
 
@@ -352,6 +361,10 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
 
     await eventBus.emit(invoiceSent)
 
-    expect(writer).toHaveBeenCalledWith(invoiceSent, [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'deferred' }])
+    expect(writer).toHaveBeenCalledWith(invoiceSent, [
+      RETRO_MATCH_NOT_RUN,
+      { consumerId: 'webhooks', inline: 'deferred' },
+      PUSH_NOTIF_NOT_RUN,
+    ])
   })
 })
