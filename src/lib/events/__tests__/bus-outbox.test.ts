@@ -23,6 +23,7 @@ vi.mock('@/lib/events/consumer-index', async (importOriginal) => {
   return { ...actual, outboxConsumerIds: indexSpies.outboxConsumerIds, isIndexedConsumer: indexSpies.isIndexedConsumer }
 })
 
+import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import { eventBus, type OutboxWriter } from '../bus'
 import type { CoreEvent, EventPayload } from '../types'
 
@@ -186,8 +187,17 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
     payload: { invoice: { id: 'inv-1' }, userId: 'u1', companyId: '00000000-0000-4000-8000-000000000001' },
   } as unknown as CoreEvent
   // In the index for invoice.sent, but these tests subscribe only event-log and webhooks.
+  // CI unit tests run with zero extensions, so ext:push-notifications is an
+  // outbox consumer only when that extension is enabled.
   const RETRO_MATCH_NOT_RUN = { consumerId: 'customer-invoice-retro-match', inline: 'not_subscribed' }
   const PUSH_NOTIF_NOT_RUN = { consumerId: 'ext:push-notifications', inline: 'not_subscribed' }
+  function invoiceSentDeliveries(webhooksInline: 'ok' | 'deferred') {
+    return [
+      RETRO_MATCH_NOT_RUN,
+      { consumerId: 'webhooks', inline: webhooksInline },
+      ...(ENABLED_EXTENSION_IDS.has('push-notifications') ? [PUSH_NOTIF_NOT_RUN] : []),
+    ]
+  }
 
   function subscribeInvoiceSent() {
     const eventLog = consumer('event-log', () => undefined)
@@ -207,11 +217,7 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
     expect(eventLog).toHaveBeenCalledTimes(1)
     expect(webhooks).not.toHaveBeenCalled()
     expect(writer).toHaveBeenCalledTimes(1)
-    expect(writer).toHaveBeenCalledWith(invoiceSent, [
-      RETRO_MATCH_NOT_RUN,
-      { consumerId: 'webhooks', inline: 'deferred' },
-      PUSH_NOTIF_NOT_RUN,
-    ])
+    expect(writer).toHaveBeenCalledWith(invoiceSent, invoiceSentDeliveries('deferred'))
     expect(logMock.warn).not.toHaveBeenCalled()
   })
 
@@ -251,11 +257,7 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
     await eventBus.emit(invoiceSent)
 
     expect(webhooks).toHaveBeenCalledTimes(1)
-    expect(writer).toHaveBeenCalledWith(invoiceSent, [
-      RETRO_MATCH_NOT_RUN,
-      { consumerId: 'webhooks', inline: 'ok' },
-      PUSH_NOTIF_NOT_RUN,
-    ])
+    expect(writer).toHaveBeenCalledWith(invoiceSent, invoiceSentDeliveries('ok'))
   })
 
   it('decides per emit: flipping the switch back runs the next event inline', async () => {
@@ -269,8 +271,8 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
 
     expect(webhooks).toHaveBeenCalledTimes(1)
     expect(writer.mock.calls.map(([, deliveries]) => deliveries)).toEqual([
-      [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'deferred' }, PUSH_NOTIF_NOT_RUN],
-      [RETRO_MATCH_NOT_RUN, { consumerId: 'webhooks', inline: 'ok' }, PUSH_NOTIF_NOT_RUN],
+      invoiceSentDeliveries('deferred'),
+      invoiceSentDeliveries('ok'),
     ])
   })
 
@@ -361,10 +363,6 @@ describe('EVENT_DELIVERY_WEBHOOKS', () => {
 
     await eventBus.emit(invoiceSent)
 
-    expect(writer).toHaveBeenCalledWith(invoiceSent, [
-      RETRO_MATCH_NOT_RUN,
-      { consumerId: 'webhooks', inline: 'deferred' },
-      PUSH_NOTIF_NOT_RUN,
-    ])
+    expect(writer).toHaveBeenCalledWith(invoiceSent, invoiceSentDeliveries('deferred'))
   })
 })
