@@ -6,6 +6,7 @@ import { EVENT_CONSUMERS } from '@/lib/composition/event-consumers'
 import { installEventOutbox } from '@/lib/events/outbox'
 import { registerConfiguredPeppolTransports } from '@/lib/invoices/transports'
 import { registerConnectPaymentsProvider } from '@/lib/payments/initiation/connect'
+import { registerEnableBankingPaymentsProvider } from '@/lib/payments/initiation/enable-banking'
 import { ensureObservability } from '@/lib/analytics/ensure-observability'
 import { createLogger } from '@/lib/logger'
 import { globalSingleton } from '@/lib/global-singleton'
@@ -119,10 +120,10 @@ export function ensureInitialized(): void {
   // Peppol Access Point adapters are registered from the environment here;
   // every reader goes through the async getters, which load this init first.
   registerConfiguredPeppolTransports()
-  // Bank payments reach the payment initiation provider only through Accounted
-  // Connect, hosted and self-hosted alike: the adapter registers when this
-  // installation has a connector key, and with none every payments door
-  // answers unavailable.
+  // Bank payments: Enable Banking when this installation has its own
+  // application credentials, otherwise Accounted Connect when a connector key
+  // is set. With neither, every payments door answers unavailable.
+  registerEnableBankingPaymentsProvider()
   registerConnectPaymentsProvider()
   loadExtensions()
 

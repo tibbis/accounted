@@ -951,6 +951,10 @@ export interface CompanySettings {
   invoice_email_from_address?: string | null
   // Display name for that From. null uses the company name.
   invoice_email_from_name?: string | null
+  /** Private account a owner reimbursement (2893) is paid to. */
+  owner_payout_name?: string | null
+  owner_payout_clearing?: string | null
+  owner_payout_account?: string | null
 
   // Automation
   send_invoice_reminders: boolean

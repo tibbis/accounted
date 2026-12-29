@@ -21133,6 +21133,7 @@
     "payout_selection_invalid": "En utbetalning kan bara gälla en person",
     "payout_action": "Bokför utbetalning · {total}",
     "pay_via_bank_action": "Betala via banken",
+    "pay_owner_expenses": "Betala ut utlägg",
     "payout_title": "Bokför utbetalning",
     "payout_help": "{count, plural, =1 {Ett utlägg} other {# utlägg}} till {name}, totalt {total}. Ett verifikat bokförs: skuldkontot debiteras och likvidkontot krediteras. Själva överföringen gör du i banken med samma belopp.",
     "payout_date": "Utbetalningsdatum",
@@ -24981,6 +24982,7 @@
   },
   "payments_page": {
     "new_manual_payment": "Ny betalning",
+    "pay_owner_expenses": "Betala ut utlägg",
     "title": "Betalningar",
     "new_skattekonto_payment": "Ny betalning till Skatteverket",
     "help_body": "Betalningar via banken förbereds från Leverantörsfakturor med Betala via banken. Här godkänner du dem, signerar med BankID (flera betalningar i samma signering), ser vad banken svarar och avbryter det som inte ska betalas. En betalning bokförs när dragningen syns på kontot och matchas mot fakturan. Betalfiler för uppladdning i internetbanken finns under länken längst ner.",

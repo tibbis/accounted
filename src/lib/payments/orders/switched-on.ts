@@ -6,9 +6,10 @@
  * signing):
  *
  *   1. Does the installation serve bank payments at all? A registered payment
- *      initiation provider: the Connect adapter on hosted and self-hosted alike
- *      (lib/payments/initiation/connect.ts), present when a connector key is
- *      configured.
+ *      initiation provider: Enable Banking when own application credentials
+ *      are set (lib/payments/initiation/enable-banking.ts), otherwise the
+ *      Connect adapter (lib/payments/initiation/connect.ts) when a connector
+ *      key is configured.
  *   2. Is the company on a paid plan? Bank payments ride CAPABILITY.bank_sync,
  *      the paid key of the bank services, until the Betalningar add-on gets a
  *      capability of its own with the pricing work. Trial, comp, byrå agreement
