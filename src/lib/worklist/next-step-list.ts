@@ -57,6 +57,7 @@
  * Pure: no client, no I/O, no React.
  */
 import type { ToBookBankRow, ToBookRow } from '@/lib/bookkeeping/to-book'
+import type { TxSort } from '@/lib/lists/list-sort'
 import { isOverduePayable } from '@/lib/bookkeeping/supplier-invoice-rest-status'
 import { isInboxItemUnbooked, itemStage } from '@/lib/documents/inbox-item-state'
 import { openTask } from '@/lib/intake/sorted-place'
@@ -210,7 +211,11 @@ const DOCUMENT_PLACE: Readonly<Record<DecisionQuestion, NextStepPlace | null>> =
   already_paid: 'koppla',
   already_booked_with: 'koppla',
   same_file_booked: 'koppla',
+  purchase_on_entry: 'koppla',
   same_invoice_handled: 'koppla',
+  same_purchase_booked: 'koppla',
+  same_purchase_open: 'koppla',
+  nothing_to_book: 'svara',
   payment_booked: 'koppla',
   underlag_off_entry: 'koppla',
   which_payment: 'koppla',
@@ -292,6 +297,12 @@ function orderOf(group: NextStepPlace): (a: NextStepRow, b: NextStepRow) => numb
   // The exact matches lead, so the rows the press confirms are the first ones under it.
   if (group === 'koppla') return (a, b) => Number(b.exact) - Number(a.exact) || newestFirst(a, b)
   return newestFirst
+}
+
+/** That order as a sort on one column, or null where it is none: Koppla's exact matches lead whatever their date. */
+export function ownSort(group: NextStepPlace): TxSort | null {
+  if (group === 'koppla') return null
+  return { column: 'date', direction: group === 'betala' ? 'asc' : 'desc' }
 }
 
 const NO_FIGURE: NextStepFigure = { kind: 'document', amount: null, currency: null }
@@ -605,9 +616,4 @@ export function foldMembers(row: NextStepRow): readonly NextStepRow[] {
 export function exactTransactionIds(list: NextStepList): string[] {
   const koppla = list.groups.find((entry) => entry.group === 'koppla')?.rows ?? []
   return koppla.flatMap((row) => (row.exact && row.subject.kind === 'to_book' && row.subject.row.transactionId ? [row.subject.row.transactionId] : []))
-}
-
-/** How many rows wait for the person: every group, På väg left out. */
-export function nextStepCount(list: NextStepList): number {
-  return list.groups.reduce((sum, entry) => sum + entry.rows.length, 0)
 }

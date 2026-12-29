@@ -8,11 +8,12 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFailure,
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  useDialogFailure,
 } from '@/components/ui/dialog'
-import { useToast } from '@/components/ui/use-toast'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import {
   isPurchaseCategoryCode,
@@ -55,6 +56,7 @@ export function PurchaseCategoryChip({
   label,
   alternatives = null,
   prompt = false,
+  onChooseAccount,
 }: {
   itemId: string
   value: InboxPurchaseCategory | null | undefined
@@ -78,19 +80,26 @@ export function PurchaseCategoryChip({
   alternatives?: readonly PurchaseCategoryAlternative[] | null
   /** Nothing chosen and the page waits for it: "Välj kategori" opens the dialog in place of "Ingen kategori". */
   prompt?: boolean
+  /**
+   * Opens the form where the account is chosen, once the dialog has closed: offered in the
+   * dialog's search when an account number is typed. Leave it out where the page has no such form.
+   */
+  onChooseAccount?: () => void
 }) {
   const t = useTranslations('purchase_category_picker')
   const tc = useTranslations('purchaseCategories')
   const locale = useLocale() as ErrorLocale
-  const { toast } = useToast()
   const [current, setCurrent] = useState<InboxPurchaseCategory | null>(value ?? null)
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState<PurchaseCategoryCode | ''>('')
   const [everyTime, setEveryTime] = useState(false)
   const [saving, setSaving] = useState<'save' | 'clear' | null>(null)
+  const [failure, setFailure] = useDialogFailure(open)
   const everyTimeId = useId()
   const hintId = useId()
   const searchRef = useRef<HTMLInputElement>(null)
+  // The dialog is closing on its way to the form the account is chosen in.
+  const toAccountForm = useRef(false)
 
   // The detail read is the source of truth; a new item (or a re-read) replaces the local copy.
   useEffect(() => {
@@ -104,6 +113,7 @@ export function PurchaseCategoryChip({
   }
 
   async function save(code: PurchaseCategoryCode | null, mode: 'save' | 'clear') {
+    setFailure(null)
     setSaving(mode)
     try {
       const res = await fetch(`/api/extensions/ext/invoice-inbox/items/${itemId}/purchase-category`, {
@@ -114,7 +124,7 @@ export function PurchaseCategoryChip({
       })
       const json = (await res.json().catch(() => null)) as { data?: { purchase_category?: InboxPurchaseCategory | null } } | null
       if (!res.ok) {
-        toast({ title: getErrorMessage(json, { statusCode: res.status, locale, fallback: t('save_failed') }), variant: 'destructive' })
+        setFailure(getErrorMessage(json, { statusCode: res.status, locale, fallback: t('save_failed') }))
         return
       }
       const next = json?.data?.purchase_category ?? null
@@ -122,7 +132,7 @@ export function PurchaseCategoryChip({
       setOpen(false)
       onChange?.(next)
     } catch {
-      toast({ title: t('save_failed'), variant: 'destructive' })
+      setFailure(t('save_failed'))
     } finally {
       setSaving(null)
     }
@@ -185,13 +195,19 @@ export function PurchaseCategoryChip({
       <Dialog open={open} onOpenChange={(next) => (saving ? undefined : setOpen(next))}>
         <DialogContent
           // On a touch screen the dialog itself holds focus (below): no outline for that.
-          className="focus-visible:outline-none sm:max-w-lg"
+          className="focus-visible:outline-none"
           onOpenAutoFocus={(e) => {
             e.preventDefault()
             // The search field takes focus, except on a touch screen, where it
             // would raise a keyboard over Förslag: there the dialog holds it.
             if (window.matchMedia('(pointer: coarse)').matches) (e.currentTarget as HTMLElement | null)?.focus()
             else searchRef.current?.focus()
+          }}
+          // The two dialogs never lie on top of each other: the form opens when this one is gone.
+          onCloseAutoFocus={() => {
+            if (!toAccountForm.current) return
+            toAccountForm.current = false
+            onChooseAccount?.()
           }}
         >
           <DialogHeader>
@@ -207,6 +223,14 @@ export function PurchaseCategoryChip({
               onSubmit={() => {
                 if (draft && saving === null) void save(draft, 'save')
               }}
+              onChooseAccount={
+                onChooseAccount &&
+                (() => {
+                  if (saving !== null) return
+                  toAccountForm.current = true
+                  setOpen(false)
+                })
+              }
               suggestions={suggestions}
               inputRef={searchRef}
             />
@@ -228,6 +252,7 @@ export function PurchaseCategoryChip({
             )}
           </div>
           <DialogFooter>
+            {failure && <DialogFailure>{failure}</DialogFailure>}
             {clearable && (
               <Button
                 type="button"
@@ -240,7 +265,7 @@ export function PurchaseCategoryChip({
                 {t('clear')}
               </Button>
             )}
-            <Button type="button" variant="outline" disabled={saving !== null} onClick={() => setOpen(false)}>
+            <Button type="button" variant="ghost" disabled={saving !== null} onClick={() => setOpen(false)}>
               {t('cancel')}
             </Button>
             <Button

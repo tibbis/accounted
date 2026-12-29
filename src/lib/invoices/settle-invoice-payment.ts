@@ -7,6 +7,7 @@ import {
   createInvoicePaymentJournalEntry,
 } from '@/lib/bookkeeping/invoice-entries'
 import { buildInvoiceCashPartialLines } from '@/lib/bookkeeping/invoice-lines'
+import { invoiceMatchPaymentDescription } from '@/lib/bookkeeping/invoice-payment-lines'
 import { fiscalPeriodForBooking } from '@/lib/bookkeeping/booking-period'
 import { findFiscalPeriod } from '@/lib/bookkeeping/engine'
 import { invoicePaymentBusinessEvent, type InvoicePaymentPostingContext } from '@/lib/bookkeeping/invoice-business-events'
@@ -17,19 +18,26 @@ import { ORE_TOLERANCE, equalOre, isZeroOre, roundOre } from '@/lib/money'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
 import { resolveInvoicePaymentSourceType } from '@/lib/bookkeeping/propose-payment-lines'
 import { isBookkeepingError } from '@/lib/bookkeeping/errors'
-import { InvoiceForeignVatRateError } from '@/lib/bookkeeping/invoice-accounts'
+import { InvoiceForeignVatRateError, InvoiceVatRegistrationAccountError } from '@/lib/bookkeeping/invoice-accounts'
 import { cancelOrphanedPaymentEntry } from '@/lib/bookkeeping/cancel-orphaned-entry'
 import { planInvoicePaymentForLines } from '@/lib/invoices/apply-invoice-payment'
 import { clearSettledInvoiceSuggestions } from '@/lib/invoices/clear-settled-invoice-suggestions'
-import { recordInvoiceDuplicateGuardBypass, type DuplicateGuardBypassActor } from '@/lib/invoices/duplicate-guard-history'
+import {
+  recordInvoiceDuplicateGuardBypass,
+  recordSamePaymentOverride,
+  type DuplicateGuardBypassActor,
+  type SeenPayment,
+} from '@/lib/invoices/duplicate-guard-history'
 import { invoicePayableRefusal, type InvoicePayableRefusal } from '@/lib/invoices/invoice-payable'
 import {
   recordInvoicePaymentRow,
   removeInvoicePaymentRow,
   type InvoicePaymentSource,
 } from '@/lib/invoices/invoice-payment-row'
+import { isPaidAsPrinted } from '@/lib/invoices/paid-as-printed'
 import { paidAtFromDate } from '@/lib/invoices/paid-at'
 import { emitInvoicePaidIfSettled } from '@/lib/invoices/paid-events'
+import { askSamePayment, type RecordedPayment, type SamePaymentRefusal } from '@/lib/invoices/same-payment'
 import { linkBasisColumnsFor, type LinkBasisInput } from '@/lib/links/stamp'
 import { postingPort } from '@/lib/posting/port'
 import { linkOpenBankRowsToVoucher } from '@/lib/reconciliation/voucher-bank-link'
@@ -137,11 +145,25 @@ export interface SettleInvoicePaymentParams {
   /** The payment's reference in the system it came from (invoice_payments.external_ref). */
   externalRef?: string | null
   /**
+   * Whether the person who approves a payment was shown it rounded to whole
+   * kronor: it is booked so, whatever the company has set since. Unset, an
+   * invoice that went out from Accounted is booked at the "Att betala" it
+   * prints now, any other at its exact total (isPaidAsPrinted).
+   */
+  oreRoundingShown?: boolean
+  /**
    * Who overrode the duplicate-payment guard on this full settlement: it goes
    * in the behandlingshistorik with the voucher (BFNAR 2013:2 p. 9.16).
    * Omitted when the guard ran, or never applied.
    */
   duplicateGuardBypass?: DuplicateGuardBypassActor
+  /**
+   * The payment of the same amount and date a person has seen on the invoice:
+   * these customLines are another one (same-payment.ts). Only customLines are
+   * asked about: every other caller pays what is left, or names each payment
+   * by its externalRef (debt collection).
+   */
+  beside?: SeenPayment
   /**
    * The kontantfaktura (crm#1281): the invoice is paid at the moment it is
    * issued, so the sale and the payment are one affärshändelse and one
@@ -194,6 +216,16 @@ export type SettleInvoicePaymentResult =
   | { ok: false; code: 'SALE_FIRST_REFUSED'; refusal: SaleFirstRefusal }
   /** A verifikat for this payment is posted already and the invoice does not name it: nothing was written. */
   | ({ ok: false } & UnlinkedVerifikatRefusal)
+  /** The invoice holds a payment of the same amount and date that `beside` does not name: nothing was written. */
+  | ({ ok: false } & SamePaymentRefusal)
+
+/**
+ * Whether a system reported the payment, with the amount it collected.
+ * Otherwise a person says that the invoice is paid.
+ */
+function isReportedPayment(paymentSource: InvoicePaymentSource | undefined): paymentSource is 'stripe' | 'collections' {
+  return paymentSource === 'stripe' || paymentSource === 'collections'
+}
 
 /**
  * Why a settled payment is linked to its invoice. "Markera som betald"
@@ -203,7 +235,7 @@ export type SettleInvoicePaymentResult =
  */
 function settlementLinkBasis(paymentSource: InvoicePaymentSource | undefined, externalRef: string | null | undefined): LinkBasisInput {
   const reference = externalRef ? { reference: externalRef.slice(0, 200) } : {}
-  if (paymentSource === 'stripe' || paymentSource === 'collections') {
+  if (isReportedPayment(paymentSource)) {
     return { basis: 'system_derived', evidence: { source_system: paymentSource, ...reference } }
   }
   return { basis: 'user_created', ...(externalRef ? { evidence: reference } : {}) }
@@ -228,6 +260,7 @@ export async function settleInvoicePayment(
     externalRef,
     recognizeSaleAtPayment,
     duplicateGuardBypass,
+    beside,
   } = params
 
   const notPayable = await invoicePayableRefusal(supabase, companyId, invoice, paymentDate)
@@ -268,10 +301,30 @@ export async function settleInvoicePayment(
   const opCtx = { supabase, companyId, userId, log: log.child({ invoiceId: invoice.id }) }
 
   // A verifikat that already books this, posted while its answer or its link
-  // was lost, refuses the payment: never a second one.
+  // was lost, refuses the payment: never a second one. So does a payment of
+  // the same amount and date the caller has not named: the same payment sent
+  // again, unless a person says it is another one.
+  let besideRecorded: RecordedPayment | null = null
   try {
     const standing = await unlinkedPaymentRefusal(supabase, companyId, invoice, paymentBooksSale)
     if (standing) return { ok: false, ...standing }
+    if (customLines) {
+      const asked = await askSamePayment(
+        supabase,
+        companyId,
+        {
+          side: 'customer',
+          invoiceId: invoice.id,
+          currency: invoice.currency,
+          amount: paymentAmountInInvoiceCurrency,
+          paymentDate,
+          lines: customLines,
+        },
+        beside?.journalEntryId,
+      )
+      if (!asked.ok) return asked
+      besideRecorded = asked.beside
+    }
   } catch (err) {
     opCtx.log.error('payment stopped: a verifikat already posted could not be ruled out', err as Error)
     return { ok: false, code: 'INVOICE_PAID_BOOK_FAILED', details: { reason: getErrorMessage(err, { context: 'invoice' }) } }
@@ -437,6 +490,13 @@ export async function settleInvoicePayment(
     settledAmount: roundOre(newPaidAmount - (invoice.paid_amount ?? 0)),
   })
 
+  // Whether the payment account takes the "Att betala" Accounted prints: a
+  // person says that the invoice is paid, and it is issued with this payment
+  // or went out from here. Asked only when that is another amount.
+  const paysStatedAmount = isReportedPayment(paymentSource)
+    ? undefined
+    : async () => recognizeSaleAtPayment === true || isPaidAsPrinted(companyId, invoice.id)
+
   if (isRealInvoice) {
     // Edited rows must balance and the payment date needs an open period:
     // both refused before the sale below is booked.
@@ -484,9 +544,7 @@ export async function settleInvoicePayment(
         const input: CreateJournalEntryInput = {
           fiscal_period_id: fiscalPeriodId,
           entry_date: paymentDate,
-          description: invoice.customer?.name
-            ? `Inbetalning kundfaktura ${invoice.invoice_number}, ${invoice.customer.name}`
-            : `Inbetalning kundfaktura ${invoice.invoice_number}`,
+          description: invoiceMatchPaymentDescription(invoice),
           source_type: sourceType,
           source_id: invoice.id,
           lines: customLines,
@@ -530,7 +588,12 @@ export async function settleInvoicePayment(
           posting,
           // Bokslutsmetoden's two steps for a ROT/RUT invoice; a kontantfaktura
           // under faktureringsmetoden reports the whole moms now.
-          { deferDeductionShare: accountingMethod === 'cash', voucherSeries: params.voucherSeries },
+          {
+            deferDeductionShare: accountingMethod === 'cash',
+            voucherSeries: params.voucherSeries,
+            paysStatedAmount,
+            oreRoundingShown: params.oreRoundingShown,
+          },
         )
         journalEntryId = journalEntry?.id ?? null
       } else {
@@ -543,17 +606,25 @@ export async function settleInvoicePayment(
           paymentDate,
           exchangeRateDifference,
           invoice.customer?.name ?? undefined,
-          undefined,
+          // A part payment names its amount, so 1510 and the payment account
+          // move by what was paid; without one all that is outstanding is cleared.
+          newStatus === 'paid' ? undefined : paymentAmountInInvoiceCurrency,
           settlementAccountNumber,
           undefined,
           posting,
+          { paysStatedAmount, oreRoundingShown: params.oreRoundingShown },
         )
         journalEntryId = journalEntry?.id ?? null
       }
     } catch (err) {
-      // A foreign VAT rate on a line (generatePerRateLines) keeps its own
-      // registered code, like a typed bookkeeping error: nothing was written.
-      if (isBookkeepingError(err) || err instanceof InvoiceForeignVatRateError) {
+      // A foreign VAT rate on a line, or one without its registration's
+      // account (generatePerRateLines), keeps its own registered code, like a
+      // typed bookkeeping error: nothing was written.
+      if (
+        isBookkeepingError(err)
+        || err instanceof InvoiceForeignVatRateError
+        || err instanceof InvoiceVatRegistrationAccountError
+      ) {
         return { ok: false, code: 'BOOKKEEPING_ERROR', error: err }
       }
       return {
@@ -720,6 +791,18 @@ export async function settleInvoicePayment(
       paymentAccount: customLines ? null : (settlementAccountNumber ?? null),
       journalEntryId,
       actor: duplicateGuardBypass,
+    })
+  }
+  if (besideRecorded && beside && journalEntryId) {
+    await recordSamePaymentOverride({
+      side: 'customer',
+      companyId,
+      invoice: { id: invoice.id, number: invoice.invoice_number, currency: invoice.currency ?? null },
+      paymentAmount: paymentAmountInInvoiceCurrency,
+      paymentDate,
+      journalEntryId,
+      actor: beside.actor,
+      beside: besideRecorded,
     })
   }
 

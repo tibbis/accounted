@@ -38,6 +38,11 @@
  * kontantmetod invoice that was never booked: the POST refuses that partial,
  * so the preview shows no rows and `payment_fee.required` until the user
  * names the fee.
+ *
+ * `manual_exchange_rate` (optional): the SEK per unit of the invoice's
+ * currency the user typed when Riksbanken had no rate, as the POST takes it.
+ * The rows are then the ones the POST books with it. Ignored for a payment in
+ * the invoice's own currency.
  */
 import { NextResponse } from 'next/server'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
@@ -65,10 +70,12 @@ import { coerceDimensionsBag } from '@/lib/bookkeeping/dimension-resolver'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
 import { fetchExchangeRate } from '@/lib/currency/riksbanken'
 import { planSaleBeforeSettlement } from '@/lib/invoices/sale-first'
+import { unlinkedMatchRefusal } from '@/lib/invoices/book-customer-bank-match'
 import { sessionFailureResponse } from '@/lib/operations/session'
 import type { CreateJournalEntryLineInput, Currency, EntityType, Invoice } from '@/types'
 import { z } from 'zod'
 import { requireAccountingMethod } from '@/lib/company/accounting-method'
+import { isValidExchangeRate } from '@/lib/utils'
 
 type PreviewLine = {
   account_number: string
@@ -83,7 +90,16 @@ const QuerySchema = z.object({
   invoice_id: z.string().uuid(),
   overpayment_account: z.enum([CUSTOMER_ADVANCE_ACCOUNT, ORE_ROUNDING_ACCOUNT]).optional(),
   fee_account: z.enum([PAYMENT_FEE_ACCOUNT]).optional(),
+  manual_exchange_rate: z.coerce.number().refine(isValidExchangeRate).optional(),
 })
+
+/** What each query parameter must be, as a refusal of it says. */
+const QUERY_RULE: Record<keyof z.infer<typeof QuerySchema>, string> = {
+  invoice_id: 'invoice_id must be a UUID',
+  overpayment_account: `overpayment_account must be ${CUSTOMER_ADVANCE_ACCOUNT} or ${ORE_ROUNDING_ACCOUNT}`,
+  fee_account: `fee_account must be ${PAYMENT_FEE_ACCOUNT}`,
+  manual_exchange_rate: 'manual_exchange_rate must be a number above 0 and below 100000',
+}
 
 export const GET = withRouteContext(
   'transaction.match_invoice_preview',
@@ -96,25 +112,16 @@ export const GET = withRouteContext(
       invoice_id: url.searchParams.get('invoice_id'),
       overpayment_account: url.searchParams.get('overpayment_account') ?? undefined,
       fee_account: url.searchParams.get('fee_account') ?? undefined,
+      manual_exchange_rate: url.searchParams.get('manual_exchange_rate') ?? undefined,
     })
     if (!parsed.success) {
-      const issueField = parsed.error.issues[0]?.path[0]
-      const field =
-        issueField === 'overpayment_account' || issueField === 'fee_account' ? issueField : 'invoice_id'
+      const field = parsed.error.issues[0].path[0] as keyof typeof QUERY_RULE
       return errorResponseFromCode('VALIDATION_ERROR', log, {
         requestId,
-        details: {
-          field,
-          message:
-            field === 'invoice_id'
-              ? 'invoice_id must be a UUID'
-              : field === 'fee_account'
-                ? `fee_account must be ${PAYMENT_FEE_ACCOUNT}`
-                : `overpayment_account must be ${CUSTOMER_ADVANCE_ACCOUNT} or ${ORE_ROUNDING_ACCOUNT}`,
-        },
+        details: { field, message: QUERY_RULE[field] },
       })
     }
-    const { invoice_id, overpayment_account, fee_account } = parsed.data
+    const { invoice_id, overpayment_account, fee_account, manual_exchange_rate } = parsed.data
 
     // Data minimization (GDPR Art.5(1)(c)): amount_sek + exchange_rate are
     // pulled because buildInvoicePaymentClearingLines needs them for the
@@ -184,10 +191,13 @@ export const GET = withRouteContext(
     // Per ML 8 kap 21-23§ the rate effective on the payment date is the
     // correct conversion. If the lookup fails (Riksbanken outage, missing
     // rate for that date), the response carries `fx_conversion.error` and
-    // the dialog can surface a manual-rate input field instead.
+    // the dialog surfaces a manual-rate input field instead; the rate typed
+    // there comes back as `manual_exchange_rate` and is used without a lookup,
+    // as the POST uses it.
     type FxConversion =
       | {
           required: true
+          source: 'riksbanken' | 'manual'
           tx_currency: string
           invoice_currency: string
           rate: number
@@ -233,10 +243,9 @@ export const GET = withRouteContext(
 
     let fxConversion: FxConversion = { required: false }
     if (transaction.currency !== invoice.currency) {
-      const rateInfo = await fetchExchangeRate(
-        invoice.currency as Currency,
-        new Date(transaction.date),
-      )
+      const rateInfo = manual_exchange_rate
+        ? { rate: manual_exchange_rate, date: transaction.date }
+        : await fetchExchangeRate(invoice.currency as Currency, new Date(transaction.date))
       if (rateInfo && rateInfo.rate > 0) {
         // bankSek / rate = how many units of invoice.currency this payment
         // satisfies, or the whole remaining inside FX_FULL_SETTLEMENT_BAND:
@@ -244,6 +253,7 @@ export const GET = withRouteContext(
         const paidInInvoiceCurrency = fxPaidInInvoiceCurrency(txAbsSek, rateInfo.rate, invoice)
         fxConversion = {
           required: true,
+          source: manual_exchange_rate ? 'manual' : 'riksbanken',
           tx_currency: transaction.currency,
           invoice_currency: invoice.currency,
           rate: rateInfo.rate,
@@ -352,6 +362,22 @@ export const GET = withRouteContext(
           ? { fee: unplacedFee, account: null, required: feeRequired }
           : null
 
+    // A verifikat that already books this payment, posted while its answer or
+    // its link was lost: the POST refuses it (bookCustomerBankMatch), so the
+    // preview answers the same. A payment is taken as settling in full when
+    // the dialog will ask for the fee that makes it one, and while the rate
+    // that decides it is not known yet.
+    try {
+      const standing = await unlinkedMatchRefusal(supabase, companyId!, invoice, {
+        accountingMethod,
+        isFullyPaid: isFullyPaid || feeRequired || fxRateUnavailable,
+      })
+      if (standing) return sessionFailureResponse({ ok: false, ...standing }, log, requestId)
+    } catch (err) {
+      log.error('match preview stopped: a verifikat already posted could not be ruled out', err as Error)
+      return errorResponseFromCode('BANK_ROW_READ_FAILED', log, { requestId, details: { read: 'journal_entries' } })
+    }
+
     // The POST books a deferring company's unbooked invoice first, through
     // the Bokför step: its dry run is every check that booking runs, and the
     // verifikat the dialog shows above the payment.
@@ -400,6 +426,7 @@ export const GET = withRouteContext(
             ? salePlan.receivableSek
             : await carriedSekOf(supabase, companyId!, 'customer', inv),
           invoice_number: inv.invoice_number,
+          external_invoice_number: inv.external_invoice_number,
           customer: inv.customer,
           default_dimensions: inv.default_dimensions,
         },

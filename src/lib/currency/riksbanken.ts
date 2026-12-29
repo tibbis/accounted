@@ -4,6 +4,7 @@ import { createLogger } from '@/lib/logger'
 import { createServiceRoleClient } from '@/lib/supabase/service-client'
 import type { ExchangeRate } from '@/types'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { bankDayOnOrBeforeIso } from '@/lib/payments/bank-days'
 import { RIKSBANKEN_CURRENCIES } from './riksbanken-currencies'
 
 const log = createLogger('riksbanken')
@@ -39,6 +40,8 @@ const DEFAULT_RETRY_WAIT_MS = 800
 const DEFAULT_COOL_OFF_MS = 10_000
 const MAX_COOL_OFF_MS = 60_000
 const FAILURE_COOL_OFF_MS = 5000
+/** An answer takes well under a second. A person waits on this one with an invoice open, so a silent service is a failed one. */
+const ANSWER_LIMIT_MS = 10_000
 
 interface Observation {
   date: string
@@ -82,7 +85,7 @@ function startCoolOff(ms: number): void {
 
 async function riksbankenFetch(url: string): Promise<Response> {
   try {
-    return await fetch(url, RIKSBANKEN_REQUEST)
+    return await fetch(url, { ...RIKSBANKEN_REQUEST, signal: AbortSignal.timeout(ANSWER_LIMIT_MS) })
   } catch (error) {
     startCoolOff(FAILURE_COOL_OFF_MS)
     throw new RiksbankenUnavailableError(error instanceof Error ? error.message : String(error))
@@ -134,7 +137,10 @@ async function fetchWindow(seriesId: string, year: number): Promise<RateWindow> 
     throw new RiksbankenUnavailableError(`Failed to fetch exchange rate: ${response.status}`)
   }
 
-  const data: unknown = await response.json()
+  const data: unknown = await response.json().catch((error: unknown) => {
+    startCoolOff(FAILURE_COOL_OFF_MS)
+    throw new RiksbankenUnavailableError(error instanceof Error ? error.message : String(error))
+  })
   const observations: Observation[] = []
   if (Array.isArray(data)) {
     for (const item of data as Array<{ date?: unknown; value?: unknown }>) {
@@ -344,6 +350,20 @@ async function readLatestCachedRate(
   }
 }
 
+/**
+ * An observation as the answer for a day. Riksbanken publishes on Swedish bank
+ * days, and a day without a rate takes the nearest bank day's before it (17 §
+ * lag 2000:46 says so of a year's last day), so an earlier observation is the
+ * day's rate when no bank day has passed since. It is too when the day is
+ * settled, a later day published and this one not: now and then a bank day
+ * goes without a rate for a currency (EUR on 2 February 2022). Any other
+ * earlier observation is provisional.
+ */
+function rateOfDay(currency: string, day: string, observation: Observation, settled: boolean): ExchangeRate {
+  const answer = { currency, rate: observation.rate, date: observation.date }
+  return settled || observation.date >= bankDayOnOrBeforeIso(day) ? answer : { ...answer, provisional: true }
+}
+
 /** The day a rate is read for, the rate cache's key: the date asked for, else the Swedish today. */
 export function exchangeRateDate(date?: Date): string {
   return date ? date.toISOString().split('T')[0] : todayIsoStockholm()
@@ -352,7 +372,8 @@ export function exchangeRateDate(date?: Date): string {
 /**
  * The exchange rate for a currency on a given date, from Riksbanken's public
  * API. A date without an observation (weekend, holiday, not published yet)
- * takes the latest earlier one, at most LOOKBACK_DAYS back.
+ * takes the latest earlier one, at most LOOKBACK_DAYS back. While the date may
+ * still get its own, that answer is marked `provisional` (rateOfDay).
  *
  * One request serves a whole calendar year of one currency and is reused in
  * this process, so a batch of rows over different dates costs one request per
@@ -371,8 +392,9 @@ export function exchangeRateDate(date?: Date): string {
  * nothing is read from or written to the table (a dry run relies on that).
  *
  * Failure semantics: when Riksbanken is unreachable or rate-limited, the most
- * recent CACHED observation within the look-back is returned. With none,
- * returns null: never a hardcoded number, and never 1. Callers treat null as
+ * recent CACHED observation within the look-back is returned, provisional
+ * unless it is the last bank day's. With none, returns null: never a
+ * hardcoded number, and never 1. Callers treat null as
  * "no rate"; isExchangeRateTemporarilyUnavailable() tells a temporary refusal
  * from a rate that does not exist. A currency outside RIKSBANKEN_CURRENCIES
  * is the permanent kind: null without a request, logged at info, never as an
@@ -416,17 +438,18 @@ export async function fetchExchangeRate(
     if (!observation) return null
 
     const latest = year.observations[year.observations.length - 1]
-    if (supabase && formattedDate <= latest.date) {
+    const settled = formattedDate <= latest.date
+    if (supabase && settled) {
       await writeCachedRate(currency, formattedDate, observation)
     }
-    return { currency, rate: observation.rate, date: observation.date }
+    return rateOfDay(currency, formattedDate, observation, settled)
   } catch (error) {
     // warn, not error: with the cached fallback below this is a degraded-mode
     // path, and the caller's row stays retryable either way.
     log.warn('Error fetching exchange rate:', error)
     if (supabase) {
       const cached = await readLatestCachedRate(supabase, currency, formattedDate)
-      if (cached) return cached
+      if (cached) return rateOfDay(currency, formattedDate, cached, false)
     }
     return null
   }

@@ -1,12 +1,14 @@
 'use client'
 
 import { useCallback, useEffect, useState } from 'react'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
+import { useDialogFailure } from '@/components/ui/dialog'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { DestructiveConfirmDialog } from '@/components/ui/destructive-confirm-dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
-import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { formatCurrency, formatDate } from '@/lib/utils'
 
 interface SelfBillingDraftRow {
@@ -27,11 +29,15 @@ interface SelfBillingDraftRow {
  */
 export function SelfBillingDraftsSection({ onIssued }: { onIssued: () => void }) {
   const t = useTranslations('supplier_invoices')
+  const locale = useLocale() as ErrorLocale
   const { toast } = useToast()
   const { canWrite } = useCanWrite()
   const [drafts, setDrafts] = useState<SelfBillingDraftRow[]>([])
   const [busyId, setBusyId] = useState<string | null>(null)
   const [deleting, setDeleting] = useState<SelfBillingDraftRow | null>(null)
+  // A failed issue says so under its draft (RowFailure); a failed delete in its confirm.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
+  const [deleteFailure, setDeleteFailure] = useDialogFailure(deleting !== null)
 
   const load = useCallback(async () => {
     try {
@@ -50,47 +56,37 @@ export function SelfBillingDraftsSection({ onIssued }: { onIssued: () => void })
   }, [load])
 
   async function issue(draft: SelfBillingDraftRow) {
+    clearRowFailure()
     setBusyId(draft.id)
     try {
       const res = await fetch(`/api/supplier-invoices/self-billing-drafts/${draft.id}/issue`, { method: 'POST' })
       const body = await res.json().catch(() => null)
       if (!res.ok) {
-        toast({
-          title: t('self_billing_draft_issue_failed_title'),
-          description: getErrorMessage(body, { context: 'supplier_invoice' }),
-          variant: 'destructive',
-        })
+        failRow(draft.id, `${t('self_billing_draft_issue_failed_title')}: ${getErrorMessage(body, { context: 'supplier_invoice', locale })}`)
         return
       }
       const number = (body as { data?: { supplier_invoice_number?: string | null } } | null)?.data?.supplier_invoice_number ?? ''
       toast({ title: t('self_billing_draft_issued_title', { number }), description: t('self_billing_draft_issued_description') })
       onIssued()
     } catch (error) {
-      toast({
-        title: t('self_billing_draft_issue_failed_title'),
-        description: getErrorMessage(error, { context: 'supplier_invoice' }),
-        variant: 'destructive',
-      })
+      failRow(draft.id, `${t('self_billing_draft_issue_failed_title')}: ${getErrorMessage(error, { context: 'supplier_invoice', locale })}`)
     } finally {
       setBusyId(null)
       void load()
     }
   }
 
-  async function remove(draft: SelfBillingDraftRow) {
+  /** Deletes the draft; answers why it failed (the confirm says it), null when it went through. */
+  async function remove(draft: SelfBillingDraftRow): Promise<string | null> {
     setBusyId(draft.id)
     try {
       const res = await fetch(`/api/supplier-invoices/self-billing-drafts/${draft.id}`, { method: 'DELETE' })
       if (!res.ok) {
         const body = await res.json().catch(() => null)
-        toast({
-          title: t('self_billing_draft_delete_failed_title'),
-          description: getErrorMessage(body, { context: 'supplier_invoice' }),
-          variant: 'destructive',
-        })
-        return
+        return `${t('self_billing_draft_delete_failed_title')}: ${getErrorMessage(body, { context: 'supplier_invoice', locale })}`
       }
       toast({ title: t('self_billing_draft_deleted_title') })
+      return null
     } finally {
       setBusyId(null)
       void load()
@@ -107,7 +103,7 @@ export function SelfBillingDraftsSection({ onIssued }: { onIssued: () => void })
         </h2>
         <p className="text-[13px] text-muted-foreground">{t('self_billing_drafts_help')}</p>
       </div>
-      <ul className="divide-y divide-border rounded-lg border border-border">
+      <ul className="divide-y-hairline rounded-lg border border-border">
         {drafts.map((draft) => {
           const busy = busyId === draft.id || draft.issuing
           return (
@@ -138,6 +134,7 @@ export function SelfBillingDraftsSection({ onIssued }: { onIssued: () => void })
                   {t('self_billing_draft_delete')}
                 </Button>
               </div>
+              <RowFailure className="basis-full">{failureFor(draft.id)}</RowFailure>
             </li>
           )
         })}
@@ -152,8 +149,13 @@ export function SelfBillingDraftsSection({ onIssued }: { onIssued: () => void })
         confirmLabel={t('self_billing_draft_delete')}
         cancelLabel={t('self_billing_draft_delete_cancel')}
         onConfirm={async () => {
-          if (deleting) await remove(deleting)
+          if (!deleting) return
+          const failed = await remove(deleting)
+          if (!failed) return
+          setDeleteFailure(failed)
+          return false
         }}
+        failure={deleteFailure}
       />
     </section>
   )

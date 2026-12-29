@@ -22,6 +22,7 @@ import {
   DocumentTextIcon,
   EllipsisHorizontalIcon,
   LockClosedIcon,
+  MapIcon,
   PencilIcon,
   PencilSquareIcon,
   ScissorsIcon,
@@ -38,7 +39,7 @@ import {
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
-import { cn, formatCurrency, formatDate } from '@/lib/utils'
+import { cn, formatAmount, formatCurrency, formatDate } from '@/lib/utils'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { DetailSection, DefRow, DefEmpty } from '@/components/ui/detail-section'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -119,8 +120,7 @@ type PeriodStatus = 'open' | 'locked' | 'closed'
 
 // Ledger amounts render as plain sv-SE numbers with two decimals (no currency
 // suffix), the same way the verifikat list's line tables do.
-const fmtAmount = (value: number | string): string =>
-  Number(value).toLocaleString('sv-SE', { minimumFractionDigits: 2 })
+const fmtAmount = (value: number | string): string => formatAmount(Number(value))
 
 export default function JournalEntryDetailPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params)
@@ -418,7 +418,10 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
   const handleDelete = useCallback(async () => {
     setIsDeleting(true)
     try {
-      const res = await fetch(`/api/bookkeeping/journal-entries/${id}`, { method: 'DELETE' })
+      // The status this page shows and the dialog described: a draft posted
+      // since the page was read is refused instead of deleted.
+      const query = entry ? `?expected_status=${encodeURIComponent(entry.status)}` : ''
+      const res = await fetch(`/api/bookkeeping/journal-entries/${id}${query}`, { method: 'DELETE' })
       const result = await res.json()
       if (res.ok) {
         const wasDraft = result.data?.was_draft === true
@@ -432,6 +435,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
       } else {
         toast({ title: t('toast_delete_failed'), description: getErrorMessage(result, { context: 'journal_entry' }), variant: 'destructive' })
         setShowDeleteConfirm(false)
+        if (result?.error?.code === 'JOURNAL_ENTRY_STATUS_CHANGED') void fetchData()
       }
     } catch {
       toast({ title: t('toast_delete_failed_generic'), variant: 'destructive' })
@@ -439,7 +443,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
     } finally {
       setIsDeleting(false)
     }
-  }, [id, router, toast, t, listHref])
+  }, [id, entry, router, toast, t, listHref, fetchData])
 
   // The verifikation as a PDF (rows, sums, underlag by name, rättelser). The
   // server names the file; a refusal comes back as a toast, never as a saved
@@ -1184,14 +1188,18 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
             >
               {references.length > 0 && (
                 <DefRow label={t('references_title')} className="items-baseline">
-                  <ul className="divide-y divide-border">
+                  <ul className="divide-y-hairline">
                     {references.map((ref) => {
+                      // The körjournal reference carries the verifikat's own
+                      // id and its trip count: it opens the körjournal.
                       const href =
                         ref.type === 'invoice'
                           ? `/invoices/${ref.id}`
                           : ref.type === 'supplier_invoice'
                             ? `/supplier-invoices/${ref.id}`
-                            : `/salary/runs/${ref.id}`
+                            : ref.type === 'mileage'
+                              ? '/mileage'
+                              : `/salary/runs/${ref.id}`
                       // A supplier invoice without the supplier's number (NULL)
                       // reads as plain "Leverantörsfaktura" and still links to it.
                       const number = ref.number ?? ''
@@ -1200,8 +1208,11 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                           ? t('reference_invoice', { number })
                           : ref.type === 'supplier_invoice'
                             ? t('reference_supplier_invoice', { number })
-                            : t('reference_salary_run', { number })
-                      const Icon = ref.type === 'salary_run' ? UsersIcon : DocumentTextIcon
+                            : ref.type === 'mileage'
+                              ? t('reference_mileage', { count: Number(number) || 0 })
+                              : t('reference_salary_run', { number })
+                      const Icon =
+                        ref.type === 'salary_run' ? UsersIcon : ref.type === 'mileage' ? MapIcon : DocumentTextIcon
                       return (
                         <li key={`${ref.type}-${ref.id}`} className="py-1 first:pt-0 last:pb-0">
                           <Link href={href} className="inline-flex items-center gap-2 hover:underline">
@@ -1249,7 +1260,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                 behind inline rättelser. Stays Swedish (voucher detail surface). */}
             {rattelseLog.length > 0 && (
               <DetailSection kicker={t('rattelse_history_title')}>
-                <ul className="divide-y divide-border text-sm">
+                <ul className="divide-y-hairline text-sm">
                   {rattelseLog.map((row) => (
                     <li key={row.id} className="py-2">
                       <div className="flex items-center justify-between gap-3">
@@ -1325,7 +1336,7 @@ export default function JournalEntryDetailPage({ params }: { params: Promise<{ i
                 codes are what the trail recorded, names can change later. */}
             {dimensionsEnabled && retagLog.length > 0 && (
               <DetailSection kicker="Ändringshistorik för dimensioner">
-                <ul className="divide-y divide-border text-sm">
+                <ul className="divide-y-hairline text-sm">
                   {retagLog.map((row) => {
                     const lineForRow = lines.find((l) => l.id === row.line_id)
                     const fmt = (dims: Record<string, string>) => {

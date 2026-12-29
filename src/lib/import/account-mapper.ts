@@ -249,24 +249,6 @@ export function isLowConfidenceMapping(mapping: Pick<AccountMapping, 'targetAcco
 }
 
 /**
- * Validate that all accounts are mapped
- */
-export function validateMappings(mappings: AccountMapping[]): {
-  valid: boolean
-  unmappedAccounts: string[]
-  lowConfidenceAccounts: string[]
-} {
-  const unmapped = mappings.filter((m) => !m.targetAccount)
-  const lowConfidence = mappings.filter(isLowConfidenceMapping)
-
-  return {
-    valid: unmapped.length === 0,
-    unmappedAccounts: unmapped.map((m) => m.sourceAccount),
-    lowConfidenceAccounts: lowConfidence.map((m) => m.sourceAccount),
-  }
-}
-
-/**
  * Get mapping statistics
  */
 export function getMappingStats(mappings: AccountMapping[]): {
@@ -334,6 +316,16 @@ export function applyMappingOverride(
     }
     return m
   })
+}
+
+/**
+ * Whether an account both mappings name goes to another target in `after`:
+ * amounts per company account measured through `before` then no longer hold.
+ */
+export function mappingTargetsDiffer(before: AccountMapping[], after: AccountMapping[]): boolean {
+  const targets = new Map(before.map((mapping) => [mapping.sourceAccount, mapping.targetAccount || '']))
+  return after.some(({ sourceAccount, targetAccount }) =>
+    targets.has(sourceAccount) && targets.get(sourceAccount) !== (targetAccount || ''))
 }
 
 /**

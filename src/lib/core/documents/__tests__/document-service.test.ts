@@ -1,8 +1,11 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { StorageApiError } from '@supabase/supabase-js'
 import { eventBus } from '@/lib/events/bus'
 import { makeDocumentAttachment } from '@/tests/helpers'
 import sharp from 'sharp'
 import { receiptImage, receiptImageFormats } from '@/tests/fixtures/receipt-images'
+import { RESOLVER_FAILURES } from '@/tests/fixtures/company-resolver-failures'
+import { isOutage } from '@/lib/errors/outage'
 import { classifyError, isPeriodLockRefusal } from '@/lib/errors/get-structured-error'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
@@ -183,15 +186,44 @@ describe('receipt image upload metadata', () => {
     }))
   })
 
+  // A receipt whose mail names the wrong type was refused, and its sender asked to send the same file again.
   it.each([
-    { buffer: receiptImage('jpeg'), type: 'application/pdf' },
-    { buffer: pdfBuffer(), type: 'image/png' },
-    { buffer: receiptImage('png'), type: 'image/svg+xml' },
-    { buffer: receiptImage('webp'), type: 'application/octet-stream' },
+    { buffer: receiptImage('jpeg'), type: 'application/pdf', shown: 'image/jpeg' },
+    { buffer: receiptImage('heic'), type: 'image/jpeg', shown: 'image/heic' },
+    { buffer: pdfBuffer(), type: 'image/pdf', shown: 'application/pdf' },
+    { buffer: pdfBuffer(), type: 'image/png', shown: 'application/pdf' },
+    { buffer: receiptImage('webp'), type: 'application/octet-stream', shown: 'image/webp' },
+  ])('archives a $shown declared $type as what it is, and a new version of it', async ({ buffer, type, shown }) => {
+    const upload = vi.fn().mockResolvedValue({ data: {}, error: null })
+    results = [{ data: makeDocumentAttachment(), error: null }]
+    const client = makeClient({ upload })
+    await uploadDocument(client as never, 'user-1', 'company-1', { name: 'receipt', buffer, type })
+    expect(upload).toHaveBeenLastCalledWith(expect.any(String), buffer, { contentType: shown, upsert: false })
+    expect(client.from.mock.results[0].value.insert).toHaveBeenCalledWith(expect.objectContaining({
+      mime_type: shown, sha256_hash: await computeSHA256(buffer),
+    }))
+
+    resultIdx = 0
+    results = [
+      { data: { company_id: 'company-1' }, error: null },
+      { data: 'doc-2', error: null },
+      { data: makeDocumentAttachment({ id: 'doc-2', version: 2 }), error: null },
+    ]
+    await createNewVersion(client as never, 'user-1', 'doc-1', { name: 'receipt', buffer, type })
+    expect(upload).toHaveBeenLastCalledWith(expect.any(String), buffer, { contentType: shown, upsert: false })
+    expect(client.rpc).toHaveBeenCalledWith('create_document_version', expect.objectContaining({ p_mime_type: shown }))
+    // The strict check an integrity check asks stays strict.
+    expect(validateDocumentMagicBytes(buffer, type)).not.toBeNull()
+  })
+
+  it.each([
     { buffer: new TextEncoder().encode('not an image').buffer, type: 'image/png' },
+    { buffer: new TextEncoder().encode('<!DOCTYPE html><html></html>').buffer, type: 'application/pdf' },
+    { buffer: new TextEncoder().encode('<!DOCTYPE html><html>%PDF-1.4</html>').buffer, type: 'image/pdf' },
+    { buffer: new Uint8Array([0x50, 0x4b, 0x03, 0x04]).buffer, type: 'application/pdf' },
     { buffer: new Uint8Array([0xff, 0xd8]).buffer, type: 'image/jpeg' },
     { buffer: new TextEncoder().encode('GIF89a').buffer, type: 'image/webp' },
-  ])('rejects incompatible or unrecognized content declared $type', async ({ buffer, type }) => {
+  ])('rejects unrecognized content declared $type', async ({ buffer, type }) => {
     const upload = vi.fn()
     const attempt = uploadDocument(makeClient({ upload }) as never, 'user-1', 'company-1', {
       name: 'receipt', buffer, type,
@@ -384,19 +416,46 @@ describe('receipt image upload metadata', () => {
     expect(completed).toEqual({ document, buffer })
   })
 
-  it('does not delete a permanent object when a mismatching completion loses a race', async () => {
+  it('does not delete a permanent object when a completion that shows no document loses a race', async () => {
     results = [{ data: null, error: null }]
     const remove = vi.fn()
     serviceClientOverride = makeClient({
       download: vi.fn()
         .mockResolvedValueOnce({ data: null, error: { message: 'already finalized' } })
-        .mockResolvedValueOnce({ data: new Blob([receiptImage('jpeg')], { type: 'image/jpeg' }), error: null }),
+        .mockResolvedValueOnce({ data: new Blob(['<html></html>'], { type: 'text/html' }), error: null }),
       remove,
     })
     await expect(completePendingDocumentUpload(
       makeClient() as never, 'company-1', 'user-1', UPLOAD, 'receipt.png', 'application/pdf',
     )).rejects.toMatchObject({ code: 'DOC_UPLOAD_INVALID_CONTENT' })
     expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('completes a signed upload of a photo called a PDF, retried or run twice, as the photo', async () => {
+    const buffer = receiptImage('jpeg')
+    const document = makeDocumentAttachment({
+      id: UPLOAD, file_name: 'kvitto.pdf', mime_type: 'image/jpeg',
+      storage_path: buildReservedDocumentStoragePath('company-1', 'user-1', UPLOAD, 'kvitto.pdf'),
+      sha256_hash: await computeSHA256(buffer),
+    })
+    const upload = vi.fn().mockResolvedValue({ data: {}, error: null })
+    serviceClientOverride = makeClient({ upload, download: vi.fn().mockResolvedValue({ data: new Blob([buffer]), error: null }) })
+    const checkBytes = vi.fn()
+    const complete = () => completePendingDocumentUpload(
+      makeClient() as never, 'company-1', 'user-1', UPLOAD, 'kvitto.pdf', 'application/pdf', undefined, { checkBytes },
+    )
+
+    results = [{ data: null, error: null }, { data: document, error: null }]
+    expect((await complete()).document).toEqual(document)
+    expect(upload).toHaveBeenCalledWith(document.storage_path, buffer, { contentType: 'image/jpeg', upsert: false })
+    // The door's own look at the bytes gets the type they are archived as: no PDF reader is asked to open a photo.
+    expect(checkBytes).toHaveBeenCalledWith(buffer, 'image/jpeg')
+
+    // The row is there on the retry, and when another completion made it first.
+    results.push({ data: document, error: null })
+    expect((await complete()).document).toEqual(document)
+    results.push({ data: null, error: null }, { data: null, error: { code: '23505', message: 'already exists' } }, { data: document, error: null })
+    expect((await complete()).document).toEqual(document)
   })
 })
 
@@ -746,6 +805,15 @@ describe('uploadDocument', () => {
     expect(plain.doc_type).toBeUndefined()
   })
 
+  it('keeps a file name without a character the database refuses', async () => {
+    results = [{ data: makeDocumentAttachment({ id: 'doc-1' }), error: null }]
+    const supabase = makeClient()
+
+    await uploadDocument(supabase as never, 'user-1', 'company-1', { name: 'kvitto\u0000.pdf', buffer: pdfBuffer(), type: 'application/pdf' })
+
+    expect(supabase.from.mock.results[0]!.value.insert.mock.calls[0]![0]).toMatchObject({ file_name: 'kvitto.pdf' })
+  })
+
   it('writes to the company-scoped key, not the legacy uploader-scoped key', async () => {
     results = [{ data: makeDocumentAttachment({ id: 'doc-1' }), error: null }]
 
@@ -769,7 +837,7 @@ describe('uploadDocument', () => {
     // The documents bucket is WORM (no DELETE policy): a caller-bound
     // remove() is silently blocked by RLS, so the failed-upload cleanup must
     // run on the service-role client or the object is orphaned forever.
-    results = [{ data: null, error: { message: 'insert exploded' } }]
+    results = [{ data: null, error: { code: '23514', message: 'insert exploded' } }]
 
     const serviceRemove = vi.fn().mockResolvedValue({ data: [], error: null })
     serviceClientOverride = makeClient({ remove: serviceRemove })
@@ -789,6 +857,76 @@ describe('uploadDocument', () => {
     const uploadedKey = upload.mock.calls[0]![0] as string
     expect(serviceRemove).toHaveBeenCalledWith([uploadedKey])
     expect(callerRemove).not.toHaveBeenCalled()
+  })
+
+  // A job that stores files must be able to tell this from a file that was refused (isOutage).
+  describe('when storage or the database does not answer', () => {
+    const file = () => ({ name: 'kvitto.pdf', buffer: pdfBuffer(), type: 'application/pdf' })
+    const METADATA = { journal_entry_id: 'je-1', idempotency_key: 'je-1' }
+    const failed = (supabase: ReturnType<typeof makeClient>, metadata: Parameters<typeof uploadDocument>[4] = METADATA) =>
+      uploadDocument(supabase as never, 'user-1', 'company-1', file(), metadata).then(
+        () => { throw new Error('stored') },
+        (error: unknown) => error as Error,
+      )
+
+    it.each([
+      ['is away', new StorageApiError('Too many connections issued to the database', 429, '429'), true],
+      ['refuses the key', new StorageApiError('Invalid key', 400, 'InvalidKey'), false],
+    ])('keeps storage\'s own error on the one it throws when storage %s, and writes no row', async (_case, error, away) => {
+      const supabase = makeClient({ upload: vi.fn().mockResolvedValue({ data: null, error }) })
+
+      const thrown = await failed(supabase)
+
+      expect(thrown.message).toBe(`Failed to upload document: ${error.message}`)
+      expect(isOutage(thrown)).toBe(away)
+      expect(supabase.from).not.toHaveBeenCalled()
+    })
+
+    it('keeps the code of a dedupe lookup that failed', async () => {
+      results = [{ data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } }]
+      const thrown = await failed(makeClient(), { dedupeByContent: true })
+      expect(thrown).toMatchObject({ code: '57014', message: expect.stringMatching(/dedupe lookup failed/i) })
+    })
+
+    // The row may stand, its answer lost: taking the file away would leave a document without one.
+    it.each([...RESOLVER_FAILURES, ['an answer with an empty body', { message: '' }] as const])(
+      'keeps the stored file when the insert got no answer: %s',
+      async (_case, error) => {
+        results = [{ data: null, error }]
+        const serviceRemove = vi.fn().mockResolvedValue({ data: [], error: null })
+        serviceClientOverride = makeClient({ remove: serviceRemove })
+
+        expect(isOutage(await failed(makeClient()))).toBe(true)
+        expect(serviceRemove).not.toHaveBeenCalled()
+      },
+    )
+
+    it('finds that row on the next try, and takes away only the file no row names', async () => {
+      const row = makeDocumentAttachment({ id: 'doc-stands', sha256_hash: await computeSHA256(pdfBuffer()), journal_entry_id: 'je-1' })
+      results = [
+        { data: null, error: { message: 'TypeError: fetch failed' } }, // the insert, its answer lost
+        { data: null, error: { code: '23505', message: 'duplicate key' } }, // the same insert again
+        { data: row, error: null }, // the row the first one left
+      ]
+      const serviceRemove = vi.fn().mockResolvedValue({ data: [], error: null })
+      serviceClientOverride = makeClient({ remove: serviceRemove })
+      const upload = vi.fn().mockResolvedValue({ data: {}, error: null })
+      const supabase = makeClient({ upload })
+
+      await failed(supabase)
+      const document = await uploadDocument(supabase as never, 'user-1', 'company-1', file(), METADATA)
+
+      expect(document.id).toBe('doc-stands')
+      expect(serviceRemove.mock.calls).toEqual([[[upload.mock.calls[1]![0]]]])
+    })
+
+    it('says that the database is away when that row cannot be read back', async () => {
+      results = [
+        { data: null, error: { code: '23505', message: 'duplicate key' } },
+        { data: null, error: { message: 'TypeError: fetch failed' } },
+      ]
+      expect(isOutage(await failed(makeClient()))).toBe(true)
+    })
   })
 
   it('coalesces concurrent idempotent uploads on one immutable document row', async () => {
@@ -1236,6 +1374,29 @@ describe('model-free signed document uploads', () => {
     expect(move).not.toHaveBeenCalled()
   })
 
+  it("holds a finished document against the caller's own check, and leaves it archived", async () => {
+    const buffer = new TextEncoder().encode('<!DOCTYPE html><html><body>Hej</body></html>').buffer as ArrayBuffer
+    const storagePath = buildReservedDocumentStoragePath(company, user, uploadId, 'x.pdf')
+    results = [{
+      data: makeDocumentAttachment({
+        id: uploadId, user_id: user, company_id: company, file_name: 'x.pdf', mime_type: 'text/html',
+        storage_path: storagePath, sha256_hash: await computeSHA256(buffer),
+      }),
+      error: null,
+    }]
+    const remove = vi.fn().mockResolvedValue({ data: [], error: null })
+    serviceClientOverride = makeClient({ download: vi.fn().mockResolvedValue({ data: new Blob([buffer]), error: null }), remove })
+    const refusal = new Error('no underlag')
+    const checkBytes = vi.fn().mockRejectedValue(refusal)
+
+    await expect(
+      completePendingDocumentUpload(makeClient() as never, company, user, uploadId, 'x.pdf', 'text/html', undefined, { checkBytes }),
+    ).rejects.toBe(refusal)
+
+    expect(checkBytes).toHaveBeenCalledWith(buffer, 'text/html')
+    expect(remove.mock.calls.flat(2)).not.toContain(storagePath)
+  })
+
   it('removes corrupt pending bytes before rejecting completion', async () => {
     results = [{ data: null, error: null }]
     const pendingPath = buildPendingDocumentStoragePath(company, user, uploadId, 'invoice.pdf')
@@ -1257,9 +1418,29 @@ describe('model-free signed document uploads', () => {
     ).rejects.toMatchObject({
       code: 'DOC_UPLOAD_INVALID_CONTENT',
       message: expect.stringMatching(/kunde inte verifieras/),
-      messageSv: expect.stringMatching(/kunde inte verifieras/),
     })
     expect(remove).toHaveBeenCalledWith([pendingPath])
+  })
+
+  it("lets the door's own check refuse the bytes: the pending object goes and nothing is archived", async () => {
+    results = [{ data: null, error: null }]
+    const pendingPath = buildPendingDocumentStoragePath(company, user, uploadId, 'invoice.pdf')
+    const buffer = pdfBuffer('cut off')
+    const remove = vi.fn().mockResolvedValue({ data: [], error: null })
+    const upload = vi.fn().mockResolvedValue({ data: {}, error: null })
+    serviceClientOverride = makeClient({ download: vi.fn().mockResolvedValue({ data: new Blob([buffer]), error: null }), remove, upload })
+    const client = makeClient()
+    const refusal = new Error('no reader opens it')
+    const checkBytes = vi.fn().mockRejectedValue(refusal)
+
+    await expect(
+      completePendingDocumentUpload(client as never, company, user, uploadId, 'invoice.pdf', 'application/pdf', undefined, { checkBytes }),
+    ).rejects.toBe(refusal)
+
+    expect(checkBytes).toHaveBeenCalledWith(buffer, 'application/pdf')
+    expect(remove).toHaveBeenCalledWith([pendingPath])
+    expect(upload).not.toHaveBeenCalled()
+    expect(client.from).toHaveBeenCalledTimes(1) // the look for a finished upload, never an insert
   })
 
   it('codes an empty pending object as DOC_UPLOAD_EMPTY and removes it', async () => {
@@ -1529,10 +1710,28 @@ describe('createNewVersion', () => {
     expect(upload).not.toHaveBeenCalled()
   })
 
+  it('keeps the uploaded object when the version RPC got no answer: the version may stand', async () => {
+    results = [
+      { data: { company_id: 'company-1' }, error: null },  // resolve owning company
+      { data: null, error: { message: 'TypeError: fetch failed' } },  // create_document_version RPC
+    ]
+    const serviceRemove = vi.fn().mockResolvedValue({ data: [], error: null })
+    serviceClientOverride = makeClient({ remove: serviceRemove })
+
+    await expect(
+      createNewVersion(makeClient() as never, 'user-1', 'doc-1', {
+        name: 'test-v2.pdf',
+        buffer: pdfBuffer('new content'),
+        type: 'application/pdf',
+      }),
+    ).rejects.toThrow(/Failed to create new version/)
+    expect(serviceRemove).not.toHaveBeenCalled()
+  })
+
   it('cleans up the uploaded object via the service-role client when the version RPC fails', async () => {
     results = [
       { data: { company_id: 'company-1' }, error: null },  // resolve owning company
-      { data: null, error: { message: 'rpc exploded' } },  // create_document_version RPC
+      { data: null, error: { code: 'P0001', message: 'rpc exploded' } },  // create_document_version RPC
     ]
 
     const serviceRemove = vi.fn().mockResolvedValue({ data: [], error: null })

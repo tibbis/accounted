@@ -4,6 +4,7 @@ import {
   calculateAvgifterRate,
   prorateBaseSalaryForPeriod,
 } from '../calculation-engine'
+import { isFSkattPayslip } from '../declared-avgifter'
 import { payslipLineFlags } from '../line-item-roles'
 import { OneOffTaxAllocationError } from '../one-off-tax'
 import { deriveAbsenceLineItems, type AbsenceDay, type DeriveInput } from '../derive-absence-line-items'
@@ -280,6 +281,17 @@ describe('calculateSalary', () => {
     expect(result.avgifterCategory).toBe('exempt')
     expect(result.vacationAccrualAvgifter).toBe(0)
     expect(result.totalEmployerCost).toBe(result.grossSalary + result.vacationAccrual)
+  })
+
+  it.each([
+    ['F-skatt', { fSkattStatus: 'f_skatt' }, true],
+    ['F-skatt and exempt for the age', { fSkattStatus: 'f_skatt', personnummer: 'mock_old_person' }, true],
+    ['A-skatt', {}, false],
+    ['exempt for the age', { personnummer: 'mock_old_person' }, false],
+    ['idrottsersättning', { sportsCompensation: true, monthlySalary: 5000 }, false],
+  ])('stores a payslip that says whether it was calculated with F-skatt: %s', (_name, overrides, expected) => {
+    const result = calculateSalary(makeBasicInput(overrides), config2026, emptyTaxRates)
+    expect(isFSkattPayslip({ avgifter_basis: result.avgifterBasis, avgifter_category: result.avgifterCategory })).toBe(expected)
   })
 
   it('applies unverified flat 30%', () => {
@@ -1711,6 +1723,22 @@ describe('calculateSalary: växa-stöd is a refund, not a reduced sats (Lag 2025
     expect(result.vaxaStodRefund).toEqual({ amount: null })
   })
 
+  it('states no amount when the month gives FoU-avdrag, which lowers the refund, and changes no figure', () => {
+    const without = calculateSalary(vaxa({ monthlySalary: 40000 }), config2026, emptyTaxRates)
+    const result = calculateSalary(vaxa({ monthlySalary: 40000, rdDeduction: true }), config2026, emptyTaxRates)
+    expect(result.vaxaStodRefund).toEqual({ amount: null })
+    expect(refundStep(result.steps)).toMatchObject({
+      formula: expect.stringContaining('när FoU-avdrag görs, som sänker återbetalningen'),
+      output: null,
+    })
+    expect(result.avgifterAmount).toBe(without.avgifterAmount)
+    expect(result.totalEmployerCost).toBe(without.totalEmployerCost)
+    // Without växa-stöd there is no notice to lower.
+    expect(
+      calculateSalary(vaxa({ vaxaStodEligible: false, rdDeduction: true }), config2026, emptyTaxRates).vaxaStodRefund,
+    ).toBeNull()
+  })
+
   it('notes nothing for a 67+ employee or an F-skatt payee: nothing beyond ålderspensionsavgiften to refund', () => {
     for (const input of [vaxa({ personnummer: 'mock_senior_person' }), vaxa({ fSkattStatus: 'f_skatt' })]) {
       const result = calculateSalary(input, config2026, emptyTaxRates)
@@ -2915,5 +2943,41 @@ describe('calculateSalary: idrottsersättning', () => {
 
   it('needs no readable personnummer: the age decides nothing', () => {
     expect(sports({ personnummer: 'mock_unreadable' }).personnummerUnreadable).toBe(false)
+  })
+})
+
+describe('calculateSalary: an A1 certificate from another country', () => {
+  const insuredAbroad = (overrides = {}) =>
+    calculateSalary(makeBasicInput({ foreignSocialInsurance: true, ...overrides }), config2026, emptyTaxRates)
+
+  it('takes the same tax as without it and no avgifter, benefits included, and names why in the breakdown', () => {
+    const lineItems = [{ itemType: 'benefit_car', amount: 4000, isTaxable: true, isAvgiftBasis: true, isVacationBasis: false, isGrossDeduction: false, isNetDeduction: false }]
+    const ordinary = calculateSalary(makeBasicInput({ isSidoinkomst: true, lineItems }), config2026, emptyTaxRates)
+    const result = insuredAbroad({ isSidoinkomst: true, lineItems })
+    expect(ordinary.taxWithheld).toBeGreaterThan(0)
+    expect(ordinary.avgifterAmount).toBeGreaterThan(0)
+    expect(result).toMatchObject({
+      grossSalary: ordinary.grossSalary,
+      taxWithheld: ordinary.taxWithheld,
+      netSalary: ordinary.netSalary,
+      vacationAccrual: ordinary.vacationAccrual,
+      avgifterRate: 0,
+      avgifterBasis: 0,
+      avgifterAmount: 0,
+      avgifterCategory: 'foreign_social_insurance',
+      vacationAccrualAvgifter: 0,
+    })
+    expect(result.steps.map((step) => step.formula)).toContain('Annat lands socialförsäkring (A1-intyg): inga arbetsgivaravgifter')
+  })
+
+  it('leaves F-skatt and idrottsersättning to their own rules', () => {
+    expect(insuredAbroad({ fSkattStatus: 'f_skatt' }).avgifterCategory).toBe('exempt')
+    expect(insuredAbroad({ sportsCompensation: true })).toMatchObject({ taxWithheld: 0, avgifterCategory: 'sports_compensation' })
+  })
+
+  it('notes no växa-stöd refund: there are no avgifter to refund', () => {
+    const vaxa = { vaxaStodEligible: true, vaxaStodStart: '2026-01-01', vaxaStodEnd: null }
+    expect(calculateSalary(makeBasicInput(vaxa), config2026, emptyTaxRates).vaxaStodRefund).toBeTruthy()
+    expect(insuredAbroad(vaxa).vaxaStodRefund).toBeFalsy()
   })
 })

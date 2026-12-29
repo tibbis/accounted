@@ -15,6 +15,11 @@ import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { debitTotal } from '@/lib/bookkeeping/unattended-ceiling'
 import type { CreateJournalEntryInput, SupplierInvoice, SupplierInvoiceItem } from '@/types'
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({
+  unlinkedVerifikatRefusal: vi.fn(async () => null),
+  unlinkedVerifikat: vi.fn(async () => new Map()),
+}))
 vi.mock('@/lib/bookkeeping/engine', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/bookkeeping/engine')>()),
   findFiscalPeriod: vi.fn(),
@@ -93,6 +98,7 @@ const ROW = {
   amount_sek: null,
   cash_account_id: null,
   document_id: null,
+  description: 'Bank', original_description: null, reference: null, end_to_end_id: null,
   potential_supplier_invoice_id: SI,
   is_business: null,
   journal_entry_id: null,

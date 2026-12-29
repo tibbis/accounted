@@ -2,11 +2,12 @@
 
 import { useTranslations } from 'next-intl'
 import { bankHelpKey, isTwoStepBank } from './bank-help'
-import type { FlowState } from './connect-flow-reducer'
+import { verificationOffered, type FlowState } from './connect-flow-reducer'
 import { stepPosition } from './flow-steps'
 import type { OpenPaymentsBank } from './open-payments-client'
 import type { BankConnectController } from './use-bank-connect-controller'
 import type { BankConnectSession } from './use-bank-connect-flow'
+import { useMayMakeCards } from './use-may-make-cards'
 import { AccountsStep } from './steps/AccountsStep'
 import { BankIdStep } from './steps/BankIdStep'
 import { BankPickStep } from './steps/BankPickStep'
@@ -16,7 +17,7 @@ type Translate = ReturnType<typeof useTranslations<'bank_connect'>>
 
 /** "Steg n av N" for the header, or null on the intro and the finished screen. */
 export function flowPosition(state: FlowState): { n: number; total: number } | null {
-  return stepPosition(state.step, state.mode, state.paymentsOffered)
+  return stepPosition(state.step, state.mode, verificationOffered(state))
 }
 
 /** From the BankID step on, the header carries the bank's mark: the person sees whose BankID they are about to answer. */
@@ -39,6 +40,7 @@ export function flowTitle(state: FlowState, bankName: string | null, t: Translat
  */
 export function FlowHelp({ controller }: { controller: BankConnectController }) {
   const t = useTranslations('bank_connect')
+  const mayMakeCards = useMayMakeCards()
   const { state, approach, redirectHelp, bankName } = controller
   const bankHelp = state.bank ? bankHelpKey(state.bank) : null
   const twoStep = state.bank ? isTwoStepBank(state.bank) : false
@@ -66,7 +68,12 @@ export function FlowHelp({ controller }: { controller: BankConnectController }) 
         </div>
       )
     case 'accounts':
-      return <p>{t('help_accounts')}</p>
+      return (
+        <div className="space-y-2">
+          <p>{t('help_accounts')}</p>
+          {mayMakeCards && <p>{t('help_accounts_card')}</p>}
+        </div>
+      )
     case 'payments':
       return (
         <div className="space-y-2">

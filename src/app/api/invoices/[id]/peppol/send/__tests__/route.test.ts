@@ -22,6 +22,7 @@ const serviceTables = createQueuedMockSupabase()
 const requireAuthMock = vi.fn()
 const serviceRpcMock = vi.fn()
 const markSentMock = vi.fn()
+const renewLinkMock = vi.fn(async (..._args: unknown[]): Promise<Array<{ step: string; reason: string }>> => [])
 const restoreDraftMock = vi.fn()
 const finishIssuedMock = vi.fn()
 
@@ -71,6 +72,10 @@ vi.mock('@/lib/bookkeeping/next-fiscal-year', () => ({
   fiscalYearToOpen: async () => null,
   missingYearAt: async () => null,
   openNextFiscalYear: (...args: unknown[]) => openYearMock(...args),
+}))
+
+vi.mock('@/lib/extensions/payment-links', () => ({
+  renewPaymentLinkOfEarlierTry: (...args: unknown[]) => renewLinkMock(...args),
 }))
 
 vi.mock('@/lib/invoices/issue-and-book-invoice', () => ({
@@ -447,10 +452,10 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     // The date and the way on, as every send door says it. An issued
     // invoice keeps its date, so the year is its only way on.
     expect(body.error.message).toBe(
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2026-08-13. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2026-08-13. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
     )
     expect(body.error.message_en).toBe(
-      'No fiscal year covers the invoice date 2026-08-13. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
+      'No fiscal year covers the invoice date 2026-08-13. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
     )
     expect(transport.lookupRecipient).not.toHaveBeenCalled()
     expect(serviceRpcMock).not.toHaveBeenCalled()
@@ -892,6 +897,23 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     expect(finishIssuedMock.mock.invocationCallOrder[0]).toBeGreaterThan(submitOrder)
   })
 
+  it('renews the payment link a refused send left on the draft before it is issued, and says when that failed', async () => {
+    unregister = registerPeppolTransport(makeTransport())
+    realCompany()
+    grantAccess()
+    stageInvoice({ status: 'draft', payment_link_url: 'https://buy.stripe.com/for_1250', stripe_payment_link_id: 'plink_1250' })
+    const linkFailure = { step: 'payment_link', reason: 'Betalningslänken kunde inte förnyas.' }
+    renewLinkMock.mockResolvedValueOnce([linkFailure])
+
+    const body = await (await send()).json()
+
+    expect(body.data.issuance.partial_failures).toEqual([linkFailure])
+    expect(renewLinkMock).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(), 'company-1', 'user-1', expect.objectContaining({ stripe_payment_link_id: 'plink_1250' }), expect.anything(),
+    )
+    expect(renewLinkMock.mock.invocationCallOrder[0]).toBeLessThan(markSentMock.mock.invocationCallOrder[0])
+  })
+
   it.each([
     [{ review_shown: false }, true],
     [undefined, undefined],
@@ -1263,12 +1285,12 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     it.each([
       [
         'CONNECTOR_PEPPOL_SENDER_NOT_REGISTERED',
-        'Fakturan kunde inte skickas via Peppol ännu: Bolagets Peppol-id är inte registrerat hos operatören. Slå på mottagning under Inställningar > Kopplingar > E-faktura via Peppol, eller kontakta support.',
-        "The invoice could not be sent via Peppol yet: The company's Peppol id is not registered with the access point. Switch on receiving under Settings > Connections > E-invoicing via Peppol, or contact support.",
+        'Fakturan kunde inte skickas via Peppol ännu: Bolagets Peppol-id är inte registrerat hos operatören. Slå på mottagning under Inställningar > Källor > E-faktura via Peppol, eller kontakta supporten.',
+        "The invoice could not be sent via Peppol yet: The company's Peppol id is not registered with the access point. Switch on receiving under Settings > Sources > E-invoicing via Peppol, or contact support.",
       ],
       [
         'CONNECTOR_SCOPE_MISSING',
-        'Fakturan kunde inte skickas via Peppol ännu: Kopplingsnyckeln saknar Peppol-behörighet. Kontakta support.',
+        'Fakturan kunde inte skickas via Peppol ännu: Kopplingsnyckeln saknar Peppol-behörighet. Kontakta supporten.',
         'The invoice could not be sent via Peppol yet: The connector key lacks Peppol permission. Contact support.',
       ],
       [
@@ -1516,7 +1538,7 @@ describe('POST /api/invoices/[id]/peppol/send', () => {
     const body = await response.json()
     expect(body.error.code).toBe('CONNECTOR_PEPPOL_RESEND_NOT_FAILED')
     expect(body.error.message).toBe(
-      'Peppol-operatören har inte rapporterat den tidigare leveransen som misslyckad, så fakturan skickas inte igen. Vänta på leveransstatusen eller kontakta support.',
+      'Peppol-operatören har inte rapporterat den tidigare leveransen som misslyckad, så fakturan skickas inte igen. Vänta på leveransstatusen eller kontakta supporten.',
     )
     expect(body.error.details).toMatchObject({
       reason: 'Access point status: processed',

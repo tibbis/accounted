@@ -66,6 +66,7 @@ vi.mock('@/lib/api/idempotency', async () => {
 import {
   validateApiKey,
   createServiceClientNoCookies,
+  KEY_UNREAD_ANSWER,
   RATE_LIMIT_RETRY_AFTER_SECONDS,
 } from '@/lib/auth/api-keys'
 import {
@@ -76,6 +77,7 @@ import {
 import { companyWriteRefusal, truncateIp, withApiV1 } from '../with-api-v1'
 import { getTraceId } from '@/lib/observability/trace-context'
 import { ok } from '../response'
+import { BookkeepingDatabaseError } from '@/lib/bookkeeping/errors'
 import { z } from 'zod'
 import { registerEndpoint } from '../registry'
 
@@ -260,6 +262,27 @@ describe('withApiV1: auth', () => {
     )
     expect(res.status).toBe(401)
     expect(res.headers.get('Retry-After')).toBeNull()
+  })
+
+  it('answers a key that could not be checked 503 with Retry-After, never 401, and runs nothing', async () => {
+    mockValidate.mockResolvedValue({ error: 'The key could not be read', status: 503, code: 'TRANSIENT_ERROR', answer: KEY_UNREAD_ANSWER })
+
+    const run = vi.fn()
+    const res = await withApiV1('companies.list', run)(
+      makeRequest('https://x.test/api/v1/companies', { headers: { Authorization: 'Bearer gnubok_sk_x' } }),
+      emptyParams(),
+    )
+    expect(run).not.toHaveBeenCalled()
+    expect(res.status).toBe(503)
+    expect(res.headers.get('Retry-After')).toBe('5')
+    const { error } = await res.json()
+    expect(error).toMatchObject({
+      code: 'TRANSIENT_ERROR',
+      message: KEY_UNREAD_ANSWER.messageSv,
+      message_en: KEY_UNREAD_ANSWER.messageEn,
+      recovery_hint: KEY_UNREAD_ANSWER.remediation.description,
+    })
+    expect(error).not.toHaveProperty('details')
   })
 })
 
@@ -884,6 +907,21 @@ describe('withApiV1: Idempotency-Key claim', () => {
     expect(thrown.complete).not.toHaveBeenCalled()
   })
 
+  // Given back, the key let the client's own retry book the same thing again.
+  it('keeps the claim when what was thrown says a verifikat is posted, so a retry is answered and books nothing', async () => {
+    const posted = heldClaim()
+    const res = await route(() => {
+      throw new BookkeepingDatabaseError('fetch_committed_entry', 'fetch failed', undefined, 'je-1', 'A7')
+    })(keyedPost(), companyParams('c0ffee01-0000-4000-8000-000000000001'))
+
+    expect(res.status).toBe(409)
+    expect(posted.release).not.toHaveBeenCalled()
+    expect(posted.complete).toHaveBeenCalledWith('error', await res.json())
+    expect(posted.complete.mock.calls[0][1]).toMatchObject({
+      error: { code: 'VOUCHER_POSTED_THEN_FAILED', details: { journal_entry_id: 'je-1', voucher: 'A7' } },
+    })
+  })
+
   it('answers 500 and runs nothing when claiming the key throws', async () => {
     mockClaimIdempotency.mockRejectedValue(new Error('unexpected claim failure'))
     const handler = vi.fn(async () => NextResponse.json({ data: {} }, { status: 201 }))
@@ -1189,7 +1227,7 @@ describe('withApiV1: read-only role gate (viewer)', () => {
     expect(body.error.details.role).toBe('viewer')
     expect(body.error.details.required_scope).toBe('bookkeeping:write')
     // The sentence every door answers (readOnlyRefusal).
-    expect(body.error.message).toBe('Du har endast läsbehörighet i detta företag.')
+    expect(body.error.message).toBe('Du har bara läsbehörighet i det här företaget.')
     expect(body.error.request_id).toMatch(/^req_/)
     expect(handlerSpy).not.toHaveBeenCalled()
     // Refused before the seat gate: no extra read for a refused write.

@@ -35,7 +35,7 @@ export interface VoucherWarningsGuardInput {
    * The verifikat a rättelse replaces (its date and lines as posted), so a
    * block judges the pair the rättelse posts and not the new lines alone.
    */
-  replaces?: { entry_date: string; lines: readonly PlausibilityLine[] } | null
+  replaces?: { id?: string; entry_date: string; lines: readonly PlausibilityLine[] } | null
   /** The verifikat being corrected is an ingående balans. */
   opening_balance?: boolean
 }
@@ -56,7 +56,7 @@ export interface VoucherWarningsGuardOptions {
    * v1 commit passes false: an integration posts on the date and the VAT its
    * own system gives the entry (a salary on its payday, a car hire firm's
    * full deduction), with no person there to confirm it, so either warning
-   * would stop it outright.
+   * would stop it outright. It says the latter in its answer instead.
    */
   personAdvice?: boolean
   /**

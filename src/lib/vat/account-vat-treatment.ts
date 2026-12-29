@@ -7,9 +7,22 @@ export const ACCOUNT_VAT_TREATMENTS = [
   'reverse_charge_eu_services', 'reverse_charge_non_eu_services',
   'export_goods', 'export_services', 'vmb', 'rental_voluntary',
   'oss', 'triangulation_eu_goods', 'own_use', 'import_goods',
+  'foreign_registration',
 ] as const
 
 export type AccountVatTreatment = typeof ACCOUNT_VAT_TREATMENTS[number]
+
+/**
+ * The codes an account can be given directly, by a person, an import or an
+ * agent. foreign_registration is not one of them: an account gets it by
+ * joining a VAT registration in another country and loses it by leaving
+ * (./vat-registrations.ts), so sales never leave the Swedish declaration
+ * without a country to be declared in.
+ */
+export const ASSIGNABLE_VAT_TREATMENTS = ACCOUNT_VAT_TREATMENTS.filter(
+  (treatment): treatment is Exclude<AccountVatTreatment, 'foreign_registration'> =>
+    treatment !== 'foreign_registration',
+)
 export type AccountVatRate = 0 | 0.06 | 0.12 | 0.25 | null
 
 export interface AccountVatRutaMapping {
@@ -23,8 +36,10 @@ export interface AccountVatRutaMapping {
  * kept out of every ruta: OSS sales (unionsordningen) are declared only in the
  * quarterly OSS declaration, never in the Swedish momsdeklaration
  * (Skatteverket: "Den försäljning som du redovisar i OSS ska du inte redovisa
- * i den vanliga momsdeklarationen"). Treatments missing from the map are
- * purchase-only.
+ * i den vanliga momsdeklarationen"). A sale taxed in a country the company is
+ * registered in (foreign_registration) is declared in that country, and the
+ * account's row in vat_registration_accounts says which. Treatments missing
+ * from the map are purchase-only.
  */
 const REVENUE_RUTA: Partial<Record<AccountVatTreatment, keyof VatDeclarationRutor | null>> = {
   standard_25: 'ruta05', reduced_12: 'ruta05', reduced_6: 'ruta05',
@@ -38,6 +53,7 @@ const REVENUE_RUTA: Partial<Record<AccountVatTreatment, keyof VatDeclarationRuto
   export_goods: 'ruta36', export_services: 'ruta40', vmb: 'ruta07',
   rental_voluntary: 'ruta08',
   oss: null,
+  foreign_registration: null,
 }
 
 /**
@@ -102,9 +118,10 @@ export function isVatTreatmentAllowedForAccountClass(
   return resolveVatTreatmentRuta(treatment, accountClass) !== null
 }
 
+/** The codes to choose between for an account of the class. */
 export function vatTreatmentsForAccountClass(accountClass: number | null): AccountVatTreatment[] {
   if (accountClass === null) return []
-  return ACCOUNT_VAT_TREATMENTS.filter((treatment) =>
+  return ASSIGNABLE_VAT_TREATMENTS.filter((treatment) =>
     isVatTreatmentAllowedForAccountClass(treatment, accountClass)
   )
 }
@@ -119,7 +136,8 @@ export function defaultRateForVatTreatment(
   if (treatment === 'exempt') return 0
   // VMB has no single sats; OSS accounts carry the destination country's
   // rate, which is not a Swedish sats and never drives ruta 05 arithmetic.
-  if (treatment === 'vmb' || treatment === 'oss') return null
+  // The same goes for a sale under a foreign registration.
+  if (treatment === 'vmb' || treatment === 'oss' || treatment === 'foreign_registration') return null
   if (treatment === 'rental_voluntary') return 0.25
   if (treatment === 'export_goods' || treatment === 'export_services') return 0
   // Trepartshandel is zero on BOTH sides, so it cannot take the reverse-charge
@@ -204,6 +222,14 @@ export function vatRateFromLabel(label: string): 0.25 | 0.12 | 0.06 | null {
 }
 
 /**
+ * The words a kontoplan names a contra account with. Labels are typed by hand,
+ * so the word also comes misspelled ("Mottkonto"), shortened ("Motkto") and
+ * split ("Mot konto"). Split, it counts only where the label begins with it:
+ * "mot" is also a preposition ("Inköp varor EU mot kontokort").
+ */
+const CONTRA_ACCOUNT = /mott?(?:konto|kto|post)|^mott?[\s-]+konto(?![a-zåäö])/
+
+/**
  * Words that say a class 3 account is NOT a domestic taxable sale even when
  * its label names a Swedish rate: exempt, zero-rated export, a supply taxed
  * elsewhere in the union or by the buyer, or a margin scheme. The specific
@@ -245,7 +271,7 @@ export function suggestVatTreatment(
   // because such a name repeats the basis account's own words: "Motkonto
   // beskattningsunderlag import" would otherwise read as the ruta 50 account
   // and subtract its own credit from the box it was meant to fill.
-  if (/motkonto/.test(name)) return null
+  if (CONTRA_ACCOUNT.test(name)) return null
   const percent = vatRateFromLabel(name)
   const rate = percent ?? 0.25
 

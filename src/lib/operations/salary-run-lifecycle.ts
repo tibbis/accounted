@@ -87,7 +87,7 @@ export const salaryRunsSendPayslips = defineOperation({
       'An employee_ids entry not on the run refuses the whole send with 400 SALARY_PAYSLIPS_EMPLOYEE_NOT_ON_RUN (details.employee_ids); nothing is sent.',
       'Employees without an email address are skipped and counted in `skipped`, not an error: fix the address with PATCH /employees/{id} and send again.',
       `Refused with 403 from the sandbox company (SALARY_PAYSLIPS_SEND_SANDBOX). Without a subscription a company sends ${FREE_EMAILS_PER_MONTH} emails a month, invoices and payslips together: a run with more employees with an address than are left is refused whole, dry run too (409 EMAIL_FREE_LIMIT_REACHED, details.left).`,
-      'channel kivra or billo is refused before anything is sent while sending through that mailbox is not active for the company (409 DIGITAL_MAILBOX_SENDING_NOT_ACTIVE with details.state: off, switched on by a person under Settings, Connections; pending, waiting for the provider to approve; rejected, declined by the provider), while Kivra lacks the employer address, email and phone in the company settings (400 DIGITAL_MAILBOX_EMPLOYER_CONTACT_MISSING), and, for Kivra, which is priced per payslip, past what the month includes until the charge for more is open (409 USAGE_LIMIT_REACHED, or USAGE_SUBSCRIPTION_REQUIRED without a subscription): an owner or administrator of a paying company opens it under Settings, Subscription, Usage, at the price stated there, any other member asks there and support opens it, and an agent never opens it. The dry run applies the same refusals.',
+      'channel kivra or billo is refused before anything is sent while sending through that mailbox is not active for the company (409 DIGITAL_MAILBOX_SENDING_NOT_ACTIVE with details.state: off, switched on by a person under Settings, Sources; pending, waiting for the provider to approve; rejected, declined by the provider), while Kivra lacks the employer address, email and phone in the company settings (400 DIGITAL_MAILBOX_EMPLOYER_CONTACT_MISSING), and, for Kivra, which is priced per payslip, past what the month includes until the charge for more is open (409 USAGE_LIMIT_REACHED, or USAGE_SUBSCRIPTION_REQUIRED without a subscription): an owner or administrator of a paying company opens it under Settings, Subscription, Usage, at the price stated there, any other member asks there and support opens it, and an agent never opens it. The dry run applies the same refusals.',
       'A delivery counted in `unconfirmed` may have arrived although its status is failed: the mail provider gave no clear answer. Ask the employee before you send it again.',
       'Not idempotent towards the recipients: a replay with a new Idempotency-Key emails everyone again.',
       'The first send (or the first employee-copy PDF, whichever comes first) fixes which payslip sections the employee copy of this run prints, from salary_payslip_show_employer_cost / salary_payslip_show_breakdown at that moment. Changing those settings afterwards never changes a payslip of this run that employees already have; re-sending keeps the fixed sections.',
@@ -437,7 +437,7 @@ export const salaryRunsUnapprove = defineOperation({
   docs: {
     summary: 'Recall the approval of a salary run (approved back to review).',
     description:
-      'Moves an approved run back to `review` and clears the approver, the AGI generation stamp and the payment-file tracking. A generated AGI declaration that never reached Skatteverket is deleted, because its amounts may change; one whose underlag Skatteverket holds, or that the tax was paid from, is kept. Refused once the AGI is being signed, has been filed or was exported as a file (which may have been filed by hand): the period is then changed with a corrected AGI. A paid or booked run is never unapproved; it is corrected. Payslips already emailed are not recalled. Idempotent. Dry-runnable: the dry run names the AGI declaration it would delete, whether a payment file was generated and how many payslips were sent.',
+      'Moves an approved run back to `review` and clears the approver, the AGI generation stamp, the payment-file tracking and the calculation: what the run reads can have changed while it was approved, so it is calculated again before it can be approved. A generated AGI declaration that never reached Skatteverket is deleted, because its amounts may change; one whose underlag Skatteverket holds, or that the tax was paid from, is kept. Refused once the AGI is being signed, has been filed or was exported as a file (which may have been filed by hand): the period is then changed with a corrected AGI. A paid or booked run is never unapproved: a paid run nothing has booked is first taken back to approved in the app (Ångra betald), a booked one is corrected. Payslips already emailed are not recalled. Idempotent. Dry-runnable: the dry run names the AGI declaration it would delete, whether a payment file was generated and how many payslips were sent.',
     useWhen:
       'An approved run turns out wrong before it was paid and before the AGI was filed, and must be recalculated.',
     doNotUseFor:
@@ -446,7 +446,7 @@ export const salaryRunsUnapprove = defineOperation({
       'Only an `approved` run: anything else returns 400 SALARY_RUN_UNAPPROVE_NOT_APPROVED.',
       'An AGI in pending_signature, exported, submitted or accepted (or agi_submitted_at set) returns 409 SALARY_RUN_UNAPPROVE_AGI_FILED.',
       'A payment file generated for the run may already be with the bank: the API cannot know. Check before recalling, or salaries may be paid on the old amounts.',
-      'To edit the run afterwards, also revert it to draft (POST /salary-runs/{id}/revert).',
+      'The run cannot be approved again as it is: revert it to draft (POST /salary-runs/{id}/revert), change what was wrong, calculate it (POST /salary-runs/{id}/calculate) and approve it.',
     ],
     example: {
       response: {
@@ -472,7 +472,7 @@ export const salaryRunsUnapprove = defineOperation({
     name: 'gnubok_unapprove_salary_run',
     title: 'Unapprove Salary Run',
     description:
-      'Stage recalling an approved salary run to review: clears approval and payment-file tracking and deletes an unfiled AGI draft. Refused once the AGI is filed or the run is paid or booked (use the correction flow).',
+      'Stage recalling an approved salary run to review: clears approval, calculation and payment-file tracking and deletes an unfiled AGI draft. Revert to draft and calculate before approving again. Refused once the AGI is filed or the run is paid or booked (use the correction flow).',
     keywords: ['återkalla godkännande', 'lås upp godkänd lönekörning', 'ångra godkännande lön'],
     stage: { pendingType: 'unapprove_salary_run', title: () => stagedTitle('unapprove_salary_run')`Återkalla godkännandet av lönekörningen` },
   },
@@ -534,6 +534,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
       'No open claims returns 404 SALARY_RUN_NO_OPEN_EXPENSE_CLAIMS; a claim that lands on another payslip concurrently returns 409 EXPENSE_CLAIM_ALREADY_ON_PAYSLIP.',
       'Adds all open claims of the employee at once; remove a line you do not want with DELETE /salary-runs/{id}/lines/{lineId}.',
       'Where the company attests utlägg (Inställningar > Attest), a claim that waits for its attest is left off and counted in awaiting_attest_count; when every open claim waits, 409 SALARY_RUN_EXPENSE_CLAIMS_AWAIT_ATTEST.',
+      'An open claim whose own verifikat is reversed returns 404 EXPENSE_PAYOUT_CLAIMS_NOT_FOUND with details.claim_id, and nothing is added: nothing is owed on it, so remove the claim first.',
       'Run POST /salary-runs/{id}/calculate afterwards so the totals include the lines.',
       'The claims keep status registered until the run is booked. Until then GET /expense-claims names this run in their salary_run_id: they are paid with the salary and are no payout to make.',
     ],
@@ -568,6 +569,7 @@ export const salaryRunsAttachExpenseClaims = defineOperation({
     'SALARY_RUN_NO_OPEN_EXPENSE_CLAIMS',
     'SALARY_RUN_EXPENSE_CLAIMS_AWAIT_ATTEST',
     'EXPENSE_CLAIM_ALREADY_ON_PAYSLIP',
+    'EXPENSE_PAYOUT_CLAIMS_NOT_FOUND',
   ],
   http: {
     method: 'POST',

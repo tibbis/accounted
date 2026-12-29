@@ -42,6 +42,7 @@ vi.mock('@/lib/bokslut/dispositions-proposal-builder', async (importOriginal) =>
   loadDispositionState: vi.fn(),
   ateforingDispositions: vi.fn(),
   avsattningDisposition: vi.fn(),
+  avsattningAboveCap: vi.fn(() => null),
   bolagsskattDisposition: vi.fn(),
   fondUppraekning: vi.fn(() => ({ amount: 0, reversed: 0, rows: [], warnings: [] })),
 }))
@@ -154,7 +155,13 @@ async function runScenarios(opts: { refuseEvent?: boolean } = {}): Promise<Run[]
       targetReserve: 10000,
       maximumSignedChange: 10000,
     } as never)
+    // The year's dispositions, read before each one is computed: one more for
+    // each posted, so each names a source of its own.
     const { supabase, payloads } = createTableMockSupabase({
+      journal_entries: (chain) =>
+        chain.some((call) => call.method === 'neq')
+          ? { data: mockedCreate.mock.calls.map((_, i) => ({ id: `je-${i + 1}` })) }
+          : { data: null },
       companies: { data: { entity_type: 'aktiebolag' } },
       fiscal_periods: {
         data: {

@@ -25,31 +25,38 @@ import {
 import { DISCLOSURE_REQUIREMENTS } from './disclosures'
 import { USER_CLASSIFIABLE_KINDS } from './equity-kinds'
 import {
+  FIXED_ASSET_REVALUATION_ROWS,
   FIXED_ASSET_STATED_ROWS,
   isK2KoncessionerSplitRow,
   K2_KONCESSIONER_SPLIT_POST,
   K2_KONCESSIONER_SPLIT_ROWS,
   K3_FIXED_ASSET_NOTE_POSTS,
   statedRowIssue,
+  statedRowPostIssue,
   type FixedAssetStatedRow,
 } from './k2-fixed-asset-note'
 import { STATED_EQUITY_KINDS, STATED_EQUITY_POSTS, statedEquityAmountIssue } from './balance-file-equity'
 import { COMPARISON_FIGURE_LIMIT, comparisonFigureAmountIssue } from './comparison-figure-amount'
-import { ISO_DATE_MESSAGE, ISO_DATE_RE } from '@/lib/invariants/iso-date'
+import { overviewAmountIssue, overviewSoliditetIssue } from './stated-overview-year'
+import { ISO_DATE_MESSAGE, ISO_DATE_RE, isSaneDateString, SANE_DATE_MESSAGE } from '@/lib/invariants/iso-date'
+import { storableText } from '@/lib/invariants/storable-text'
 
 /** Every requirement id of the disclosure matrix (disclosures/index.ts). */
 const DISCLOSURE_IDS = DISCLOSURE_REQUIREMENTS.map((requirement) => requirement.id) as [string, ...string[]]
 const EQUITY_KINDS = [...USER_CLASSIFIABLE_KINDS] as [string, ...string[]]
 const STATED_KINDS = [...STATED_EQUITY_KINDS] as [string, ...string[]]
 
-// Strip non-printable control characters that would corrupt PDF output or
-// mislead a human reader of the årsredovisning. Whitelist printable ASCII
-// + every byte >= 0x20 (covers Latin-1 + UTF-8 multi-byte sequences) while
-// allowing tab/LF/CR for legitimate line breaks.
-const stripControlChars = (s: string): string =>
-  s.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '')
+// Without the control characters that would corrupt PDF output or mislead a
+// human reader of the årsredovisning; line breaks stay.
+const sanitizedText = (max: number) => z.string().max(max).transform(storableText)
 
-const sanitizedText = (max: number) => z.string().max(max).transform(stripControlChars)
+/** A figure a stated year takes, refused with the reason when it cannot (stated-overview-year.ts). */
+const overviewFigure = (issueOf: (value: number) => string | null) =>
+  z.number().superRefine((value, ctx) => {
+    const message = issueOf(value)
+    if (message) ctx.addIssue({ code: 'custom', message })
+  })
+const overviewDate = z.string().refine(isSaneDateString, { message: SANE_DATE_MESSAGE })
 
 /**
  * Narrative overrides (förvaltningsberättelse, resultatdisposition, the ÅRL
@@ -91,7 +98,8 @@ export const narrativeShape = {
     .optional()
     .describe('Årsstämmans datum, YYYY-MM-DD (fills the fastställelseintyg).'),
   // Disclosure fields per ÅRL 5:13-15 § + BFNAR koncernförhållanden. Null
-  // clears the override and the builder falls back to boilerplate ("Inga.").
+  // clears the override: with no register text either, K2 prints no note and
+  // K3 "Inga.".
   // Capped at 1 trillion SEK against overflow in PDF formatting.
   long_term_debt_over_five_years: z
     .number()
@@ -126,7 +134,7 @@ export const narrativeShape = {
     .max(100_000)
     .nullable()
     .optional()
-    .describe('ÅRL 5:20 §: medelantal anställda as a whole number; null uses the computed average.'),
+    .describe('ÅRL 5:20 §: medelantal anställda as a whole number; null uses the average of the employees in Löner, when they give one.'),
   // ÅRL 6 kap. 3 §: förvaltningsberättelse disclosures of an ekonomisk
   // förening. Stored for every form; rendered and required only for the
   // ekonomisk förening (completeness AR-EF-MEMBER-INFO).
@@ -167,7 +175,7 @@ export const narrativeShape = {
     .nullable()
     .optional()
     .describe('The årsstämma\'s alternative decision, required with alternative_decision.'),
-  // K3 note texts replacing the generated ones, keyed by the stable note key
+  // Note texts replacing the generated ones, keyed by the stable note key
   // (note-overrides.ts). The whole object is replaced on save; a null or
   // blank value resets that note to the generated text. Unknown keys are a
   // 400: only text notes are editable, never notes computed from the books.
@@ -175,12 +183,12 @@ export const narrativeShape = {
     .partialRecord(z.enum(EDITABLE_NOTE_KEYS), sanitizedText(NOTE_OVERRIDE_MAX_LENGTH).nullable())
     .optional()
     .transform((value) => (value === undefined ? undefined : normalizeNoteOverrides(value)))
-    .describe('K3 note texts by note key; the whole object is replaced, blank or null resets a note. Read only for a K3 year: a K2 year takes no note of its own and no rewritten note text.'),
+    .describe('Own note texts by note key; the whole object is replaced, blank or null resets a note. A K3 year reads redovisningsprinciper and vasentliga_handelser_efter_balansdagen. A K2 year reads only redovisningsprinciper_k2 (note 1), which must still name årsredovisningslagen and BFNAR 2016:10; it takes no note of its own and no other rewritten note text.'),
   // K3: leave the kassaflödesanalys out. Honoured only when the company is
   // not a större företag (ÅRL 2 kap. 1 §, 1 kap. 3 §), see cash-flow-omission.ts.
   omit_kassaflodesanalys: z.boolean().optional(),
   kassaflodesanalys_omission_confirmed: z.boolean().optional(),
-  // K3 disclosure matrix answers, keyed by requirement id. Merged into the
+  // Disclosure matrix answers, keyed by requirement id. Merged into the
   // stored answers: only the ids sent change, null removes an answer.
   disclosure_answers: z
     .partialRecord(
@@ -201,7 +209,7 @@ export const narrativeShape = {
         .nullable(),
     )
     .optional()
-    .describe('K3 disclosure answers by requirement id ({applies, text, choice, confirmed, amounts}); merged, null removes one.'),
+    .describe('K3 disclosure answers by requirement id ({applies, text, choice, confirmed, amounts}); merged, null removes one. A K2 year reads only not.lan_ledande and not.uppskrivningsfond.'),
   // The kind of an equity verifikat the ledger cannot classify, or on a K3
   // year täckning av förlust for a loss-cover transfer, keyed by journal
   // entry id. Merged like the answers; null removes one.
@@ -225,7 +233,7 @@ export const narrativeShape = {
       z.enum(K3_FIXED_ASSET_NOTE_POSTS),
       z
         .partialRecord(
-          z.enum([...FIXED_ASSET_STATED_ROWS, ...K2_KONCESSIONER_SPLIT_ROWS]),
+          z.enum([...FIXED_ASSET_STATED_ROWS, ...FIXED_ASSET_REVALUATION_ROWS, ...K2_KONCESSIONER_SPLIT_ROWS]),
           z.number().min(-1_000_000_000_000).max(1_000_000_000_000).nullable(),
         )
         .nullable(),
@@ -233,7 +241,7 @@ export const narrativeShape = {
     .nullable()
     .optional()
     .describe(
-      'Anläggningstillgångar note (K2 and K3): the rows neither the anläggningsregister nor the ledger can tell apart, per balance sheet post (for example MaskinerAndraTekniskaAnlaggningar; BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten only for a K3 year) and row, whole SEK, positive as the taxonomy names the row: cost.omrakningsdifferenser (raises anskaffningsvärden), depreciation.omrakningsdifferenser (lowers accumulated avskrivningar), and for nedskrivningar booked on the post\'s write-down accounts outside the register: impairment.fusion (taken over, never negative), impairment.forsaljningar (left with an asset sold or scrapped, never negative), impairment.omklassificeringar and impairment.omrakningsdifferenser (lower accumulated nedskrivningar). K3 only, on BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: k2.cost.omrakningsdifferenser and k2.depreciation.omrakningsdifferenser, the part of the omräkningsdifferenser stated on KoncessionerPatentLicenserVarumarkenLiknandeRattigheter in all K2 years together that is on accounts 1010-1019, positive as on those rows (it can exceed their total or have the other sign); each row on its own replaces the register\'s placement of its amounts for every K2 year and holds for the later years until one states it again, 0 included; needed only when the register cannot tell. Everything else in the note comes from the register, where each asset says how it was acquired (acquisition_type). Merged per row: a row sent replaces that row, null removes a row, a post or everything.',
+      'Anläggningstillgångar note (K2 and K3): the rows neither the anläggningsregister nor the ledger can tell apart, per balance sheet post (for example MaskinerAndraTekniskaAnlaggningar; BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten only for a K3 year) and row, whole SEK, positive as the taxonomy names the row: cost.omrakningsdifferenser (raises anskaffningsvärden), depreciation.omrakningsdifferenser (lowers accumulated avskrivningar), and for nedskrivningar booked on the post\'s write-down accounts outside the register: impairment.fusion (taken over, never negative), impairment.forsaljningar (left with an asset sold or scrapped, never negative), impairment.omklassificeringar and impairment.omrakningsdifferenser (lower accumulated nedskrivningar). K3 only, on BalanseradeUtgifterUtvecklingsarbetenLiknandeArbeten: k2.cost.omrakningsdifferenser and k2.depreciation.omrakningsdifferenser, the part of the omräkningsdifferenser stated on KoncessionerPatentLicenserVarumarkenLiknandeRattigheter in all K2 years together that is on accounts 1010-1019, positive as on those rows (it can exceed their total or have the other sign); each row on its own replaces the register\'s placement of its amounts for every K2 year and holds for the later years until one states it again, 0 included; needed only when the register cannot tell. K3 only, the uppskrivningar of a post (not Goodwill), booked on the post\'s own accounts and never on its write-down accounts: revaluation.arets (the year\'s uppskrivningar), revaluation.avskrivningar and revaluation.nedskrivningar (the year\'s on the uppskrivet belopp, lower it), revaluation.forsaljningar (left with an asset sold or scrapped, lowers it), revaluation.fusion, revaluation.omklassificeringar and revaluation.omrakningsdifferenser (raise it), and revaluation.ingaende (uppskrivningar at the start of the year that no earlier year states here); they carry into the later years\' opening balances. Everything else in the note comes from the register, where each asset says how it was acquired (acquisition_type). Merged per row: a row sent replaces that row, null removes a row, a post or everything.',
     ),
   // K3: the comparison year's movements in equity that an SIE balance file
   // cannot show (balance-file-equity.ts), per equity post. Merged per row
@@ -271,6 +279,29 @@ export const narrativeShape = {
     .boolean()
     .optional()
     .describe('State the amounts of the flerårsöversikt in thousands of kronor (tkr) instead of whole kronor, in the PDF and the iXBRL document; the statements and notes stay in whole kronor.'),
+  // The years of the flerårsöversikt that are not in the books
+  // (flerarsoversikt-years.ts), by the last day of each year. Merged per
+  // year. The save refuses a year the table is not missing
+  // (workflow-service.ts).
+  flerarsoversikt_years: z
+    .record(
+      overviewDate,
+      z
+        .object({
+          period_start: overviewDate,
+          net_revenue: overviewFigure(overviewAmountIssue),
+          result_after_financial: overviewFigure(overviewAmountIssue),
+          soliditet_pct: overviewFigure(overviewSoliditetIssue),
+          balance_sheet_total: overviewFigure(overviewAmountIssue).min(0).optional(),
+        })
+        .strict()
+        .nullable(),
+    )
+    .nullable()
+    .optional()
+    .describe(
+      "The earlier years of the flerårsöversikt that are not in the books, stated by hand: at most the two räkenskapsår before the comparison year, which is never one of them. The key is the last day of the räkenskapsår (YYYY-MM-DD) and period_start its first day; net_revenue (nettoomsättning) and result_after_financial (resultat efter finansiella poster, a loss negative) are whole SEK, also when flerarsoversikt_tkr is on; soliditet_pct is percent with one decimal at most; balance_sheet_total (balansomslutning) is required for a K3 årsredovisning, and a K2 report does not print it. State them as each year's own adopted årsredovisning shows them. Merged per year: a year sent replaces that year, null removes a year, and null for the whole field removes them all.",
+    ),
 }
 
 type NarrativeRuleInput = {
@@ -279,6 +310,7 @@ type NarrativeRuleInput = {
   fixed_asset_note_rows?: Partial<Record<string, Partial<Record<string, number | null>> | null>> | null
   previous_year_equity_movements?: Partial<Record<string, Partial<Record<string, number | null>> | null>> | null
   comparison_figures?: Partial<Record<string, number | null>> | null
+  flerarsoversikt_years?: Record<string, { period_start: string } | null> | null
 }
 
 export function narrativeRule(value: NarrativeRuleInput, ctx: z.RefinementCtx): void {
@@ -288,6 +320,15 @@ export function narrativeRule(value: NarrativeRuleInput, ctx: z.RefinementCtx): 
       path: ['agm_disposition_decision'],
       message: 'Årsstämmans alternativa beslut måste beskrivas.',
     })
+  }
+  for (const [periodEnd, year] of Object.entries(value.flerarsoversikt_years ?? {})) {
+    if (year && year.period_start >= periodEnd) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['flerarsoversikt_years', periodEnd, 'period_start'],
+        message: 'Räkenskapsåret måste sluta efter att det börjar.',
+      })
+    }
   }
   // An amount its row cannot carry is refused, never dropped: the note is
   // stated in whole kronor, and a row whose standard label names one
@@ -303,7 +344,7 @@ export function narrativeRule(value: NarrativeRuleInput, ctx: z.RefinementCtx): 
               ? 'Raden anger den del av omräkningsdifferenserna från K2-år på koncessioner som ligger på konto 1010-1019 och anges bara på posten Balanserade utgifter för utvecklingsarbeten och liknande arbeten.'
               : // Signed and in whole kronor, as the omräkningsdifferenser it splits.
                 statedRowIssue('cost.omrakningsdifferenser', amount)
-            : statedRowIssue(row as FixedAssetStatedRow, amount)
+            : (statedRowPostIssue(post, row) ?? statedRowIssue(row as FixedAssetStatedRow, amount))
       if (issue) ctx.addIssue({ code: 'custom', path: ['fixed_asset_note_rows', post, row], message: issue })
     }
   }

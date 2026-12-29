@@ -1,7 +1,8 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { createLogger } from '@/lib/logger'
 import { formatCurrency } from '@/lib/utils'
-import { populateTemplatesFromSieVouchers } from '@/lib/bookkeeping/counterparty-templates'
+import { populateTemplatesFromSieVouchers, type SIELearningVoucher } from '@/lib/bookkeeping/counterparty-templates'
+import { firstYearStartSentence, readFirstYearStartDifference } from '@/lib/company/first-year-start'
 import { suggestPartiesForCompany, type SuggestSummary } from '@/lib/parties/suggest'
 import { findUntransferredResults } from '@/lib/reports/imbalance-diagnosis'
 import type { UntransferredResult } from '@/types'
@@ -58,18 +59,29 @@ export async function diagnoseUntransferredResults(
   beforePeriodStart: string | null,
 ): Promise<UntransferredDiagnosis> {
   try {
-    const results = await findUntransferredResults(
+    const found = await findUntransferredResults(
       supabase,
       companyId,
       beforePeriodStart ? { beforePeriodStart } : undefined,
     )
+    const results = found.filter((culprit) => !culprit.class_9_only)
+    // Debit-positive, as the import of that year named it (class9OffZeroNotice).
+    const class9 = found.filter((culprit) => culprit.class_9_only)
+      .map((year) => ({ period: year.period_name, amount: sek(-year.pl_net) }))
     return {
       results,
-      warnings: results.map((culprit) =>
-        `Resultatet för ${culprit.period_name} (${sek(culprit.pl_net)}) har inte förts om till eget kapital i det året. ` +
-        'Året efter öppnar ändå med resultatet i eget kapital.'),
-      notices: results.map((culprit) =>
-        makeNotice('sie_untransferred_result', 'notice', { period: culprit.period_name, amount: sek(culprit.pl_net) })),
+      warnings: [
+        ...results.map((culprit) =>
+          `Resultatet för ${culprit.period_name} (${sek(culprit.pl_net)}) har inte förts om till eget kapital i det året. ` +
+          'Året efter öppnar ändå med resultatet i eget kapital.'),
+        ...class9.map(({ period, amount }) =>
+          `Klass 9 har saldot ${amount} i ${period}, som inte ingår i årets resultat. Året efter öppnar med beloppet i eget kapital.`),
+      ],
+      notices: [
+        ...results.map((culprit) =>
+          makeNotice('sie_untransferred_result', 'notice', { period: culprit.period_name, amount: sek(culprit.pl_net) })),
+        ...class9.map((year) => makeNotice('sie_class9_outside_result', 'notice', year)),
+      ],
     }
   } catch (err) {
     log.warn('untransferred-results check failed; the import is unaffected', {
@@ -81,21 +93,54 @@ export async function diagnoseUntransferredResults(
 }
 
 /**
+ * The company's first year starting on another day than Bolagsverket has it
+ * (first-year-start.ts): the import takes the file's year as the previous
+ * program had it, so its result says so while the start can still be moved.
+ */
+export async function diagnoseFirstYearStart(
+  supabase: SupabaseClient,
+  companyId: string,
+  fiscalPeriodId: string,
+): Promise<{ warnings: string[]; notices: ImportNotice[] }> {
+  try {
+    const difference = await readFirstYearStartDifference(supabase, companyId, fiscalPeriodId)
+    if (!difference) return { warnings: [], notices: [] }
+    const { recorded, registered, source } = difference
+    const code = source === 'annual_report' ? 'sie_first_year_start_unlike_annual_report' : 'sie_first_year_starts_before_registration'
+    return { warnings: [firstYearStartSentence(difference)], notices: [makeNotice(code, 'action', { recorded, registered })] }
+  } catch (err) {
+    log.warn('first-year start check failed; the import is unaffected', {
+      companyId,
+      message: err instanceof Error ? err.message : String(err),
+    })
+    return { warnings: [], notices: [] }
+  }
+}
+
+/**
  * The file's vouchers on the company's accounts. A template must name the
  * account the ledger uses, not the source system's; a voucher with a line on
  * an unmapped account was skipped by the import, so it teaches nothing.
+ *
+ * `bookedOrdinals` (a top-up of an imported year): the places in the file of
+ * the vouchers this import booked. The others were in the books already.
  */
-export function vouchersForLearning(vouchers: SIEVoucher[], mappings: AccountMapping[]): SIEVoucher[] {
+export function vouchersForLearning(
+  vouchers: SIEVoucher[],
+  mappings: AccountMapping[],
+  bookedOrdinals?: ReadonlySet<number>,
+): SIELearningVoucher[] {
   const target = new Map(mappings.filter((m) => m.targetAccount).map((m) => [m.sourceAccount, m.targetAccount]))
-  const learnable: SIEVoucher[] = []
-  for (const voucher of vouchers) {
+  const learnable: SIELearningVoucher[] = []
+  for (const [ordinal, voucher] of vouchers.entries()) {
     const lines: SIETransactionLine[] = []
     for (const line of voucher.lines) {
       const account = target.get(line.account)
       if (!account) break
       lines.push({ ...line, account })
     }
-    if (lines.length === voucher.lines.length) learnable.push({ ...voucher, lines })
+    if (lines.length !== voucher.lines.length) continue
+    learnable.push({ ...voucher, lines, ...(bookedOrdinals && !bookedOrdinals.has(ordinal) ? { alreadyInBooks: true } : {}) })
   }
   return learnable
 }
@@ -120,7 +165,7 @@ export interface SIEImportLearningSummary {
 export async function learnFromCompletedSIEImport(
   supabase: SupabaseClient,
   job: Pick<SIEJob, 'id' | 'company_id' | 'user_id' | 'execution_actor_id' | 'job_state' | 'job_kind'>,
-  vouchers: SIEVoucher[],
+  vouchers: SIELearningVoucher[],
   deadline?: number,
 ): Promise<SIEImportLearningSummary> {
   if (job.job_state !== 'completed' || (job.job_kind ?? 'import') !== 'import') {

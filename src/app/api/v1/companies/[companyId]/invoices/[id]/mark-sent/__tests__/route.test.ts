@@ -13,6 +13,12 @@ beforeAll(() => {
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||= 'test-anon-key'
 })
 
+// The draft was not saved again in these tests: invoice-as-read.test.ts covers the check itself.
+vi.mock('@/lib/invoices/invoice-as-read', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/invoices/invoice-as-read')>()),
+  invoiceLinesAsRead: vi.fn(async () => true),
+}))
+
 // The restore of an unbooked draft asks the books on the service role first:
 // here they hold no verifikat for the invoice.
 vi.mock('@/lib/supabase/server', async (importOriginal) => ({
@@ -68,6 +74,13 @@ vi.mock('@/lib/invoices/render-invoice-pdf', () => ({
 }))
 vi.mock('@/lib/core/documents/document-service', () => ({
   uploadDocument: mockUploadDocument,
+}))
+
+// No rate to be had unless a test gives one: a foreign draft keeps the one it holds.
+const mockFetchExchangeRate = vi.fn()
+vi.mock('@/lib/currency/riksbanken', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/currency/riksbanken')>()),
+  fetchExchangeRate: (...args: unknown[]) => mockFetchExchangeRate(...args),
 }))
 
 // The kontantfaktura's payment at issue (crm#1281): the one cash verifikat.
@@ -784,6 +797,40 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent', () => {
     expect(body.data.warnings).toEqual([{ code: 'PDF_ARCHIVE_FAILED', message: expect.any(String) }])
   })
 
+  it('reports a payment link of an earlier try that got no renewal under the code :send uses, the invoice issued', async () => {
+    const { supabase, findCalls } = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: [
+        { data: DRAFT_INVOICE, error: null },
+        { data: { ...DRAFT_INVOICE, payment_link_url: 'https://buy.stripe.com/for_1250', stripe_payment_link_id: 'plink_1250' }, error: null },
+        { data: [{ id: INVOICE_ID }], error: null }, // no provider here: the link is withdrawn
+        { data: [{ id: INVOICE_ID }], error: null },
+        { data: null, error: null },
+        { data: SENT_INVOICE, error: null },
+      ],
+      company_settings: {
+        data: { accounting_method: 'accrual', entity_type: 'enskild_firma', bankgiro: '123-4567', ...SELLER },
+        error: null,
+      },
+    })
+    mockServiceClient.mockReturnValue(supabase)
+
+    const res = await markSent(
+      makeMarkSentRequest(
+        `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/mark-sent`,
+      ),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    const body = await res.json()
+    expect(body.data.status).toBe('sent')
+    expect(body.data.warnings).toEqual([
+      { code: 'PAYMENT_LINK_FAILED', message: 'Betalningslänken kunde inte förnyas. Fakturan utfärdades utan betalningslänk.' },
+    ])
+    expect(findCalls('invoices', 'update')[0]).toEqual([{ payment_link_url: null, stripe_payment_link_id: null }])
+  })
+
   it('returns 404 when the invoice does not belong to the company', async () => {
     mockServiceClient.mockReturnValue(
       createTableMockSupabase({
@@ -852,6 +899,59 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/mark-sent', () => {
     expect(body.data.preview.accounting_method).toBe('accrual')
     // No mutation calls.
     expect(mockCreateJournalEntry).not.toHaveBeenCalled()
+  })
+
+  it('dry-run shows a foreign draft at the rate the commit issues it at, and stores nothing', async () => {
+    mockFetchExchangeRate.mockResolvedValueOnce({ currency: 'EUR', rate: 11.2465, date: '2026-12-21' })
+    const db = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: { data: { ...DRAFT_INVOICE, currency: 'EUR', invoice_date: '2026-12-21', delivery_date: null }, error: null },
+      company_settings: {
+        data: { accounting_method: 'accrual', entity_type: 'enskild_firma', invoice_payment_accounts: { EUR: { iban: 'SE4550000000058398257466', bic: 'ESSESESS' } }, ...SELLER },
+        error: null,
+      },
+    })
+    mockServiceClient.mockReturnValue(db.supabase)
+
+    const res = await markSent(
+      makeMarkSentRequest(
+        `https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/mark-sent?dry_run=true`,
+      ),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    expect((await res.json()).data.preview).toMatchObject({
+      exchange_rate: 11.2465,
+      exchange_rate_date: '2026-12-21',
+      vat_amount_sek: 28116.25,
+      total_sek: 140581.25,
+    })
+    expect(db.payloads('invoices', 'update')).toEqual([])
+  })
+
+  it.each(['', '?dry_run=true'])('keeps the rate a foreign draft holds, since the customer may have the invoice already (%s)', async (query) => {
+    const held = { exchange_rate: 11.2235, exchange_rate_date: '2026-12-18', subtotal_sek: 112235, vat_amount_sek: 28058.75, total_sek: 140293.75 }
+    const db = createTableMockSupabase({
+      company_members: { data: { company_id: COMPANY_ID, role: 'owner' }, error: null },
+      invoices: { data: { ...DRAFT_INVOICE, currency: 'EUR', invoice_date: '2026-12-21', delivery_date: null, ...held }, error: null },
+      company_settings: {
+        data: { accounting_method: 'accrual', entity_type: 'enskild_firma', invoice_payment_accounts: { EUR: { iban: 'SE4550000000058398257466', bic: 'ESSESESS' } }, ...SELLER },
+        error: null,
+      },
+    })
+    mockServiceClient.mockReturnValue(db.supabase)
+
+    const res = await markSent(
+      makeMarkSentRequest(`https://x.test/api/v1/companies/${COMPANY_ID}/invoices/${INVOICE_ID}/mark-sent${query}`),
+      detailParams(COMPANY_ID, INVOICE_ID),
+    )
+
+    expect(res.status).toBe(200)
+    expect(mockFetchExchangeRate).not.toHaveBeenCalled()
+    const { createInvoiceJournalEntry } = await import('@/lib/bookkeeping/invoice-entries')
+    const stated = query ? (await res.json()).data.preview : vi.mocked(createInvoiceJournalEntry).mock.calls[0]![3]
+    expect(stated).toMatchObject(held)
   })
 
   it('does NOT create a journal entry when accounting_method=cash', async () => {

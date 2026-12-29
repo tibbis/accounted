@@ -64,7 +64,7 @@ function SummaryLine({ summary, className }: { summary: NonNullable<BookingWhyVi
 }
 
 /**
- * "Därför bokades den så": who booked the verifikat, how and when, with the
+ * "Därför bokfördes den så": who booked the verifikat, how and when, with the
  * recorded detail (decision, proposal, grounds, changes, checks, policy)
  * behind a disclosure that starts collapsed.
  *
@@ -125,7 +125,7 @@ export default function BookingWhy({
                 {/* data-ph-mask: values carry names, labels and accounts. */}
                 <div data-ph-mask="">
                   {row.href ? (
-                    <Link href={row.href} className="underline underline-offset-2">
+                    <Link href={row.href} className="underline underline-offset-[3px]">
                       {row.value}
                     </Link>
                   ) : (

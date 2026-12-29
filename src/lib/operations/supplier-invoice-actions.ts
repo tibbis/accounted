@@ -139,13 +139,13 @@ export const supplierInvoicesUncredit = defineOperation({
   docs: {
     summary: 'Undo the credit of a supplier invoice ("Ångra kreditering"): storno the credit note\'s verifikat and restore the invoice.',
     description:
-      'For an original supplier invoice with status credited: posts a storno cancelling the live credit note\'s verifikat (dated on that verifikat\'s date, never an edit or delete), marks the credit note reversed (the row is kept for the archive and the ankomstnummer series), and restores the original\'s status and remaining amount from its payments (paid, partially_paid, overdue, approved when it was attested, else registered, where it waits for attest again). The invoice can be credited again afterwards. An original that is not credited is an idempotent no-op (changed=false); a credit note\'s own id is refused. Dry-runnable: the preview names the storno and the restored status.',
+      'For an original supplier invoice with status credited: posts a storno cancelling the live credit note\'s verifikat (dated on that verifikat\'s date, never an edit or delete), marks the credit note reversed (the row is kept for the archive and the ankomstnummer series), and restores the original\'s status and remaining amount from its payments (paid, partially_paid, overdue, approved when it was attested, else registered, where it waits for attest again). The periodiseringar the credit ended are planned again from the lines of the invoice, the months that have begun booked at once; what could not be planned or booked comes back in warnings. The invoice can be credited again afterwards. An original that is not credited is an idempotent no-op (changed=false); a credit note\'s own id is refused. Dry-runnable: the preview names the storno and the restored status.',
     useWhen: 'A supplier invoice was credited by mistake and the credit should be taken back.',
     doNotUseFor:
       'Crediting an invoice (POST /supplier-invoices/{id}/credit), deleting an unbooked invoice (DELETE /supplier-invoices/{id}) or reversing an arbitrary verifikat.',
     pitfalls: [
       'Pass the ORIGINAL invoice id, not the credit note\'s: a credit note\'s id answers 400 SI_UNCREDIT_CREDIT_NOTE, on a dry run too. details.credited_invoice_id names its original; when it is null the credit note is linked to none and its credit cannot be undone here, so ask the person instead of picking an original. A credit note whose details.credit_note_status is reversed is already undone.',
-      'The credit note\'s verifikat must lie in an open, unlocked period: otherwise the dry run answers 400 PERIOD_LOCKED and the commit 400 SI_UNCREDIT_FAILED.',
+      'The credit\'s standing verifikat (the credit note\'s own, or the rättelse of it when it was corrected) must lie in an open, unlocked period: otherwise the dry run answers 400 PERIOD_LOCKED and the commit 409 TARGET_PERIOD_LOCKED or TARGET_PERIOD_CLOSED.',
       'Once the underlag the credit released is booked again (another live supplier invoice, or a posted verifikat holding a copy), the undo answers 409 SI_UNCREDIT_REGISTERED_AGAIN with details.supplier_invoice_id or details.journal_entry_id: undone, the credit would book the purchase twice.',
       'A credit verifikat already reversed by hand is fine: the row cleanup still runs and reversal_entry_id is null.',
     ],
@@ -179,7 +179,15 @@ export const supplierInvoicesUncredit = defineOperation({
     reversed_credit_note_id: z.string().uuid().nullable(),
     changed: z.boolean().describe('False when the invoice was not credited (nothing done).'),
   }),
-  errorCodes: ['SI_NOT_FOUND', 'SI_UNCREDIT_CREDIT_NOTE', 'SI_UNCREDIT_REGISTERED_AGAIN', 'PERIOD_LOCKED', 'SI_UNCREDIT_FAILED'],
+  errorCodes: [
+    'SI_NOT_FOUND',
+    'SI_UNCREDIT_CREDIT_NOTE',
+    'SI_UNCREDIT_REGISTERED_AGAIN',
+    'PERIOD_LOCKED',
+    'TARGET_PERIOD_LOCKED',
+    'TARGET_PERIOD_CLOSED',
+    'SI_UNCREDIT_FAILED',
+  ],
   http: {
     method: 'POST',
     path: '/api/v1/companies/:companyId/supplier-invoices/:id/uncredit',
@@ -204,6 +212,7 @@ export const supplierInvoicesUncredit = defineOperation({
         reversed_credit_note_id: outcome.data.reversed_credit_note_id,
         changed: outcome.data.changed,
       },
+      ...(outcome.warnings ? { warnings: outcome.warnings } : {}),
     }
   },
 })
@@ -216,7 +225,7 @@ const HEADER = UpdateSupplierInvoiceSchema.shape
 
 /** What the header change reads and answers: the header, and the columns its rules need. */
 const HEADER_COLUMNS =
-  'id, arrival_number, supplier_invoice_number, invoice_date, due_date, delivery_date, payment_reference, notes, status, currency, total, remaining_amount, registration_journal_entry_id, document_id, auto_debit, is_credit_note, credited_invoice_id, is_self_billed, approved_at'
+  'id, arrival_number, supplier_invoice_number, invoice_date, due_date, delivery_date, payment_reference, notes, status, currency, total, remaining_amount, registration_journal_entry_id, document_id, auto_debit, is_credit_note, credited_invoice_id, is_self_billed, approved_at, vat_registration_id, registration_purchase'
 
 const SupplierInvoiceHeaderState = SupplierInvoiceState.extend({
   delivery_date: z.string().nullable(),
@@ -234,6 +243,8 @@ function toHeaderState(row: Record<string, unknown>): Record<string, unknown> {
     credited_invoice_id: _credited,
     is_self_billed: _selfBilled,
     approved_at: _approvedAt,
+    vat_registration_id: _registration,
+    registration_purchase: _purchase,
     ...header
   } = row
   return { supplier_invoice_id: id, ...header }
@@ -265,6 +276,7 @@ export const supplierInvoicesUpdate = defineOperation({
       'A new due_date does not move an open bank payment of the invoice (Betala via banken): the order keeps its requested_execution_date. When that day is not the new due date, the dry run\'s preview.warnings and the answer\'s warnings carry SI_PAYMENT_DAY_NOT_MOVED with payment_order_id and requested_execution_date; to pay on the new date, cancel the order (POST /payment-orders/{id}/cancel) and make a new payment. SI_BANK_PAYMENT_CHECK_FAILED when the orders could not be read. The due date changes either way.',
       'document_id only while the invoice has none: another one answers 409 SI_UNDERLAG_ALREADY_ATTACHED (further pages go on the verifikat). Only the document of an open inbox item: one on a verifikat, another supplier invoice or a bank row, a superseded version, or one no open inbox item carries answers 409 SI_UNDERLAG_NOT_AVAILABLE with details.reason (inbox_item_taken when another door took the item meanwhile); an unknown id 404 SI_UNDERLAG_NOT_FOUND. A self-billing invoice keeps its own document: 409 SI_SELF_BILL_IMMUTABLE.',
       'auto_debit: true is refused on a credit note (409 SI_AUTO_DEBIT_CREDIT_NOTE) and while a payment file or a bank payment carries the invoice (409 SI_AUTO_DEBIT_PAYMENT_UNDER_WAY, details.reason payment_file or bank_payment): it would then be paid twice. Neither refusal applies to false or to the stored value.',
+      'An invoice under a VAT registration in another country keeps an invoice_date and delivery_date the registration covers: 400 SI_VAT_REGISTRATION_NOT_ACTIVE. A booked acquisition from another EU country keeps the day its VAT is reported on: a delivery_date that moves it answers 400 SI_EDIT_VERIFIKAT_LOCKED.',
     ],
     example: {
       request: { due_date: '2026-10-15' },
@@ -320,6 +332,7 @@ export const supplierInvoicesUpdate = defineOperation({
     'SI_UNDERLAG_NOT_AVAILABLE',
     'SI_AUTO_DEBIT_CREDIT_NOTE',
     'SI_AUTO_DEBIT_PAYMENT_UNDER_WAY',
+    'SI_VAT_REGISTRATION_NOT_ACTIVE',
   ],
   mcp: {
     name: 'gnubok_update_supplier_invoice',
@@ -394,6 +407,7 @@ export const supplierInvoicesUpdateItemAccount = defineOperation({
       'A locked or closed period answers 409 JOURNAL_RATTELSE_PERIOD_LOCKED: past a lock, storno is the only lawful correction.',
       'When the verifikat was already corrected by hand and holds no matching line on the old account, the answer is 409 SI_ITEM_ACCOUNT_NO_MATCHING_LINE and nothing changes.',
       'A foreign-currency line moves the kronor the registration booked (the line at the invoice\'s stored rate); an invoice without that rate answers 409 SI_ITEM_ACCOUNT_FX_RATE_UNKNOWN and nothing changes.',
+      'A line on an invoice under a VAT registration in another country cannot move to an account the Swedish VAT return reads (400 SI_VAT_REGISTRATION_SWEDISH_ACCOUNT). Where the company owes that VAT itself, a line cannot move to or from 3740, whose rounding carries none (400 SI_VAT_REGISTRATION_ROW_VAT).',
       'account_number is a STRING ("6550"), never a number.',
     ],
     example: {
@@ -416,7 +430,10 @@ export const supplierInvoicesUpdateItemAccount = defineOperation({
     'SI_ITEM_ACCOUNT_SETTLED',
     'SI_ITEM_ACCOUNT_NO_MATCHING_LINE',
     'SI_ITEM_ACCOUNT_FX_RATE_UNKNOWN',
+    'SI_ITEM_ACCOUNT_PAYABLE',
     'SI_REVERSE_CHARGE_ACCOUNT',
+    'SI_VAT_REGISTRATION_SWEDISH_ACCOUNT',
+    'SI_VAT_REGISTRATION_ROW_VAT',
     'JOURNAL_RATTELSE_PERIOD_LOCKED',
     'JOURNAL_RATTELSE_REFUSED',
     'SI_ITEM_ACCOUNT_UPDATE_FAILED',

@@ -5,9 +5,9 @@ import type { AccountMapping, SIEAccount, SIEAccountMappingRecord } from '../typ
 import { classifyAccount } from '@/lib/bookkeeping/account-classifier'
 import {
   suggestMappings,
-  validateMappings,
   getMappingStats,
   applyMappingOverride,
+  mappingTargetsDiffer,
   mappingsToMap,
   isSystemAccount,
   resolveAccountMatch,
@@ -309,60 +309,6 @@ describe('suggestMappings', () => {
   })
 })
 
-describe('validateMappings', () => {
-  it('returns valid when all accounts are mapped', () => {
-    const mappings = suggestMappings(
-      [makeSIEAccount('1510', 'Kundfordringar'), makeSIEAccount('1930', 'Företagskonto')],
-      basAccounts
-    )
-    const validation = validateMappings(mappings)
-
-    expect(validation.valid).toBe(true)
-    expect(validation.unmappedAccounts).toHaveLength(0)
-  })
-
-  it('returns invalid when out-of-range accounts are unmapped', () => {
-    const mappings = suggestMappings(
-      [makeSIEAccount('1510', 'Kundfordringar'), makeSIEAccount('9999', 'Okänt konto')],
-      basAccounts
-    )
-    const validation = validateMappings(mappings)
-
-    expect(validation.valid).toBe(false)
-    expect(validation.unmappedAccounts).toContain('9999')
-    expect(validation.unmappedAccounts).toHaveLength(1)
-  })
-
-  it('returns valid when all accounts mapped via exact + bas_range', () => {
-    const mappings = suggestMappings(
-      [makeSIEAccount('1510', 'Kundfordringar'), makeSIEAccount('1241', 'Personbilar')],
-      basAccounts
-    )
-    const validation = validateMappings(mappings)
-
-    expect(validation.valid).toBe(true)
-    expect(validation.unmappedAccounts).toHaveLength(0)
-  })
-
-  it('detects low confidence accounts', () => {
-    // With exact-match-only mapper, low confidence only comes from existing overrides
-    const mappings = [
-      {
-        sourceAccount: '3400',
-        sourceName: 'Försäljning tjänster',
-        targetAccount: '3001',
-        targetName: 'Försäljning varor 25%',
-        confidence: 0.3,
-        matchType: 'class' as const,
-        isOverride: false,
-      },
-    ]
-
-    const validation = validateMappings(mappings)
-    expect(validation.lowConfidenceAccounts).toContain('3400')
-  })
-})
-
 describe('getMappingStats', () => {
   it('counts total, mapped, unmapped correctly', () => {
     const mappings = suggestMappings(
@@ -481,6 +427,27 @@ describe('applyMappingOverride', () => {
     const unchanged = updated.find((m) => m.sourceAccount === '9998')
     expect(unchanged?.targetAccount).toBe('')
     expect(unchanged?.confidence).toBe(0)
+  })
+})
+
+describe('mappingTargetsDiffer', () => {
+  const measured = suggestMappings(
+    [makeSIEAccount('1510', 'Kundfordringar'), makeSIEAccount('9999', 'Okänt konto')],
+    basAccounts
+  )
+
+  it('sees an account given another target, its first one, or none', () => {
+    expect(mappingTargetsDiffer(measured, measured)).toBe(false)
+    expect(mappingTargetsDiffer(measured, applyMappingOverride(measured, '1510', '', ''))).toBe(true)
+    expect(mappingTargetsDiffer(measured, applyMappingOverride(measured, '1510', '1930', 'Företagskonto'))).toBe(true)
+    expect(mappingTargetsDiffer(measured, applyMappingOverride(measured, '9999', '1930', 'Företagskonto'))).toBe(true)
+  })
+
+  it('ignores accounts only one of them names, and everything but the target', () => {
+    // Left out of the import, or added by another file of a batch.
+    expect(mappingTargetsDiffer(measured, measured.slice(0, 1))).toBe(false)
+    expect(mappingTargetsDiffer(measured.slice(0, 1), measured)).toBe(false)
+    expect(mappingTargetsDiffer(measured, applyMappingOverride(measured, '1510', '1510', 'Annat namn'))).toBe(false)
   })
 })
 

@@ -12,6 +12,17 @@ const { supabase: mockSupabase, enqueue, reset, findCalls } = createQueuedMockSu
 
 // Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
 vi.mock('@/lib/invoices/unlinked-verifikat', () => ({ unlinkedVerifikatRefusal: vi.fn(async () => null) }))
+// The draft was not saved again in these tests: invoice-as-read.test.ts covers the check itself.
+vi.mock('@/lib/invoices/invoice-as-read', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/invoices/invoice-as-read')>()),
+  invoiceLinesAsRead: vi.fn(async () => true),
+}))
+
+// A draft under a VAT registration abroad fits it unless a test says otherwise: registration-issue.test.ts covers the check itself.
+const mockRegistrationRefusal = vi.fn()
+vi.mock('@/lib/invoices/registration-issue', () => ({
+  registrationIssueRefusal: async (...args: unknown[]) => (await mockRegistrationRefusal(...args)) ?? null,
+}))
 
 // The service role, asked only when the caller's own client did not reach the invoice.
 const service = createQueuedMockSupabase()
@@ -62,9 +73,21 @@ vi.mock('@/lib/invoices/invoice-deliveries', () => ({
   recordManualInvoiceDelivery: (...args: unknown[]) => mockRecordManualInvoiceDelivery(...args),
 }))
 
+const mockRenewPaymentLink = vi.fn()
+vi.mock('@/lib/extensions/payment-links', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/extensions/payment-links')>()),
+  renewPaymentLinkOfEarlierTry: async (...args: unknown[]) => (await mockRenewPaymentLink(...args)) ?? [],
+}))
+
 const mockSettleInvoicePayment = vi.fn()
 vi.mock('@/lib/invoices/settle-invoice-payment', () => ({
   settleInvoicePayment: (...args: unknown[]) => mockSettleInvoicePayment(...args),
+}))
+
+// No rate to be had unless a test gives one: a foreign draft keeps the one it holds.
+const mockFetchExchangeRate = vi.fn()
+vi.mock('@/lib/currency/riksbanken', () => ({
+  fetchExchangeRate: (...args: unknown[]) => mockFetchExchangeRate(...args),
 }))
 
 import {
@@ -75,6 +98,7 @@ import {
   lacksMomsRuta,
   markInvoiceSentAndBook,
 } from '../issue-and-book-invoice'
+import { invoiceLinesAsRead } from '../invoice-as-read'
 import { unlinkedVerifikatRefusal } from '../unlinked-verifikat'
 import { noFiscalYearMessages } from '../no-fiscal-year-messages'
 import { AccountsNotInChartError } from '@/lib/bookkeeping/errors'
@@ -143,6 +167,17 @@ describe('issuable', () => {
     expect(issuable(makeInvoice({ status: 'draft', total: 1250 }), noVatNumber)).toEqual({
       code: 'INVOICE_SEND_VAT_NUMBER_MISSING',
     })
+  })
+
+  it("refuses a Swedish invoice whose lines still have a registration's VAT account: a save that stopped half way", () => {
+    const line = (over: Record<string, unknown>) => ({ line_type: 'product', vat_rate: 0, vat_account: null, ...over })
+    const draft = (over: Record<string, unknown>, lines: Record<string, unknown>[]) =>
+      ({ ...makeInvoice({ status: 'draft', total: 1250, ...over }), items: lines }) as Parameters<typeof issuable>[0]
+    expect(issuable(draft({}, [line({}), line({ vat_account: '2680' })]), settings)).toEqual({ code: 'INVOICE_VAT_REGISTRATION_CHANGED' })
+    expect(issuable(draft({}, [line({})]), settings)).toBeNull()
+    expect(
+      issuable(draft({ vat_treatment: 'foreign_registration', seller_vat_number: 'NL123456789B13' }, [line({ vat_rate: 21, vat_account: '2680' })]), settings),
+    ).toBeNull()
   })
 
   it('reads the frozen payee: run after the snapshot, an account on the invoice counts', () => {
@@ -247,6 +282,33 @@ describe('issuable: seller and buyer name and address', () => {
   })
 })
 
+describe('issuable: the VAT in kronor (ML 17 kap. 29 §)', () => {
+  const settings = makeCompanySettings({ bankgiro: '123-4567', vat_registered: true, vat_number: 'SE556677889901' })
+  const euro = (overrides: Record<string, unknown> = {}) =>
+    makeInvoice({
+      status: 'draft', currency: 'EUR', subtotal: 1000, vat_amount: 250, total: 1250,
+      exchange_rate: null, exchange_rate_date: null, subtotal_sek: null, vat_amount_sek: null, total_sek: null,
+      payment_details: { iban: 'DE89370400440532013000' }, customer, ...overrides,
+    } as never)
+
+  it('refuses Swedish VAT in another currency without a rate, whether its kronor are missing or the default 0', () => {
+    for (const vat_amount_sek of [null, 0]) {
+      expect(issuable(euro({ vat_amount_sek }), settings)).toEqual({ code: 'INVOICE_SEND_RATE_MISSING', details: { currency: 'EUR' } })
+    }
+  })
+
+  it.each<[string, Record<string, unknown>]>([
+    ['with its kronor', { exchange_rate: 11.5, subtotal_sek: 11500, vat_amount_sek: 2875, total_sek: 14375 }],
+    ['with a rate and no stored kronor, which no later read would fill in', { exchange_rate: 11.5 }],
+    ['without VAT', { vat_treatment: 'export', vat_amount: 0, total: 1000 }],
+    ['with the VAT of a registration in another country', { vat_treatment: 'foreign_registration', seller_vat_number: 'NL123456789B13' }],
+    ['that is a quote', { document_type: 'quote' }],
+    ['that is a proforma', { document_type: 'proforma' }],
+  ])('passes one %s', (_what, overrides) => {
+    expect(issuable(euro(overrides), settings)).toBeNull()
+  })
+})
+
 describe('emailRefusal', () => {
   it('refuses a följesedel, only that', () => {
     expect(emailRefusal({ document_type: 'delivery_note' })).toEqual({ code: 'INVOICE_SEND_DELIVERY_NOTE' })
@@ -297,7 +359,12 @@ describe('lacksMomsRuta', () => {
     export: true,
     exempt: false,
     outside_scope: false,
+    foreign_registration: false,
   }
+
+  it('is false under a VAT registration in another country, with VAT on it too: that VAT is declared there', () => {
+    expect(lacksMomsRuta({ ...momsfriSale, vat_treatment: 'foreign_registration', vat_amount: 210 }, registered)).toBe(false)
+  })
 
   it('is false for an outside_scope row without VAT, whoever sells: no supply in Sweden, no ruta', () => {
     for (const settings of [registered, outsideTheRegister]) {
@@ -387,6 +454,24 @@ describe('issueAndBookInvoice', () => {
     expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
   })
 
+  // Nothing is booked at issue here, so no booking refuses it later.
+  it.each([
+    ['kontantmetoden', { accounting_method: 'cash' }],
+    ['deferred booking', { defer_invoice_booking: true }],
+  ])('rejects VAT in euro without a rate under %s, before number allocation', async (_what, method) => {
+    const euro = {
+      invoice_number: null, currency: 'EUR', subtotal: 1000, vat_amount: 250, total: 1250,
+      exchange_rate: null, exchange_rate_date: null, subtotal_sek: null, vat_amount_sek: null, total_sek: null,
+    }
+    const theSettings = { ...settings, ...method, invoice_payment_accounts: { EUR: { iban: 'SE4550000000058398257466', bic: 'ESSESESS' } } } as unknown as CompanySettings
+
+    const result = await issue(makeDraft(euro), theSettings)
+
+    expect(result).toEqual({ ok: false, errorCode: 'INVOICE_SEND_RATE_MISSING', details: { currency: 'EUR' } })
+    expect(mockFetchExchangeRate).toHaveBeenCalled()
+    expect(mockEnsureInvoiceNumber).not.toHaveBeenCalled()
+  })
+
   it('issues for an unregistered company without VAT number', async () => {
     enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip
     const unregistered = {
@@ -429,6 +514,61 @@ describe('issueAndBookInvoice', () => {
     expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
   })
 
+  describe('a foreign draft', () => {
+    const paidInEuro = { ...settings, invoice_payment_accounts: { EUR: { iban: 'SE4550000000058398257466', bic: 'ESSESESS' } } } as CompanySettings
+    const euroDraft = (overrides: Record<string, unknown> = {}) =>
+      makeDraft({ currency: 'EUR', invoice_date: '2026-12-21', subtotal: 1000, vat_amount: 250, total: 1250, ...overrides })
+
+    it('saved without a rate is issued and booked at the one read now', async () => {
+      const atItsRate = { exchange_rate: 11.2465, exchange_rate_date: '2026-12-21', subtotal_sek: 11246.5, vat_amount_sek: 2811.63, total_sek: 14058.13 }
+      mockFetchExchangeRate.mockResolvedValueOnce({ currency: 'EUR', rate: 11.2465, date: '2026-12-21' })
+      mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-1' })
+      enqueue({ data: [{ id: 'inv-1' }], error: null }) // the rate, on the draft
+      enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip
+      enqueue({ data: null, error: null }) // journal_entry_id link
+
+      expect(await issue(euroDraft(), paidInEuro)).toEqual({ ok: true, journalEntryId: 'je-1', partialFailures: [] })
+
+      expect(findCalls('invoices', 'update')).toEqual([[atItsRate], [{ status: 'sent' }], [{ journal_entry_id: 'je-1' }]])
+      expect(mockCreateInvoiceJournalEntry.mock.calls[0]![3]).toMatchObject(atItsRate)
+      // The issue step compares the row with the rate just stored on it.
+      expect(findCalls('invoices', 'match').at(-1)).toEqual([expect.objectContaining({ exchange_rate: 11.2465 })])
+    })
+
+    it('with edited lines keeps the rate those lines were worked out at', async () => {
+      mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-1' })
+      enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip
+      enqueue({ data: null, error: null }) // journal_entry_id link
+
+      await issueAndBookInvoice({
+        supabase: mockSupabase as never,
+        companyId: 'company-1',
+        userId: 'user-1',
+        invoice: euroDraft({ exchange_rate: 11.2235, exchange_rate_date: '2026-12-18', total_sek: 14029.38 }) as never,
+        settings: paidInEuro,
+        log,
+        customLines: [
+          { account_number: '1510', debit_amount: 14029.38, credit_amount: 0 },
+          { account_number: '3001', debit_amount: 0, credit_amount: 14029.38 },
+        ] as never,
+      })
+
+      expect(mockFetchExchangeRate).not.toHaveBeenCalled()
+      expect(findCalls('invoices', 'update')).toEqual([[{ status: 'sent' }], [{ journal_entry_id: 'je-1' }]])
+    })
+  })
+
+  it('refuses a draft that no longer fits its VAT registration abroad, before anything is written', async () => {
+    mockRegistrationRefusal.mockResolvedValueOnce({ code: 'INVOICE_VAT_REGISTRATION_CHANGED', details: { rows: [1] } })
+
+    const result = await issue(makeDraft({ invoice_number: null, vat_treatment: 'foreign_registration' }))
+
+    expect(result).toEqual({ ok: false, errorCode: 'INVOICE_VAT_REGISTRATION_CHANGED', details: { rows: [1] } })
+    expect(mockEnsureInvoiceNumber).not.toHaveBeenCalled()
+    expect(findCalls('invoices', 'update')).toEqual([])
+    expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
+  })
+
   it('fails with INVOICE_CREATE_NUMBER_ASSIGN_FAILED when numbering fails', async () => {
     mockEnsureInvoiceNumber.mockRejectedValue(new Error('sequence exhausted'))
 
@@ -457,12 +597,60 @@ describe('issueAndBookInvoice', () => {
 
   it('returns INVOICE_MARK_SENT_RACE when another request flipped the draft first', async () => {
     enqueue({ data: [], error: null }) // CAS update matches no row
+    enqueue({ data: { status: 'sent' }, error: null }) // issued by the other one
 
     const result = await issue()
 
     expect(result).toEqual({ ok: false, errorCode: 'INVOICE_MARK_SENT_RACE' })
     expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
     expect(mockUploadDocument).not.toHaveBeenCalled()
+  })
+
+  it('does not issue a draft that was saved again since it was read', async () => {
+    enqueue({ data: [], error: null }) // CAS: the row no longer says what was read
+    enqueue({ data: { status: 'draft' }, error: null }) // and it is still a draft
+
+    const result = await issue()
+
+    expect(result).toEqual({ ok: false, errorCode: 'INVOICE_CHANGED_DURING_ISSUE' })
+    expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
+    expect(mockUploadDocument).not.toHaveBeenCalled()
+  })
+
+  it('compares the VAT registration, the kind of sale and the number it prints with what was read', async () => {
+    const registration = { vat_registration_id: 'registration-1', vat_treatment_override: 'standard', seller_vat_number: 'NL123456789B13' }
+    enqueue({ data: [], error: null })
+    enqueue({ data: { status: 'draft' }, error: null })
+    await issue(makeDraft({ vat_treatment: 'foreign_registration', ...registration }))
+    expect(findCalls('invoices', 'match')).toEqual([[expect.objectContaining(registration)]])
+
+    reset()
+    enqueue({ data: [], error: null })
+    enqueue({ data: { status: 'draft' }, error: null })
+    await issue(makeDraft({ vat_registration_id: null, vat_treatment_override: null, seller_vat_number: null }))
+    for (const column of ['vat_registration_id', 'vat_treatment_override', 'seller_vat_number']) {
+      expect(findCalls('invoices', 'is')).toContainEqual([column, null])
+    }
+  })
+
+  it('does not issue a draft whose lines were saved again since it was read, and leaves it untouched', async () => {
+    vi.mocked(invoiceLinesAsRead).mockResolvedValueOnce(false)
+    const draft = makeDraft()
+
+    expect(await issue(draft)).toEqual({ ok: false, errorCode: 'INVOICE_CHANGED_DURING_ISSUE' })
+    expect(invoiceLinesAsRead).toHaveBeenCalledExactlyOnceWith(mockSupabase, 'inv-1', draft.items)
+    expect(findCalls('invoices', 'update')).toEqual([])
+    expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
+    expect(mockUploadDocument).not.toHaveBeenCalled()
+  })
+
+  it('stays a draft when its lines cannot be read again', async () => {
+    vi.mocked(invoiceLinesAsRead).mockRejectedValueOnce(new Error('statement timeout'))
+
+    expect(await issue()).toEqual({ ok: false, errorCode: 'INVOICE_MARK_SENT_STATUS_FAILED' })
+    expect(findCalls('invoices', 'update')).toEqual([])
+    expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
+    expect(log.error).toHaveBeenCalled()
   })
 
   it('restores the draft and fails closed when the journal entry cannot be created', async () => {
@@ -603,6 +791,67 @@ describe('issueAndBookInvoice', () => {
       expect(await issue()).toEqual({ ok: false, errorCode: 'INVOICE_MARK_SENT_BOOK_FAILED' })
       expect(findCalls('invoices', 'update')).toEqual([])
     })
+  })
+
+  it('renews the payment link of an earlier try before anything is issued, and says when that failed', async () => {
+    const draft = makeDraft()
+    const linkFailure = { step: 'payment_link', reason: 'Betalningslänken kunde inte förnyas.' }
+    mockRenewPaymentLink.mockImplementationOnce(async () => {
+      expect(findCalls('invoices', 'update')).toEqual([])
+      return [linkFailure]
+    })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip
+    mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-7' })
+    enqueue({ data: null, error: null }) // journal_entry_id link
+
+    expect(await issue(draft)).toMatchObject({ ok: true, partialFailures: expect.arrayContaining([linkFailure]) })
+    expect(mockRenewPaymentLink).toHaveBeenCalledExactlyOnceWith(mockSupabase, 'company-1', 'user-1', draft, log)
+  })
+
+  it.each([
+    ['left empty', { payment_cash_account_id: null, autogiro_payer_number: null, delivery_date: null, exchange_rate: null, delivery_country: null, ore_rounding: null, payment_link_url: null }],
+    ['filled in', { payment_cash_account_id: null, autogiro_payer_number: '556677', delivery_date: '2026-06-10', exchange_rate: 11.5, delivery_country: 'NO', ore_rounding: false, payment_link_url: 'https://pay.example/1' }],
+  ])('issues the draft only as it was read, what is optional %s: what the invoice asks for and how it is booked is compared', async (_case, optional) => {
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip
+    mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-7' })
+    enqueue({ data: null, error: null }) // journal_entry_id link
+    const asRead = {
+      document_type: 'invoice' as const,
+      customer_id: 'customer-1',
+      invoice_date: '2026-06-15',
+      due_date: '2026-07-15',
+      currency: 'SEK' as const,
+      subtotal: 1234.57,
+      vat_amount: 308.64,
+      vat_treatment: 'standard_25' as const,
+      total: 1543.21,
+      deduction_total: 0,
+      default_dimensions: { '1': 'KS 10' },
+    }
+
+    expect(await issue(makeDraft({ ...asRead, ...optional }))).toMatchObject({ ok: true })
+
+    const compared = findCalls('invoices', 'match').map(([query]) => Object.fromEntries(Object.entries(query as object).filter(([, value]) => value !== undefined)))
+    const empty = Object.entries(optional).filter(([, value]) => value === null)
+    const filled = Object.entries(optional).filter(([, value]) => value !== null)
+    // A JSON column is compared as the JSON it holds.
+    expect(compared).toEqual([{ ...asRead, default_dimensions: '{"1":"KS 10"}', ...Object.fromEntries(filled) }])
+    expect(findCalls('invoices', 'is')).toEqual(empty)
+  })
+
+  it('compares the payment link as it was renewed on the way, not as it was read', async () => {
+    const renewed = { payment_link_url: 'https://pay.example/new', stripe_payment_link_id: 'plink_new' }
+    const draft = makeDraft({ payment_link_url: 'https://pay.example/old', stripe_payment_link_id: 'plink_old' })
+    mockRenewPaymentLink.mockImplementationOnce(async (_supabase, _companyId, _userId, invoice) => {
+      Object.assign(invoice, renewed)
+      return []
+    })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip
+    mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-7' })
+    enqueue({ data: null, error: null }) // journal_entry_id link
+
+    expect(await issue(draft)).toMatchObject({ ok: true })
+    expect(findCalls('invoices', 'match')).toEqual([[expect.objectContaining({ payment_link_url: renewed.payment_link_url })]])
   })
 
   it('books, links, archives the PDF, records delivery and emits invoice.sent', async () => {
@@ -821,6 +1070,87 @@ describe('issueAndBookInvoice: kontantfaktura, paid at issue (crm#1281)', () => 
     expect(mockEnsureInvoiceNumber).not.toHaveBeenCalled()
     expect(mockSettleInvoicePayment).not.toHaveBeenCalled()
     expect(findCalls('invoices', 'update')).toEqual([])
+  })
+
+  // An agent's proposal shows the verifikat before it is approved: rounded to
+  // whole kronor, or with its öre.
+  describe('the öresavrundning an approver was shown', () => {
+    async function issueShown(own: boolean | null, oreRoundingShown?: boolean) {
+      enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip to sent
+      mockSettleInvoicePayment.mockResolvedValue({
+        ok: true,
+        newStatus: 'paid',
+        newPaidAmount: 687.5,
+        newRemaining: 0,
+        journalEntryId: 'je-cash',
+        paidAt: '2026-10-17T12:00:00.000Z',
+      })
+      const result = await issueAndBookInvoice({
+        supabase: mockSupabase as never,
+        companyId: 'company-1',
+        userId: 'user-1',
+        invoice: { ...paidDraft(), total: 687.5, remaining_amount: 687.5, ore_rounding: own } as never,
+        settings,
+        log,
+        paidAtIssue: { settlementAccountNumber: '1940', oreRoundingShown },
+      })
+      expect(result).toMatchObject({ ok: true, journalEntryId: 'je-cash' })
+      const [, , , paid] = mockSettleInvoicePayment.mock.calls[0]
+      const [printed] = vi.mocked(InvoicePDF).mock.calls[0] as unknown as [{ invoice: { ore_rounding: boolean | null } }]
+      return {
+        written: findCalls('invoices', 'update')[0],
+        booked: paid.oreRoundingShown,
+        // The verifikat and the archived PDF read the same row.
+        choices: [paid.invoice.ore_rounding, printed.invoice.ore_rounding],
+      }
+    }
+
+    it.each([true, false])('%s: a draft without a choice of its own is issued, booked and printed with it', async (shown) => {
+      expect(await issueShown(null, shown)).toEqual({
+        written: [{ status: 'sent', ore_rounding: shown }],
+        booked: shown,
+        choices: [shown, shown],
+      })
+      // Compared with the draft as it was read, not with what is written.
+      expect(findCalls('invoices', 'is')).toContainEqual(['ore_rounding', null])
+    })
+
+    it('a draft that makes the same choice is booked so, also with 3740 switched off since: the engine then refuses', async () => {
+      expect(await issueShown(true, true)).toMatchObject({ booked: true, choices: [true, true] })
+    })
+
+    it.each([
+      [true, false],
+      [false, true],
+    ])('a draft that says %s itself keeps that, and is booked as shown (%s) as far as it allows', async (own, shown) => {
+      expect(await issueShown(own, shown)).toEqual({ written: [{ status: 'sent' }], booked: shown, choices: [own, own] })
+    })
+
+    it.each([
+      [null, { status: 'draft', ore_rounding: null }],
+      [true, { status: 'draft' }],
+    ])('a refused booking leaves the draft with the choice it had: %s', async (own, putBack) => {
+      enqueue({ data: [{ id: 'inv-1' }], error: null }) // CAS flip to sent
+      mockSettleInvoicePayment.mockResolvedValue({ ok: false, code: 'INVOICE_PAID_NO_FISCAL_PERIOD' })
+      enqueue({ data: [{ id: 'inv-1' }], error: null }) // restore to draft
+
+      const result = await issueAndBookInvoice({
+        supabase: mockSupabase as never,
+        companyId: 'company-1',
+        userId: 'user-1',
+        invoice: { ...paidDraft(), total: 687.5, remaining_amount: 687.5, ore_rounding: own } as never,
+        settings,
+        log,
+        paidAtIssue: { settlementAccountNumber: '1940', oreRoundingShown: true },
+      })
+
+      expect(result).toMatchObject({ ok: false, errorCode: 'INVOICE_PAID_NO_FISCAL_PERIOD' })
+      expect(findCalls('invoices', 'update').at(-1)).toEqual([putBack])
+    })
+
+    it("nobody was shown anything (the editor, the API): the company's setting is taken when it is issued", async () => {
+      expect(await issueShown(null)).toEqual({ written: [{ status: 'sent' }], booked: undefined, choices: [null, null] })
+    })
   })
 
   // crm#2324: card and Klarna money is a claim on the provider until the
@@ -1124,9 +1454,9 @@ describe('an invoice date without an open fiscal period', () => {
       errorCode: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
       details: { invoiceDate: '2027-01-07' },
       messageSv:
-        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
       messageEn:
-        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years, or change the invoice date. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
+        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years, or change the invoice date. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
     })
     // The flip and its undo: nothing is issued, booked or delivered.
     expect(findCalls('invoices', 'update')).toEqual([[{ status: 'sent' }], [{ status: 'draft' }]])
@@ -1180,15 +1510,15 @@ describe('an invoice date without an open fiscal period', () => {
   it('offers another date only for a draft: an issued invoice keeps its date', () => {
     expect(noFiscalYearMessages('2027-01-07', true)).toEqual({
       messageSv:
-        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
       messageEn:
-        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years, or change the invoice date. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
+        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years, or change the invoice date. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
     })
     expect(noFiscalYearMessages('2027-01-07', false)).toEqual({
       messageSv:
-        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
       messageEn:
-        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
+        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
     })
   })
 
@@ -1259,5 +1589,17 @@ describe('archiveIssuedInvoicePdf', () => {
     await archive(makeDraft())
 
     expect(InvoicePDF).toHaveBeenCalledWith(expect.objectContaining({ paymentQr: null }))
+  })
+
+  it("keeps the kontantfaktura's PDF also when the öre paid beside paid_amount cannot be read", async () => {
+    enqueue({ error: { code: '57014', message: 'canceling statement due to statement timeout' } })
+
+    expect(await archive(makeDraft({ status: 'paid', total: 687.5, paid_amount: 687.5 }))).toBeNull()
+
+    expect(InvoicePDF).toHaveBeenCalledWith(
+      expect.objectContaining({ invoice: expect.objectContaining({ status: 'paid', paid_amount: 687.5, payment_ore: 0 }) }),
+    )
+    expect(mockUploadDocument).toHaveBeenCalledTimes(1)
+    expect(log.error).toHaveBeenCalledWith(expect.stringContaining('paid_amount'), expect.objectContaining({ code: '57014' }))
   })
 })

@@ -1,11 +1,13 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { useTranslations } from 'next-intl'
 import {
   Dialog,
   DialogContent,
   DialogDescription,
   DialogFooter,
+  DialogFailure,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
@@ -16,6 +18,7 @@ import { useToast } from '@/components/ui/use-toast'
 import LineDimensionFields from '@/components/dimensions/LineDimensionFields'
 import { AccountNumber } from '@/components/ui/account-number'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { formatCurrency } from '@/lib/utils'
 
 export interface RetagLine {
   id: string
@@ -43,6 +46,8 @@ interface Props {
  */
 export default function RetagLineDialog({ open, onOpenChange, line, onRetagged }: Props) {
   const { toast } = useToast()
+  const t = useTranslations('dimensions')
+  const tCommon = useTranslations('common')
   const [dims, setDims] = useState<Record<string, string>>({})
   const [reason, setReason] = useState('')
   const [isSaving, setIsSaving] = useState(false)
@@ -59,7 +64,7 @@ export default function RetagLineDialog({ open, onOpenChange, line, onRetagged }
   if (!line) return null
 
   const amount = Number(line.debit_amount) > 0 ? Number(line.debit_amount) : Number(line.credit_amount)
-  const side = Number(line.debit_amount) > 0 ? 'Debet' : 'Kredit'
+  const side = Number(line.debit_amount) > 0 ? t('retag_debit') : t('retag_credit')
 
   const handleChange = (dimNo: string, code: string | null) => {
     setDims((prev) => {
@@ -81,18 +86,18 @@ export default function RetagLineDialog({ open, onOpenChange, line, onRetagged }
       })
       const payload = await res.json()
       if (!res.ok) {
-        setError(getErrorMessage(payload, { fallback: 'Kunde inte ändra dimensioner' }))
+        setError(getErrorMessage(payload, { fallback: t('retag_failed') }))
         return
       }
       if (payload.data?.changed === false) {
-        toast({ title: 'Inga ändringar', description: 'Dimensionerna var redan de valda.' })
+        toast({ title: t('retag_unchanged_title'), description: t('retag_unchanged_description') })
       } else {
-        toast({ title: 'Dimensioner ändrade', description: 'Ändringen är loggad i ändringshistoriken.' })
+        toast({ title: t('retag_done_title'), description: t('retag_done_description') })
       }
       onOpenChange(false)
       onRetagged()
     } catch {
-      setError('Kunde inte ändra dimensioner')
+      setError(t('retag_failed'))
     } finally {
       setIsSaving(false)
     }
@@ -104,19 +109,17 @@ export default function RetagLineDialog({ open, onOpenChange, line, onRetagged }
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent size="confirm">
         <DialogHeader>
-          <DialogTitle>Ändra dimensioner</DialogTitle>
-          <DialogDescription>
-            Påverkar endast internredovisningen, inte verifikatet. Ändringen
-            loggas med före/efter och anledning.
-          </DialogDescription>
+          <DialogTitle>{t('retag_title')}</DialogTitle>
+          <DialogDescription>{t('retag_description')}</DialogDescription>
         </DialogHeader>
 
-        <div className="rounded-lg p-3 text-sm bg-control shadow-raised">
+        {/* A flat block, not a box inside the dialog (convention 13). */}
+        <div className="text-sm">
           <AccountNumber number={line.account_number} showName />
           <div className="mt-1 flex items-center justify-between text-muted-foreground">
             <span className="truncate">{line.line_description || '-'}</span>
             <span className="tabular-nums shrink-0 ml-3">
-              {amount.toLocaleString('sv-SE', { minimumFractionDigits: 2 })} kr {side}
+              {formatCurrency(amount)} {side}
             </span>
           </div>
         </div>
@@ -124,24 +127,24 @@ export default function RetagLineDialog({ open, onOpenChange, line, onRetagged }
         <LineDimensionFields dimensions={dims} onChange={handleChange} />
 
         <div className="space-y-2">
-          <Label htmlFor="retag-reason">Anledning</Label>
+          <Label htmlFor="retag-reason">{t('retag_reason')}</Label>
           <Input
             id="retag-reason"
             value={reason}
             onChange={(e) => setReason(e.target.value)}
-            placeholder="t.ex. Raden hörde till projekt P002"
+            placeholder={t('retag_reason_placeholder')}
             maxLength={500}
           />
         </div>
 
-        {error && <p className="text-sm text-destructive">{error}</p>}
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={isSaving}>
-            Avbryt
+          {error && <DialogFailure>{error}</DialogFailure>}
+          <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={isSaving}>
+            {tCommon('cancel')}
           </Button>
           <Button onClick={handleSave} disabled={!reasonValid} loading={isSaving}>
-            Spara ändring
+            {t('retag_save')}
           </Button>
         </DialogFooter>
       </DialogContent>

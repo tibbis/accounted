@@ -18,9 +18,11 @@ import { createHash, randomBytes } from 'crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { aggregatorOf } from '@/lib/bank-sync/aggregator'
 import { actingByraName } from '@/lib/attribution/acting-byra'
+import { credentialUnread } from '@/lib/auth/credential-unread'
 import { getBaseUrlForCompany } from '@/lib/email/brand-sender'
 import { sendBankConnectInviteMail } from '@/lib/email/send-bank-connect-invite'
 import { requireCompanyAdmin } from '@/lib/operations/access'
+import { readSandboxFlag } from '@/lib/sandbox/guard'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { createServiceClient } from '@/lib/supabase/server'
 
@@ -195,6 +197,9 @@ export async function issueSignatoryLink(
     const refused = await requireCompanyAdmin(ctx, 'Bara företagets ägare eller en administratör kan skicka en länk till firmatecknaren.')
     if (refused) return refused
   }
+  // A sandbox's books are made up: no signatory is asked to connect a real
+  // bank to them, by mail or by link. A flag that cannot be read refuses.
+  if ((await readSandboxFlag(ctx.supabase, ctx.companyId)) !== false) return { ok: false, code: 'SANDBOX_BLOCKED' }
   const created = await createSignatoryLink({
     companyId: ctx.companyId,
     createdBy: ctx.userId,
@@ -277,7 +282,8 @@ export async function resolveInviteToken(
   options: { allowConsumedWithinMs?: number; now?: number } = {},
 ): Promise<ResolveInviteResult> {
   if (!isValidInviteTokenFormat(token)) return { ok: false, reason: 'invalid_format' }
-  const { data } = await service.from('bank_connect_invites').select(INVITE_COLUMNS).eq('token_hash', hashInviteToken(token)).maybeSingle()
+  const { data, error } = await service.from('bank_connect_invites').select(INVITE_COLUMNS).eq('token_hash', hashInviteToken(token)).maybeSingle()
+  if (error) throw credentialUnread('The bank connection link', error)
   const invite = (data as BankConnectInviteRow | null) ?? null
   if (!invite) return { ok: false, reason: 'not_found' }
   const now = options.now ?? Date.now()

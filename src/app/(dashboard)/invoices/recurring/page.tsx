@@ -1,9 +1,11 @@
 'use client'
 
-import { useState, useEffect, useMemo } from 'react'
+import { Fragment, useState, useEffect, useMemo } from 'react'
+import Link from 'next/link'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { Badge } from '@/components/ui/badge'
 import { PageHeader } from '@/components/ui/page-header'
 import { ToolbarSearch, TOOLBAR_SEARCH_END_CLASS } from '@/components/ui/toolbar-search'
@@ -17,10 +19,13 @@ import {
   DestructiveConfirmDialog,
   useDestructiveConfirm,
 } from '@/components/ui/destructive-confirm-dialog'
+import { ToastAction } from '@/components/ui/toast'
 import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
+import { answerOf } from '@/lib/browser/answer'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { formatDate } from '@/lib/utils'
+import { todayIsoStockholm } from '@/lib/dates/iso'
 import {
   ArrowPathRoundedSquareIcon,
   ExclamationTriangleIcon,
@@ -47,6 +52,8 @@ export default function RecurringInvoicesPage() {
   const { canWrite } = useCanWrite()
   const { toast } = useToast()
   const { dialogProps, confirm: confirmAction } = useDestructiveConfirm()
+  // Pausing or resuming without a confirm says a failure under its row (RowFailure).
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   const router = useRouter()
   const searchParams = useSearchParams()
   const t = useTranslations('invoice_recurring')
@@ -101,21 +108,32 @@ export default function RecurringInvoicesPage() {
   }, [schedules, searchTerm])
 
   async function togglePause(s: ScheduleRow) {
-    // In-flight guard: the confirm dialog closes before the PATCH settles,
-    // so a second click would fire a duplicate request.
+    // In-flight guard: a second click while the PATCH runs would fire a
+    // duplicate request.
     if (togglingId) return
     const next = s.status === 'active' ? 'paused' : 'active'
     // Reactivating an auto-send schedule resumes automatic emails to the
     // customer, so make the user consciously confirm they mean to turn it on.
+    clearRowFailure()
     if (next === 'active' && s.auto_send) {
-      const ok = await confirmAction({
-        title: t('resume_autosend_confirm_title'),
-        description: t('resume_autosend_confirm', { name: s.name }),
-        confirmLabel: t('resume'),
-        variant: 'warning',
-      })
-      if (!ok) return
+      // The action runs inside the confirm: a refusal stays there, said in its footer.
+      await confirmAction(
+        {
+          title: t('resume_autosend_confirm_title'),
+          description: t('resume_autosend_confirm', { name: s.name }),
+          confirmLabel: t('resume'),
+          variant: 'warning',
+        },
+        () => setStatus(s, next),
+      )
+      return
     }
+    const failure = await setStatus(s, next)
+    if (failure) failRow(s.id, failure)
+  }
+
+  /** PATCHes the schedule's status; answers why it failed, or nothing when done. */
+  async function setStatus(s: ScheduleRow, next: 'active' | 'paused'): Promise<string | undefined> {
     setTogglingId(s.id)
     try {
       const res = await fetch(`/api/invoices/recurring/${s.id}`, {
@@ -132,18 +150,11 @@ export default function RecurringInvoicesPage() {
         // The server's sentence says why (a schedule that cannot resume, a
         // missing customer e-mail), not only that it failed.
         const json = await res.json().catch(() => null)
-        toast({
-          title: t('schedule_update_failed_title'),
-          description: getErrorMessage(json, { locale, statusCode: res.status }),
-          variant: 'destructive',
-        })
+        return `${t('schedule_update_failed_title')}: ${getErrorMessage(json, { locale, statusCode: res.status })}`
       }
     } catch (err) {
-      toast({
-        title: t('schedule_update_failed_title'),
-        description: getErrorMessage(err, { locale }),
-        variant: 'destructive',
-      })
+      // Not swallowed: the confirm or the row says it.
+      return `${t('schedule_update_failed_title')}: ${getErrorMessage(err, { locale })}`
     } finally {
       setTogglingId(null)
     }
@@ -153,84 +164,89 @@ export default function RecurringInvoicesPage() {
     // In-flight guard: a second click while the request runs would create a
     // duplicate invoice for the customer.
     if (runningId) return
-    const ok = await confirmAction({
-      title: t('run_now_confirm_title'),
-      description: t('run_now_confirm', { name: s.name }),
-      confirmLabel: t('run_now'),
-      variant: 'warning',
-    })
-    if (!ok) return
+    // The action runs inside the confirm: a refusal stays there, said in its footer.
+    await confirmAction(
+      {
+        title: t('run_now_confirm_title'),
+        description: [
+          t(s.auto_send ? 'run_now_confirm_sends' : 'run_now_confirm_draft', { name: s.name }),
+          // The run route's own rule: a run date that is today or passed is the one this replaces.
+          t(s.next_run_date <= todayIsoStockholm() ? 'run_now_confirm_replaces' : 'run_now_confirm_keeps', {
+            date: formatDate(s.next_run_date),
+          }),
+        ].join(' '),
+        confirmLabel: t('run_now'),
+        variant: 'warning',
+      },
+      () => runSchedule(s),
+    )
+  }
+
+  /**
+   * Runs the schedule once; answers why it failed, or nothing when done. The
+   * confirm that asked stays open on a failure and presses with the row as it
+   * was: naming its last run, a press after a lost answer makes no second invoice.
+   */
+  async function runSchedule(s: ScheduleRow): Promise<string | undefined> {
     setRunningId(s.id)
-    try {
-      const res = await fetch(`/api/invoices/recurring/${s.id}/run`, { method: 'POST' })
-      if (res.ok) {
-        const json = await res.json().catch(() => ({}))
-        const warning = (json?.data?.warning as string | null | undefined) ?? undefined
-        toast({
-          title: t('run_now_success_title'),
-          description: warning,
-          variant: warning ? 'destructive' : undefined,
-        })
-        fetchSchedules()
-      } else {
-        // The server's sentence when it gave one: a run already in progress
-        // (another tab, the hourly cron) created nothing, and says so; a run
-        // that may have left an invoice asks the person to check first.
-        const json = await res.json().catch(() => null)
-        toast({
-          title: t('run_now_failed_title'),
-          description: json?.error ? getErrorMessage(json, { locale }) : undefined,
-          variant: 'destructive',
-        })
-        // The schedule's own warning says what to do next (accounted#213).
-        fetchSchedules()
-      }
-    } catch (err) {
-      toast({
-        title: t('run_now_failed_title'),
-        description: getErrorMessage(err, { locale }),
-        variant: 'destructive',
-      })
-      fetchSchedules()
-    } finally {
-      setRunningId(null)
-    }
+    const { ok, status, result, lost } = await answerOf<{ data: { invoiceId?: string; autoSent?: boolean; warning?: string | null } }>(
+      fetch(`/api/invoices/recurring/${s.id}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ expected_last_run_at: s.last_run_at }),
+      }),
+    )
+    setRunningId(null)
+    // Also after a failure: the schedule's own warning says what to do next (accounted#213).
+    fetchSchedules()
+    if (lost) return t('run_now_no_answer')
+    // The server's sentence: a run already made or in progress (another tab,
+    // the hourly cron) created nothing, and says so; a run that may have left
+    // an invoice asks the person to check first.
+    if (!ok) return `${t('run_now_failed_title')}: ${getErrorMessage(result, { locale, statusCode: status })}`
+    const warning = result.data?.warning ?? undefined
+    const invoiceId = result.data?.invoiceId
+    toast({
+      title: t(result.data?.autoSent ? 'run_now_sent_title' : 'run_now_draft_title'),
+      description: warning,
+      variant: warning ? 'destructive' : undefined,
+      action: invoiceId ? (
+        <ToastAction altText={t('run_now_show_invoice')} asChild>
+          <Link href={`/invoices/${invoiceId}`}>{t('run_now_show_invoice')}</Link>
+        </ToastAction>
+      ) : undefined,
+    })
   }
 
   async function deleteSchedule(s: ScheduleRow) {
-    // In-flight guard: the confirm dialog closes before the DELETE settles,
-    // so a second click would fire a duplicate request.
+    // In-flight guard: a second click on another row's delete while one runs.
     if (deletingId) return
-    const ok = await confirmAction({
-      title: t('delete_confirm_title'),
-      description: t('delete_confirm', { name: s.name }),
-      confirmLabel: t('delete'),
-      variant: 'destructive',
-    })
-    if (!ok) return
-    setDeletingId(s.id)
-    try {
-      const res = await fetch(`/api/invoices/recurring/${s.id}`, { method: 'DELETE' })
-      if (res.ok) {
-        toast({ title: t('schedule_deleted_title') })
-        fetchSchedules()
-      } else {
-        const json = await res.json().catch(() => null)
-        toast({
-          title: t('schedule_delete_failed_title'),
-          description: getErrorMessage(json, { locale, statusCode: res.status }),
-          variant: 'destructive',
-        })
-      }
-    } catch (err) {
-      toast({
-        title: t('schedule_delete_failed_title'),
-        description: getErrorMessage(err, { locale }),
+    // The action runs inside the confirm: a refusal stays there, said in its footer.
+    await confirmAction(
+      {
+        title: t('delete_confirm_title'),
+        description: t('delete_confirm', { name: s.name }),
+        confirmLabel: t('delete'),
         variant: 'destructive',
-      })
-    } finally {
-      setDeletingId(null)
-    }
+      },
+      async () => {
+        setDeletingId(s.id)
+        try {
+          const res = await fetch(`/api/invoices/recurring/${s.id}`, { method: 'DELETE' })
+          if (!res.ok) {
+            const json = await res.json().catch(() => null)
+            return `${t('schedule_delete_failed_title')}: ${getErrorMessage(json, { locale, statusCode: res.status })}`
+          }
+          toast({ title: t('schedule_deleted_title') })
+          fetchSchedules()
+        } catch (err) {
+          // Not swallowed: the confirm stays open and says it in its footer.
+          return `${t('schedule_delete_failed_title')}: ${getErrorMessage(err, { locale })}`
+        } finally {
+          setDeletingId(null)
+        }
+      },
+    )
   }
 
   return (
@@ -315,8 +331,8 @@ export default function RecurringInvoicesPage() {
             </thead>
             <tbody className="stagger-enter">
               {filteredSchedules.map((s) => (
+                <Fragment key={s.id}>
                 <tr
-                  key={s.id}
                   className={cn(
                     'group transition-colors duration-150 hover:bg-secondary/35',
                     canWrite && 'cursor-pointer',
@@ -330,7 +346,7 @@ export default function RecurringInvoicesPage() {
                       {canWrite ? (
                         <button
                           type="button"
-                          className="hover:underline underline-offset-4"
+                          className="hover:underline underline-offset-[3px]"
                           onClick={(e) => {
                             e.stopPropagation()
                             openEdit(s.id)
@@ -390,7 +406,9 @@ export default function RecurringInvoicesPage() {
                               ? t('interval_semiannual')
                               : s.interval_months === 12
                                 ? t('interval_yearly')
-                                : t('interval_every_n', { n: s.interval_months })}
+                                : s.interval_months === 24
+                                  ? t('interval_biennial')
+                                  : t('interval_every_n', { n: s.interval_months })}
                         </>
                       )}
                     </span>
@@ -440,6 +458,14 @@ export default function RecurringInvoicesPage() {
                     )}
                   </td>
                 </tr>
+                {failureFor(s.id) && (
+                  <tr>
+                    <td colSpan={7} className="px-2 pb-2">
+                      <RowFailure>{failureFor(s.id)}</RowFailure>
+                    </td>
+                  </tr>
+                )}
+                </Fragment>
               ))}
             </tbody>
           </table>

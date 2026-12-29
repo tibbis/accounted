@@ -100,10 +100,16 @@ export const SE_PACK_TERRITORY = [
   // likvida medel per 7.4). The ledger reports read it, so it lives beside
   // them in the kernel rather than in lib/bokslut.
   'lib/reports/kassaflodesanalys-statement.ts',
+  // The parts of its lines (K3 7.9 b, 7.11): which kind of holding each BAS
+  // 8xxx account names in a result on finansiella anläggningstillgångar.
+  'lib/reports/kassaflodesanalys-details.ts',
   // The momsdeklaration: rutor, their BAS 26xx mapping, and the eSKD file.
   'lib/reports/vat-declaration.ts',
   'lib/vat/moms-box-mapping.ts',
   'lib/reports/vat-eskd-file.ts',
+  // Where a VAT registration in another country sits in a BAS kontoplan: 3xxx
+  // and the part of 26xx the momsdeklaration does not read.
+  'lib/vat/vat-registration-rules.ts',
   // Arbetsgivardeklaration (AGI).
   'lib/salary/agi/',
   // Kontrolluppgifter (SFL 17 kap.): which BAS postings oblige a KU filing.

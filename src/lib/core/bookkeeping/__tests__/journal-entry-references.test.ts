@@ -6,6 +6,7 @@ import {
   getInvoiceReferencesForJournalEntries,
   getInvoicesExplainingJournalEntries,
   getJournalEntryUnderlagReferences,
+  getSupplierInvoicesExplainingJournalEntries,
   type ExplainableJournalEntry,
 } from '../journal-entry-references'
 import { MAX_CHAIN_WALK } from '../correction-chain'
@@ -24,10 +25,12 @@ import { MAX_CHAIN_WALK } from '../correction-chain'
  *                                 file and a registration verifikat)
  *   8. journal_entries           (the entry's own source_type / source_id)
  *   9. salary_runs               (by id: only when step 8 says salary_payment)
+ *  10. journal_entries           (the corrected original: only for a correction)
+ *  11. mileage_trips             (the booked trips behind it)
  *
- * Steps 8 and 9 run LAST on purpose: every case below that enqueues only the
+ * Steps 8 to 11 run LAST on purpose: every case below that enqueues only the
  * invoice arms leaves the queue empty there, which the mock resolves as
- * `{ data: null }`, i.e. no salary reference.
+ * `{ data: null }`, i.e. no salary and no körjournal reference.
  */
 describe('getJournalEntryUnderlagReferences', () => {
   const run = (results: { data: unknown }[]) => {
@@ -53,6 +56,23 @@ describe('getJournalEntryUnderlagReferences', () => {
     ])
 
     expect(refs).toEqual([{ type: 'invoice', id: 'inv-x', number: '003' }])
+  })
+
+  it("names a self-billed invoice by the customer's number, booked or paid by the verifikat", async () => {
+    // The customer issued it: our invoice_number is null by design.
+    const refs = await run([
+      { data: [{ id: 'inv-booked', invoice_number: null, external_invoice_number: 'S2263' }] }, // 1. invoices direct
+      { data: [{ invoice_id: 'inv-paid' }] }, // 2. invoice_payments
+      { data: [{ id: 'inv-paid', invoice_number: null, external_invoice_number: 'S2264' }] }, // 3. invoices by id
+      { data: [] }, // 4. supplier registration
+      { data: [] }, // 5. supplier payment
+      { data: [] }, // 6. supplier_invoice_payments
+    ])
+
+    expect(refs).toEqual([
+      { type: 'invoice', id: 'inv-booked', number: 'S2263' },
+      { type: 'invoice', id: 'inv-paid', number: 'S2264' },
+    ])
   })
 
   it('surfaces a supplier invoice linked via its registration booking', async () => {
@@ -105,13 +125,13 @@ describe('getJournalEntryUnderlagReferences', () => {
         registration_journal_entry_id: 'je-reg',
       }] }, // 5. supplier payment
       { data: [] }, // 6. supplier_invoice_payments
-      { data: [{ id: 'contract', journal_entry_id: 'je-reg' }] }, // 7b. the registration's documents
+      { data: [{ id: 'contract', journal_entry_id: 'je-reg', is_current_version: true }] }, // 7b. the registration's documents
     ])
 
     const refs = await getJournalEntryUnderlagReferences(supabase as unknown as SupabaseClient, 'company-1', 'je-1')
 
     expect(refs).toEqual([{ type: 'supplier_invoice', id: 'si-1', number: '2611', document_id: 'contract' }])
-    // Current, unstruck documents of the company on the registration verifikat.
+    // Unstruck documents of the company on the registration verifikat.
     expect(findCalls('document_attachments', 'in')).toEqual([['journal_entry_id', ['je-reg']]])
     expect(findCalls('document_attachments', 'is')).toEqual([['link_struck_at', null]])
   })
@@ -281,6 +301,76 @@ describe('getJournalEntryUnderlagReferences', () => {
     ])
 
     expect(refs).toEqual([])
+  })
+
+  it('surfaces the körjournal a milersättning verifikat was booked from, with its booked trip count', async () => {
+    const { supabase, enqueueMany, findCalls } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: [] }, // 1. invoices direct
+      { data: [] }, // 2. invoice_payments
+      { data: [] }, // 4. supplier registration
+      { data: [] }, // 5. supplier payment
+      { data: [] }, // 6. supplier_invoice_payments
+      { data: { source_type: 'manual', source_id: null } }, // 8. journal_entries
+      { data: [{ journal_entry_id: 'je-1' }, { journal_entry_id: 'je-1' }] }, // 11. mileage_trips
+    ])
+    const refs = await getJournalEntryUnderlagReferences(supabase as unknown as SupabaseClient, 'company-1', 'je-1')
+
+    expect(refs).toEqual([{ type: 'mileage', id: 'je-1', number: '2' }])
+    // The company's booked trips on this verifikat only: a draft trip backs nothing.
+    expect(findCalls('mileage_trips', 'eq')).toEqual([
+      ['company_id', 'company-1'],
+      ['status', 'booked'],
+    ])
+    expect(findCalls('mileage_trips', 'in')).toEqual([['journal_entry_id', ['je-1']]])
+  })
+
+  it('names the körjournal on a correction, whose trips stay on the verifikat it corrects', async () => {
+    const { supabase, enqueueMany, findCalls } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: [] }, // 1. invoices direct
+      { data: [] }, // 2. invoice_payments
+      { data: [] }, // 4. supplier registration
+      { data: [] }, // 5. supplier payment
+      { data: [] }, // 6. supplier_invoice_payments
+      { data: { source_type: 'correction', source_id: null, correction_of_id: 'je-booked' } }, // 8. journal_entries
+      { data: { id: 'je-booked', correction_of_id: null, source_type: 'manual', source_id: null } }, // 10. the original
+      { data: [{ journal_entry_id: 'je-booked' }, { journal_entry_id: 'je-booked' }] }, // 11. mileage_trips
+    ])
+    const refs = await getJournalEntryUnderlagReferences(supabase as unknown as SupabaseClient, 'company-1', 'je-1')
+
+    expect(refs).toEqual([{ type: 'mileage', id: 'je-1', number: '2' }])
+    expect(findCalls('mileage_trips', 'in')).toEqual([['journal_entry_id', ['je-booked']]])
+  })
+
+  it('names no körjournal when no booked trip is behind the verifikat', async () => {
+    const refs = await run([
+      { data: [] }, // 1. invoices direct
+      { data: [] }, // 2. invoice_payments
+      { data: [] }, // 4. supplier registration
+      { data: [] }, // 5. supplier payment
+      { data: [] }, // 6. supplier_invoice_payments
+      { data: { source_type: 'manual', source_id: null } }, // 8. journal_entries
+      { data: [] }, // 11. mileage_trips
+    ])
+
+    expect(refs).toEqual([])
+  })
+
+  it('throws when the körjournal cannot be read, instead of answering a verifikat without underlag', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: [] }, // 1. invoices direct
+      { data: [] }, // 2. invoice_payments
+      { data: [] }, // 4. supplier registration
+      { data: [] }, // 5. supplier payment
+      { data: [] }, // 6. supplier_invoice_payments
+      { data: { source_type: 'manual', source_id: null } }, // 8. journal_entries
+      { data: null, error: { message: 'canceling statement due to statement timeout', code: '57014' } }, // 11. mileage_trips
+    ])
+    await expect(
+      getJournalEntryUnderlagReferences(supabase as unknown as SupabaseClient, 'company-1', 'je-1'),
+    ).rejects.toMatchObject({ code: '57014' })
   })
 
   it('throws when the salary run cannot be read, instead of answering a verifikat without underlag', async () => {
@@ -626,5 +716,58 @@ describe('getInvoicesExplainingJournalEntries', () => {
     const refs = await run(mock, [storno('je-s', 'p1')])
     expect(refs.size).toBe(0)
     expect(parentFetches(mock)).toHaveLength(MAX_CHAIN_WALK)
+  })
+})
+
+describe('getSupplierInvoicesExplainingJournalEntries', () => {
+  const run = (results: { data: unknown }[], entries: ExplainableJournalEntry[]) => {
+    const mock = createQueuedMockSupabase()
+    mock.enqueueMany(results)
+    return {
+      mock,
+      refs: getSupplierInvoicesExplainingJournalEntries(mock.supabase as unknown as SupabaseClient, 'company-1', entries),
+    }
+  }
+
+  it('attributes a registration, a cash purchase and a credit note by their own source', async () => {
+    const { mock, refs } = run([], [
+      { id: 'je-1', source_type: 'supplier_invoice_registered', source_id: 'si-1' },
+      { id: 'je-2', source_type: 'supplier_invoice_cash_payment', source_id: 'si-2' },
+      { id: 'je-3', source_type: 'supplier_credit_note', source_id: 'si-3' },
+      { id: 'je-4', source_type: 'supplier_invoice_privately_paid', source_id: 'si-4' },
+    ])
+    expect(Object.fromEntries(await refs)).toEqual({ 'je-1': ['si-1'], 'je-2': ['si-2'], 'je-3': ['si-3'], 'je-4': ['si-4'] })
+    expect(mock.supabase.from).not.toHaveBeenCalled()
+  })
+
+  it('is no purchase when the verifikat pays the invoice, whichever way it is linked', async () => {
+    // A payment has the invoice as its source and in payment_journal_entry_id.
+    // Taken for the purchase, it would count the invoice twice.
+    const { mock, refs } = run([{ data: [] }, { data: [] }], [
+      { id: 'je-p', source_type: 'supplier_invoice_paid', source_id: 'si-1' },
+    ])
+    expect((await refs).size).toBe(0)
+    expect(mock.findCalls('supplier_invoices', 'is')).toEqual([['registration_journal_entry_id', null]])
+  })
+
+  it('finds a verifikat the invoice was matched to, registered or booked whole when paid', async () => {
+    const { mock, refs } = run([
+      { data: [{ id: 'si-1', registration_journal_entry_id: 'je-1' }] },
+      { data: [{ id: 'si-2', payment_journal_entry_id: 'je-2' }] },
+    ], [
+      { id: 'je-1', source_type: 'manual', source_id: null },
+      { id: 'je-2', source_type: 'bank_transaction', source_id: 'tx-1' },
+    ])
+    expect(Object.fromEntries(await refs)).toEqual({ 'je-1': ['si-1'], 'je-2': ['si-2'] })
+    expect(mock.findCalls('supplier_invoices', 'eq')).toEqual([['company_id', 'company-1'], ['company_id', 'company-1']])
+  })
+
+  it('explains a storno in another month by the purchase it cancels', async () => {
+    const { refs } = run([
+      { data: [] },
+      { data: [] },
+      { data: [{ id: 'je-0', source_type: 'supplier_invoice_registered', source_id: 'si-1' }] },
+    ], [{ id: 'je-s', source_type: 'storno', source_id: 'si-1', reverses_id: 'je-0' }])
+    expect((await refs).get('je-s')).toEqual(['si-1'])
   })
 })

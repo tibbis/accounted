@@ -15,6 +15,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogFailure,
 } from '@/components/ui/dialog'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -150,9 +151,9 @@ export default function BulkBookDialog({
   // row differently belongs on the transaction list, outside the batch.
   const [duplicateCandidate, setDuplicateCandidate] = useState<BookedDuplicateCandidate | null>(null)
   // The server's question before a samlingsverifikat that changes the
-  // underlag for a filed momsdeklaration, or is dated after today, with the
-  // answers the next send carries: those the refused send already had and
-  // this one.
+  // underlag for a filed momsdeklaration, is dated after today or deducts too
+  // much moms on a personbil, with the answers the next send carries: those
+  // the refused send already had and this one.
   const [warningsAsk, setWarningsAsk] = useState<{ warnings: VoucherWarning[]; answers: BulkBookAnswers } | null>(null)
   // The answers of the last send, so the duplicate guard's "Bokför ändå"
   // does not drop a warning already confirmed.
@@ -475,17 +476,13 @@ export default function BulkBookDialog({
         }
         const voucherWarnings = voucherWarningsOfRefusal(body)
         if (voucherWarnings) {
-          // The rows' date is after today: the same, with the codes shown.
+          // A date after today, or too much moms on a personbil: the same,
+          // with the codes shown.
           setWarningsAsk({ warnings: voucherWarnings, answers: { ...answers, acknowledgedWarnings: voucherWarnings.map((w) => w.code) } })
           return
         }
         const message = getErrorMessage(body, { statusCode: response.status })
         setSubmitError(message)
-        toast({
-          title: t('error_title'),
-          description: message,
-          variant: 'destructive',
-        })
         return
       }
       const body = (await response.json()) as {
@@ -505,11 +502,6 @@ export default function BulkBookDialog({
     } catch (err) {
       const message = getErrorMessage(err)
       setSubmitError(message)
-      toast({
-        title: t('error_title'),
-        description: message,
-        variant: 'destructive',
-      })
     } finally {
       setSubmitting(false)
     }
@@ -557,7 +549,7 @@ export default function BulkBookDialog({
           </div>
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => onOpenChange(false)}>
+            <Button onClick={() => onOpenChange(false)}>
               {t('close')}
             </Button>
           </DialogFooter>
@@ -816,7 +808,7 @@ export default function BulkBookDialog({
                             onClick={() => removeManualLine(line.id)}
                             aria-label={t('manual_remove_line')}
                           >
-                            <XMarkIcon className="h-3.5 w-3.5" />
+                            <XMarkIcon className="h-4 w-4" />
                           </Button>
                         </td>
                       </tr>
@@ -836,7 +828,7 @@ export default function BulkBookDialog({
                 </table>
               </div>
               <Button type="button" variant="ghost" onClick={addManualLine} className="-ml-2.5">
-                <PlusIcon className="h-3.5 w-3.5" />
+                <PlusIcon className="h-4 w-4" />
                 {t('manual_add_line')}
               </Button>
               {previewLines.length > 0 && invariants}
@@ -870,9 +862,13 @@ export default function BulkBookDialog({
         </div>
 
         <DialogFooter>
-          <DialogConsequence aria-live="polite" className={submitError ? 'text-destructive' : undefined}>
-            {submitError ?? t('consequence', { count: txCount, amount: formatCurrency(txSumAbs, sharedCurrency) })}
-          </DialogConsequence>
+          {submitError ? (
+            <DialogFailure>{submitError}</DialogFailure>
+          ) : (
+            <DialogConsequence aria-live="polite">
+              {t('consequence', { count: txCount, amount: formatCurrency(txSumAbs, sharedCurrency) })}
+            </DialogConsequence>
+          )}
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={submitting}>
             {t('cancel')}
           </Button>

@@ -21,8 +21,10 @@ import { normalizeVatNumber, isValidSwedishVatNumber } from '@/lib/vat/vat-numbe
 import { fetchCompanyInfoDirect } from '@/lib/providers/provider-data-fetcher'
 import { suggestPartiesForCompany } from '@/lib/parties/suggest'
 import { createLogger } from '@/lib/logger'
+import { checkNewOrgNumber } from '@/lib/company/org-number-rule'
 import { writeCompanySettings } from '@/lib/company/settings-writer'
 import type { CompanySettings } from '@/types'
+import { attachMigratedSupplierPayments } from '@/lib/invoices/attach-migrated-supplier-payments'
 import { reconcileSupplierInvoiceVouchers } from '@/lib/invoices/bulk-reconcile-supplier-vouchers'
 import { importProviderAssets, FortnoxAssetScopesRequiredError } from './import-assets'
 import { mapCompanyInfo } from './entity-mapper'
@@ -156,7 +158,7 @@ export async function executeMigration(options: MigrationOptions): Promise<Migra
   try {
     // ── Step 1: Company information ───────────────────────────────
     if (options.importCompanyInfo !== false) {
-      emitProgress(options, { status: 'fetching', currentStep: 'Hämtar företagsinformation...', progress: 5 })
+      emitProgress(options, { status: 'fetching', currentStep: 'Hämtar företagsinformation…', progress: 5 })
       try {
         const companyInfo = await fetchCompanyInfoDirect(provider, accessToken, providerCompanyId)
         if (companyInfo) {
@@ -165,14 +167,17 @@ export async function executeMigration(options: MigrationOptions): Promise<Migra
           // which is decided before any request goes out.
           runState.grantProven = true
           const mapped = mapCompanyInfo(companyInfo)
-          const { data: existing } = await supabase
+          const { data: existing, error: existingError } = await supabase
             .from('company_settings')
-            .select('company_name, org_number, vat_number')
+            .select('company_name, org_number, vat_number, entity_type')
             .eq('company_id', companyId)
-            .single()
+            .maybeSingle()
+          if (existingError) log.error('company settings unread; the company information is not filled in', existingError, { companyId })
 
           const updates: Partial<CompanySettings> = {}
           if (!existing?.company_name && mapped.company_name) updates.company_name = mapped.company_name
+          // As the provider spells it: where it writes a sole trader's century,
+          // a filing reads it here instead of guessing (lib/company/org-number.ts).
           if (!existing?.org_number && mapped.org_number) updates.org_number = mapped.org_number
           if (!existing?.vat_number && mapped.vat_number) {
             // Normalise provider input; only persist a structurally valid
@@ -203,9 +208,11 @@ export async function executeMigration(options: MigrationOptions): Promise<Migra
 
           // Any writer may run the import; the company's own settings are an
           // owner's or admin's. A fill that did not land is a step that says
-          // so, never `imported: true`.
-          const written =
-            Object.keys(updates).length > 0
+          // so, never `imported: true`. Without the company's own values
+          // nothing is known to be missing, and a fill would replace them.
+          const written = existingError
+            ? { ok: false as const, code: null, messageSv: undefined }
+            : Object.keys(updates).length > 0
               ? await writeCompanySettings({ supabase, companyId, userId, log }, updates)
               : null
           if (written && !written.ok) {
@@ -218,6 +225,20 @@ export async function executeMigration(options: MigrationOptions): Promise<Migra
             })
           } else {
             results.companyInfo = { imported: true }
+            // The number the settings now hold goes to the company row too, as
+            // after a save on the settings page: several documents and lists
+            // read that copy alone. Only a number that page would take, and
+            // never over one the row holds. The settings copy leads, so a failed
+            // write is logged, not a failed import, and the next import fills it.
+            const orgNumber = checkNewOrgNumber(existing?.org_number || mapped.org_number, existing?.entity_type)
+            if (orgNumber.ok) {
+              const { error } = await supabase
+                .from('companies')
+                .update({ org_number: orgNumber.value })
+                .eq('id', companyId)
+                .or('org_number.is.null,org_number.eq.')
+              if (error) log.error('failed to copy the imported org number to the company row', error, { companyId })
+            }
           }
         }
       } catch (err) {
@@ -233,7 +254,7 @@ export async function executeMigration(options: MigrationOptions): Promise<Migra
     // writes journal entries. A consent without the Fortnox assets scope
     // reports scopesMissing instead of failing the migration.
     if (options.importAssets !== false) {
-      emitProgress(options, { status: 'importing', currentStep: 'Importerar anläggningstillgångar...', progress: 92 })
+      emitProgress(options, { status: 'importing', currentStep: 'Importerar anläggningstillgångar…', progress: 92 })
       try {
         const assets = await importProviderAssets({ supabase, companyId, userId, consentId })
         if (assets) results.assets = assets
@@ -255,7 +276,7 @@ export async function executeMigration(options: MigrationOptions): Promise<Migra
     // as overdue. Auto-link the unambiguous matches. Best-effort: a failure here
     // must never fail the migration: the imported data is already persisted.
     if (options.reconcileVouchers !== false) {
-      emitProgress(options, { status: 'importing', currentStep: 'Stämmer av betalningar mot verifikationer...', progress: 95 })
+      emitProgress(options, { status: 'importing', currentStep: 'Stämmer av betalningar mot verifikat…', progress: 95 })
       try {
         const recon = await reconcileSupplierInvoiceVouchers({ supabase, companyId, userId })
         results.reconciliation = {
@@ -267,6 +288,8 @@ export async function executeMigration(options: MigrationOptions): Promise<Migra
         log.info(
           `Reconcile: ${recon.autoLinked} auto-linked, ${recon.ambiguous} need review, ${recon.unmatched} unmatched (${recon.scanned} scanned)`,
         )
+        // The invoices that came in paid: tied to the verifikat that paid them.
+        await attachMigratedSupplierPayments({ supabase, companyId, userId })
       } catch (err) {
         console.error('Failed to reconcile supplier invoice payments:', err)
         recordStepError(results, 'reconciliation', err, runState)

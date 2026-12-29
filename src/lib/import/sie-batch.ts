@@ -30,6 +30,8 @@ import { getMappingStats } from './account-mapper'
 import { planChartChanges } from './chart-plan'
 import { compareSourceOrgNumber } from '@/lib/company/org-number'
 import { addDaysIso } from '@/lib/dates/iso'
+import { isBasInternalAccount } from '@/lib/bookkeeping/result-account-ranges'
+import { class9RefusalOf, onObsAccount } from './sie-class9'
 import { fileResultTransfer, type ResultAccounts } from './sie-result-transfer-shape'
 import type {
   AccountMapping, ImportPreview, ImportResult, ParseIssue, RcBasisPairEvidence, SIEAccount,
@@ -144,6 +146,7 @@ function mergeRcBasisPair(a: RcBasisPairEvidence | undefined, b: RcBasisPairEvid
  * show about the account (sales with moms, a reverse-charge basis pair) is
  * gathered from every file that uses it. An import ignores the mappings of
  * accounts its file lacks, as the provider import does with all its years.
+ * Class 9 is kept only when every file can keep it (sie-class9.ts).
  */
 export function mergeSIEBatchMappings(ordered: SIEBatchFile[]): AccountMapping[] {
   const merged = new Map<string, { mapping: AccountMapping; used: boolean }>()
@@ -163,8 +166,11 @@ export function mergeSIEBatchMappings(ordered: SIEBatchFile[]): AccountMapping[]
       })
     }
   }
+  const years = ordered.flatMap((file) => file.preview.class9Years ?? [])
+  const keepsClass9 = !class9RefusalOf([...merged.values()].map(({ mapping }) => mapping), years)
   return [...merged.values()]
-    .map(({ mapping }) => {
+    .map(({ mapping, used }) => (keepsClass9 || !used || !isBasInternalAccount(mapping.sourceAccount) ? mapping : onObsAccount(mapping)))
+    .map((mapping) => {
       const seen = evidence.get(mapping.sourceAccount)
       const { soldWithOutputVat: _sold, rcBasisPair: _pair, ...rest } = mapping
       return {
@@ -234,6 +240,7 @@ export function sieBatchPreview(
     unusedOwnAccounts: unusedByAll(ordered, (p) => p.unusedOwnAccounts),
     archivedOnlyAccounts: anyOf(previews.map((p) => p.archivedOnlyAccounts)),
     excludedSystemAccounts: anyOf(previews.map((p) => p.excludedSystemAccounts)),
+    class9Years: previews.flatMap((p) => p.class9Years ?? []),
     voucherSeriesInFile: [...new Set(previews.flatMap((p) => p.voucherSeriesInFile ?? []))].sort(),
     chart: planChartChanges(mappings, chartNumbers),
     chartUsedOnly: unused.size > 0
@@ -305,6 +312,16 @@ export function sieBatchNextFileRefusal(
  */
 export function sieBatchYearOpenedOff(result: Pick<ImportResult, 'details'>): boolean {
   return (result.details?.openingBalanceDifferences?.length ?? 0) > 0
+}
+
+/**
+ * Whether a finished year's opening balance could not be compared with its
+ * file's (openingBalanceNotComparedNotice): whether it opened off is not
+ * known, so the run stops there too. A result that was not moved would else
+ * be moved with the next year's as one.
+ */
+export function sieBatchYearNotCompared(result: Pick<ImportResult, 'notices'>): boolean {
+  return (result.notices ?? []).some((notice) => notice.code === 'sie_ib_not_compared')
 }
 
 /** Every file's parser warnings, each led by the file it is in. */

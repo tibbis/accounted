@@ -244,6 +244,8 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
       'unexplained',
       // Periodiseringar (lib/bookkeeping/accruals): re-planning a schedule.
       'accrual-schedules',
+      // The purchase-category taxonomy and its usual BAS accounts: reference data.
+      'purchase-categories',
       'budgets',
       // The liquidity forecast and its rows (lib/forecast, a composition
       // layer): a report read from the ledger and the blocks, in the always-on
@@ -270,6 +272,7 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
       'measures',
       'unexplained',
       'accrual-schedules',
+      'purchase-categories',
       'budgets',
       'cash-forecast',
       'cash-forecast-rows',
@@ -324,7 +327,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     // a company without webshop stores pays it to 19xx or 1686.
     // deadlines: a ROT/RUT or grön teknik begäran's last day is the deadline
     // calendar's rot_rut_begaran date (tax/deadline-config.ts).
-    uses: ['deadlines', 'payments', 'transactions', 'vat', 'webshop'],
+    // parties: whether two company names are the same (parties/registry-name.ts),
+    // before a webshop order's VAT number goes on a customer. Code only.
+    uses: ['deadlines', 'parties', 'payments', 'transactions', 'vat', 'webshop'],
     libFolders: ['invoices', 'customers', 'articles', 'sales-orders', 'customer-loss'],
     operationPrefixes: ['invoices', 'peppol', 'customers', 'articles', 'recurring-invoice-schedules'],
     v1Segments: ['invoices', 'customers', 'articles', 'peppol', 'setoffs', 'recurring-invoice-schedules'],
@@ -413,7 +418,7 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     layer: 'foundation',
     uses: ['parties'],
     libFolders: ['vat'],
-    operationPrefixes: ['vat', 'vat-filings', 'vat-check-reviews', 'vat-momsredovisning-marks'],
+    operationPrefixes: ['vat', 'vat-filings', 'vat-check-reviews', 'vat-momsredovisning-marks', 'vat-registrations'],
     v1Segments: ['vat'],
     jurisdictions: SE,
   },
@@ -458,8 +463,10 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     // tax-loss-carryforwards: the underskottsregister (lib/bokslut/loss-carryforward).
     // inventory-counts: the year-end stock count (lib/bokslut/stock-count,
     // Bolaget, behind BOLAGET_COMPANY_IDS); session routes and MCP only.
+    // accruals-proposal: the year-end accruals of a period (lib/bokslut/accruals).
     operationPrefixes: [
       'arsredovisning',
+      'accruals-proposal',
       'k3-transition',
       'deferred-tax',
       'accounting-policies',
@@ -471,6 +478,7 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     ],
     v1Segments: [
       'fiscal-periods/:id/arsredovisning',
+      'fiscal-periods/:id/accruals-proposal',
       'fiscal-periods/:id/deferred-tax',
       'k3-transition',
       'accounting-policies',
@@ -526,7 +534,10 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     summary: 'Reminders, debt collection and invoice delivery through a provider the company activates itself.',
     dependsOn: ['invoicing', 'transactions'],
     layer: 'process',
-    uses: ['vat'],
+    // bank-feed: whether a sync has read the account an invoice is paid to
+    // (lib/bank-sync/balance-due.ts), asked before a reminder. Code only: a
+    // company without a bank connection confirms by hand.
+    uses: ['bank-feed', 'vat'],
     // reminders: our own email reminders for companies without a provider
     // (accounted#104), on the same owed and bank guards as the handover.
     libFolders: ['collections', 'reminders'],
@@ -631,7 +642,9 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     layer: 'composite',
     // payroll: the employee register import (lib/import/employees) checks and
     // seals personnummer and reads tax columns the way the employee commands do.
-    uses: ['bank-feed', 'invoicing', 'parties', 'payroll', 'skatteverket', 'transactions', 'vat'],
+    // deadlines: a finished import dates the company's helårsmoms from the
+    // books that arrived (lib/import/sie-job-worker.ts).
+    uses: ['bank-feed', 'deadlines', 'invoicing', 'parties', 'payroll', 'skatteverket', 'transactions', 'vat'],
     libFolders: ['import', 'providers', 'onboarding-books'],
     operationPrefixes: ['imports'],
     v1Segments: ['imports'],
@@ -678,8 +691,10 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     dependsOn: ['corporate', 'year-end'],
     layer: 'composite',
     // deadlines: the KU31 and KU20 last day is the deadline calendar's
-    // kontrolluppgifter date (tax/deadline-config.ts).
-    uses: ['deadlines', 'parties'],
+    // kontrolluppgifter date (tax/deadline-config.ts). payroll: the K10
+    // löneunderlag asks each payslip whether it was calculated with F-skatt
+    // (salary/declared-avgifter.ts).
+    uses: ['deadlines', 'parties', 'payroll'],
     // bolaget/owner-tax: what the owners need from the company (the K10
     // underlag, loans with owners, board and VD under ABL 21 kap., KU20).
     libFolders: ['bolaget/capital', 'bolaget/owner-tax'],
@@ -725,7 +740,7 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     kind: 'block',
     name: 'Accounting firm',
     nameSv: 'Byrå',
-    summary: "Tools for accounting firms working across client companies: the client portfolio, cross-company reads and the firm's recurring tasks per client.",
+    summary: "Tools for accounting firms working across client companies: the client portfolio, cross-company reads, the firm's recurring tasks per client, the hours its team works and what the clients are invoiced for them.",
     dependsOn: [],
     layer: 'surface',
     // supplier-invoices: the client list's Väntar på kund and Redo att betala read its attest queues (crm#1569).
@@ -741,8 +756,10 @@ const DEFINITIONS: readonly ModuleDefinition[] = [
     libFolders: ['byra', 'byra-billing', 'clients', 'portfolio'],
     // The firm's recurring tasks for agents (#4166): the writes per client, the week across them.
     // The client connect link for a firm's own portal (lib/clients/connect-link).
-    operationPrefixes: ['byra-tasks', 'client-links'],
-    v1Segments: ['portfolio', 'byra', 'byra-tasks', 'client-links'],
+    // The time register is the firm's own, so its endpoints stand under byra (lib/byra/time); what the clients
+    // pay for the hours stands on the company the firm invoices from.
+    operationPrefixes: ['byra-tasks', 'byra-time', 'byra-invoicing', 'byra-agreements', 'client-links'],
+    v1Segments: ['portfolio', 'byra', 'byra-tasks', 'byra-invoicing', 'byra-agreements', 'client-links'],
     jurisdictions: [],
   },
 ]
@@ -799,6 +816,9 @@ export const INFRA_LIB_FOLDERS: readonly string[] = Object.freeze([
   // suggestions, for any key credential (not the in-app assistant's module).
   'grants',
   'handles',
+  // Hem as an overview: which blocks a person shows, the pages they link and
+  // the geometry of its charts. Reads across the blocks like the dashboard.
+  'hem',
   'hooks',
   'http',
   // Källor: which ways in the gallery shows (bank, mail, Kivra, shops,

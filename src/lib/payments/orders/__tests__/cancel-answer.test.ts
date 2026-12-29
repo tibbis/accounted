@@ -137,6 +137,28 @@ describe('a cancel the bank does not confirm', () => {
     )
   })
 
+  it.each([
+    ['did not confirm it', NOT_CONFIRMED],
+    ['refused it with an error', new PaymentProviderError('refused', 'RESOURCE_BLOCKED', false, 422)],
+  ])('is on record before the answer when it could not be written before the bank was asked, and the bank %s', async (_name, answer) => {
+    let writes = 0
+    db.setTable('payment_order_events', (chain) => {
+      const written = chain.some(({ method }) => method === 'insert')
+      return written && ++writes <= 2 ? { data: null, error: { message: 'connection lost' } } : { data: null }
+    })
+    const order = waitingOrder('o1', 1, { status: 'awaiting_signature' })
+    registerPaymentInitiationProvider(
+      fakeProvider({ cancelPayment: answer instanceof Error ? vi.fn().mockRejectedValue(answer) : vi.fn().mockResolvedValue(answer), getPaymentState: vi.fn().mockResolvedValue(RCVD) }),
+    )
+    db.setTable('payment_orders', { data: [order] })
+
+    await cancelPaymentOrder(ctx, { orderId: 'o1' })
+
+    const inserts = db.findCalls('payment_order_events', 'insert').map(([rows]) => rows as Array<Record<string, unknown>>)
+    // On its own, before the answer: two rows of one write share their time.
+    expect(inserts.map((rows) => rows.map((e) => e.event_type))).toEqual([['cancel_requested'], ['cancel_requested'], ['cancel_requested'], ['error']])
+  })
+
   it('a payment the bank rejected closes as rejected, not as cancelled', async () => {
     const order = waitingOrder('o1', 1, { status: 'submitted' })
     const outcome = await cancelAnswered(order, NOT_CONFIRMED, undefined, {
@@ -219,9 +241,26 @@ describe('an unsigned payment the bank will not cancel (crm#1282)', () => {
     )
   })
 
+  it('says the order changed when a new signing got there first', async () => {
+    registerPaymentInitiationProvider(fakeProvider({ cancelPayment: vi.fn().mockResolvedValue(RCVD) }))
+    const order = waitingOrder('o1', 1, { status: 'submitted' })
+    db.setTable('payment_orders', (chain) => ({ data: chain.some((c) => c.method === 'update') ? [] : [order] }))
+    db.setTable('payment_order_batches', { data: abandoned(120) })
+
+    expect(await cancelPaymentOrder(ctx, { orderId: 'o1', releaseUnsigned: true })).toMatchObject({ ok: false, code: 'PAYMENT_ORDERS_WRONG_STATUS' })
+  })
+
   it('asks the bank again first and cancels as usual when it confirms this time', async () => {
     const order = waitingOrder('o1', 1, { status: 'submitted' })
     const outcome = await cancelAnswered(order, { outcome: 'cancelled', providerStatus: 'CANC' }, abandoned(120), { releaseUnsigned: true })
+
+    expect(outcome).toEqual({ ok: true, data: { cancelled: true, status: 'cancelled' } })
+    expect(db.findCall('payment_orders', 'update')?.[0]).toMatchObject({ status: 'cancelled', provider_status: 'CANC' })
+  })
+
+  it.each([null, ''])('writes a cancel the bank confirmed without a code (%j) as cancelled at the bank: the database ends a signed payment on that alone', async (providerStatus) => {
+    const order = waitingOrder('o1', 1, { status: 'accepted' })
+    const outcome = await cancelAnswered(order, { outcome: 'cancelled', providerStatus })
 
     expect(outcome).toEqual({ ok: true, data: { cancelled: true, status: 'cancelled' } })
     expect(db.findCall('payment_orders', 'update')?.[0]).toMatchObject({ status: 'cancelled', provider_status: 'CANC' })

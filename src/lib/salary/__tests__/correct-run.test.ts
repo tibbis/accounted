@@ -577,8 +577,31 @@ describe('correctSalaryRun live', () => {
       'from:salary_runs',
       'revoke',
       'from:salary_runs',
+      'from:salary_runs',
     ])
     expect(syncVacationLedgerForEmployees).not.toHaveBeenCalled()
+  })
+
+  it('points at the correction a call at the same moment made, and at none when that cannot be read', async () => {
+    const conflictThen = async (made: { data: unknown; error?: unknown }) => {
+      const { supabase, enqueueMany } = trackedSupabase()
+      enqueueMany([
+        { data: makeBookedRun({ status: 'corrected' }) },
+        { data: null }, // no correction yet
+        { data: null, error: { code: '23505', message: 'duplicate key' } },
+        made,
+      ])
+      return correctSalaryRun(supabase as never, ARGS)
+    }
+    const refused = { ok: false, code: 'SALARY_RUN_ALREADY_CORRECTED' }
+    expect(await conflictThen({ data: { id: 'corr-other' } })).toEqual({
+      ...refused,
+      details: { current_status: 'corrected', correction_run_id: 'corr-other', reason: 'status_corrected' },
+    })
+    expect(await conflictThen({ data: null, error: { code: '57014', message: 'timeout' } })).toEqual({
+      ...refused,
+      details: { current_status: 'corrected', correction_run_id: null, reason: 'period_conflict' },
+    })
   })
 
   it('passes any other insert error through as DB_ERROR at stage insert_correction_run', async () => {
@@ -790,6 +813,28 @@ describe('correctSalaryRun roster copy', () => {
     expect(byType.vacation).toMatchObject({ vacation_category: 'saved', vacation_saved_year: '2024' })
   })
 
+  it('keeps the FoU-avdrag answer of the corrected month, with its month and who gave it', async () => {
+    const { supabase, enqueueMany, findCalls } = trackedSupabase()
+    const answer = {
+      rd_month: 'hours_met',
+      rd_month_period: '2026-06',
+      rd_month_set_by: 'user-7',
+      rd_month_set_at: '2026-06-24T08:00:00Z',
+    }
+    enqueueMany([
+      { data: makeBookedRun() },
+      { data: null },
+      { data: CORRECTION_ROW },
+      { data: [{ ...ORIGINAL_EMPLOYEE, ...answer }] },
+      { data: [{ id: 'sre-new', employee_id: 'emp-1' }] },
+      { data: null },
+    ])
+
+    await correctSalaryRun(supabase as never, ARGS)
+
+    expect(findCalls('salary_run_employees', 'insert')[0][0]).toEqual([expect.objectContaining(answer)])
+  })
+
   it('leaves the copied utlägg line without its claim link: the claim stays on the original line (unique index)', async () => {
     const { supabase, enqueueMany, findCalls } = trackedSupabase()
     enqueueMany([
@@ -805,6 +850,25 @@ describe('correctSalaryRun roster copy', () => {
 
     const utlagg = copiedLines(findCalls).find((l) => l.item_type === 'expense_reimbursement')!
     expect(utlagg).toMatchObject({ amount: 640, account_number: '2820', source_expense_claim_id: null })
+  })
+
+  it('leaves the copied mileage line without its trips: they stay booked on the original run', async () => {
+    const { supabase, enqueueMany, findCalls } = trackedSupabase()
+    const mileage = { item_type: 'mileage_taxfree', amount: 250, source_mileage_trip_ids: ['trip-1'] }
+    enqueueMany([
+      { data: makeBookedRun() },
+      { data: null },
+      { data: CORRECTION_ROW },
+      { data: [{ ...ORIGINAL_EMPLOYEE, line_items: [mileage] }] },
+      { data: [{ id: 'sre-new', employee_id: 'emp-1' }] },
+      { data: null },
+    ])
+
+    await correctSalaryRun(supabase as never, ARGS)
+
+    const [copied] = copiedLines(findCalls)
+    expect(copied).toMatchObject({ item_type: 'mileage_taxfree', amount: 250 })
+    expect(copied).not.toHaveProperty('source_mileage_trip_ids')
   })
 
   // Plan 1: the correction books on the default resolved at its own booking,

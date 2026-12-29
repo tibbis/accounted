@@ -12,7 +12,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { PAGE_BOTTOM_BAR_PROPS } from '@/components/ui/fab-clearance'
 import { ChevronLeftIcon, ChevronRightIcon, CheckIcon } from '@/components/icons'
 import { CountTile } from '@/components/ui/count-tile'
-import { cn, formatAmount, formatCurrency, formatDate } from '@/lib/utils'
+import { cn, formatAmount, formatCurrency, formatDate, intlDateLocale } from '@/lib/utils'
 import { useClockValue } from '@/lib/hooks/use-clock-value'
 import { HEM_HREF } from '@/lib/navigation/hem-address'
 import type { HemStep } from '@/lib/worklist/hem-step'
@@ -43,7 +43,7 @@ import {
 
 export type HemView = 'hem' | 'borja'
 
-const hemHref = (view: HemView | 'gjort', step?: string) =>
+export const hemHref = (view: HemView | 'gjort', step?: string) =>
   view === 'hem' ? HEM_HREF : `/?vy=${view}${step ? `&steg=${encodeURIComponent(step)}` : ''}`
 
 export interface NeedRow extends NeedRowFacts {
@@ -90,8 +90,8 @@ export interface NeedRow extends NeedRowFacts {
 type T = ReturnType<typeof useTranslations>
 
 /** The weekday line, "torsdag 5 november" or "Thursday 5 November", read in the viewer's time zone. */
-function weekdayLine(now: Date, timeZone: string | undefined, locale: string): string {
-  return new Intl.DateTimeFormat(locale === 'en' ? 'en-GB' : 'sv-SE', { weekday: 'long', day: 'numeric', month: 'long', timeZone }).format(now)
+export function weekdayLine(now: Date, timeZone: string | undefined, locale: string): string {
+  return new Intl.DateTimeFormat(intlDateLocale(locale), { weekday: 'long', day: 'numeric', month: 'long', timeZone }).format(now)
 }
 
 export function amountText(amount: NeedRow['amount']): string {
@@ -119,7 +119,7 @@ function WhenCell({ row, todayIso, t, chipOnly = false }: { row: NeedRowFacts & 
 /** Puts the page's one primary into the top bar, once the bar is in the document. */
 const noSubscription = () => () => {}
 
-function TopBarAction({ children }: { children: ReactNode }) {
+export function TopBarAction({ children }: { children: ReactNode }) {
   // False on the server and while hydrating, true after: the slot is in the document by then.
   const mounted = useSyncExternalStore(noSubscription, () => true, () => false)
   const slot = mounted ? document.getElementById(HEM_ACTION_SLOT_ID) : null
@@ -146,7 +146,7 @@ function startLabel(rows: NeedRow[], t: T): string {
 export type LeadAction = { label: string } & ({ href: string } | { run: () => void; logo: string })
 
 /** The next step's button; null for a step that is an offer in the line (HemNextStep). */
-function stepLead(step: HemStep | null, t: T, approveHref: string, prompt: string, onHandedOff: () => void): LeadAction | null {
+export function stepLead(step: HemStep | null, t: T, approveHref: string, prompt: string, onHandedOff: () => void): LeadAction | null {
   if (step?.kind === 'approve') return { label: t('step_approve_action', { count: step.proposals }), href: approveHref }
   if (step?.kind === 'prepare') {
     const client = clientOf(step.client)
@@ -159,7 +159,7 @@ function stepLead(step: HemStep | null, t: T, approveHref: string, prompt: strin
 }
 
 /** The element a Button draws itself as (asChild), so it has to be the link or the button itself. */
-function leadElement(lead: LeadAction, labelClass: string) {
+export function leadElement(lead: LeadAction, labelClass: string) {
   // data-ph-mask: the name is a counterparty or a document title.
   const label = (
     <span className={labelClass} data-ph-mask="">
@@ -193,7 +193,7 @@ function StartButton({ lead }: { lead: LeadAction | null }) {
   )
 }
 
-function PhoneStartButton({ lead }: { lead: LeadAction | null }) {
+export function PhoneStartButton({ lead }: { lead: LeadAction | null }) {
   if (!lead) return null
   return (
     <Button size="lg" asChild className="w-full md:hidden">
@@ -251,7 +251,6 @@ export function HemCalm({
   const t = useTranslations('hem')
   const tCommon = useTranslations('common')
   const tPending = useTranslations('pending')
-  const tDashboard = useTranslations('dashboard')
   const router = useRouter()
   const locale = useLocale()
   const dateLine = useClockValue((now, timeZone) => weekdayLine(now, timeZone, locale))
@@ -268,7 +267,7 @@ export function HemCalm({
     !listedGroups.has(row.group) && first.findIndex((other) => other.group === row.group) === index ? row.group : undefined
   const handedOff = useRefreshOnReturn()
   const weekly = useWeeklyRun(handedOff)
-  const primary = stepLead(step, t, approveHref, tDashboard('first_thing_book_prompt'), handedOff) ?? leadOf(rows, lead, t)
+  const primary = stepLead(step, t, approveHref, t('step_prepare_prompt'), handedOff) ?? leadOf(rows, lead, t)
   // Kom igång leads the page until something is
   // urgent; then the three blocks (Först, Behöver dig, Rutin) come first and
   // it follows.
@@ -326,7 +325,7 @@ export function HemCalm({
       {first.length > 0 && (
         <section aria-label={t('first_title')}>
           <h2 className={SECTION_TITLE_CLASS}>{t('first_title')}</h2>
-          <ul className="-mx-2 mt-2 border-t-hairline">
+          <ul className="@container -mx-2 mt-2 border-t-hairline">
             {first.map((row, index) =>
               row.embed ? (
                 <li key={row.key} id={anchorOf(row, index)} className="px-1">
@@ -382,7 +381,7 @@ export function HemCalm({
 
 /* ---------------------------------------------------------- Behöver dig */
 
-function ListRow({ row, todayIso, t, id }: { row: NeedRow; todayIso: string; t: T; id?: string }) {
+export function ListRow({ row, todayIso, t, id }: { row: NeedRow; todayIso: string; t: T; id?: string }) {
   const { canWrite, lockedTitle } = useViewerLock()
   // The label is the link, stretched over the row, so the row's own button
   // can sit beside it instead of inside an anchor.
@@ -424,11 +423,13 @@ function ListRow({ row, todayIso, t, id }: { row: NeedRow; todayIso: string; t: 
           )}
         </span>
       )}
-      <span className="flex shrink-0 justify-start empty:hidden sm:w-24 sm:empty:flex">
+      {/* The När and Belopp columns by the list's own width: beside the menu on a tablet the list is a
+          phone's width, where two empty 6rem columns and a button left the label no room at all. */}
+      <span className="flex shrink-0 justify-start empty:hidden @xl:w-24 @xl:empty:flex">
         <WhenCell row={row} todayIso={todayIso} t={t} />
       </span>
-      <span className="shrink-0 text-right text-[13px] tabular-nums empty:hidden sm:w-24 sm:empty:block">{row.amount ? amountText(row.amount) : null}</span>
-      <ChevronRightIcon className="hidden h-3.5 w-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity duration-150 group-hover:opacity-100 sm:block" />
+      <span className="shrink-0 text-right text-[13px] tabular-nums empty:hidden @xl:w-24 @xl:empty:block">{row.amount ? amountText(row.amount) : null}</span>
+      <ChevronRightIcon className="hidden h-3.5 w-3.5 shrink-0 text-muted-foreground opacity-0 transition-opacity duration-150 group-hover:opacity-100 @xl:block" />
     </li>
   )
 }
@@ -439,16 +440,16 @@ function ListRow({ row, todayIso, t, id }: { row: NeedRow; todayIso: string; t: 
  * group so the list stays one screen per group. Anchored by group (#decide,
  * #review) for the links that lead to one.
  */
-function NeedGroups({ rows, todayIso, t }: { rows: NeedRow[]; todayIso: string; t: T }) {
+export function NeedGroups({ rows, todayIso, t }: { rows: NeedRow[]; todayIso: string; t: T }) {
   const groups = groupRows(rows)
   const [openGroups, setOpenGroups] = useState<ReadonlySet<NeedGroup>>(new Set())
   return (
-    <div className="-mx-2 mt-2">
-      <div className="hidden h-8 items-center gap-3 border-b-hairline px-2 text-xs font-medium text-muted-foreground sm:flex" aria-hidden>
+    <div className="@container -mx-2 mt-2">
+      <div className="hidden h-8 items-center gap-3 border-b-hairline px-2 text-xs font-medium text-muted-foreground @xl:flex" aria-hidden>
         <span className="min-w-0 flex-1">{t('col_what')}</span>
         <span className="w-24 shrink-0">{t('col_when')}</span>
         <span className="w-24 shrink-0 text-right">{t('col_amount')}</span>
-        <span className="hidden w-3.5 shrink-0 sm:block" />
+        <span className="hidden w-3.5 shrink-0 @xl:block" />
       </div>
       {groups.map(({ group, rows: groupRowsOf }) => {
         const { shown, hidden } = shownRows(groupRowsOf, openGroups.has(group))

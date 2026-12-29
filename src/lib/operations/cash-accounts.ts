@@ -50,7 +50,7 @@ const CashAccountOut = z.object({
   kind: z.enum(['bank', 'card']).describe('bank: a bank, till or payment-provider account. card: a company card on a liability account.'),
   ledger_account: z.string().describe('BAS account the account books on, as a string: 19xx for a bank account, 2480-2489/2890/2894/2896/2899 for a company card.'),
   card_issuer: z.string().nullable().describe('Company cards only: the issuer (eurocard, amex, ...).'),
-  card_last4: z.array(z.string()).nullable().describe('Company cards only: the last four digits of the cards billed on the statement.'),
+  card_last4: z.array(z.string()).nullable().describe('The last four digits of the cards that pay from the account: a company card\'s cards, or the cards of a bank account. Null when none is registered.'),
   name: z.string().nullable(),
   currency: z.string(),
   iban: z.string().nullable().describe('The bank identity IBAN (written by the bank sync; on an account typed in by hand, the IBAN typed for it). A bank connection with this IBAN lands on this account.'),
@@ -208,16 +208,17 @@ export const cashAccountsUpdate = defineOperation({
   docs: {
     summary: 'Edit a bank account: verifikationsserie, payee details, name, or turn it on/off.',
     description:
-      'Sparse update of one cash account. voucher_series (one letter A-Z, null clears) sets the verifikationsserie for entries booked from the account. The payee fields (bank_name, clearing_number, account_number, bankgiro, plusgiro, swish, iban, bic, bank_code, foreign_account_number), name and invoice_payee decide what customer invoices print; "" or null clears a field. enabled=false hides an account no bank connection holds from Konton and the booking flows. The ledger account (POST /cash-accounts/change-ledgers) and the primary flag are not editable here. Idempotent. Dry-runnable.',
+      'Sparse update of one cash account. voucher_series (one letter A-Z, null clears) sets the verifikationsserie for entries booked from the account. The payee fields (bank_name, clearing_number, account_number, bankgiro, plusgiro, swish, iban, bic, bank_code, foreign_account_number), name and invoice_payee decide what customer invoices print; "" or null clears a field. enabled=false hides an account no bank connection holds from Konton and the booking flows. card_last4 lists the last four digits of the cards that pay from the account, and replaces the list; null clears it. A receipt that shows one of them, and that no bank row pays, is offered to be booked against the account. The ledger account (POST /cash-accounts/change-ledgers) and the primary flag are not editable here. Idempotent. Dry-runnable.',
     useWhen:
-      'The company changes bank details customers pay to, wants its own voucher series per bank account, or stops using a manually added account.',
+      'The company changes bank details customers pay to, wants its own voucher series per bank account, stops using a manually added account, or keeps a card on an account of its own and wants its receipts to name that account.',
     doNotUseFor:
       'Making an account the primary (POST /cash-accounts/{id}/set-primary), choosing the default payee per currency (PUT /cash-accounts/payee-defaults) or moving a transaction to another account.',
     pitfalls: [
-      'Payee fields, name, invoice_payee and enabled are owner/admin only (403 FORBIDDEN); voucher_series alone is open to any writer.',
+      'Payee fields, name, invoice_payee, enabled and card_last4 are owner/admin only (403 FORBIDDEN); voucher_series alone is open to any writer.',
       'Payee fields on a PSP clearing account or a till return 400 INVOICE_PAYEE_ACCOUNT_INVALID: only 1920-1999 bank accounts print on invoices.',
       'enabled on an account a bank connection holds returns 409 CASH_ACCOUNT_ENABLED_BANK_MANAGED; disabling the primary returns 400 CASH_ACCOUNT_DISABLE_PRIMARY, and one with unbooked transactions 400 CASH_ACCOUNT_DISABLE_UNRESOLVED.',
       'An iban another account already carries (printed or as its bank identity iban, enabled or not) returns 409 CASH_ACCOUNT_IBAN_DUPLICATE with details.existing_cash_account_id. If that account was added by mistake: on it, send enabled=false and iban "" (one request is fine). On a disabled account typed in by hand, clearing or changing iban also moves its bank identity iban, which frees the IBAN for the right account.',
+      'Numbers in card_last4 on an account outside 1920-1999 and the company card liability accounts return 400 VALIDATION_ERROR (details.reason no_card_account). A number registered on two accounts names neither.',
       'Changing voucher_series only affects entries booked afterwards; nothing posted is renumbered.',
     ],
     example: {
@@ -233,6 +234,7 @@ export const cashAccountsUpdate = defineOperation({
   errorCodes: [
     'CASH_ACCOUNT_NOT_FOUND',
     'FORBIDDEN',
+    'VALIDATION_ERROR',
     'INVOICE_PAYEE_ACCOUNT_INVALID',
     'CASH_ACCOUNT_IBAN_DUPLICATE',
     'CASH_ACCOUNT_ENABLED_BANK_MANAGED',
@@ -248,8 +250,8 @@ export const cashAccountsUpdate = defineOperation({
     name: 'gnubok_update_cash_account',
     title: 'Update Cash Account',
     description:
-      'Stage an edit of a bank account: voucher_series, the payee details invoices print (bankgiro, IBAN, ...), name, invoice_payee, or enabled. Payee and enabled are owner/admin only. Ledger account: gnubok_change_bank_ledgers.',
-    keywords: ['ändra bankkonto', 'bankgiro', 'betaluppgifter', 'verifikationsserie bankkonto', 'stäng av bankkonto'],
+      'Stage an edit of a bank account: voucher_series, the payee details invoices print (bankgiro, IBAN, ...), name, invoice_payee, enabled, or card_last4 (the cards that pay from it). All but voucher_series are owner/admin only. Ledger account: gnubok_change_bank_ledgers.',
+    keywords: ['ändra bankkonto', 'bankgiro', 'betaluppgifter', 'verifikationsserie bankkonto', 'stäng av bankkonto', 'kortnummer på konto'],
     stage: { pendingType: 'update_cash_account', title: () => stagedTitle('update_cash_account')`Ändra bankkonto` },
   },
   run: async (ctx, { cash_account_id, ...changes }, { dryRun }) =>
@@ -375,7 +377,7 @@ export const cashAccountsChangeLedgers = defineOperation({
   docs: {
     summary: 'Change which ledger account bank accounts book on from now on (19xx, or a company card liability account).',
     description:
-      'Moves one or more accounts that one bank connection syncs (Enable Banking or Open Payments) to other 19xx ledger accounts, as the dashboard does under Inställningar > Kopplingar, or one account no connection holds (a payment service, a currency account, statement files) to another 1920-1999 account, as the dashboard does under Konton. The Stripe balance (the cash account the Stripe feed binds its rows to) may also move between 1686 and 1920-1999, as under Import och flytt > Stripe, and the feed follows it. A synced credit card may move to a company card liability account (2480-2489, 2890, 2894, 2896, 2899): it then books as a company card (purchases credit the card ledger), and moving it back to 19xx makes it a bank account again. Unbooked bank rows follow the account; posted verifikat stay on the old ledger account (move a balance with a voucher if needed). Another account of the connection on a requested ledger account swaps to the mover\'s old one. Owner/admin only. Dry-run first: the preview lists each move with booked and unbooked row counts.',
+      'Moves one or more accounts that one bank connection syncs (Enable Banking or Open Payments) to other 19xx ledger accounts, as the dashboard does under Inställningar > Källor, or one account no connection holds (a payment service, a currency account, statement files) to another 1920-1999 account, as the dashboard does under Konton. The Stripe balance (the cash account the Stripe feed binds its rows to) may also move between 1686 and 1920-1999, as under Import och flytt > Stripe, and the feed follows it. A synced credit card may move to a company card liability account (2480-2489, 2890, 2894, 2896, 2899): it then books as a company card (purchases credit the card ledger), and moving it back to 19xx makes it a bank account again. Unbooked bank rows follow the account; posted verifikat stay on the old ledger account (move a balance with a voucher if needed). Another account of the connection on a requested ledger account swaps to the mover\'s old one. Owner/admin only. Dry-run first: the preview lists each move with booked and unbooked row counts.',
     useWhen: 'A company books a bank account, a PayPal balance, a currency account or its Stripe balance on another account than the one it got.',
     doNotUseFor: 'Clearing accounts other than the Stripe balance, tills, company cards added by hand (statement files), or rebooking posted verifikat (gnubok_correct_entry).',
     pitfalls: [

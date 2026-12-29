@@ -363,6 +363,23 @@ export function vmbBasRate(salesAccount: string): 0.25 | 0.12 | 0.06 | null {
   return VMB_BAS_RATE[salesAccount] ?? null
 }
 
+/** The momssats the database gives an account created without one (set_known_default_vat_rate). */
+const CREATED_VAT_RATE: Readonly<Record<string, number>> = { '3001': 0.25, '3002': 0.12, '3003': 0.06, '3004': 0, '3740': 0 }
+
+/** The momssats an account gets when it is created without one, or null. */
+export function createdVatRate(account: string): number | null {
+  return CREATED_VAT_RATE[account] ?? null
+}
+
+/**
+ * The momssats the account was created with, which no company chose, or null.
+ * Not for 3740: öresavrundning never carries moms, so its 0 % is no starting
+ * value.
+ */
+export function seededVatRate(account: string): number | null {
+  return account === '3740' ? null : createdVatRate(account)
+}
+
 /** BAS 3212 and 4212, the negative-margin VMB pair, which no ruta reads. */
 export function isVmbNegativeMarginAccount(accountNumber: string): boolean {
   return VMB_NEGATIVE_MARGIN_ACCOUNTS.has(accountNumber)
@@ -417,6 +434,9 @@ export function bookingVatRole(accountNumber: string): BookingVatRole {
   if (accountNumber.startsWith('26')) return 'other_vat'
   return 'not_vat'
 }
+
+/** BAS 2660 Särskilda punktskatter: in the 26xx group, but not moms. */
+export const EXCISE_DUTY_ACCOUNT = '2660'
 
 /** The rate of each ruta fiktiv moms is declared in: omvänd betalningsskyldighet 30-32, import 60-62. */
 const FIKTIV_OUTPUT_RATE_BY_BOX: Readonly<Partial<Record<MomsBox, VatBasisRate>>> = {

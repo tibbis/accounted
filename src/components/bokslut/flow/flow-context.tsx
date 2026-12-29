@@ -10,6 +10,7 @@ import type {
   AnnualReportVersionSummary,
 } from '@/lib/bokslut/arsredovisning/compliance-types'
 import type { ComparisonFiguresState } from '@/lib/bokslut/arsredovisning/comparison-figures'
+import type { OverviewYearsState } from '@/lib/bokslut/arsredovisning/flerarsoversikt-years'
 import type { FlowStepIssues } from '@/lib/bokslut/arsredovisning/flow/issues'
 import type { FlowStepState, FlowTaxFacts } from '@/lib/bokslut/arsredovisning/flow/state'
 import type { AnnualReportFlowStepKey, ApprovableStepKey } from '@/lib/bokslut/arsredovisning/flow/steps'
@@ -25,6 +26,8 @@ export interface FlowCompliance {
   capabilities: AnnualReportCapabilities
   /** K2: the comparison column post by post (comparison-figures.ts); null when none can be stated. */
   comparison_figures?: ComparisonFiguresState | null
+  /** The years of the flerårsöversikt that are not in the books (flerarsoversikt-years.ts). */
+  overview_years?: OverviewYearsState | null
 }
 
 /**
@@ -91,6 +94,12 @@ export interface AnnualReportFlowContextValue {
    * approved until a read is in. FlowFooter holds Godkänn and offers the read.
    */
   readFailed: boolean
+  /**
+   * Why the last approval was refused (the server answered no, or never
+   * answered): FlowFooter says it in its note, where Godkänn was pressed.
+   * Cleared when the next approval starts; only that step's footer says it.
+   */
+  approveFailure: { step: ApprovableStepKey; text: string } | null
   openPreview: () => void
   /** How the board signs, as picked in Underskrifter; null until picked. Kept while moving between steps. */
   signingMethod: BoardSigningMethod | null

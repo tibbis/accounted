@@ -17,6 +17,7 @@
 import { randomUUID } from 'node:crypto'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { evaluateForeignInvoiceForBank, evaluateInvoiceForBatch, type BatchExclusionReason } from '@/lib/payments/batch-eligibility'
+import { unlinkedVerifikat } from '@/lib/invoices/unlinked-verifikat'
 import { loadOpenProviderHandoffs } from '../provider-handoffs'
 import { holdFor, loadPayeeHolds } from '@/lib/payments/payee-alerts'
 import { openPaymentsDoor } from './switched-on'
@@ -34,6 +35,7 @@ import { resolveOrderPayee } from './payee'
 import { plusgiroAccountRequired } from './payment-accounts'
 import { loadInvoiceDocumentFacts, withInvoiceDocument } from './invoice-document'
 import { isOpenPaymentOrder } from './status'
+import { supplierInvoicesLookingPaid } from './supplier-looks-paid'
 import { batchInOneCurrency } from './batch-currency'
 import { logPaymentOrderEvents, type PaymentOrderRow } from './types'
 
@@ -218,8 +220,9 @@ export async function preparePaymentOrders(
   // (the unattested warning; a company without an attest step has none,
   // crm#1141): the same
   // reads the payment file makes, the second only when an invoice lacks attest.
-  const [attestBlocked, companyAttests, atProvider] = await Promise.all([
+  const [attestBlocked, paymentBooked, companyAttests, atProvider] = await Promise.all([
     PAYMENT_ATTEST_GATE.blockedInvoiceIds(supabase, companyId, ids),
+    unlinkedVerifikat(supabase, companyId, ids, 'supplier_payment'),
     invoices.some((invoice) => !invoice.approved_at) ? PAYMENT_ATTEST_GATE.attestsSupplierInvoices(supabase, companyId) : true,
     loadOpenProviderHandoffs(supabase, companyId, ids),
   ])
@@ -260,7 +263,7 @@ export async function preparePaymentOrders(
       const foreign = evaluateForeignInvoiceForBank(
         { ...invoice, remaining_amount: Number(invoice.remaining_amount), payee_hold: holdFor(payeeHolds, id) },
         supplier,
-        { today: input.today, attestBlocked, companyAttests },
+        { today: input.today, attestBlocked, paymentBooked, companyAttests },
       )
       if (!foreign.eligible) {
         skipped.push({ supplier_invoice_id: id, reason: foreign.reason })
@@ -313,7 +316,7 @@ export async function preparePaymentOrders(
     const evaluation = evaluateInvoiceForBatch(
       { ...invoice, remaining_amount: Number(invoice.remaining_amount), payee_hold: holdFor(payeeHolds, id) },
       supplier,
-      { today: input.today, attestBlocked, companyAttests },
+      { today: input.today, attestBlocked, paymentBooked, companyAttests },
     )
     if (!evaluation.eligible) {
       skipped.push({ supplier_invoice_id: id, reason: evaluation.reason })
@@ -386,8 +389,16 @@ export async function preparePaymentOrders(
     // Every rule above ran; only the database's payee_check (decided inside
     // create_payment_orders) and the rows themselves are missing.
     // Each line carries its invoice's document, so the person checks the
-    // payment against what the supplier actually wrote before signing.
-    const documents = await loadInvoiceDocumentFacts(supabase, companyId, previewLines.map((line) => String(line.supplier_invoice_id)))
+    // payment against what the supplier actually wrote before signing, and
+    // the bank rows the invoice looks paid by already.
+    const [documents, looksPaid] = await Promise.all([
+      loadInvoiceDocumentFacts(supabase, companyId, previewLines.map((line) => String(line.supplier_invoice_id))),
+      supplierInvoicesLookingPaid(
+        supabase,
+        companyId,
+        previewLines.map((line) => ({ supplier_invoice_id: String(line.supplier_invoice_id), amount: Number(line.amount), currency: String(line.currency) })),
+      ),
+    ])
     const currency = previewLines.length ? String(previewLines[0].currency) : 'SEK'
     return {
       ok: true,
@@ -395,7 +406,7 @@ export async function preparePaymentOrders(
       preview: {
         cash_account_id: input.cashAccountId,
         debtor: { bank_name: debtor.debtor.bank_name, bic: debtor.debtor.bic },
-        lines: previewLines.map((line) => withInvoiceDocument(line, documents)),
+        lines: previewLines.map((line) => withInvoiceDocument({ ...line, looks_paid: looksPaid.get(String(line.supplier_invoice_id)) ?? [] }, documents)),
         skipped,
         // A total is an amount in one currency: none for a payment abroad
         // beside kronor ones, whose lines each state their own.

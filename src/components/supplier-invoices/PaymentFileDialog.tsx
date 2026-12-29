@@ -1,12 +1,15 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import {
   Dialog,
   DialogContent,
   DialogHeader,
   DialogTitle,
+  DialogFailure,
+  DialogFooter,
+  useDialogFailure,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
@@ -21,12 +24,15 @@ import { useToast } from '@/components/ui/use-toast'
 import { downloadFile } from '@/lib/browser/download-file'
 import { failureDescription } from '@/lib/browser/action-failure'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
-import { formatCurrency } from '@/lib/utils'
+import { cn, formatCurrency } from '@/lib/utils'
 import { parseAmountInput } from '@/lib/money'
 import type { PayingAccountSummary } from '@/lib/payments/paying-account'
 import { payingAccountName } from '@/lib/payments/paying-account-label'
 import type { OpenSupplierCredit } from '@/lib/supplier-invoices/open-credits'
+import { LooksPaidLines } from '@/components/payments/LooksPaidLines'
+import type { PaidSign } from '@/components/payments/payments-client'
 import { OpenSupplierCreditNotice } from './OpenSupplierCreditNotice'
+import { TOTAL_TD_CLASS, VTD_CLASS, VTH_CLASS } from '@/components/ui/dry-table'
 
 interface PreviewLine {
   id: string
@@ -39,6 +45,8 @@ interface PreviewLine {
   reference: { type: 'ocr' | 'invoice_number'; value: string }
   warnings: Array<'unattested' | 'already_batched' | 'ocr_invalid' | 'payee_city_missing'>
   active_batch_id: string | null
+  /** The bank rows the invoice looks paid by already; empty when none does. Absent from servers before it. */
+  looks_paid?: PaidSign[]
 }
 
 interface Preview {
@@ -65,6 +73,9 @@ const DEBTOR_MISSING_MESSAGE = {
   nordea_agreement_id: 'debtor_missing_nordea_agreement',
   bankgiro: 'debtor_missing_bankgiro',
 } as const
+
+/** The bank's own ids for payment files: set under Betalningar via banken, the rest of the debtor under Fakturor. */
+const BANK_FILE_ID_MISSING: ReadonlySet<string> = new Set(['swedbank_ids', 'nordea_signer_id', 'nordea_agreement_id'])
 
 interface PaymentFileDialogProps {
   open: boolean
@@ -94,40 +105,55 @@ export default function PaymentFileDialog({
   // Why the preview could not be read: said in the dialog, with "Försök igen".
   const [previewError, setPreviewError] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
+  const [failure, setFailure] = useDialogFailure(open)
   const [confirmAlreadyBatched, setConfirmAlreadyBatched] = useState(false)
   // Per-line editable overrides, keyed by invoice id. Values stay as input
   // strings so partially-typed numbers do not fight the user.
   const [amounts, setAmounts] = useState<Record<string, string>>({})
   const [dates, setDates] = useState<Record<string, string>>({})
+  // The page hands a new array each time it is drawn, and a toast is enough
+  // for that: only other invoices are read again, or what was typed would go.
+  const invoiceKey = invoiceIds.join(',')
+  const requestSeq = useRef(0)
 
   const loadPreview = useCallback(async () => {
+    const seq = ++requestSeq.current
     setLoading(true)
     setPreview(null)
     setPreviewError(null)
-    setAmounts({})
-    setDates({})
     setConfirmAlreadyBatched(false)
     try {
       const res = await fetch('/api/supplier-invoices/payment-batches/preview', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ids: invoiceIds }),
+        body: JSON.stringify({ ids: invoiceKey.split(',') }),
       })
       const body = await res.json()
+      // The lines were read once more since, perhaps for other invoices: those stand.
+      if (seq !== requestSeq.current) return
       if (!res.ok) {
         setPreviewError(getErrorMessage(body, { locale }))
         return
       }
-      setPreview(body.data as Preview)
+      const read = body.data as Preview
+      setPreview(read)
+      // What was typed stays when the lines are read again, unless less than that is left to pay now.
+      const tooMuch = ([id, typed]: [string, string]) =>
+        read.eligible.some((line) => line.id === id && (parseAmountInput(typed) ?? 0) > line.amount)
+      setAmounts((typed) => Object.fromEntries(Object.entries(typed).filter((entry) => !tooMuch(entry))))
     } catch {
-      setPreviewError(getErrorMessage(null, { locale }))
+      if (seq === requestSeq.current) setPreviewError(getErrorMessage(null, { locale }))
     } finally {
-      setLoading(false)
+      if (seq === requestSeq.current) setLoading(false)
     }
-  }, [invoiceIds, locale])
+  }, [invoiceKey, locale])
 
   useEffect(() => {
-    if (open) loadPreview()
+    if (!open) return
+    // Not in loadPreview: a refusal reads the lines again, and what was typed stays in them.
+    setAmounts({})
+    setDates({})
+    loadPreview()
   }, [open, loadPreview])
 
   const lineAmount = useCallback(
@@ -159,6 +185,7 @@ export default function PaymentFileDialog({
     !creating
 
   async function handleCreate() {
+    setFailure(null)
     if (!preview || creating) return
     setCreating(true)
     try {
@@ -176,11 +203,7 @@ export default function PaymentFileDialog({
       })
       const body = await res.json()
       if (!res.ok) {
-        toast({
-          title: t('create_failed_title'),
-          description: getErrorMessage(body, { locale }),
-          variant: 'destructive',
-        })
+        setFailure(`${t('create_failed_title')}: ${getErrorMessage(body, { locale })}`)
         // The server re-evaluated and something changed since the preview:
         // reload so the dialog shows the state the refusal was based on.
         loadPreview()
@@ -213,6 +236,8 @@ export default function PaymentFileDialog({
       }
       onCreated()
       onOpenChange(false)
+    } catch {
+      setFailure(t('create_no_answer'))
     } finally {
       setCreating(false)
     }
@@ -244,7 +269,9 @@ export default function PaymentFileDialog({
                 action={
                   preview.debtor_missing === 'org_number'
                     ? { label: t('debtor_missing_org_link'), href: '/settings/company' }
-                    : { label: t('debtor_missing_link'), href: '/settings/invoicing' }
+                    : preview.debtor_missing && BANK_FILE_ID_MISSING.has(preview.debtor_missing)
+                      ? { label: t('debtor_missing_ids_link'), href: '/settings/bank-payments' }
+                      : { label: t('debtor_missing_link'), href: '/settings/invoicing' }
                 }
               >
                 {preview.debtor_account && (preview.debtor_missing === 'iban' || preview.debtor_missing === 'bic')
@@ -258,23 +285,24 @@ export default function PaymentFileDialog({
             {preview.eligible.length > 0 && (
               <OpenSupplierCreditNotice credits={preview.open_credits} onLeave={() => onOpenChange(false)} disabled={creating} />
             )}
+            <LooksPaidLines payments={preview.eligible.map((line) => ({ id: line.id, payee_name: line.supplier_name, amount: line.amount, looks_paid: line.looks_paid }))} />
 
             {preview.eligible.length > 0 && (
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-[13px]">
                   <thead>
-                    <tr className="border-b-hairline text-left text-xs text-muted-foreground">
-                      <th className="py-2 pr-3 font-medium">{t('th_supplier')}</th>
-                      <th className="py-2 pr-3 font-medium">{t('th_payee')}</th>
-                      <th className="py-2 pr-3 font-medium">{t('th_reference')}</th>
-                      <th className="py-2 pr-3 font-medium">{t('th_payment_date')}</th>
-                      <th className="py-2 text-right font-medium">{t('th_amount')}</th>
+                    <tr>
+                      <th className={VTH_CLASS}>{t('th_supplier')}</th>
+                      <th className={VTH_CLASS}>{t('th_payee')}</th>
+                      <th className={VTH_CLASS}>{t('th_reference')}</th>
+                      <th className={VTH_CLASS}>{t('th_payment_date')}</th>
+                      <th className={cn(VTH_CLASS, 'pr-0 text-right')}>{t('th_amount')}</th>
                     </tr>
                   </thead>
                   <tbody>
                     {preview.eligible.map((line) => (
-                      <tr key={line.id} className="border-b-hairline align-middle">
-                        <td className="max-w-0 w-1/3 py-2 pr-3">
+                      <tr key={line.id} className="align-middle">
+                        <td className={cn(VTD_CLASS, 'max-w-0 w-1/3')}>
                           <span className="block truncate">{line.supplier_name}</span>
                           <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground">
                             <span className="tabular-nums">{line.invoice_number ?? tInvoices('number_missing')}</span>
@@ -289,29 +317,31 @@ export default function PaymentFileDialog({
                             ))}
                           </span>
                         </td>
-                        <td className="whitespace-nowrap py-2 pr-3 tabular-nums">
+                        <td className={cn(VTD_CLASS, 'whitespace-nowrap tabular-nums')}>
                           {line.payee.label}
                         </td>
-                        <td className="max-w-[120px] truncate whitespace-nowrap py-2 pr-3 tabular-nums text-muted-foreground">
+                        <td className={cn(VTD_CLASS, 'max-w-[120px] truncate whitespace-nowrap tabular-nums text-muted-foreground')}>
                           {line.reference.value}
                         </td>
-                        <td className="whitespace-nowrap py-2 pr-3">
+                        <td className={cn(VTD_CLASS, 'whitespace-nowrap')}>
                           <Input
                             type="date"
                             value={dates[line.id] ?? line.payment_date}
                             onChange={(e) =>
                               setDates((prev) => ({ ...prev, [line.id]: e.target.value }))
                             }
+                            disabled={creating}
                             className="h-8 w-[140px] text-xs tabular-nums"
                           />
                         </td>
-                        <td className="whitespace-nowrap py-2 text-right">
+                        <td className={cn(VTD_CLASS, 'whitespace-nowrap pr-0 text-right')}>
                           <Input
                             inputMode="decimal"
                             value={amounts[line.id] ?? String(line.amount)}
                             onChange={(e) =>
                               setAmounts((prev) => ({ ...prev, [line.id]: e.target.value }))
                             }
+                            disabled={creating}
                             aria-invalid={lineAmount(line) <= 0 || lineAmount(line) > line.amount}
                             className="h-8 w-[110px] text-right text-xs tabular-nums"
                           />
@@ -321,10 +351,10 @@ export default function PaymentFileDialog({
                   </tbody>
                   <tfoot>
                     <tr>
-                      <td colSpan={4} className="py-2 pr-3 text-right text-muted-foreground">
+                      <td colSpan={4} className={cn(TOTAL_TD_CLASS, 'text-right text-muted-foreground')}>
                         {t('total_label')}
                       </td>
-                      <td className="whitespace-nowrap py-2 text-right font-medium tabular-nums">
+                      <td className={cn(TOTAL_TD_CLASS, 'whitespace-nowrap pr-0 text-right tabular-nums')}>
                         {formatCurrency(total)}
                       </td>
                     </tr>
@@ -368,7 +398,8 @@ export default function PaymentFileDialog({
               </label>
             )}
 
-            <div className="flex items-center justify-end gap-3">
+            <DialogFooter>
+              {failure && <DialogFailure>{failure}</DialogFailure>}
               <Button
                 variant="ghost"
                 onClick={() => onOpenChange(false)}
@@ -384,7 +415,7 @@ export default function PaymentFileDialog({
                   upload agreement is missing: the precondition, one click
                   away, the same on every file. */}
               <HelpPopover>{t(preview.format === 'bg_lb' ? 'lb_file_note' : 'pain001_agreement_warning')}</HelpPopover>
-            </div>
+            </DialogFooter>
           </div>
         )}
       </DialogContent>

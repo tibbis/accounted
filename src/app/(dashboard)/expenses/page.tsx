@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { isEntityType, ownerSettlementAccount } from '@/lib/company/entity-type'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { useRouter, useSearchParams } from 'next/navigation'
 import Link from 'next/link'
 import dynamic from 'next/dynamic'
@@ -65,17 +65,21 @@ import { isGeneratedVatAccount, isReverseChargeBasisLeg } from '@/lib/bookkeepin
 import { PINNED_JURISDICTION, resolveAccountRole } from '@/lib/bookkeeping/account-roles'
 import { useCapability, useCompanyOptional } from '@/contexts/CompanyContext'
 import { CAPABILITY } from '@/lib/entitlements/keys'
-import { formatAmountInput } from '@/lib/money'
+import { formatAmountInput, sumOre } from '@/lib/money'
 import { lineBalance } from '@/lib/bookkeeping/line-balance'
 import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
 import { ACCOUNT_NUMBER_RE } from '@/lib/invariants'
 import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { formatCurrency, formatDate, formatAmount, formatRowAmount } from '@/lib/utils'
-import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { ATTEST_COMMENT_MAX } from '@/lib/supplier-invoices/attest-policy'
 import { postDocumentForm, uploadViaSignedUrl } from '@/lib/documents/direct-upload'
-import { expenseClaimantKey, outstandingByClaimant as groupOutstandingByClaimant } from '@/lib/expenses/expense-payout-candidates'
+import {
+  expenseClaimantKey,
+  expensePayoutDebits,
+  outstandingByClaimant as groupOutstandingByClaimant,
+} from '@/lib/expenses/expense-payout-candidates'
 import { lastOwnerClaimantName, takesExpenseSubmitters } from '@/lib/expenses/payer'
 import { claimExpenseAccount, receiptCostSplit } from '@/lib/expenses/receipt-rows'
 import { readingRowsPerRate, type PartialReading } from '@/lib/supplier-invoices/reading-rate-rows'
@@ -92,6 +96,8 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 
 // The bank payment dialog and the payments client it uses load when it opens.
 const PayExpensesViaBankDialog = dynamic(() => import('@/components/expenses/PayExpensesViaBankDialog'), { ssr: false })
+const LinkExpensePayoutDialog = dynamic(() => import('@/components/expenses/LinkExpensePayoutDialog'), { ssr: false })
+const UnlinkExpensePayoutDialog = dynamic(() => import('@/components/expenses/UnlinkExpensePayoutDialog'), { ssr: false })
 
 interface ExpenseClaim {
   id: string
@@ -141,13 +147,34 @@ interface InboxOption {
   extracted: ExtractedReceipt | null
 }
 
+/** An inbox item as its list and its own read answer it. */
+interface InboxItemRow {
+  id: string
+  document_id: string | null
+  created_journal_entry_id: string | null
+  created_supplier_invoice_id: string | null
+  extracted_data?: ExtractedReceipt | null
+}
+
+const inboxOptionOf = (item: InboxItemRow): InboxOption => ({
+  id: item.id,
+  document_id: item.document_id,
+  label:
+    [item.extracted_data?.supplier?.name, item.extracted_data?.totals?.total].filter(Boolean).join(' · ') ||
+    item.id.slice(0, 8),
+  extracted: item.extracted_data ?? null,
+})
+
 interface PayoutBatch {
   id: string
   payout_date: string
   claimant_name: string
-  cash_account: string
+  /** null for a linked payout: its verifikat says it. */
+  cash_account: string | null
   total_sek: number
   journal_entry_id: string | null
+  /** The claims were linked to a verifikat already booked (Koppla till verifikat), which Koppla bort takes back. */
+  linked_entry: boolean
 }
 
 /** The inbox's reading of a receipt: what step 1 prefills, and its rows per moms sats (readingRowsPerRate). */
@@ -162,7 +189,6 @@ function rateKey(rate: number): string {
 }
 
 const OWNER_VALUE = 'owner'
-const NO_RECEIPT_VALUE = 'none'
 type SellerCountry = 'se' | 'abroad' | 'eu' | 'noneu'
 
 interface BookingRow {
@@ -208,6 +234,7 @@ type UploadState =
 export default function ExpenseClaimsPage() {
   const t = useTranslations('expense_claims')
   const tCommon = useTranslations('common')
+  const locale = useLocale() as ErrorLocale
   // The document inbox (AI reading) is refused for a company without the AI
   // capability; the receipt is then stored through the plain documents upload.
   const receiptRoute = underlagUploadRoute({ hasAiCapability: useCapability(CAPABILITY.ai) })
@@ -236,6 +263,10 @@ export default function ExpenseClaimsPage() {
   const [step, setStep] = useState<1 | 2>(1)
   const [paying, setPaying] = useState(false)
   const [payingViaBank, setPayingViaBank] = useState(false)
+  /** Koppla till verifikat: the claims picked when it opened. */
+  const [linkingClaims, setLinkingClaims] = useState<ExpenseClaim[] | null>(null)
+  /** Koppla bort: the linked payout whose claims become unpaid again. */
+  const [unlinking, setUnlinking] = useState<PayoutBatch | null>(null)
   /** Whether the company pays through the bank from Accounted; null until read, false when it cannot be read. */
   const [bankPaymentsAvailable, setBankPaymentsAvailable] = useState<boolean | null>(null)
   const [submitting, setSubmitting] = useState(false)
@@ -275,7 +306,10 @@ export default function ExpenseClaimsPage() {
   const [claimDims, setClaimDims] = useState<Record<string, string>>({})
   const [claimant, setClaimant] = useState(OWNER_VALUE)
   const [ownerName, setOwnerName] = useState('')
-  const [inboxChoice, setInboxChoice] = useState(NO_RECEIPT_VALUE)
+  // The receipt picked from the inbox, held whole: the picker offers items the
+  // page's own list (the newest hundred) does not hold, and a pick looked up
+  // there was sent without its receipt and with nothing said.
+  const [inboxPick, setInboxPick] = useState<InboxOption | null>(null)
   const [showInboxPicker, setShowInboxPicker] = useState(false)
   const [upload, setUpload] = useState<UploadState>({ phase: 'idle' })
   // Split view: show the attached receipt beside the form so the user can
@@ -331,26 +365,8 @@ export default function ExpenseClaimsPage() {
       const res = await fetch('/api/extensions/ext/invoice-inbox/items?limit=100')
       if (!res.ok) return
       const json = await res.json()
-      const items = (json?.data?.items ?? []) as Array<{
-        id: string
-        document_id: string | null
-        created_journal_entry_id: string | null
-        created_supplier_invoice_id: string | null
-        extracted_data?: ExtractedReceipt | null
-      }>
-      setInboxOptions(
-        items
-          .filter((i) => i.document_id && isInboxItemUnbooked(i))
-          .map((i) => ({
-            id: i.id,
-            document_id: i.document_id,
-            label:
-              [i.extracted_data?.supplier?.name, i.extracted_data?.totals?.total]
-                .filter(Boolean)
-                .join(' · ') || i.id.slice(0, 8),
-            extracted: (i.extracted_data as ExtractedReceipt | null) ?? null,
-          })),
-      )
+      const items = (json?.data?.items ?? []) as InboxItemRow[]
+      setInboxOptions(items.filter((i) => i.document_id && isInboxItemUnbooked(i)).map(inboxOptionOf))
     } catch {
       setInboxOptions([])
     } finally {
@@ -472,8 +488,8 @@ export default function ExpenseClaimsPage() {
   const receiptReading = useMemo<ExtractedReceipt | null>(() => {
     if (upload.phase === 'done') return upload.extracted
     if (upload.phase === 'extracting') return null
-    return inboxOptions.find((i) => i.id === inboxChoice)?.extracted ?? null
-  }, [upload, inboxChoice, inboxOptions])
+    return inboxPick?.extracted ?? null
+  }, [upload, inboxPick])
   // A receipt with goods at several moms satser opens with a cost row per
   // sats, each on the account picked for it, while its rows still fit
   // Belopp and Varav moms (readingRowsPerRate, receiptCostSplit). Otherwise one
@@ -783,15 +799,12 @@ export default function ExpenseClaimsPage() {
     if ((upload.phase === 'done' || upload.phase === 'extracting') && upload.documentId) {
       return { id: upload.documentId, fileName: upload.fileName }
     }
-    if (inboxChoice !== NO_RECEIPT_VALUE) {
-      const opt = inboxOptions.find((i) => i.id === inboxChoice)
-      if (opt?.document_id) return { id: opt.document_id, fileName: opt.label }
-    }
+    if (inboxPick?.document_id) return { id: inboxPick.document_id, fileName: inboxPick.label }
     return null
-  }, [upload, inboxChoice, inboxOptions])
+  }, [upload, inboxPick])
   /** No receipt from either path: the claim registers, but lacks its underlag. */
   const receiptMissing =
-    (upload.phase === 'idle' || upload.phase === 'error') && inboxChoice === NO_RECEIPT_VALUE
+    (upload.phase === 'idle' || upload.phase === 'error') && !inboxPick
 
   const claimantDisplay =
     claimant === OWNER_VALUE
@@ -818,7 +831,7 @@ export default function ExpenseClaimsPage() {
     setCurrency('SEK')
     setExpenseAccount('5410')
     setClaimant(OWNER_VALUE)
-    setInboxChoice(NO_RECEIPT_VALUE)
+    setInboxPick(null)
     setUpload({ phase: 'idle' })
     setShowReceipt(true)
     setExpenseDate(todayIsoStockholm())
@@ -847,10 +860,22 @@ export default function ExpenseClaimsPage() {
   }
 
   /** Prefill only fields the user has not already filled in. */
+  // What the form holds now, for a receipt whose reading comes later.
+  const formNow = useRef({ pickId: null as string | null, description, expenseDate, amount, vatAmount, currency })
+  useEffect(() => {
+    formNow.current = { pickId: inboxPick?.id ?? null, description, expenseDate, amount, vatAmount, currency }
+  })
+
+  /**
+   * Fill the form from a receipt's reading. Empty fields are filled, and so are
+   * those that still hold what they held in `over`: the form when the person
+   * picked this receipt, whose data replaces an earlier pick's prefill but
+   * nothing typed since. Without `over` (the AI-read-on-upload path,
+   * mid-typing) only empty fields are filled.
+   */
   const applyExtraction = useCallback(
-    (extracted: ExtractedReceipt | null, opts: { force?: boolean } = {}) => {
+    (extracted: ExtractedReceipt | null, over?: Omit<(typeof formNow)['current'], 'pickId'>) => {
       if (!extracted) return
-      const force = opts.force ?? false
       const total = extracted.totals?.total
       const vat = extracted.totals?.vatAmount
       const date = extracted.invoice?.invoiceDate
@@ -858,25 +883,53 @@ export default function ExpenseClaimsPage() {
       const supplier = extracted.supplier?.name
       const firstLine = extracted.lineItems?.[0]?.description
 
-      // force = the user actively picked this receipt, so its data replaces
-      // whatever an earlier pick prefilled. Without force only empty fields
-      // are filled (the AI-read-on-upload path, mid-typing).
-      setAmount((prev) => (total == null ? prev : force || !prev ? String(total) : prev))
-      setVatAmount((prev) => (vat == null ? prev : force || !prev ? String(vat) : prev))
+      setAmount((prev) => (total == null ? prev : !prev || prev === over?.amount ? String(total) : prev))
+      setVatAmount((prev) => (vat == null ? prev : !prev || prev === over?.vatAmount ? String(vat) : prev))
       if (date) {
         setExpenseDate((prev) =>
-          force || prev === todayIsoStockholm() ? date : prev,
+          prev === over?.expenseDate || prev === todayIsoStockholm() ? date : prev,
         )
       }
       if (curr && (CURRENCIES as readonly string[]).includes(curr)) {
-        setCurrency((prev) => (force || prev === 'SEK' ? curr : prev))
+        setCurrency((prev) => (prev === over?.currency || prev === 'SEK' ? curr : prev))
       }
       const suggested = [firstLine, supplier].filter(Boolean).join(', ')
-      setDescription((prev) => (suggested && (force || !prev) ? suggested : prev))
+      setDescription((prev) => (suggested && (!prev || prev === over?.description) ? suggested : prev))
       // Another receipt has other satser: its rows start on the cost account.
       setRateAccounts({})
     },
     [],
+  )
+
+  /**
+   * Attach an inbox item as the receipt and fill the form from its reading. An
+   * item older than the page's list is read on its own; `named` is what the
+   * picker already knows of it, so it is attached before that answer.
+   */
+  const pickInboxItem = useCallback(
+    async (itemId: string, named?: InboxOption) => {
+      const over = formNow.current
+      const listed = inboxOptions.find((i) => i.id === itemId)
+      if (listed) {
+        setInboxPick(listed)
+        applyExtraction(listed.extracted, over)
+        return
+      }
+      if (named) setInboxPick(named)
+      let read: InboxOption | null = null
+      try {
+        const res = await fetch(`/api/extensions/ext/invoice-inbox/items/${itemId}`)
+        const item = res.ok ? ((await res.json())?.data as InboxItemRow | undefined) : undefined
+        if (item?.document_id && isInboxItemUnbooked(item)) read = inboxOptionOf(item)
+      } catch {
+        // Unread: a named receipt stays attached, and the person fills in the fields.
+      }
+      // Another receipt was picked, or this one taken away, while it was read.
+      if (!read || formNow.current.pickId !== (named ? itemId : null)) return
+      setInboxPick(read)
+      applyExtraction(read.extracted, over)
+    },
+    [inboxOptions, applyExtraction],
   )
 
   // Deep link from the document inbox: /expenses?new=1&inbox_item=<id> opens
@@ -889,15 +942,9 @@ export default function ExpenseClaimsPage() {
     if (wanted && !inboxLoaded) return // wait for the inbox answer (may be empty)
     appliedDeepLink.current = true
     setCreating(true)
-    if (wanted) {
-      const picked = inboxOptions.find((i) => i.id === wanted)
-      if (picked) {
-        setInboxChoice(picked.id)
-        if (picked.extracted) applyExtraction(picked.extracted, { force: true })
-      }
-    }
+    if (wanted) void pickInboxItem(wanted)
     router.replace('/expenses')
-  }, [searchParams, inboxOptions, inboxLoaded, applyExtraction, router, canWrite])
+  }, [searchParams, inboxLoaded, pickInboxItem, router, canWrite])
 
   const startUpload = useCallback(
     async (file: File) => {
@@ -920,7 +967,7 @@ export default function ExpenseClaimsPage() {
               phase: 'error',
               message: plainRes.ok
                 ? t('upload_failed')
-                : getErrorMessage(plainJson ?? {}, { statusCode: plainRes.status }),
+                : getErrorMessage(plainJson ?? {}, { statusCode: plainRes.status, locale }),
             })
             return
           }
@@ -950,7 +997,7 @@ export default function ExpenseClaimsPage() {
           const err = await res.json().catch(() => null)
           setUpload({
             phase: 'error',
-            message: getErrorMessage(err ?? {}, { statusCode: res.status }),
+            message: getErrorMessage(err ?? {}, { statusCode: res.status, locale }),
           })
           return
         }
@@ -1034,7 +1081,7 @@ export default function ExpenseClaimsPage() {
         setUpload({ phase: 'error', message: t('upload_failed') })
       }
     },
-    [applyExtraction, receiptRoute, t],
+    [applyExtraction, receiptRoute, t, locale],
   )
 
   function onFileChosen(files: FileList | null) {
@@ -1045,7 +1092,6 @@ export default function ExpenseClaimsPage() {
   async function handleCreate() {
     setSubmitting(true)
     try {
-      const inbox = inboxOptions.find((i) => i.id === inboxChoice)
       const uploaded =
         upload.phase === 'done' || upload.phase === 'extracting'
           ? { inboxItemId: upload.inboxItemId, documentId: upload.documentId }
@@ -1076,9 +1122,9 @@ export default function ExpenseClaimsPage() {
       if (uploaded) {
         if (uploaded.inboxItemId) body.inbox_item_id = uploaded.inboxItemId
         if (uploaded.documentId) body.document_id = uploaded.documentId
-      } else if (inbox) {
-        body.inbox_item_id = inbox.id
-        body.document_id = inbox.document_id
+      } else if (inboxPick) {
+        body.inbox_item_id = inboxPick.id
+        body.document_id = inboxPick.document_id
       }
 
       const res = await fetch('/api/expense-claims', {
@@ -1094,7 +1140,7 @@ export default function ExpenseClaimsPage() {
         const result = await res.json()
         toast({
           title: t('create_failed'),
-          description: getErrorMessage(result, { statusCode: res.status }),
+          description: getErrorMessage(result, { statusCode: res.status, locale }),
           variant: 'destructive',
         })
         // The claim was saved: it is in the list, to be taken out there, and never sent again from here.
@@ -1123,7 +1169,7 @@ export default function ExpenseClaimsPage() {
         const result = await res.json()
         toast({
           title: t('delete_failed'),
-          description: getErrorMessage(result, { statusCode: res.status }),
+          description: getErrorMessage(result, { statusCode: res.status, locale }),
           variant: 'destructive',
         })
       }
@@ -1151,7 +1197,7 @@ export default function ExpenseClaimsPage() {
         const result = await res.json().catch(() => null)
         toast({
           title: t('attest_failed'),
-          description: getErrorMessage(result, { statusCode: res.status }),
+          description: getErrorMessage(result, { statusCode: res.status, locale }),
           variant: 'destructive',
         })
       }
@@ -1176,7 +1222,7 @@ export default function ExpenseClaimsPage() {
         const result = await res.json().catch(() => null)
         toast({
           title: t('release_failed'),
-          description: getErrorMessage(result, { statusCode: res.status }),
+          description: getErrorMessage(result, { statusCode: res.status, locale }),
           variant: 'destructive',
         })
       }
@@ -1209,7 +1255,7 @@ export default function ExpenseClaimsPage() {
         const result = await res.json()
         toast({
           title: t('payout_failed'),
-          description: getErrorMessage(result, { statusCode: res.status }),
+          description: getErrorMessage(result, { statusCode: res.status, locale }),
           variant: 'destructive',
         })
       }
@@ -1301,6 +1347,16 @@ export default function ExpenseClaimsPage() {
             {t('payout_action', { count: selected.size, total: formatCurrency(selectedTotal) })}
           </Button>
         )}
+        {canWrite && selected.size > 0 && (
+          <Button size="toolbar"
+            variant="outline"
+            disabled={!selectionValid}
+            title={selectionValid ? undefined : t('payout_selection_invalid')}
+            onClick={() => setLinkingClaims(selectedClaims)}
+          >
+            {t('link_voucher')}
+          </Button>
+        )}
         {canWrite && bankPaymentsAvailable && selectionPaysViaBank && (
           <Button size="toolbar" variant="outline" onClick={() => setPayingViaBank(true)}>
             {t('pay_via_bank_action')}
@@ -1384,7 +1440,7 @@ export default function ExpenseClaimsPage() {
                     />
                   ) : null}
                 </td>
-                <td className={`${TD_CLASS} tabular-nums`}>{formatDate(c.expense_date)}</td>
+                <td className={`${TD_CLASS} whitespace-nowrap tabular-nums`}>{formatDate(c.expense_date)}</td>
                 <td className={TD_CLASS}>
                   {c.journal_entry_id ? (
                     <Link
@@ -1512,7 +1568,8 @@ export default function ExpenseClaimsPage() {
                   )}
                 </td>
                 <td className={`${TD_CLASS} w-16 text-right`} onClick={(e) => e.stopPropagation()}>
-                  {c.status === 'registered' && canWrite && (
+                  {/* A claim a bank payment holds is refused until that payment is gone. */}
+                  {c.status === 'registered' && canWrite && !c.bank_payment && (
                     <button
                       type="button"
                       onClick={() => setDeleting(c)}
@@ -1533,13 +1590,13 @@ export default function ExpenseClaimsPage() {
           so the list doubles as the transfer checklist after booking. */}
       {payoutsFailed && payoutBatches.length === 0 && (
         <div className="space-y-2 pt-4">
-          <h2 className="text-sm font-medium text-muted-foreground">{t('payouts_heading')}</h2>
+          <h2 className="text-xs font-medium text-muted-foreground">{t('payouts_heading')}</h2>
           <AttnLine action={{ label: tCommon('retry'), onClick: loadPayouts }}>{tCommon('refresh_failed')}</AttnLine>
         </div>
       )}
       {payoutBatches.length > 0 && (
         <div className="space-y-2 pt-4">
-          <h2 className="text-sm font-medium text-muted-foreground">{t('payouts_heading')}</h2>
+          <h2 className="text-xs font-medium text-muted-foreground">{t('payouts_heading')}</h2>
           {payoutsFailed && (
             <AttnLine action={{ label: tCommon('retry'), onClick: loadPayouts }}>{tCommon('refresh_failed')}</AttnLine>
           )}
@@ -1559,15 +1616,20 @@ export default function ExpenseClaimsPage() {
                 <tr key={b.id}>
                   <td className={`${TD_CLASS} tabular-nums`}>{formatDate(b.payout_date)}</td>
                   <td className={TD_CLASS}>{b.claimant_name}</td>
-                  <td className={`${TD_CLASS} hidden tabular-nums sm:table-cell`}>{b.cash_account}</td>
+                  <td className={`${TD_CLASS} hidden tabular-nums sm:table-cell`}>{b.cash_account ?? '-'}</td>
                   <td className={`${TD_CLASS} text-right font-medium tabular-nums`}>
                     {formatRowAmount(b.total_sek)}
                   </td>
-                  <td className={`${TD_CLASS} text-right`}>
+                  <td className={`${TD_CLASS} whitespace-nowrap text-right`}>
+                    {b.linked_entry && canWrite && (
+                      <button type="button" onClick={() => setUnlinking(b)} className={`${QUIET_LINK_CLASS} mr-3`}>
+                        {t('unlink_action')}
+                      </button>
+                    )}
                     {b.journal_entry_id && (
                       <Link
                         href={`/bookkeeping/${b.journal_entry_id}`}
-                        className="text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        className="text-muted-foreground underline-offset-[3px] hover:text-foreground hover:underline"
                       >
                         {t('payout_view_entry')}
                       </Link>
@@ -1605,17 +1667,17 @@ export default function ExpenseClaimsPage() {
               </DialogTitle>
               <HelpPopover className="shrink-0">{t('new_claim_help')}</HelpPopover>
             </div>
-            {step === 1 ? (
-              <DialogDescription className="sr-only">{t('new_claim_help')}</DialogDescription>
-            ) : (
+            {step === 2 && bookingMode === 'book' ? (
               <DialogDescription>{t('step_booking_help')}</DialogDescription>
+            ) : (
+              <DialogDescription className="sr-only">{t('new_claim_help')}</DialogDescription>
             )}
           </DialogHeader>
 
           {receiptDoc && (
             <div className="flex shrink-0 justify-end">
               <Button type="button" variant="ghost" onClick={() => setShowReceipt((v) => !v)}>
-                <DocumentTextIcon className="h-3.5 w-3.5" />
+                <DocumentTextIcon className="h-4 w-4" />
                 {showReceipt ? t('hide_receipt') : t('show_receipt')}
               </Button>
             </div>
@@ -1643,18 +1705,18 @@ export default function ExpenseClaimsPage() {
               {/* Receipt drop zone with AI extraction */}
               <div className="space-y-2">
                 <Label>{t('form_receipt_upload')}</Label>
-                {upload.phase === 'idle' && inboxChoice !== NO_RECEIPT_VALUE ? (
+                {upload.phase === 'idle' && inboxPick ? (
                   // A receipt picked from the inbox: one line, like an upload.
                   <div className="flex items-center gap-2 rounded-lg px-3 py-2 text-sm bg-control shadow-raised">
                     <DocumentTextIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
-                    <span className="min-w-0 flex-1 truncate">
-                      {inboxOptions.find((i) => i.id === inboxChoice)?.label ?? inboxChoice}
+                    <span className="min-w-0 flex-1 truncate" data-ph-mask="">
+                      {inboxPick.label}
                     </span>
                     <span className="text-xs text-muted-foreground">{t('form_receipt')}</span>
                     <button
                       type="button"
                       aria-label={t('form_receipt_none')}
-                      onClick={() => setInboxChoice(NO_RECEIPT_VALUE)}
+                      onClick={() => setInboxPick(null)}
                       className="text-muted-foreground hover:text-foreground"
                     >
                       <XMarkIcon className="h-4 w-4" />
@@ -1700,7 +1762,7 @@ export default function ExpenseClaimsPage() {
                         <button
                           type="button"
                           onClick={() => setShowInboxPicker(true)}
-                          className="underline underline-offset-2 transition-colors duration-150 hover:text-foreground"
+                          className="underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
                         >
                           {t('dropzone_pick_from_inbox')}
                         </button>
@@ -2154,7 +2216,7 @@ export default function ExpenseClaimsPage() {
                             aria-label={t('remove_row')}
                             onClick={() => removeRow(row.key)}
                           >
-                            <XMarkIcon className="h-3.5 w-3.5" />
+                            <XMarkIcon className="h-4 w-4" />
                           </Button>
                         </td>
                       </tr>
@@ -2193,7 +2255,7 @@ export default function ExpenseClaimsPage() {
                     <td className={`${TD_CLASS} font-medium`}>
                       {showRowEditor && (
                         <Button type="button" variant="ghost" className="-ml-2" onClick={addRow}>
-                          <PlusIcon className="h-3.5 w-3.5" />
+                          <PlusIcon className="h-4 w-4" />
                           {t('add_row')}
                         </Button>
                       )}
@@ -2239,7 +2301,7 @@ export default function ExpenseClaimsPage() {
           </div>
 
           <DialogFooter className="shrink-0">
-            <Button type="button" variant="outline" onClick={resetCreate} disabled={submitting}>
+            <Button type="button" variant="ghost" onClick={resetCreate} disabled={submitting}>
               {t('form_cancel')}
             </Button>
             {step === 2 && (
@@ -2263,14 +2325,14 @@ export default function ExpenseClaimsPage() {
               >
                 {t('form_next')}
               </Button>
-            ) : (
+            ) : bookingMode !== 'book' ? null : (
+              // While a template is being chosen, the choice is the way on.
               <Button
                 type="button"
                 onClick={handleCreate}
                 loading={submitting}
                 disabled={
                   upload.phase === 'uploading' ||
-                  bookingMode !== 'book' ||
                   regionUnanswered ||
                   !bookingBalanced ||
                   !bookingRowsValid
@@ -2286,10 +2348,12 @@ export default function ExpenseClaimsPage() {
             onClose={() => setShowInboxPicker(false)}
             onSelect={(doc: AvailableInboxDoc) => {
               setShowInboxPicker(false)
-              setInboxChoice(doc.inbox_item_id)
-              const picked = inboxOptions.find((i) => i.id === doc.inbox_item_id)
-              // An explicit pick wins: overwrite the previous receipt's prefill.
-              if (picked?.extracted) applyExtraction(picked.extracted, { force: true })
+              void pickInboxItem(doc.inbox_item_id, {
+                id: doc.inbox_item_id,
+                document_id: doc.document_id,
+                label: [doc.supplier_name, doc.amount].filter(Boolean).join(' · ') || doc.file_name,
+                extracted: null,
+              })
             }}
           />
 
@@ -2345,7 +2409,7 @@ export default function ExpenseClaimsPage() {
           <DialogFooter>
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               onClick={() => setDeleting(null)}
               disabled={submitting}
             >
@@ -2393,7 +2457,7 @@ export default function ExpenseClaimsPage() {
           <DialogFooter>
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               onClick={() => {
                 setRejecting(null)
                 setRejectComment('')
@@ -2429,7 +2493,7 @@ export default function ExpenseClaimsPage() {
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => setReleasing(null)} disabled={submitting}>
+            <Button type="button" variant="ghost" onClick={() => setReleasing(null)} disabled={submitting}>
               {t('form_cancel')}
             </Button>
             <Button type="button" variant="destructive" onClick={handleRelease} loading={submitting}>
@@ -2481,7 +2545,7 @@ export default function ExpenseClaimsPage() {
           <DialogFooter>
             <Button
               type="button"
-              variant="outline"
+              variant="ghost"
               onClick={() => setPaying(false)}
               disabled={submitting}
             >
@@ -2508,6 +2572,30 @@ export default function ExpenseClaimsPage() {
           claimIds={selectedClaims.map((c) => c.id)}
           claimantName={selectedClaims[0]?.claimant_name ?? ''}
           total={selectedTotal}
+        />
+      )}
+
+      {linkingClaims && (
+        <LinkExpensePayoutDialog
+          claimIds={linkingClaims.map((c) => c.id)}
+          claimantName={linkingClaims[0].claimant_name}
+          total={sumOre(linkingClaims.map((c) => c.amount_sek))}
+          debits={expensePayoutDebits(linkingClaims)}
+          onClose={() => setLinkingClaims(null)}
+          onLinked={async () => {
+            await load()
+            loadPayouts()
+          }}
+        />
+      )}
+      {unlinking && (
+        <UnlinkExpensePayoutDialog
+          payout={unlinking}
+          onClose={() => setUnlinking(null)}
+          onUnlinked={async () => {
+            await load()
+            loadPayouts()
+          }}
         />
       )}
     </div>

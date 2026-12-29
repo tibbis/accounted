@@ -21,48 +21,60 @@
  *     rule issueAndBookInvoice applies (paidAtIssueBlockReason), else one cash
  *     verifikat on the invoice date, the buildInvoiceCashLines lines the
  *     payment at issue books, in either accounting method.
- *   - mark sent / send, the parties (crm#2080): a missing seller or buyer
- *     name or address is refused by the verdict issuable gives the approval
- *     (invoicePartiesVerdict); a förenklad faktura without one is staged
- *     with a note.
+ *   - mark sent / send, whether it can be issued at all (stagedIssueVerdict):
+ *     payment details, a VAT number, a name or an address that is missing is
+ *     refused by the issuable the approval asks; a förenklad faktura without
+ *     a name or an address (crm#2080) is staged with a note.
  *   - mark paid, the series: the payment names the
  *     verifikationsserie the engine gives its source type
  *     (stagedVoucherSeries over the company's per-type setting),
  *     so the approver sees it before the verifikat is posted.
  *   - send by email, the addresses it goes to (the customer's, and the
- *     company's and the customer's fixed copies): a domain DNS says takes no
- *     mail (lib/email/recipient-domain.ts) is staged with a note, never
- *     refused.
+ *     company's and the customer's fixed CC copies): a domain DNS says takes
+ *     no mail (lib/email/recipient-domain.ts) is staged with a note, never
+ *     refused. A blind copy is never named: every member reads the proposal.
  *   - send, the emails the document already got (priorEmailSends): their
  *     count and the latest day, with a note, never a refusal.
  */
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { issueBooksDocument } from '@/lib/bookkeeping/booking-mode'
-import { buildInvoiceCashLines, buildInvoicePaymentLines } from '@/lib/bookkeeping/invoice-entries'
+import {
+  buildInvoiceCashLines,
+  buildInvoicePaymentLines,
+  paymentOreRoundingOf,
+  statedOreRoundingOf,
+} from '@/lib/bookkeeping/invoice-entries'
 import { stagedVoucherSeries } from '@/lib/bookkeeping/entry-preview'
+import type { StatedOreRounding } from '@/lib/bookkeeping/invoice-lines'
+import { hasOreToRound } from '@/lib/bookkeeping/invoice-rounding'
 import { carriedSekOf } from '@/lib/bookkeeping/ledger-carried-sek'
 import { resolveInvoicePaymentSourceType } from '@/lib/bookkeeping/propose-payment-lines'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import { dbError } from '@/lib/errors/db-error'
-import { RECIPIENT_DOMAIN_TIMEOUT_MS, checkRecipientDomain, recipientDomainOf } from '@/lib/email/recipient-domain'
-import { resolveInvoiceEmailRecipients } from '@/lib/invoices/email-recipients'
-import { resolveInvoiceSettlementAccount } from '@/lib/invoices/invoice-payee'
+import { RECIPIENT_DOMAIN_NO_MAIL, noMailDomains, noMailSentence } from '@/lib/email/no-mail-domains'
+import { recipientDomainOf } from '@/lib/email/recipient-domain'
+import { fixedInvoiceEmailRecipients, recipientsShownTo, type InvoiceEmailCopies } from '@/lib/invoices/email-recipients'
+import { noMailInBatch } from '@/lib/invoices/no-mail-batch'
+import { issuable, type IssueRefusal } from '@/lib/invoices/issuable'
+import { creditNoteDoorRefusal } from '@/lib/invoices/issue-and-book-invoice'
+import { resolveInvoiceSettlementAccount, snapshotInvoicePayee } from '@/lib/invoices/invoice-payee'
 import {
   invoicePartiesVerdict,
   simplifiedInvoiceWarning,
   type InvoicePartiesCustomer,
-  type InvoicePartiesSeller,
   type InvoicePartiesVerdict,
 } from '@/lib/invoices/invoice-parties'
+import { isPaidAsPrinted } from '@/lib/invoices/paid-as-printed'
 import { paidAtIssueBlockReason, type PaidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
 import { priorEmailSends, type PriorEmailSendRow } from '@/lib/invoices/prior-email-sends'
+import { registrationIssueRefusal } from '@/lib/invoices/registration-issue'
 import { createLogger } from '@/lib/logger'
 import { roundOre } from '@/lib/money'
 import { formatAmount } from '@/lib/utils'
 import type {
+  CompanySettings,
   CreateJournalEntryLineInput,
-  DeductionType,
   Invoice,
   InvoiceItem,
   VatTreatment,
@@ -80,6 +92,7 @@ export interface StagedInvoiceRow {
   document_type?: string | null
   credited_invoice_id?: string | null
   is_self_billed?: boolean | null
+  ore_rounding?: boolean | null
   external_invoice_number?: string | null
   journal_entry_id?: string | null
   payment_cash_account_id?: string | null
@@ -124,6 +137,12 @@ export interface MarkPaidPreview {
   payment_account: string | null
   /** The verifikationsserie the payment is numbered in (stagedVoucherSeries); null when unknown. */
   voucher_series: string | null
+  /**
+   * Whether the lines round an invoice with öre to whole kronor (3740):
+   * staged, so that the approval books what they show. Absent when there are
+   * no öre, or no lines.
+   */
+  ore_rounding?: boolean
   /** The next.description for the staged operation. */
   next_description: string
 }
@@ -193,10 +212,12 @@ export async function buildMarkPaidPreview(
 
   let journalEntryPreview: MarkPaidPreview['journal_entry_preview'] = null
   let paymentAccount: string | null = options.settlementAccount ?? null
+  let oreRounding: StatedOreRounding | undefined
   try {
     const settlementAccount = options.settlementAccount ?? (await resolveInvoiceSettlementAccount(supabase, companyId, invoice))
     paymentAccount = settlementAccount
     const customerName = invoice.customer?.name ?? undefined
+    const paysStatedAmount = () => isPaidAsPrinted(companyId, invoice.id)
     let lines: CreateJournalEntryLineInput[]
     if (useCash) {
       const entityType = await resolveCompanyEntityType(
@@ -213,13 +234,16 @@ export async function buildMarkPaidPreview(
         .order('sort_order', { ascending: true })
       if (error) throw dbError(error, null)
       const withItems = { ...invoice, items: (rows ?? []) as InvoiceItem[] } as unknown as Invoice
+      oreRounding = await statedOreRoundingOf(supabase, companyId, withItems, undefined, paysStatedAmount)
       lines = buildInvoiceCashLines(
         withItems, entityType, customerName, settlementAccount, undefined, undefined,
-        { deferDeductionShare: companyMethod === 'cash' },
+        { deferDeductionShare: companyMethod === 'cash', oreRounding },
       ).lines
     } else {
       const carried_sek = options.saleFirstReceivableSek ?? (await carriedSekOf(supabase, companyId, 'customer', invoice))
-      lines = buildInvoicePaymentLines({ ...(invoice as unknown as Invoice), carried_sek }, customerName, settlementAccount).lines
+      const cleared = { ...(invoice as unknown as Invoice), carried_sek }
+      oreRounding = await paymentOreRoundingOf(supabase, companyId, cleared, undefined, paysStatedAmount)
+      lines = buildInvoicePaymentLines(cleared, customerName, settlementAccount, undefined, undefined, oreRounding).lines
     }
     journalEntryPreview = { ...entryPreviewOf(lines), ...(voucherSeries ? { voucher_series: voucherSeries } : {}) }
   } catch (err) {
@@ -249,6 +273,7 @@ export async function buildMarkPaidPreview(
     journal_entry_preview: journalEntryPreview,
     payment_account: paymentAccount,
     voucher_series: voucherSeries,
+    ...(journalEntryPreview && hasOreToRound(invoice) ? { ore_rounding: oreRounding !== undefined } : {}),
     next_description,
   }
 }
@@ -258,6 +283,8 @@ export interface PaidAtIssuePreview {
   block_reason: PaidAtIssueBlockReason | null
   /** null when refused, or when the lines could not be built (the approval then refuses on its own terms). */
   journal_entry_preview: MarkPaidPreview['journal_entry_preview']
+  /** As MarkPaidPreview's: the approval issues and books it as the lines show. */
+  ore_rounding?: boolean
   /** The next.description for the staged operation. */
   next_description: string
 }
@@ -288,6 +315,7 @@ export async function buildPaidAtIssuePreview(
   if (blockReason) return { block_reason: blockReason, journal_entry_preview: null, next_description: '' }
 
   let journalEntryPreview: PaidAtIssuePreview['journal_entry_preview'] = null
+  let oreRounding: StatedOreRounding | undefined
   try {
     // A failed read leaves the preview out (the catch below) rather than
     // previewing the accrual entry for a kontantmetoden company.
@@ -306,10 +334,11 @@ export async function buildPaidAtIssuePreview(
     // Kontantmetoden books a ROT/RUT invoice in two steps (settleInvoicePayment
     // passes the same flag); faktureringsmetoden reports the whole moms now.
     const cashMethod = (settings as { accounting_method?: string | null } | null)?.accounting_method === 'cash'
+    oreRounding = await statedOreRoundingOf(supabase, companyId, withItems)
     journalEntryPreview = entryPreviewOf(
       buildInvoiceCashLines(
         withItems, entityType, invoice.customer?.name ?? undefined, accountNumber, undefined, undefined,
-        { deferDeductionShare: cashMethod },
+        { deferDeductionShare: cashMethod, oreRounding },
       ).lines,
     )
   } catch (err) {
@@ -325,6 +354,7 @@ export async function buildPaidAtIssuePreview(
   return {
     block_reason: null,
     journal_entry_preview: journalEntryPreview,
+    ...(journalEntryPreview && hasOreToRound(invoice) ? { ore_rounding: oreRounding !== undefined } : {}),
     next_description:
       `Once approved, the invoice is numbered and issued already paid: one verifikat on the invoice date${accounts}, ` +
       'no receivable on 1510, and its status is paid. Use gnubok_get_ar_ledger to confirm nothing is left open.',
@@ -415,46 +445,57 @@ export async function buildIssuePreview(
   }
 }
 
+/** What the approval's issue step will say of a staged draft. */
+export interface StagedIssueVerdict {
+  /** Why the approval refuses to issue it, or null. */
+  refusal: IssueRefusal | null
+  /** The parties' verdict, for the note of a förenklad faktura (simplifiedInvoiceNote). */
+  parties: InvoicePartiesVerdict
+}
+
 /**
- * The seller's and the buyer's name and address as the approval's issuable
- * will read them (crm#2080), with the lines: their deductions say whether a
- * sale to a private person is construction work, their rates whether a
- * domestic sale is exempt. A failed read claims nothing: the approval
- * decides.
+ * Whether the approval can issue this draft, asked before a person is: the
+ * payee as the issue step freezes it (read here, never written), then the same
+ * issuable over the draft with its lines and the company's settings, and the
+ * VAT registration abroad it is made under. So a company without payment
+ * details or a VAT number, or a missing name or address (crm#2080), is said
+ * while the invoice is staged. A failed read of the settings or the lines
+ * claims nothing: the approval decides.
  */
-export async function stagedInvoiceParties(
+export async function stagedIssueVerdict(
   supabase: SupabaseClient,
   companyId: string,
-  invoice: StagedInvoiceRow,
-): Promise<InvoicePartiesVerdict> {
-  if ((invoice.status ?? 'draft') !== 'draft') return 'ok'
-  const { data: seller, error } = await supabase
+  row: StagedInvoiceRow,
+): Promise<StagedIssueVerdict> {
+  if ((row.status ?? 'draft') !== 'draft') return { refusal: null, parties: 'ok' }
+  const invoice = row as unknown as Invoice & { customer?: InvoicePartiesCustomer | null }
+  // A credit note has its own issue step, which these tools do not run.
+  if (isCreditNoteDocument(invoice)) return { refusal: creditNoteDoorRefusal(invoice), parties: 'ok' }
+
+  const { data: company, error } = await supabase
     .from('company_settings')
-    .select('company_name, org_number, address_line1, address_line2, postal_code, city, country, vat_registered, vat_number')
+    .select('*')
     .eq('company_id', companyId)
     .maybeSingle()
-  if (error || !seller) return 'ok'
-  const customer = invoice.customer as InvoicePartiesCustomer | null | undefined
+  if (error || !company) return { refusal: null, parties: 'ok' }
+  const settings = company as CompanySettings
   const { data: rows, error: itemsError } = await supabase
     .from('invoice_items')
     .select('deduction_type, vat_rate, line_type')
-    .eq('invoice_id', invoice.id)
-  if (itemsError) return 'ok'
-  const items = (rows ?? []) as Array<{ deduction_type: DeductionType | null; vat_rate: number | null; line_type: string | null }>
-  return invoicePartiesVerdict(
-    {
-      credited_invoice_id: invoice.credited_invoice_id ?? null,
-      document_type: (invoice.document_type ?? 'invoice') as Invoice['document_type'],
-      total: invoice.total,
-      total_sek: invoice.total_sek ?? null,
-      currency: (invoice.currency ?? 'SEK') as Invoice['currency'],
-      exchange_rate: invoice.exchange_rate ?? null,
-      vat_treatment: invoice.vat_treatment,
-      items,
-    },
-    customer,
-    seller as InvoicePartiesSeller,
-  )
+    .eq('invoice_id', row.id)
+  if (itemsError) return { refusal: null, parties: 'ok' }
+
+  const payee = await snapshotInvoicePayee(supabase, companyId, invoice, { persist: false })
+  if (!payee.ok) return { refusal: { code: payee.code, details: payee.details }, parties: 'ok' }
+  const draft = { ...invoice, payment_details: payee.payee, items: (rows ?? []) as InvoiceItem[] }
+  // The approval reads the rate a draft lacks, so none now is no refusal then.
+  const refused = issuable(draft, settings)
+  return {
+    refusal:
+      (refused?.code === 'INVOICE_SEND_RATE_MISSING' ? null : refused)
+      ?? (await registrationIssueRefusal(supabase, companyId, invoice)),
+    parties: invoicePartiesVerdict(draft, draft.customer, settings),
+  }
 }
 
 /**
@@ -477,21 +518,18 @@ export interface StagedEmailCustomer {
   invoice_email_bcc_addresses?: string[] | null
 }
 
+const RECIPIENT_DOMAIN_FIX =
+  "Check with the user before approval: gnubok_update_customer corrects the customer's address and copies; the company's fixed copies are set under Inställningar > Utskick."
+
 /**
- * The staged note when an address the invoice email goes to is on a domain
- * that receives no mail by DNS (no MX and no address, NXDOMAIN or the null
- * MX), or null: every domain does, or DNS did not answer clearly. The
- * addresses are the ones the approval sends to: the customer's, then the
- * company's and the customer's CC and BCC, resolved as the approval resolves
- * them (resolveInvoiceEmailRecipients). Each domain is asked once, all at
- * the same time, within RECIPIENT_DOMAIN_TIMEOUT_MS in all. A warning for the
- * approver, never a refusal.
+ * Who the approval emails the customer's invoice to, the fixed CC copies
+ * included. Never a blind copy: the note is kept with the proposal, which every
+ * member reads, so it holds what recipientsShownTo shows a person of no role.
  */
-export async function recipientDomainNote(
+async function stagedRecipients(
   supabase: SupabaseClient,
   companyId: string,
-  customer: StagedEmailCustomer,
-): Promise<string | null> {
+): Promise<(customer: StagedEmailCustomer) => string[]> {
   // The company's fixed copies; a failed read leaves them out of the check.
   // read-error-ignored: an advisory note for the approver, never a refusal; the send reads the copies itself
   const { data: settings } = await supabase
@@ -499,45 +537,50 @@ export async function recipientDomainNote(
     .select('invoice_email_cc_addresses, invoice_email_bcc_addresses')
     .eq('company_id', companyId)
     .maybeSingle()
-  const copies = (settings ?? null) as { invoice_email_cc_addresses?: string[] | null; invoice_email_bcc_addresses?: string[] | null } | null
-  const recipients = resolveInvoiceEmailRecipients({
-    to: customer.email ?? '',
-    configuredCc: copies?.invoice_email_cc_addresses ?? null,
-    configuredBcc: copies?.invoice_email_bcc_addresses ?? null,
-    customerCc: customer.invoice_email_cc_addresses ?? null,
-    customerBcc: customer.invoice_email_bcc_addresses ?? null,
-  })
-  const domains = [
-    ...new Set(
-      [...recipients.to, ...recipients.cc, ...recipients.bcc]
-        .map(recipientDomainOf)
-        .filter((domain): domain is string => domain !== null),
-    ),
+  return (customer) => recipientsShownTo(null, fixedInvoiceEmailRecipients(settings as InvoiceEmailCopies | null, customer))
+}
+
+/**
+ * The staged note when an address the invoice email goes to (stagedRecipients)
+ * is on a domain that receives no mail by DNS (no MX and no address, NXDOMAIN
+ * or the null MX), or null: every such domain does, or DNS did not answer
+ * clearly (lib/email/no-mail-domains.ts). A warning for the approver, never a refusal.
+ */
+export async function recipientDomainNote(
+  supabase: SupabaseClient,
+  companyId: string,
+  customer: StagedEmailCustomer,
+): Promise<string | null> {
+  const recipients = await stagedRecipients(supabase, companyId)
+  const found = await noMailDomains(recipients(customer))
+  return found.length > 0 ? `${RECIPIENT_DOMAIN_NO_MAIL}: ${noMailSentence(found, 'invoice')} ${RECIPIENT_DOMAIN_FIX}` : null
+}
+
+/**
+ * recipientDomainNote for a batch: names each draft by its customer and amount,
+ * and a domain all of them go to once.
+ */
+export async function bulkRecipientDomainNote(
+  supabase: SupabaseClient,
+  companyId: string,
+  invoices: ReadonlyArray<{ id: string; total: number; currency: string; customer: StagedEmailCustomer & { name: string } }>,
+): Promise<string | null> {
+  const recipients = await stagedRecipients(supabase, companyId)
+  const emails = invoices.map(({ id, total, currency, customer }) => ({
+    id,
+    name: `${customer.name} ${total} ${currency}`,
+    domains: [...new Set(recipients(customer).map(recipientDomainOf).filter((domain): domain is string => domain !== null))],
+  }))
+  const { all, some } = noMailInBatch(emails, new Set(await noMailDomains(emails.flatMap(({ domains }) => domains))))
+  if (all.length === 0 && some.length === 0) return null
+  const said = [
+    some.length > 0 &&
+      `these invoices go to a domain that receives no email (DNS has no mail server for it), so they would not arrive there: ${some
+        .map(({ name, domains }) => `${name} (${domains.join(', ')})`)
+        .join('; ')}.`,
+    all.length > 0 && `every invoice in the batch also goes to ${all.join(', ')}, which receives no email.`,
   ]
-  if (domains.length === 0) return null
-
-  // One budget for all of them: what has answered when it runs out counts.
-  const noMail = new Set<string>()
-  let timer: ReturnType<typeof setTimeout> | undefined
-  await Promise.race([
-    Promise.all(
-      domains.map(async (domain) => {
-        const check = await checkRecipientDomain(domain)
-        if (check.status === 'no_mail') noMail.add(domain)
-      }),
-    ),
-    new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, RECIPIENT_DOMAIN_TIMEOUT_MS)
-    }),
-  ])
-  clearTimeout(timer)
-
-  const found = domains.filter((domain) => noMail.has(domain))
-  if (found.length === 0) return null
-  const fix = "Check with the user before approval: gnubok_update_customer corrects the customer's address and copies; the company's fixed copies are set under Inställningar > Utskick."
-  return found.length === 1
-    ? `RECIPIENT_DOMAIN_NO_MAIL: the domain ${found[0]} of an address this invoice is emailed to receives no email (DNS has no mail server for it), so the invoice would not arrive there. ${fix}`
-    : `RECIPIENT_DOMAIN_NO_MAIL: the domains ${found.join(', ')} of addresses this invoice is emailed to receive no email (DNS has no mail server for them), so the invoice would not arrive there. ${fix}`
+  return `${RECIPIENT_DOMAIN_NO_MAIL}: ${said.filter(Boolean).join(' ')} ${RECIPIENT_DOMAIN_FIX}`
 }
 
 /**

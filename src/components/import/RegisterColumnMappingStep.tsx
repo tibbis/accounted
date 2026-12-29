@@ -1,10 +1,12 @@
 'use client'
 
 import { useState } from 'react'
+import { useTranslations } from 'next-intl'
 import { Card, CardContent, CardHeader, CardDescription } from '@/components/ui/card'
 import { Button } from '@/components/ui/button'
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
-import { Label } from '@/components/ui/label'
+import { RowFailure } from '@/components/ui/row-failure'
+import { ColumnSelect } from '@/components/import/ColumnSelect'
+import { ImportMappingPreview } from '@/components/import/ImportMappingPreview'
 import { ImportNotices } from '@/components/import/ImportNotices'
 import type { ImportNotice } from '@/lib/import/notices'
 
@@ -22,6 +24,9 @@ interface RegisterColumnMappingStepProps<K extends string> {
   initial: Record<K, number | null>
   onConfirm: (mapping: Record<K, number | null>) => void
   onBack: () => void
+  isLoading: boolean
+  /** Why the file could not be read with the chosen columns, if it could not. */
+  error: string | null
   /** What the parser noticed, e.g. a column it unmapped because its data contradicted the header. */
   notices?: readonly ImportNotice[]
 }
@@ -33,14 +38,12 @@ export default function RegisterColumnMappingStep<K extends string>({
   initial,
   onConfirm,
   onBack,
+  isLoading,
+  error,
   notices = [],
 }: RegisterColumnMappingStepProps<K>) {
   const [mapping, setMapping] = useState<Record<K, number | null>>(initial)
-
-  const columnOptions = headers.map((h, i) => ({
-    value: String(i),
-    label: `${i + 1}: ${h || '(tom)'}`,
-  }))
+  const t = useTranslations('import')
 
   const canContinue = specs
     .filter((s) => s.required)
@@ -50,80 +53,34 @@ export default function RegisterColumnMappingStep<K extends string>({
     <Card>
       <CardHeader>
         <CardDescription>
-          Vi kunde inte automatiskt identifiera alla kolumner. Ange vilka kolumner i din fil
-          som motsvarar respektive fält. Lämna tomt för fält som inte finns.
+          {t('register_mapping_intro')}
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-6">
         <ImportNotices notices={notices} />
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           {specs.map((spec) => (
-            <div key={spec.key} className="space-y-2">
-              <Label>
-                {spec.label}
-                {spec.required && ' *'}
-              </Label>
-              <Select
-                value={mapping[spec.key] !== null ? String(mapping[spec.key]) : 'none'}
-                onValueChange={(v) =>
-                  setMapping((prev) => ({
-                    ...prev,
-                    [spec.key]: v === 'none' ? null : Number(v),
-                  }))
-                }
-              >
-                <SelectTrigger>
-                  <SelectValue placeholder="Välj kolumn" />
-                </SelectTrigger>
-                <SelectContent>
-                  {!spec.required && <SelectItem value="none">(ingen)</SelectItem>}
-                  {columnOptions.map((opt) => (
-                    <SelectItem key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <ColumnSelect
+              key={spec.key}
+              label={spec.label}
+              required={spec.required}
+              headers={headers}
+              value={mapping[spec.key]}
+              onChange={(column) => setMapping((prev) => ({ ...prev, [spec.key]: column }))}
+            />
           ))}
         </div>
 
-        {previewRows.length > 0 && (
-          <div className="space-y-2">
-            <Label className="text-muted-foreground">Förhandsgranskning (5 första raderna)</Label>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="[&_th]:font-medium [&_th]:text-xs [&_th]:tracking-wider [&_th]:text-muted-foreground">
-                  <tr className="border-b">
-                    {headers.map((h, i) => (
-                      /* data-ph-mask: CSV headers are user data */
-                      <th key={i} data-ph-mask="" className="px-3 py-2 text-left whitespace-nowrap">
-                        {h || `Kolumn ${i + 1}`}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {previewRows.slice(0, 5).map((row, ri) => (
-                    <tr key={ri} className="border-b last:border-0">
-                      {row.map((cell, ci) => (
-                        <td key={ci} className="px-3 py-1.5 whitespace-nowrap">
-                          {cell}
-                        </td>
-                      ))}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        )}
+        <ImportMappingPreview headers={headers} rows={previewRows} />
 
-        <div className="flex justify-between">
-          <Button variant="ghost" onClick={onBack}>Tillbaka</Button>
-          <Button onClick={() => onConfirm(mapping)} disabled={!canContinue}>
-            Fortsätt
-          </Button>
+        <div className="space-y-2">
+          <div className="flex justify-between">
+            <Button variant="ghost" onClick={onBack} disabled={isLoading}>{t('mapping_back')}</Button>
+            <Button onClick={() => onConfirm(mapping)} disabled={!canContinue} loading={isLoading}>
+              {t('mapping_continue')}
+            </Button>
+          </div>
+          <RowFailure className="text-right">{error}</RowFailure>
         </div>
       </CardContent>
     </Card>

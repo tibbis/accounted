@@ -235,12 +235,17 @@ export interface AGICompanyData {
 export interface AGITotals {
   totalTax: number                // FK497 SummaSkatteavdr
   totalAvgifterBasis: number      // retained for compat (sum of IU underlag)
-  totalAvgifterAmount: number     // FK487 SummaArbAvgSlf (calculated avgifter across categories, less regionalSupport.deduction)
+  totalAvgifterAmount: number     // FK487 SummaArbAvgSlf (calculated avgifter across categories, less rdDeduction.deduction and regionalSupport.deduction)
   avgifterByCategory: {
     standard?: { basis: number; amount: number }
     reduced65plus?: { basis: number; amount: number }
     youth?: { basis: number; amount: number }
   }
+  /**
+   * FoU-avdrag (lib/salary/rd-deduction.ts): FK470 underlag and FK475 avdrag
+   * in HU, taken off totalAvgifterAmount like regionalSupport.
+   */
+  rdDeduction?: { underlag: number; deduction: number } | null
   /**
    * Regionalt stöd (lib/salary/regional-support.ts): FK471 underlag and
    * FK476 avdrag in HU. When present, totalAvgifterAmount is the category
@@ -430,7 +435,7 @@ function assertPayloadSize(xml: string): void {
     const mb = (bytes / (1024 * 1024)).toFixed(1)
     const limitMb = Math.floor(envLimit / (1024 * 1024))
     throw new AGIPayloadTooLargeError(
-      `AGI XML är för stort (${mb} MB). Skatteverkets gräns för denna miljö är ${limitMb} MB ` +
+      `AGI XML är för stort (${mb} MB). Skatteverkets gräns här är ${limitMb} MB ` +
         '(Tjänstebeskrivning v1.7 §1). Dela upp inlämningen i mindre paket per arbetsgivare eller period.',
       bytes,
       envLimit,
@@ -631,6 +636,12 @@ export function generateAGIXml(
     lines.push(`        <gem:SummaArbAvgSlf faltkod="487">${formatAmount(totals.totalAvgifterAmount)}</gem:SummaArbAvgSlf>`)
   }
 
+  // FK470/FK475: FoU-avdrag, both or neither (kontroll S_102/S_104).
+  if (totals.rdDeduction && totals.rdDeduction.deduction > 0) {
+    lines.push(`        <gem:UlagFoU faltkod="470">${formatAmount(totals.rdDeduction.underlag)}</gem:UlagFoU>`)
+    lines.push(`        <gem:AvdragFoU faltkod="475">${formatAmount(totals.rdDeduction.deduction)}</gem:AvdragFoU>`)
+  }
+
   // FK471/FK476: regionalt stöd, both or neither (kontroll S_106/S_108).
   // FK487 above already carries the avgift after the avdrag (IK587, B_006).
   if (totals.regionalSupport && totals.regionalSupport.deduction > 0) {
@@ -687,7 +698,7 @@ export function generateAGIXml(
       throw new AGIIncompleteDataError(
         `Anställd saknar giltigt specifikationsnummer (FK570). ` +
           'Specifikationsnumret måste vara ett heltal ≥ 1 och stabilt över korrigeringar. ' +
-          'Kontrollera fältet specification_number på den anställdes profil.',
+          'Kontrollera fältet specification_number på den anställdas profil.',
         ['specifikationsnummer'],
       )
     }
@@ -698,7 +709,7 @@ export function generateAGIXml(
     } catch {
       throw new Error(
         `Kunde inte dekryptera personnummer för anställd med FK570=${emp.specificationNumber}. ` +
-          'AGI kan inte genereras utan giltigt personnummer.'
+          'AGI:n kan inte skapas utan giltigt personnummer.'
       )
     }
 

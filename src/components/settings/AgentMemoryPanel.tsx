@@ -5,13 +5,14 @@ import { useLocale, useTranslations } from 'next-intl'
 import { BookmarkIcon, LightBulbIcon, PlusIcon } from '@/components/icons'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { HOVER_REVEAL_CLASS, QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useToast } from '@/components/ui/use-toast'
 import { SettingsSeg, SettingsSelect, SettingsTextarea } from '@/components/settings/SettingsRows'
-import { memoryLineWordsFrom, memoryRowLine, memoryRowText } from '@/components/settings/agent-memory-row'
+import { memoryLineWordsFrom, memoryRowLine, memoryRowPaymentBooked, memoryRowText } from '@/components/settings/agent-memory-row'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { cn } from '@/lib/utils'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
@@ -38,7 +39,12 @@ export interface AgentMemoryRow {
   client: string | null
   /** The question the row answered, with the answer as the person gave it (GET only). */
   answered_question?: AnsweredQuestionOfFact | null
+  /** An answer about a payment that is booked since, given to no agent (GET only). */
+  payment_booked?: boolean
 }
+
+/** RowFailure key of the add form (a memory row is keyed by its id). */
+const NEW_MEMORY = 'new'
 
 /** The kinds a memory can have, in the order the add form offers them. */
 const KINDS: readonly Kind[] = ['fact', 'preference', 'pattern', 'correction']
@@ -69,7 +75,9 @@ export function memoryListQuery({ given, includeDismissed, kind }: { given: bool
  * `given`): a row a later fact replaced is not in it, shown or hidden, as it
  * is not in the count on the agent picture's company card. The full list
  * keeps every row that is not hidden, which is what the built-in assistant
- * reads and what its own count line counts.
+ * reads and what its own count line counts. Both leave out a person's answer
+ * about a payment that is booked since; it shows among the hidden rows, and
+ * pinning it gives it to the agents again.
  *
  * Every text is read from the message files (settings.memory_*, the kind
  * names from agentKnowledge), so the panel follows the reader's language.
@@ -103,6 +111,8 @@ function useAgentMemory(given: boolean) {
   const [includeDismissed, setIncludeDismissed] = useState(false)
   const [kindFilter, setKindFilter] = useState<KindFilter>('all')
   const [busyId, setBusyId] = useState<string | null>(null)
+  // A row action that failed says so under its row (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   const [editingId, setEditingId] = useState<string | null>(null)
   const [editDraft, setEditDraft] = useState('')
   const [showAdd, setShowAdd] = useState(false)
@@ -161,6 +171,7 @@ function useAgentMemory(given: boolean) {
   }, [given, includeDismissed, kindFilter, errorLocale, reloadKey])
 
   async function patch(id: string, body: Partial<Pick<AgentMemoryRow, 'content' | 'is_pinned' | 'is_active'>>) {
+    clearRowFailure()
     setBusyId(id)
     try {
       const res = await fetch(`/api/agent/memory/${id}`, {
@@ -172,11 +183,7 @@ function useAgentMemory(given: boolean) {
         // Not-JSON bodies (an HTML error page, an empty 502) leave null, and
         // getErrorMessage falls back to the status map.
         const json = await res.json().catch(() => null)
-        toast({
-          title: t('memory_update_failed'),
-          description: getErrorMessage(json, { statusCode: res.status, locale: errorLocale }),
-          variant: 'destructive',
-        })
+        failRow(id, `${t('memory_update_failed')}: ${getErrorMessage(json, { statusCode: res.status, locale: errorLocale })}`)
         return
       }
       const json = await res.json()
@@ -184,15 +191,9 @@ function useAgentMemory(given: boolean) {
       setRows((prev) => prev?.map((r) => (r.id === id ? { ...r, ...(json.data as Partial<AgentMemoryRow>) } : r)) ?? null)
     } catch (err) {
       // A rejected fetch (offline, DNS failure) or a 200 whose body will not
-      // parse never reaches the !res.ok arm above: without this toast the
+      // parse never reaches the !res.ok arm above: without this line the
       // click looks like a dead control rather than a save that did not land.
-      // One toast per failed click, never two: TOAST_LIMIT is 1
-      // (components/ui/use-toast.tsx) and a second would evict the first.
-      toast({
-        title: t('memory_update_failed'),
-        description: getErrorMessage(err, { locale: errorLocale }),
-        variant: 'destructive',
-      })
+      failRow(id, `${t('memory_update_failed')}: ${getErrorMessage(err, { locale: errorLocale })}`)
     } finally {
       setBusyId(null)
     }
@@ -200,6 +201,7 @@ function useAgentMemory(given: boolean) {
 
   async function addMemory() {
     if (newContent.trim().length < 2) return
+    clearRowFailure()
     setAdding(true)
     try {
       const res = await fetch('/api/agent/memory', {
@@ -211,11 +213,7 @@ function useAgentMemory(given: boolean) {
         // Not-JSON bodies (an HTML error page, an empty 502) leave null, and
         // getErrorMessage falls back to the status map.
         const json = await res.json().catch(() => null)
-        toast({
-          title: t('memory_save_failed'),
-          description: getErrorMessage(json, { statusCode: res.status, locale: errorLocale }),
-          variant: 'destructive',
-        })
+        failRow(NEW_MEMORY, `${t('memory_save_failed')}: ${getErrorMessage(json, { statusCode: res.status, locale: errorLocale })}`)
         return
       }
       const json = await res.json()
@@ -226,14 +224,9 @@ function useAgentMemory(given: boolean) {
       toast({ title: t('memory_saved') })
     } catch (err) {
       // A rejected fetch or a 200 whose body will not parse never reaches the
-      // !res.ok arm above: the draft stays in the form and one toast says the
-      // save did not land. One toast per outcome, never two: TOAST_LIMIT is 1
-      // (components/ui/use-toast.tsx) and a second would evict the first.
-      toast({
-        title: t('memory_save_failed'),
-        description: getErrorMessage(err, { locale: errorLocale }),
-        variant: 'destructive',
-      })
+      // !res.ok arm above: the draft stays in the form and the line under its
+      // buttons says the save did not land.
+      failRow(NEW_MEMORY, `${t('memory_save_failed')}: ${getErrorMessage(err, { locale: errorLocale })}`)
     } finally {
       setAdding(false)
     }
@@ -277,6 +270,7 @@ function useAgentMemory(given: boolean) {
     setNewKind,
     adding,
     patch,
+    failureFor,
     addMemory,
     startEdit,
     saveEdit,
@@ -311,6 +305,7 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
     setNewKind,
     adding,
     patch,
+    failureFor,
     addMemory,
     startEdit,
     saveEdit,
@@ -346,9 +341,9 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
   ]
 
   const counts = useMemo(() => {
-    const active = rows?.filter((r) => r.is_active).length ?? 0
+    const dismissed = rows?.filter((r) => !r.is_active || memoryRowPaymentBooked(r)).length ?? 0
+    const active = (rows?.length ?? 0) - dismissed
     const pinned = rows?.filter((r) => r.is_active && r.is_pinned).length ?? 0
-    const dismissed = rows?.filter((r) => !r.is_active).length ?? 0
     return { active, pinned, dismissed }
   }, [rows])
 
@@ -380,7 +375,7 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
         )}
         {canWrite && (
           <Button className="ml-auto" onClick={() => setShowAdd((v) => !v)} disabled={adding}>
-            <PlusIcon className="h-3.5 w-3.5" aria-hidden />
+            <PlusIcon className="h-4 w-4" aria-hidden />
             {t('memory_add')}
           </Button>
         )}
@@ -408,7 +403,7 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
               </SettingsSelect>
             </div>
             <div className="flex items-center gap-2">
-              <Button variant="outline" onClick={() => { setShowAdd(false); setNewContent('') }}>
+              <Button variant="ghost" onClick={() => { setShowAdd(false); setNewContent('') }}>
                 {tCommon('cancel')}
               </Button>
               <Button onClick={addMemory} disabled={newContent.trim().length < 2} loading={adding}>
@@ -416,6 +411,7 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
               </Button>
             </div>
           </div>
+          <RowFailure className="text-right">{failureFor(NEW_MEMORY)}</RowFailure>
         </div>
       )}
 
@@ -463,7 +459,7 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
           {shownRows.map((row) => {
             const isEditing = editingId === row.id
             const isBusy = busyId === row.id
-            const dimmed = !row.is_active
+            const dimmed = !row.is_active || memoryRowPaymentBooked(row)
             const text = memoryRowText(row)
             return (
               <li key={row.id} className={cn('group flex items-start gap-3 border-b-hairline py-3.5', dimmed && 'opacity-60')}>
@@ -502,7 +498,7 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
                         <Button onClick={() => saveEdit(row)} disabled={editDraft.trim().length < 2} loading={isBusy}>
                           {tCommon('save')}
                         </Button>
-                        <Button variant="outline" onClick={() => setEditingId(null)} disabled={isBusy}>
+                        <Button variant="ghost" onClick={() => setEditingId(null)} disabled={isBusy}>
                           {tCommon('cancel')}
                         </Button>
                       </div>
@@ -514,6 +510,7 @@ export function AgentMemoryView({ plain = false, memory }: { plain?: boolean; me
                     </>
                   )}
                   <p className="mt-1 text-xs tabular-nums text-muted-foreground">{memoryRowLine(row, lineWords, errorLocale)}</p>
+                  <RowFailure className="mt-1">{failureFor(row.id)}</RowFailure>
                 </div>
                 {canWrite && !isEditing && (
                   <div className={cn('flex shrink-0 items-center gap-3 pt-0.5', HOVER_REVEAL_CLASS)}>

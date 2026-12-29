@@ -45,6 +45,9 @@ const PAY_INPUTS =
 const PAY_INPUT_REPORTS =
   'a tillägg an employee reported names its pay type (never deleted, only switched off; 20261214153917); both go in the same companies cascade, where the NO ACTION check runs after the cascade removed the referrer'
 
+const VAT_REGISTRATION_ACCOUNTS =
+  'an account of a VAT registration in another country leaves it before it is deleted (20261223161507); both go in the same companies cascade, where the NO ACTION check runs after the cascade removed the referrer'
+
 const REFUSED_ON_PURPOSE: Record<string, string> = {
   'arsredovisning_submissions.annual_report_version_id':
     'a filing sent to Bolagsverket; its WORM trail outranks a demo teardown',
@@ -90,6 +93,7 @@ const REFUSED_ON_PURPOSE: Record<string, string> = {
   'salary_pay_inputs.carried_to_run_id': PAY_INPUTS,
   'salary_pay_inputs.pay_type_id': PAY_INPUTS,
   'employee_pay_input_reports.pay_type_id': PAY_INPUT_REPORTS,
+  'vat_registration_accounts.account_number': VAT_REGISTRATION_ACCOUNTS,
   'share_register_events.counterparty_party_id': BOLAGET_REGISTERS,
   'share_register_events.from_party_id': BOLAGET_REGISTERS,
   'share_register_events.share_class_id': BOLAGET_REGISTERS,
@@ -131,6 +135,8 @@ const CONDITIONAL_DELETE_GUARDS: Record<string, string> = {
   block_sent_invoice_document_deletion:
     'only while a sent invoice_deliveries row points at the PDF; the teardown deletes deliveries first',
   remove_team_member_from_companies: 'never raises',
+  byra_time_entries_guard:
+    'refuses only hours in a locked week of a byrå team that exists; a client company that goes leaves them by ON DELETE SET NULL (an update the guard lets through), and a team takes its own along (both in byra-time-register.pg.test.ts)',
   salary_run_employees_while_open:
     'only for a request naming an x-accounted-salary-run-open or x-accounted-salary-save hold (a salary door, a calculation); the teardown names none',
   salary_line_items_while_open:
@@ -147,6 +153,8 @@ const CONDITIONAL_DELETE_GUARDS: Record<string, string> = {
     'refuses a DELETE only while the company row exists; the teardown removes the rules through the ON DELETE CASCADE of DELETE FROM companies, when that row is already gone',
   guard_voucher_sequence_writer:
     'refuses only a direct write by anon, authenticated or service_role (current_user); cleanup_sandbox_user is SECURITY DEFINER and foreign key cascades run as the table owner, so a teardown never trips it (#199)',
+  salary_run_releases_mileage_trips:
+    'refuses nothing: it returns the körjournal trips a deleted run held to draft, and an update of no row passes',
 }
 
 type Statement = { kind: 'delete' | 'update'; table: string; cols: string[]; pos: number }

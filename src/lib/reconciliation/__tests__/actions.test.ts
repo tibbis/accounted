@@ -23,6 +23,7 @@ const setIgnoredMock = vi.fn()
 const manualLinkMock = vi.fn()
 const linkToVouchersMock = vi.fn()
 const unlinkReconciliationMock = vi.fn()
+const readUnlinkableMock = vi.fn()
 const skvStatusMock = vi.fn()
 const emitMock = vi.fn()
 const settleMock = vi.fn()
@@ -45,6 +46,7 @@ vi.mock('../bank-reconciliation', () => ({
   manualLink: (...args: unknown[]) => manualLinkMock(...args),
   linkTransactionToVouchers: (...args: unknown[]) => linkToVouchersMock(...args),
   unlinkReconciliation: (...args: unknown[]) => unlinkReconciliationMock(...args),
+  readUnlinkableBankRow: (...args: unknown[]) => readUnlinkableMock(...args),
 }))
 vi.mock('../skattekonto-reconciliation', () => ({
   getSkattekontoReconciliationStatus: (...args: unknown[]) => skvStatusMock(...args),
@@ -77,8 +79,11 @@ vi.mock('../skattekonto-split', () => ({
   undoSkattekontoSettlement: (...args: unknown[]) => undoSkvSettlementMock(...args),
 }))
 
+import { dbError } from '@/lib/errors/db-error'
+import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { SkattekontoLinkError } from '@/lib/skatteverket/skattekonto-link'
-import { matchPairs, reconciliationRefusalCode, setItemIgnored, unmatchLink } from '../actions'
+import { matchPairs, reconciliationRefusalCode, setItemIgnored, unmatchLink, unmatchRefusal } from '../actions'
+import { LINK_EVENT_CONCURRENCY } from '../limits'
 
 const COMPANY = 'company-1'
 const USER = 'user-1'
@@ -361,6 +366,31 @@ describe('matchPairs', () => {
       type: 'reconciliation.matched',
       payload: { accountKey: `bank:${CASH}`, externalId: R1, journalEntryId: E2 },
     })
+  })
+
+  it('announces a large split side by side, never more than LINK_EVENT_CONCURRENCY at once', async () => {
+    const entryIds = Array.from({ length: 3 * LINK_EVENT_CONCURRENCY }, () => crypto.randomUUID())
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { ledger_account: '1930' } }) // cash_accounts lookup
+    linkToVouchersMock.mockResolvedValue({
+      success: true,
+      allocations: entryIds.map((journal_entry_id) => ({ journal_entry_id, amount: 100 })),
+    })
+    let inFlight = 0
+    let mostInFlight = 0
+    emitMock.mockImplementation(async () => {
+      mostInFlight = Math.max(mostInFlight, ++inFlight)
+      await new Promise((resolve) => setImmediate(resolve))
+      inFlight--
+    })
+
+    const result = await matchPairs(supabase as never, COMPANY, USER, `bank:${CASH}`, {
+      pairs: [{ external_ids: [R1], journal_entry_ids: entryIds }],
+    })
+
+    expect(result?.applied.map((link) => link.journal_entry_id)).toEqual(entryIds)
+    expect(emitMock.mock.calls.map(([event]) => event.payload.journalEntryId)).toEqual(entryIds)
+    expect(mostInFlight).toBe(LINK_EVENT_CONCURRENCY)
   })
 
   it('hands a split over more than 50 verifikat to the engine, which owns the cap (crm#1144)', async () => {
@@ -1325,6 +1355,25 @@ describe('matchPairs: skattekonto rows against a summarised verifikat (allow_rem
     expect(result?.skipped[0].message).not.toContain('allow_remainder')
   })
 
+  it('live: a pair skipped on a failed call says so in our words, never in the database\'s', async () => {
+    const { supabase } = createQueuedMockSupabase()
+    const pairs = [{ external_ids: [R1], journal_entry_ids: [E1] }]
+    linkMock.mockRejectedValueOnce(
+      dbError({ code: '57014', message: 'canceling statement due to statement timeout' }, 'Kunde inte koppla skattekonto-transaktionen'),
+    )
+    const failed = await matchPairs(supabase as never, COMPANY, USER, 'skattekonto', { pairs })
+    expect(failed?.skipped).toEqual([{ pair: pairs[0], code: 'TRANSIENT_ERROR', message: 'Kunde inte koppla skattekonto-transaktionen.' }])
+
+    // A gateway's page: the database gave no answer, so no code either.
+    linkMock.mockRejectedValueOnce(dbError({ message: 'Supabase answered HTTP 502 without JSON' }, 'Kunde inte koppla skattekonto-transaktionen'))
+    const away = await matchPairs(supabase as never, COMPANY, USER, 'skattekonto', { pairs })
+    expect(away?.skipped).toEqual([{ pair: pairs[0], code: 'TRANSIENT_ERROR', message: 'Kunde inte koppla skattekonto-transaktionen.' }])
+
+    linkMock.mockRejectedValueOnce(new Error('unexpected data beyond EOF in block 4 of relation base/16384/16402'))
+    const unknown = await matchPairs(supabase as never, COMPANY, USER, 'skattekonto', { pairs })
+    expect(unknown?.skipped).toEqual([{ pair: pairs[0], code: 'UNKNOWN', message: getErrorMessage(null, { statusCode: 500 }) }])
+  })
+
   it('live: the rows that hold the verifikat ride on the skip', async () => {
     const { supabase } = createQueuedMockSupabase()
     linkMock.mockRejectedValueOnce(new SkattekontoLinkError('redan kopplat', 'ENTRY_ALREADY_LINKED', ['held-1']))
@@ -1430,6 +1479,45 @@ describe('matchPairs: one skattekonto event over several verifikat (crm#1183)', 
     expect(result?.applied).toEqual([])
     expect(result?.skipped.map((s) => s.code)).toEqual(['PAIR_NOT_CLOSED', 'UNSUPPORTED_PAIR_SHAPE'])
     expect(splitMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+// What an unlink is refused with, asked before a person approves it.
+describe('unmatchRefusal', () => {
+  const ask = (accountKey: string) => unmatchRefusal({} as never, COMPANY, accountKey, R1)
+
+  beforeEach(() => {
+    readUnlinkableMock.mockReset()
+  })
+
+  it.each([
+    ['LINK_IS_BOOKING', 'RECONCILIATION_UNLINK_IS_BOOKING'],
+    ['NOT_LINKED', 'RECONCILIATION_NOT_LINKED'],
+  ])('a bank row refused as %s answers the code unmatchLink refuses it with', async (code, registered) => {
+    readUnlinkableMock.mockResolvedValue({ success: false, code, error: 'refused' })
+    expect(await ask(`bank:${CASH}`)).toBe(registered)
+  })
+
+  it('says nothing of a link that can be undone, nor of an id that may be a settlement', async () => {
+    readUnlinkableMock.mockResolvedValueOnce({ success: true, row: { reconciliation_method: 'manual' }, previousJournalEntryIds: [E1] })
+    expect(await ask(`bank:${CASH}`)).toBeNull()
+    readUnlinkableMock.mockResolvedValueOnce({ success: false, code: 'TRANSACTION_NOT_FOUND', error: 'not found' })
+    expect(await ask(`bank:${CASH}`)).toBeNull()
+  })
+
+  it('reads no bank row for the skattekonto', async () => {
+    expect(await ask('skattekonto')).toBeNull()
+    expect(readUnlinkableMock).not.toHaveBeenCalled()
+  })
+
+  it('a failed read is thrown, never read as allowed', async () => {
+    readUnlinkableMock.mockResolvedValue({
+      success: false,
+      code: 'DB_ERROR',
+      error: 'Failed to read transaction',
+      cause: { code: '57014', message: 'canceling statement due to statement timeout' },
+    })
+    await expect(ask(`bank:${CASH}`)).rejects.toMatchObject({ code: '57014' })
   })
 })
 
@@ -1643,7 +1731,6 @@ describe('unmatchLink / setItemIgnored', () => {
       expect(result).toEqual({ external_id: R1, is_ignored: true })
       expect(findCalls('transactions', 'update')[0][0]).toEqual({ is_ignored: true })
       expect(recordDecisionsMock).toHaveBeenCalledWith(
-        supabase,
         snapshot,
         [{ transactionId: R1, final: null, checks: [{ id: 'already_booked', result: 'pass', detail: null }] }],
         USER,

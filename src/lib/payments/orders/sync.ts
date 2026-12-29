@@ -16,7 +16,9 @@
  *
  * An unsigned payment whose invoice no longer needs paying (paid another way,
  * credited) is cancelled at the bank, once: a confirmed cancel cancels the
- * order, any other answer holds it for a person (release.ts).
+ * order, any other answer holds it for a person (release.ts). One kept in a
+ * signing the bank refused for good goes back to approved once the bank
+ * reports that it ended it (releaseKeptPayment).
  *
  * Last, the sweeps: an executed order still unsettled whose debit is already
  * in the feed and still unbooked (the debit arrived before the bank reported
@@ -24,7 +26,9 @@
  * (auto-settle.ts), the same way ingest books a debit that arrives after.
  * And a signed order without an invoice (skattekonto, salary) whose debit is
  * in the feed, booked or not, is linked to it and executed (linkOrderToDebit):
- * a bank may answer RCVD long after the money left.
+ * a bank may answer RCVD long after the money left. Payments a bank debited
+ * together, one row for the day, are suggested to a person as that row's parts
+ * (day-debit.ts).
  *
  * Every run, bank or not, clears the signer's IP address of each signing none
  * of whose orders is at the bank any more (forgetIpsOfClosedSignings): it is
@@ -39,7 +43,7 @@
  * are read, so a bank that is down, or a payment whose read always fails,
  * costs the others one timeout, and that bank's other payments are still
  * reached while time is left. Abandoned signings are worked in the first
- * half of the budget and by the same rule. The two debit
+ * half of the budget and by the same rule. The debit
  * sweeps make no bank call and have a budget of their own. And a payment
  * planned for a later day is read every few hours, not every run, as is one
  * the bank has stopped answering about, until its date is long past
@@ -63,10 +67,12 @@ import { DEBIT_WINDOW_DAYS_AFTER, DEBIT_WINDOW_DAYS_BEFORE } from '@/lib/dates/d
 import { addDaysIso, todayIsoStockholm } from '@/lib/dates/iso'
 import { UNLIMITED_RUN, type RunBudget } from '@/lib/api/run-budget'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { BANKGIRO_SPLIT_METHOD } from '@/lib/transactions/part-suggestions'
 import type { Transaction } from '@/types'
 import { EXPENSE_PAYOUT_DEBIT } from '@/lib/composition/expense-payout-debit'
 import { applyProviderState } from './apply-state'
-import { linkOrderToDebit, settleOrderWithDebit, withFinishedSignings } from './auto-settle'
+import { DEBIT_READ_SLACK_DAYS, linkOrderToDebit, settleOrderWithDebit, unbookedDebits, withFinishedSignings } from './auto-settle'
+import { suggestDayDebits } from './day-debit'
 import { bookManualOrderDebit } from './manual-booking'
 import {
   DEBIT_FEEDS,
@@ -81,7 +87,7 @@ import {
   type DebitMatchBasis,
 } from './debit-match'
 import { paymentAccountContext } from './debtor'
-import { cancelForClosedInvoice, endFailedSigning, unpayableOrders } from './release'
+import { cancelForClosedInvoice, endFailedSigning, releaseKeptPayment, unpayableOrders } from './release'
 import {
   BANK_HELD_PAYMENT_ORDER_STATUSES,
   EXECUTED_ORDER_SWEEP_DAYS,
@@ -133,13 +139,6 @@ export const STATUS_RUN_EVERY_MS = 15 * 60_000
  */
 export const UNANSWERED_READ_BACKOFF_MS = 2 * SCHEDULED_PAYMENT_READ_EVERY_MS
 /**
- * The debit read is bounded by booking date; the matcher then applies the
- * exact window to the booking date or the value date, which may lie a few
- * days apart around a weekend.
- */
-const DEBIT_READ_SLACK_DAYS = 3
-
-/**
  * An order whose payment is still at the bank: read by this sync, and
  * cancelled when its invoice closed. Its signing's kept IP address stays
  * while one of its orders is in one of these.
@@ -172,6 +171,8 @@ export interface PaymentStatusSyncResult {
   settledByDebit: number
   /** Orders without an invoice (skattekonto, salary) linked to their debit in the feed and executed (linkOrderToDebit). */
   linkedByDebit: number
+  /** Days whose payments the bank debited as one row, now suggested as that row's parts (day-debit.ts). */
+  dayDebitsSuggested: number
   /** Signings none of whose orders is at the bank any more whose signer's IP address was cleared. */
   forgottenIps: number
   /** Orders and signings the run's budget left for the next run: not asked, nothing lost. */
@@ -655,7 +656,7 @@ export async function syncPaymentOrderStatuses(
   writer: SupabaseClient,
   log: Logger,
   budget: RunBudget = UNLIMITED_RUN,
-  /** The two debit sweeps call no bank, so they may run past the reads' budget, on their own. */
+  /** The debit sweeps call no bank, so they may run past the reads' budget, on their own. */
   sweepBudget: RunBudget = budget,
 ): Promise<PaymentStatusSyncResult> {
   const result: PaymentStatusSyncResult = {
@@ -669,6 +670,7 @@ export async function syncPaymentOrderStatuses(
     heldForPerson: 0,
     settledByDebit: 0,
     linkedByDebit: 0,
+    dayDebitsSuggested: 0,
     forgottenIps: 0,
     deferred: 0,
     banksNotAnswering: 0,
@@ -722,7 +724,12 @@ export async function syncPaymentOrderStatuses(
 
   // Unsigned payments whose invoice no longer needs paying, and those already asked about once.
   const unsigned = orders.filter((o) => o.status === 'submitted')
-  const unpayable = await unpayableOrders(writer, unsigned)
+  // Unread, nothing is cancelled this run: the bank is still read and the
+  // debits are still settled.
+  const unpayable = await unpayableOrders(writer, unsigned).catch((err: unknown) => {
+    log.error('payment status sync: could not read whether unsigned payments are still owed; none is cancelled this run', err as Error)
+    return new Set<string>()
+  })
   const asked = await closedInvoiceCancelsAsked(writer, unsigned.filter((o) => unpayable.has(o.id)))
 
   const nextToRead = readingOrder(orders, limits.banks)
@@ -745,7 +752,7 @@ export async function syncPaymentOrderStatuses(
     try {
       const state = await provider.getPaymentState(party, order.provider_payment_id, order.provider_payment_product ?? 'domestic')
       limits.banks.answered(order)
-      next = await applyProviderState(writer, order, state, null, log)
+      next = (await releaseKeptPayment(writer, { userId: null, log }, order, state)) ?? (await applyProviderState(writer, order, state, null, log))
       if (next !== order.status) result.moved += 1
     } catch (err) {
       result.errors += 1
@@ -763,6 +770,10 @@ export async function syncPaymentOrderStatuses(
   result.banksNotAnswering = limits.banks.notAnswering()
   await settleExecutedOrdersByDebit(writer, log, result, sweepBudget)
   await linkOrdersWithoutInvoiceByDebit(writer, log, result, sweepBudget)
+  const days = await suggestDayDebits(writer, log, sweepBudget)
+  result.dayDebitsSuggested = days.suggested
+  result.deferred += days.deferred
+  result.errors += days.errors
   await forgetIpsOfClosedSignings(writer, log, result)
   if (result.deferred > 0 || result.banksNotAnswering > 0) {
     log.warn('payment status sync left payments for the next run', { deferred: result.deferred, banksNotAnswering: result.banksNotAnswering })
@@ -853,27 +864,16 @@ async function forgetIpsOfClosedSignings(writer: SupabaseClient, log: Logger, re
  * The one unbooked debit in the feed that is this order's: the order's amount
  * from its account in its execution window (findOrderForDebit decides, with
  * the same rules ingest applies). Two such debits and neither carrying the
- * order's end-to-end id is left for a person.
+ * order's end-to-end id is left for a person, and so is a row whose split
+ * names the payments it holds (suggestDayDebits, or the bank).
  */
 async function unbookedDebitFor(
   writer: SupabaseClient,
   order: PaymentOrderRow,
 ): Promise<{ transaction: Transaction; confidence: number; basis: DebitMatchBasis } | null> {
-  const { data, error } = await writer
-    .from('open_bank_rows')
-    .select('*')
-    .eq('company_id', order.company_id)
-    .eq('cash_account_id', order.cash_account_id)
-    .eq('currency', orderDebitAmount(order).currency)
-    .eq('amount', -orderDebitAmount(order).amount)
-    .is('supplier_invoice_id', null)
-    .in('import_source', [...DEBIT_FEEDS])
-    .gte('date', addDaysIso(order.requested_execution_date, -(DEBIT_WINDOW_DAYS_BEFORE + DEBIT_READ_SLACK_DAYS)))
-    .lte('date', addDaysIso(order.requested_execution_date, DEBIT_WINDOW_DAYS_AFTER + DEBIT_READ_SLACK_DAYS))
-    .limit(20)
-  if (error) throw error
-  const rows = Array.isArray(data) ? (data as Transaction[]) : []
+  const rows = await unbookedDebits(writer, order, orderDebitAmount(order))
   const matches = rows.flatMap((row) => {
+    if (row.potential_match_method === BANKGIRO_SPLIT_METHOD) return []
     const match = findOrderForDebit(debitOfTransaction(row), [order])
     return match ? [{ transaction: row, confidence: match.confidence, basis: match.basis }] : []
   })

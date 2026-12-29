@@ -3,9 +3,10 @@ import { withRouteContext } from '@/lib/api/with-route-context'
 import { bookkeepingErrorResponse } from '@/lib/bookkeeping/errors'
 import { correctSalaryRun } from '@/lib/salary/correct-run'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
+import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
 
-const NOT_BOOKED_MESSAGE = 'Kan bara korrigera bokförda lönekörningar'
-const PERIOD_CONFLICT_MESSAGE = 'Det finns redan en aktiv lönekörning för denna period. Ta bort den först.'
+const NOT_BOOKED_MESSAGE = 'Bara bokförda lönekörningar kan korrigeras'
+const PERIOD_CONFLICT_MESSAGE = 'Det finns redan en aktiv lönekörning för perioden. Ta bort den först.'
 
 /**
  * Create a correction for a booked salary run.
@@ -29,7 +30,7 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
   'salary.run.correct',
   async (_request, ctx, { params }) => {
     const { id } = await params
-    const { user, supabase, companyId, log } = ctx
+    const { user, supabase, companyId, log, requestId } = ctx
 
     const result = await correctSalaryRun(supabase, {
       companyId: companyId!,
@@ -43,11 +44,8 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
         case 'SALARY_RUN_CORRECT_NOT_BOOKED':
           return NextResponse.json({ error: NOT_BOOKED_MESSAGE }, { status: 400 })
         case 'SALARY_RUN_ALREADY_CORRECTED':
-          // A run that is already 'corrected' never passed the legacy
-          // status='booked' filter; only the insert conflict was a 409.
-          if (result.details.reason === 'status_corrected') {
-            return NextResponse.json({ error: NOT_BOOKED_MESSAGE }, { status: 400 })
-          }
+          // Somebody else has corrected it since the page was read.
+          if (result.details.reason === 'status_corrected') return errorResponseFromCode(result.code, log, { requestId })
           return NextResponse.json({ error: PERIOD_CONFLICT_MESSAGE }, { status: 409 })
         case 'DB_ERROR':
           if (result.stage === 'load_run') {
@@ -71,7 +69,7 @@ export const POST = withRouteContext<{ params: Promise<{ id: string }> }>(
 
     return NextResponse.json({
       data: result.correctionRun,
-      message: 'Korrigeringskörning skapad. Originalverifikationer har makulerats (storno). Redigera och beräkna om den nya körningen.',
+      message: 'Korrigeringskörningen är skapad. De ursprungliga verifikationerna är makulerade (storno). Redigera den nya körningen och beräkna om den.',
       reversed_entry_count: result.reversedEntryIds.length,
     }, { status: 201 })
   },

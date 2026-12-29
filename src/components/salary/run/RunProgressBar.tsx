@@ -13,10 +13,15 @@ interface RunProgressBarProps {
   // rail only knows generated/submitted and would mark the step done before
   // Skatteverket has the signed declaration.
   agiState: AgiFilingState
+  // The AGI is filed: signed at Skatteverket, or marked as filed outside Accounted.
+  agiFiled: boolean
   // Skicka lönebesked is the page's next step (lib/salary/payslips/send-first.ts).
   // Otherwise the payslips that are not done never name the current step on a
   // phone: the page's button is the pay, the booking or the AGI.
   payslipsFirst: boolean
+  // Somebody's salary has not gone out through the bank (not_paid_out): the
+  // pay is not done, though booking the run marked it paid.
+  payStopped: boolean
 }
 
 const STATUS_RANK: Record<string, number> = {
@@ -37,7 +42,7 @@ const STATUS_RANK: Record<string, number> = {
  */
 export function RunProgressBar(props: RunProgressBarProps) {
   const t = useTranslations('salary_run')
-  const { run, isCalculated, agiState, payslipsFirst } = props
+  const { run, isCalculated, agiState, agiFiled, payslipsFirst, payStopped } = props
   const rank = STATUS_RANK[run.status] ?? 0
   const deliveries = run.payslip_deliveries_summary
 
@@ -80,7 +85,7 @@ export function RunProgressBar(props: RunProgressBarProps) {
     {
       key: 'pay',
       label: t('rail_pay'),
-      state: rank > 2 ? 'done' : run.status === 'approved' ? 'active' : 'upcoming',
+      state: payStopped || run.status === 'approved' ? 'active' : rank > 2 ? 'done' : 'upcoming',
     },
     {
       key: 'book',
@@ -90,7 +95,7 @@ export function RunProgressBar(props: RunProgressBarProps) {
     {
       key: 'agi',
       label: t('rail_agi'),
-      state: agiState === 'signed' ? 'done' : run.status === 'booked' ? 'active' : 'upcoming',
+      state: agiFiled ? 'done' : run.status === 'booked' ? 'active' : 'upcoming',
     },
   ]
 
@@ -99,17 +104,21 @@ export function RunProgressBar(props: RunProgressBarProps) {
     ? steps.find(s => s.key === 'payslips')
     : (steps.find(s => s.state === 'active' && s.key !== 'payslips') ?? steps.find(s => s.state === 'active'))
 
-  // The one exception line, if any. A payslip that failed to go out is the
-  // employer's to resend; an AGI parked at Skatteverket waits on something
+  // The one exception line, if any. A payslip that failed to go out, or whose
+  // email bounced, is the employer's to resend, so it says whose; an AGI parked at Skatteverket waits on something
   // outside this page. Everything else is said by the header's button.
+  const notReached = deliveries?.not_reached ?? []
   const exception =
     payslipsAvailable && deliveries && deliveries.failed > 0
-      ? t(deliveries.unconfirmed ? 'rail_payslips_summary_unclear' : 'rail_payslips_summary', {
-          sent: deliveries.sent,
-          unconfirmed: deliveries.unconfirmed ?? 0,
-          failed: deliveries.failed - (deliveries.unconfirmed ?? 0),
-          skipped: deliveries.skipped,
-        })
+      ? [
+          t(deliveries.unconfirmed ? 'rail_payslips_summary_unclear' : 'rail_payslips_summary', {
+            sent: deliveries.sent,
+            unconfirmed: deliveries.unconfirmed ?? 0,
+            failed: deliveries.failed - (deliveries.unconfirmed ?? 0),
+            skipped: deliveries.skipped,
+          }),
+          notReached.length > 0 ? t('rail_payslips_not_reached', { names: notReached.join(', ') }) : null,
+        ].filter(Boolean).join('. ')
       : run.status === 'booked' && agiState === 'awaiting_signing'
         ? t('rail_agi_awaiting_signature')
         : run.status === 'booked' && agiState === 'underlag_submitted'
@@ -152,7 +161,7 @@ export function RunProgressBar(props: RunProgressBarProps) {
             <li key={step.key} className="flex-1 min-w-0 space-y-2">
               <span className={`block h-1 rounded-full transition-colors duration-150 ${segClass(step.state)}`} aria-hidden />
               <p
-                className={`text-[11px] truncate ${
+                className={`text-xs truncate ${
                   step.state === 'active'
                     ? 'font-medium text-foreground'
                     : step.state === 'done'

@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import Link from 'next/link'
+import dynamic from 'next/dynamic'
 import { useRouter } from 'next/navigation'
 import { useLocale, useTranslations } from 'next-intl'
 import { ChevronDownIcon } from '@/components/icons'
@@ -9,13 +10,13 @@ import { Button } from '@/components/ui/button'
 import { AttnLine } from '@/components/ui/attn-line'
 import { ToastAction } from '@/components/ui/toast'
 import { useToast } from '@/components/ui/use-toast'
+import { RowFailure } from '@/components/ui/row-failure'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { PaymentStateChips } from '@/components/supplier-invoices/PaymentStateLabel'
 import { useSupplierInvoicePaymentFacts } from '@/components/supplier-invoices/use-payment-facts'
 import { supplierInvoicePaymentState } from '@/lib/supplier-invoices/payment-state'
-import NewSupplierInvoiceDialog from '@/components/supplier-invoices/NewSupplierInvoiceDialog'
 import TransactionMatchPicker from '@/components/inbox/TransactionMatchPicker'
 import RegisterExpenseDialog, { type ExpensePayer } from '@/components/extensions/general/RegisterExpenseDialog'
 import EditKonteringDialog from '@/components/extensions/general/EditKonteringDialog'
@@ -50,6 +51,10 @@ import { planEditorLines, planVatCode } from './plan-vat-code'
 import { creditSetoffHref } from '@/lib/invoices/supplier-credit-setoff/href'
 import { AccrualPeriodLine } from './AccrualPeriodLine'
 import type { BookingPlan, OneClickAnswers, OneClickBooking } from './use-booking-plan'
+import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
+
+// The registration form, with its schemas, loads after the page: no one opens it before the card shows.
+const NewSupplierInvoiceDialog = dynamic(() => import('@/components/supplier-invoices/NewSupplierInvoiceDialog'), { ssr: false })
 
 const ITEM_URL = (id: string) => `/api/extensions/ext/invoice-inbox/items/${id}`
 
@@ -75,7 +80,7 @@ const ONE_CLICK_FORMS: Partial<Record<DecisionAction, ReadonlyArray<NonNullable<
  * Evidence that already says where the payment is, or that none is found: the
  * bank check's reason for proposing nothing would contradict it.
  */
-const BANK_CHECK_SILENT: ReadonlySet<DecisionEvidence['kind']> = new Set(['bank_match', 'payment_booked', 'payment_candidates', 'company_card'])
+const BANK_CHECK_SILENT: ReadonlySet<DecisionEvidence['kind']> = new Set(['bank_match', 'payment_booked', 'payment_candidates', 'company_card', 'same_purchase', 'nothing_to_book', 'on_entry'])
 
 /** What POST /items/:id/suggest-booking answers, as far as the focus view reads it. */
 export interface SuggestedBooking {
@@ -163,13 +168,17 @@ export function FocusDecision({
   canWrite = true,
   noMatchReason = null,
   paymentAccounts = [],
+  onOtherPurchase,
 }: {
   item: InkorgItem
   decision: Decision
   suggestion: SuggestedBooking | null
   documentMeta: DocumentMeta | null
-  /** "Bokförs på ...": where it will be booked, between the evidence and the answers. */
-  bookingLine?: ReactNode
+  /**
+   * "Bokförs på ...": where it will be booked, between the evidence and the answers. Given the
+   * way to the form the accounts are chosen in ("Ändra kontering"), where this decision has one.
+   */
+  bookingLine?: (chooseAccount: (() => void) | undefined) => ReactNode
   onDone: DecisionDone
   /** The account a cost paid with the owner's own money is booked against (enskild firma: 2018). */
   ownerAccount?: string | null
@@ -196,6 +205,8 @@ export function FocusDecision({
   noMatchReason?: BankMatchNoMatchReason | null
   /** The company's cards and other accounts no bank feed brings rows in for (lib/inkorg/payment-accounts.ts). */
   paymentAccounts?: readonly InkorgPaymentAccount[]
+  /** "Det är ett annat köp" (other_purchase): the item asks its usual question instead. */
+  onOtherPurchase: () => void
 }) {
   const t = useTranslations('inkorg')
   const tWork = useTranslations('inbox_workspace')
@@ -233,6 +244,12 @@ export function FocusDecision({
   )
   const [expensePayer, setExpensePayer] = useState<ExpensePayer | null>(null)
   const [busy, setBusy] = useState<DecisionAction | null>(null)
+  // A decision that failed says so under the decision's buttons, where it was
+  // pressed; Ångra pressed in a toast keeps saying it in a toast. Keyed to the
+  // item: the stage keeps this component as the next item comes in.
+  const [failedOn, setFailedOn] = useState<{ itemId: string; text: string } | null>(null)
+  const setActionFailure = (text: string | null) => setFailedOn(text ? { itemId: item.id, text } : null)
+  const actionFailure = failedOn?.itemId === item.id ? failedOn.text : null
   // "Någon av dessa?": the bank row being linked, while its press is on its way.
   const [pickingRow, setPickingRow] = useState<string | null>(null)
   const data = item.extracted_data
@@ -245,12 +262,13 @@ export function FocusDecision({
    * Inkorg's first load stays inside its JavaScript budget.
    */
   async function openSale() {
+    setActionFailure(null)
     try {
       const { ownSaleBooking } = await import('@/lib/inkorg/own-sale')
       setOwnSale(ownSaleBooking(data ?? null, { vatRegistered: companySettings?.vat_registered, entityType }))
       setOpen('sale')
     } catch {
-      toast({ title: t('action_book_sale_failed'), variant: 'destructive' })
+      setActionFailure(t('action_book_sale_failed'))
     }
   }
 
@@ -262,10 +280,17 @@ export function FocusDecision({
 
   async function failed(title: string, res: Response) {
     notifySessionExpired(res)
+    setActionFailure(`${title}: ${await getResponseErrorMessage(res, undefined, locale === 'en' ? 'en' : 'sv')}`)
+  }
+
+  /** The same, for Ångra pressed in a toast: said in a toast, where it was pressed. */
+  async function failedInToast(title: string, res: Response) {
+    notifySessionExpired(res)
     toast({ title, description: await getResponseErrorMessage(res, undefined, locale === 'en' ? 'en' : 'sv'), variant: 'destructive' })
   }
 
   async function post(url: string, body?: unknown): Promise<Response> {
+    setActionFailure(null)
     return fetch(url, {
       method: 'POST',
       ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
@@ -281,7 +306,7 @@ export function FocusDecision({
           altText={t('undo')}
           onClick={async () => {
             const res = await post(`${ITEM_URL(item.id)}/unmatch-transaction`)
-            if (!res.ok) return failed(t('undo_failed'), res)
+            if (!res.ok) return failedInToast(t('undo_failed'), res)
             toast({ title: t('undone') })
             await onDone({ leaves: false })
           }}
@@ -321,6 +346,25 @@ export function FocusDecision({
       const res = await post(`${ITEM_URL(item.id)}/match-transaction`, { transaction_id: transactionId, check_fit: true })
       if (!res.ok) return failed(t('attach_to_payment_failed'), res)
       toast({ title: voucher ? t('attached_to_payment', { voucher }) : t('attached_to_payment_no_voucher') })
+      await onDone({ leaves: true })
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  /**
+   * The verifikat books this purchase already (purchase_on_entry): the document
+   * becomes one of its underlag through the link door, which stamps the item
+   * with it. Nothing is booked, and a link to a verifikat stays, so no Ångra.
+   */
+  async function attachToEntry() {
+    if (decision.evidence?.kind !== 'on_entry' || !item.document_id) return
+    const { journalEntryId, voucher } = decision.evidence
+    setBusy('attach_to_entry')
+    try {
+      const res = await post(`/api/documents/${item.document_id}/link`, { journal_entry_id: journalEntryId, inbox_item_id: item.id })
+      if (!res.ok) return failed(t('attach_to_payment_failed'), res)
+      toast({ title: t('attached_to_payment', { voucher }) })
       await onDone({ leaves: true })
     } finally {
       setBusy(null)
@@ -370,7 +414,7 @@ export function FocusDecision({
             altText={t('undo')}
             onClick={async () => {
               const again = await post(`${ITEM_URL(item.id)}/match-transaction`, { transaction_id: previous })
-              if (!again.ok) return failed(t('undo_failed'), again)
+              if (!again.ok) return failedInToast(t('undo_failed'), again)
               toast({ title: t('undone') })
               await onDone({ leaves: false })
             }}
@@ -422,15 +466,17 @@ export function FocusDecision({
     const pairing = item.pairing
     const [invoiceId, receiptId] = pairing.booked_kind === 'invoice' ? [pairing.booked_item_id, item.id] : [item.id, pairing.booked_item_id]
     setBusy('attach_to_booking')
+    setActionFailure(null)
     try {
       const answer = await followCompanion(invoiceId, receiptId, locale === 'en' ? 'en' : 'sv')
       if (answer.status === 'completed' || answer.status === 'already_done') {
         toast({ title: pairing.voucher ? t('attached_to_booking', { voucher: pairing.voucher }) : t('attached_to_booking_no_voucher') })
         await onDone({ leaves: true })
       } else if (answer.status === 'waiting') {
-        toast({ title: t('attach_to_booking_failed'), description: t(`companion_waiting_${answer.reason}`), variant: 'destructive' })
+        setActionFailure(`${t('attach_to_booking_failed')}: ${t(`companion_waiting_${answer.reason}`)}`)
       } else {
-        toast({ title: t('attach_to_booking_failed'), description: (answer.status === 'failed' && answer.message) || undefined, variant: 'destructive' })
+        const message = answer.status === 'failed' && answer.message
+        setActionFailure(message ? `${t('attach_to_booking_failed')}: ${message}` : t('attach_to_booking_failed'))
       }
     } finally {
       setBusy(null)
@@ -739,10 +785,22 @@ export function FocusDecision({
           </Button>
         )
       }
+      case 'attach_to_entry':
+        return decision.evidence?.kind === 'on_entry' ? (
+          <Button key={action} variant={variant} className={width} disabled={busy !== null} loading={busy === 'attach_to_entry'} onClick={() => void attachToEntry()}>
+            {t('action_attach_to_payment', { voucher: decision.evidence.voucher })}
+          </Button>
+        ) : null
+      case 'other_purchase':
+        return (
+          <Button key={action} variant={variant} className={width} disabled={busy !== null} onClick={onOtherPurchase}>
+            {t('action_other_purchase')}
+          </Button>
+        )
       case 'open_booked_entry': {
-        // The verifikat the other half of the purchase is booked on, or the one the same file sits on.
+        // The verifikat the other half of the purchase is booked on, or the one the same file or the purchase sits on.
         const entryId =
-          decision.evidence?.kind === 'same_file_on'
+          decision.evidence?.kind === 'same_file_on' || decision.evidence?.kind === 'on_entry'
             ? decision.evidence.journalEntryId
             : item.pairing?.role === 'booked_companion'
               ? (item.pairing.journal_entry_id ?? null)
@@ -869,6 +927,16 @@ export function FocusDecision({
             size="sm"
           />
         )}
+        {/* Addressed to another company: who, before anything is booked from it (markBuyerElsewhere). */}
+        {decision.addressedElsewhere && (
+          <p className="text-[13px] text-attn" data-ph-mask="">
+            {t('ev_other_company', {
+              buyer: [decision.addressedElsewhere.name, decision.addressedElsewhere.orgNumber ? formatOrgNumberDisplay(decision.addressedElsewhere.orgNumber) : null]
+                .filter(Boolean)
+                .join(', ') || t('ev_other_company_unnamed'),
+            })}
+          </p>
+        )}
         {evidence?.kind === 'bank_match' ? (
           <BankMatchEvidence evidence={evidence} item={item} />
         ) : evidence?.kind === 'tax_account' ? (
@@ -887,7 +955,7 @@ export function FocusDecision({
         )}
       </div>
 
-      {bookingLine}
+      {bookingLine?.(changesAccounts ? openPlanEditor : undefined)}
 
       {accrualAsked && plan?.accrual && <AccrualPeriodLine accrual={plan.accrual} />}
 
@@ -929,6 +997,7 @@ export function FocusDecision({
           {decision.actions.includes('turn_on_expenses') && <p className="text-xs text-muted-foreground">{t('why_expenses')}</p>}
         </div>
       )}
+      <RowFailure className="-mt-4">{actionFailure}</RowFailure>
 
       {(decision.editorEscape || decision.quietActions.length > 0) && (
         <div className="flex flex-wrap gap-x-4 gap-y-2">
@@ -946,6 +1015,16 @@ export function FocusDecision({
           {decision.editorEscape && (
             <button type="button" onClick={() => setOpen('editor')} className={cn(QUIET_LINK_CLASS, 'text-xs')}>
               {registersInvoice ? t('action_book_without_invoice') : tWork('payer_open_editor')}
+            </button>
+          )}
+          {decision.quietActions.includes('attach_to_entry') && decision.evidence?.kind === 'on_entry' && (
+            <button type="button" disabled={busy !== null} onClick={() => void attachToEntry()} className={cn(QUIET_LINK_CLASS, 'text-xs')}>
+              {t('action_attach_to_payment', { voucher: decision.evidence.voucher })}
+            </button>
+          )}
+          {decision.quietActions.includes('other_purchase') && (
+            <button type="button" disabled={busy !== null} onClick={onOtherPurchase} className={cn(QUIET_LINK_CLASS, 'text-xs')}>
+              {t('action_other_purchase')}
             </button>
           )}
           {decision.quietActions.includes('not_underlag') && (
@@ -1211,6 +1290,20 @@ function Evidence({ evidence, suggestion }: { evidence: DecisionEvidence | null;
       }
       case 'same_file_on':
         return t('ev_same_file_on', { voucher: evidence.voucher })
+      case 'on_entry':
+        return `${t(`ev_on_entry_${evidence.basis}`, { voucher: evidence.voucher, date: shortDate(evidence.date, locale), text: evidence.text })} ${t(`ev_on_entry_${evidence.place}`)}`
+      case 'same_purchase':
+        return t(evidence.booked ? `ev_same_purchase_booked_${evidence.basis}` : `ev_same_purchase_open_${evidence.basis}`)
+      case 'nothing_to_book':
+        return t(
+          evidence.zeroTotal
+            ? 'ev_nothing_to_book_zero'
+            : evidence.behindLink
+              ? 'ev_nothing_to_book_link'
+              : evidence.noDocument
+                ? 'ev_nothing_to_book_no_document'
+                : 'ev_nothing_to_book',
+        )
       case 'company_card':
         return t(evidence.account ? 'ev_company_card_account' : 'ev_company_card_no_row', { last4: evidence.cardLast4 })
       case 'payment_candidates':
@@ -1356,17 +1449,22 @@ function PaymentCandidates({
       <p className="text-[13px] text-muted-foreground">{t('ev_payment_candidates', { last4: evidence.cardLast4, count: evidence.rows.length })}</p>
       <ul aria-label={t('payment_candidates_label')} className="space-y-2">
         {evidence.rows.map((row) => (
+          // The bank's text on a line of its own, the day and whether it is booked under it: on a
+          // phone the text is still read, where one line cut it to its first letter.
           <li key={row.transaction_id} className="flex items-center gap-3 rounded-lg px-4 py-3 text-[13px] bg-control shadow-raised">
-            <span className="shrink-0 tabular-nums">{shortDate(row.date, locale)}</span>
-            <span data-ph-mask="" className="min-w-0 flex-1 truncate font-mono text-xs">
-              {row.counterparty ?? t('ev_bank_match_unknown')}
-            </span>
-            <span className="shrink-0 text-xs text-muted-foreground">
-              {row.journal_entry_id
-                ? row.voucher
-                  ? t('payment_candidate_booked', { voucher: row.voucher })
-                  : t('payment_candidate_booked_no_voucher')
-                : t('payment_candidate_open')}
+            <span className="min-w-0 flex-1">
+              <span data-ph-mask="" className="block truncate font-mono text-xs">
+                {row.counterparty ?? t('ev_bank_match_unknown')}
+              </span>
+              <span className="mt-0.5 block text-xs text-muted-foreground">
+                <span className="tabular-nums">{shortDate(row.date, locale)}</span>
+                {' · '}
+                {row.journal_entry_id
+                  ? row.voucher
+                    ? t('payment_candidate_booked', { voucher: row.voucher })
+                    : t('payment_candidate_booked_no_voucher')
+                  : t('payment_candidate_open')}
+              </span>
             </span>
             <span data-ph-mask="" className="shrink-0 tabular-nums">
               {formatCurrency(row.amount, row.currency)}

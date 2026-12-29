@@ -167,7 +167,7 @@ describe('sendRecurringInvoiceByWay: a refused verifikat', () => {
   // draft untouched, as the e-post send says it.
   it('says the issue step\'s sentence when no fiscal year covers the invoice date', async () => {
     const dated =
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår, eller ändra fakturadatumet. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
     mockSendToMailbox.mockResolvedValue({
       ok: false,
       code: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
@@ -189,7 +189,7 @@ describe('sendRecurringInvoiceByWay: a refused verifikat', () => {
     })
     await expect(sendRecurringInvoiceByWay(ctx, 'inv-1', 'peppol')).resolves.toEqual({
       kind: 'failed',
-      warning: `${STOPPED} Bokföringen är låst för denna period. ${FIX}`,
+      warning: `${STOPPED} Bokföringen är låst för perioden. ${FIX}`,
     })
   })
 })
@@ -229,6 +229,14 @@ describe('sendRecurringInvoiceByWay: e-faktura', () => {
     await expect(sendRecurringInvoiceByWay(ctx, 'inv-1', 'peppol')).resolves.toEqual({
       kind: 'failed',
       warning: expect.stringContaining('Öppna fakturan och välj Bokför, eller registrera betalningen'),
+    })
+  })
+
+  it('a draft changed while it was being issued says so, and is not sent by e-post as well', async () => {
+    mockSendViaPeppol.mockResolvedValue({ ok: false, code: 'INVOICE_CHANGED_DURING_ISSUE' })
+    await expect(sendRecurringInvoiceByWay(ctx, 'inv-1', 'peppol')).resolves.toEqual({
+      kind: 'failed',
+      warning: expect.stringContaining('Fakturan ändrades medan den ställdes ut. Inget har skickats eller bokförts.'),
     })
   })
 

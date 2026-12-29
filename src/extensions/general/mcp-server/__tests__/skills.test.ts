@@ -230,7 +230,7 @@ describe('Skills registry', () => {
       // Where it lives, and that it is gated per company (with the English label for en-locale users).
       expect(text).toMatch(/invoice page in the dashboard/i)
       expect(text).toMatch(/(?:gated|access)[^.\n]*per company|per[- ]company[^.\n]*(?:access|gated)/i)
-      expect(text).toContain('Inställningar > Kopplingar > E-faktura via Peppol (Settings > Connections > E-invoicing via Peppol)')
+      expect(text).toContain('Inställningar > Källor > E-faktura via Peppol (Settings > Sources > E-invoicing via Peppol)')
       expect(text).toMatch(/send cap/i)
       // The restrictions agents must not over-promise past (lib/invoices/peppol-bis-billing.ts).
       // Every legal form with an organisationsnummer sends; only enskild firma, whose org number
@@ -282,7 +282,7 @@ describe('Skills registry', () => {
       expect(text).not.toMatch(/\(Peppol, postal/)
       expect(text).toMatch(/send-peppol/)
       expect(text).toMatch(/per-company access grant/)
-      expect(text).toContain('Inställningar > Kopplingar > E-faktura via Peppol (Settings > Connections > E-invoicing via Peppol)')
+      expect(text).toContain('Inställningar > Källor > E-faktura via Peppol (Settings > Sources > E-invoicing via Peppol)')
       expect(text).toMatch(/senders whose org number is not a personnummer \(every legal form except enskild firma\), standard invoices only/)
       expect(text).toMatch(/buyers whose org number is not a personnummer/)
       expect(text).toMatch(/could not be marked as sent/)
@@ -723,7 +723,7 @@ describe('gnubok_create_skill tool', () => {
     const row = (insert.mock.calls[0] as unknown[])[0] as Record<string, string | null>
     expect(row).toMatchObject({ company_id: 'company-1', team_id: null, created_by: 'user-1', atom_id: null, kind: 'workflow', name: 'Månadens fakturor', draft: true })
     expect(row.body).toContain('1. Hämta fakturorna.\n2. Kolla momsen.')
-    expect(row.body).toContain('- Inget bokförs, skickas eller lämnas in utan att användaren godkänt det i Accounted.')
+    expect(row.body).toContain('- Inget bokförs, skickas eller lämnas in utan att användaren har godkänt det i Accounted.')
   })
 
   it('writes English headings when asked', async () => {

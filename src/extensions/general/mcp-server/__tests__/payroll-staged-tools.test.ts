@@ -8,6 +8,7 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
+import { createPayrollFakeDb } from '@/lib/salary/__tests__/payroll-fake-db'
 
 const mockPreviewClose = vi.fn()
 vi.mock('@/lib/salary/semesterberedning', () => ({
@@ -465,6 +466,32 @@ describe('gnubok_register_absence', () => {
     expect((result.preview.dates_sample as string[])[0]).toBe('2026-03-02')
   })
 
+  it('names the weekend it leaves out, and refuses a range that is only weekend', async () => {
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'emp-1' } }) // service assertEmployee (dry-run preflight)
+    enqueue({ data: [] }) // register lock lookup: no locking runs
+    enqueue({ data: [] }) // register lock: nothing registered on the days
+    enqueue({ data: { first_name: 'Anna', last_name: 'Andersson' } }) // name for title/preview
+    enqueue({ data: null }) // resolvePeriodStatusForDate: company_settings
+    enqueue({ data: null }) // resolvePeriodStatusForDate: fiscal_periods
+    enqueue({ data: { id: 'op-2' }, error: null }) // pending_operations insert
+    const overWeekend = (await registerAbsence.execute(
+      { employee_id: 'emp-1', from: '2026-03-06', to: '2026-03-09', absence_type: 'sick' },
+      'company-1', 'user-1', supabase as never, { type: 'user' },
+    )) as { preview: Record<string, unknown> }
+    expect(overWeekend.preview).toMatchObject({ day_count: 2, skipped_weekend_dates: ['2026-03-07', '2026-03-08'] })
+
+    const saturday = createQueuedMockSupabase()
+    saturday.enqueue({ data: { id: 'emp-1' } }) // service assertEmployee
+    await expect(
+      registerAbsence.execute(
+        { employee_id: 'emp-1', from: '2026-03-07', to: '2026-03-07', absence_type: 'sick' },
+        'company-1', 'user-1', saturday.supabase as never, { type: 'user' },
+      ),
+    ).rejects.toThrow(/Nothing to register[\s\S]*2026-03-07[\s\S]*include_weekends: true/)
+    expect(saturday.findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+
   it('stages late days with the run they go to, and says where they go when it is missing', async () => {
     const booked = {
       id: 'run-oct', status: 'booked', period_year: 2026, period_month: 10,
@@ -590,6 +617,8 @@ describe('gnubok_book_salary_run', () => {
     tax_withheld: 7000,
     tax_withheld_override: null,
     net_salary: 23000,
+    avgifter_basis: 30000,
+    avgifter_category: 'standard',
     avgifter_amount: 9426,
     avgifter_amount_override: null,
     vacation_accrual: 0,
@@ -640,6 +669,64 @@ describe('gnubok_book_salary_run', () => {
     expect(result.preview.total_avgifter).toBe(9426)
     expect(result.preview.overrides_applied).toBe(false)
     expect(result.preview.current_status).toBe('review')
+  })
+
+  it('shows the FoU-avdrag it books and what is left to pay, and reminds of a month nobody answered', async () => {
+    const { supabase, enqueue, findCall } = createQueuedMockSupabase()
+    enqueue({
+      data: {
+        ...RUN_ROW,
+        calculation_params: {
+          avgifterTotal: 0.3142,
+          avgifterAlderspension: 0.1021,
+          salary_rd_deduction: { employee_ids: ['emp-1'], percent: 20, max_per_month: 3_000_000 },
+        },
+      },
+    })
+    const payslip = (id: string, over: Record<string, unknown>) => ({
+      ...ROSTER_ROW,
+      id: `sre-${id}`,
+      employee_id: id,
+      avgifter_basis: 30000,
+      avgifter_rate: 0.3142,
+      avgifter_category: 'standard',
+      employee: {
+        first_name: id,
+        last_name: 'Test',
+        email: 'x@example.se',
+        clearing_number: '8327',
+        bank_account_number: '123456789',
+        f_skatt_status: 'a_skatt',
+        rd_deduction: true,
+      },
+      ...over,
+    })
+    enqueue({
+      data: [
+        payslip('emp-1', { rd_month: 'hours_met', rd_month_period: '2026-06' }),
+        payslip('emp-2', { rd_month: null, rd_month_period: null }),
+      ],
+    }) // roster preflight
+    enqueue({ data: null }) // resolvePeriodStatusForDate: company_settings
+    enqueue({ data: null }) // resolvePeriodStatusForDate: fiscal_periods
+    enqueue({ data: { id: 'op-1' }, error: null }) // pending_operations insert
+
+    const result = (await bookSalaryRun.execute(
+      { salary_run_id: 'run-1' },
+      'company-1', 'user-1', supabase as never, { type: 'user' },
+    )) as { preview: Record<string, unknown> }
+
+    expect(result.preview).toMatchObject({
+      total_avgifter: 18852,
+      rd_deduction_amount: 6000,
+      avgifter_to_pay_amount: 12852,
+      warnings: ['emp-2 Test: Ingen har svarat om FoU-avdrag för 2026-06, så inget avdrag görs'],
+    })
+    // The rows are read with what the avdrag is worked out from.
+    const [columns] = findCall('salary_run_employees', 'select') as [string]
+    for (const column of ['avgifter_basis', 'avgifter_basis_override', 'avgifter_rate', 'removed_from_agi', 'rd_month_period', 'rd_deduction']) {
+      expect(columns).toContain(column)
+    }
   })
 
   // crm#1216: the verifikat credits the net pay to the bank on payment_date,
@@ -783,7 +870,7 @@ describe('gnubok_book_salary_run', () => {
 
   it('refuses a draft that was never calculated, the review step\'s rule, even with no employees', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
-    enqueue({ data: { ...RUN_ROW, status: 'draft', calculation_params: null } })
+    enqueue({ data: { ...RUN_ROW, status: 'draft', calculation_params: null, total_gross: 0, total_tax: 0, total_net: 0, total_avgifter: 0 } })
     enqueue({ data: [] })
 
     const error = (await bookSalaryRun
@@ -792,6 +879,20 @@ describe('gnubok_book_salary_run', () => {
 
     expect(error.code).toBe('SALARY_RUN_NOT_CALCULATED')
     expect(error.message).toContain('never been calculated')
+  })
+
+  it.each(['draft', 'review', 'approved', 'paid'])('refuses a run in %s with amounts and nobody on it, as the approved proposal would', async (status) => {
+    const db = createPayrollFakeDb({
+      salary_runs: [{ id: 'run-1', company_id: 'company-1', status, period_year: 2026, period_month: 6, payment_date: '2026-06-25', calculation_params: {}, total_vacation_accrual: 3600 }],
+      salary_run_employees: [],
+    })
+
+    const error = (await bookSalaryRun
+      .execute({ salary_run_id: 'run-1' }, 'company-1', 'user-1', db.supabase as never, { type: 'user' })
+      .catch((err: unknown) => err)) as Error & { code?: string }
+
+    expect(error.code).toBe('SALARY_RUN_AMOUNTS_WITHOUT_EMPLOYEES')
+    expect(db.queries.filter(({ op }) => op !== 'select')).toEqual([])
   })
 
   it('shows the approver the warnings the approval will record: bank details for a payout, missing email', async () => {
@@ -969,6 +1070,21 @@ describe('gnubok_create_employee', () => {
     expect(result.preview.regional_support).toBe(regional_support)
     const inserted = supabaseMock.inserts.pending_operations?.[0] as { params: Record<string, unknown> }
     expect(inserted.params.regional_support).toBe(regional_support)
+  })
+
+  it('stages an A1 certificate, and shows its dates to the approver', async () => {
+    const certificate = { foreign_social_insurance_from: '2026-12-01', foreign_social_insurance_to: '2027-11-30' }
+    const db = makeCapturingSupabase({
+      company_settings: { data: { entity_type: 'aktiebolag' } },
+      fiscal_periods: { data: null },
+      pending_operations: { data: { id: 'op-a1' }, error: null },
+    })
+    const staged = (await createEmployee.execute(
+      { ...validArgs, ...certificate }, 'company-1', 'user-1', db as never, { type: 'mcp_oauth' },
+    )) as { preview: Record<string, unknown> }
+    expect(staged.preview).toMatchObject(certificate)
+    const inserted = db.inserts.pending_operations?.[0] as { params: Record<string, unknown> }
+    expect(inserted.params).toMatchObject(certificate)
   })
 
   it('stages idrottsersättning for an ideell förening without a tax table, and shows it to the approver', async () => {

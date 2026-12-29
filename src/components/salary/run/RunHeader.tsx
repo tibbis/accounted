@@ -19,6 +19,7 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  DialogConsequence,
 } from '@/components/ui/dialog'
 import {
   DropdownMenu,
@@ -75,6 +76,9 @@ interface RunHeaderProps {
   onPreview: () => void
   onRevert: () => void
   onUnapprove: () => void
+  // Ångra betald: a paid run that nothing has booked, back to approved. Null
+  // when the run is paid through the bank: the server refuses it then.
+  onUnmarkPaid?: (() => void) | null
   // The ways the payslips can go out (lib/salary/payslips/channel-options.ts):
   // the email link, plus each digital mailbox the company sends through.
   // With a mailbox the send asks which first; email alone sends at once.
@@ -110,6 +114,7 @@ export function RunHeader({
   onPreview,
   onRevert,
   onUnapprove,
+  onUnmarkPaid,
   payslipChannels,
   onSendPayslips,
   onStartPayslipSend,
@@ -154,18 +159,23 @@ export function RunHeader({
   const showPreview = canWrite && (run.status === 'draft' || run.status === 'review')
   const showRevert = canWrite && run.status === 'review'
   const showUnapprove = canWrite && run.status === 'approved'
+  const showUnmarkPaid = canWrite && run.status === 'paid' && !!onUnmarkPaid
   const showDownloadPayslips = payslipsAvailable && canWrite
   const showDownloadAgi = canWrite && run.status === 'booked'
   // A read, so not gated on canWrite; approved is the first status whose pay counts.
   const showForaReport = !!onOpenForaReport && payslipsAvailable
   const showDelete = canWrite && run.status === 'draft'
-  const showCorrect = canWrite && run.status === 'booked'
+  // Its vouchers are reversed and no correction stands in their place: the
+  // draft was deleted. It can be corrected again (lib/salary/correct-run.ts).
+  const correctionGone = run.status === 'corrected' && run.corrected_by_run_id === null
+  const showCorrect = canWrite && (run.status === 'booked' || correctionGone)
   const hasMenu =
     showMarkPaid ||
     showPayslipSend ||
     showPreview ||
     showRevert ||
     showUnapprove ||
+    showUnmarkPaid ||
     showDownloadPayslips ||
     showDownloadAgi ||
     showForaReport ||
@@ -261,7 +271,7 @@ export function RunHeader({
       <Link
         key="corrects"
         href={`/salary/runs/${run.corrects_run_id}`}
-        className="underline underline-offset-2 hover:text-foreground"
+        className="underline underline-offset-[3px] hover:text-foreground"
       >
         {t('corrects_link', { period: periodLabel })}
       </Link>,
@@ -272,7 +282,7 @@ export function RunHeader({
       <Link
         key="corrected-by"
         href={`/salary/runs/${run.corrected_by_run_id}`}
-        className="underline underline-offset-2 hover:text-foreground"
+        className="underline underline-offset-[3px] hover:text-foreground"
       >
         {t('corrected_by_link')}
       </Link>,
@@ -381,7 +391,7 @@ export function RunHeader({
                     {t('action_fora_report', { period: formatAgiPeriodDashed(agiPeriod) })}
                   </DropdownMenuItem>
                 )}
-                {(showRevert || showUnapprove) && (
+                {(showRevert || showUnapprove || showUnmarkPaid) && (
                   <>
                     <DropdownMenuSeparator />
                     {showRevert && (
@@ -398,6 +408,15 @@ export function RunHeader({
                       <DropdownMenuItem onSelect={onUnapprove} disabled={busy}>
                         <ArrowLeftCircleIcon className="h-4 w-4" />
                         {t('action_unapprove')}
+                      </DropdownMenuItem>
+                    )}
+                    {/* Marking paid posts nothing: until the run is booked
+                        it can go back to approved. The API refuses once a
+                        verifikat or a bank payment of the run exists. */}
+                    {showUnmarkPaid && (
+                      <DropdownMenuItem onSelect={() => onUnmarkPaid?.()} disabled={busy}>
+                        <ArrowLeftCircleIcon className="h-4 w-4" />
+                        {t('action_unmark_paid')}
                       </DropdownMenuItem>
                     )}
                   </>
@@ -444,7 +463,7 @@ export function RunHeader({
                 <input
                   type="radio"
                   name="payslip-channel"
-                  className="mt-1"
+                  className="mt-1 h-4 w-4 shrink-0 accent-foreground"
                   checked={pickedChannel === channel}
                   onChange={() => setChannelChoice(channel)}
                 />
@@ -458,7 +477,8 @@ export function RunHeader({
             ))}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => onPayslipDialogOpenChange(false)}>
+            <DialogConsequence>{t('payslips_channel_consequence')}</DialogConsequence>
+            <Button variant="ghost" onClick={() => onPayslipDialogOpenChange(false)}>
               {t('payslips_channel_cancel')}
             </Button>
             <Button
@@ -480,7 +500,7 @@ export function RunHeader({
           <DialogHeader>
             <DialogTitle>{t('correct_dialog_title')}</DialogTitle>
             <DialogDescription className="space-y-3 pt-2 text-left">
-              <span className="block">{t('correct_dialog_body', { period: periodLabel })}</span>
+              <span className="block">{t(correctionGone ? 'correct_dialog_body_again' : 'correct_dialog_body', { period: periodLabel })}</span>
               {run.agi_generated_at && (
                 <span className="flex items-start gap-2 rounded-lg p-3 text-xs bg-control shadow-raised">
                   <ExclamationTriangleIcon className="h-3.5 w-3.5 mt-0.5 shrink-0" />
@@ -490,7 +510,7 @@ export function RunHeader({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setCorrectOpen(false)}>
+            <Button variant="ghost" onClick={() => setCorrectOpen(false)}>
               {t('correct_dialog_cancel')}
             </Button>
             <Button

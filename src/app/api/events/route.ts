@@ -31,7 +31,7 @@ const log = createLogger('api/events')
 
 /**
  * Scope that gates this endpoint. Declared in lib/auth/api-keys.ts as
- * "Polla händelseloggen (event_log) som webhook-fallback": the scope existed
+ * "Läsa händelseloggen (event_log), till exempel när webhooks inte fungerar": the scope existed
  * from day one but was never enforced here, so a key holding only
  * DEFAULT_SCOPES (the six read scopes a legacy null-scope key falls back to,
  * none of which is events:read) could still drain the whole event log.
@@ -212,7 +212,8 @@ export async function GET(request: Request) {
     if ('error' in authResult) {
       // validateApiKey returns 401 (bad/unknown/refresh token), 429 (rate
       // limit) or a coded refusal (a paused agent, a suspended service
-      // account): map them onto the canonical envelope, same as v1.
+      // account, a key that could not be checked): map them onto the
+      // canonical envelope, same as v1.
       return errorResponseFromCode(
         authResult.code ?? (authResult.status === 429 ? 'RATE_LIMITED' : 'UNAUTHORIZED'),
         log,

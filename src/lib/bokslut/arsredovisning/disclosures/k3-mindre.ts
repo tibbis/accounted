@@ -24,6 +24,7 @@ import { appliedReliefRules } from '@/lib/bokslut/k3-transition/transition'
 import type { K3TransitionForYear } from '@/lib/bokslut/k3-transition/transition-service'
 import { k3TransitionIssue } from '../eligibility'
 import { keyRatioDefinitions } from '../k3-key-ratios'
+import { REVALUATION_RESERVE_NOTE } from './revaluation-reserve'
 import type { ContractRevenueFacts, DisclosureFacts } from './facts'
 import type { DisclosureAnswer, DisclosureContext, DisclosureRequirement } from './types'
 
@@ -1097,20 +1098,32 @@ export const K3_MINDRE_REQUIREMENTS: readonly DisclosureRequirement[] = [
     missingMessage: 'Ange om väsentliga händelser har inträffat efter räkenskapsårets slut (ÅRL 5 kap. 22 §).',
   },
   {
-    id: 'not.uppskrivningsfond',
-    code: 'AR-K3-NOTE-REVALUATION-RESERVE',
-    title: 'Uppskrivningsfond',
-    concept: 'NotUppskrivningsfond',
-    sources: ['ÅRL 5 kap. 11 §', 'K3 6.3 kommentar'],
+    // The notes on anläggningstillgångar give the amounts; what
+    // the uppskrivning was used for is in no row, and an uppskrivning used
+    // for a fondemission never touches the uppskrivningsfond (ÅRL 4 kap. 6 §).
+    id: 'not.uppskrivningar',
+    code: 'AR-K3-NOTE-REVALUATION',
+    title: 'Uppskrivningar',
+    sources: ['ÅRL 5 kap. 8 §', 'ÅRL 4 kap. 6 §'],
     frameworks: K3,
     sizes: ALL_SIZES,
     placement: 'note',
     producer: 'typed',
     textLabel:
-      'Ange hur avsättningarna till fonden har behandlats skattemässigt, hur belopp som förts från fonden har använts, och det värde som skulle ha redovisats om tillgångarna inte hade skrivits upp.',
-    applicability: (ctx) => (ctx.facts.revaluationReserveChanged ? 'applies' : 'not_applicable'),
+      'Ange vad årets uppskrivningsbelopp har använts till (avsättning till uppskrivningsfonden eller ökning av aktiekapitalet) och hur mycket av det som är oavskrivet vid årets slut.',
+    applicability: (ctx) => (ctx.facts.revaluedInYear ? 'applies' : 'not_applicable'),
     render: (_ctx, answer) => text(answer),
-    missingMessage: 'Uppskrivningsfonden har ändrats: noten ska lämna sammanställningen i ÅRL 5 kap. 11 §.',
+    missingMessage:
+      'En anläggningstillgång har skrivits upp under året: ange vad uppskrivningsbeloppet har använts till och hur mycket av det som är oavskrivet (ÅRL 5 kap. 8 §).',
+  },
+  {
+    ...REVALUATION_RESERVE_NOTE,
+    code: 'AR-K3-NOTE-REVALUATION-RESERVE',
+    sources: ['ÅRL 5 kap. 11 §', 'K3 6.3 kommentar'],
+    frameworks: K3,
+    sizes: ALL_SIZES,
+    textLabel:
+      'Ange hur avsättningarna till fonden har behandlats skattemässigt, hur belopp som förts från fonden har använts, och det värde som skulle ha redovisats om tillgångarna inte hade skrivits upp.',
   },
   {
     id: 'not.verkligt_varde',

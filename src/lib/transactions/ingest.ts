@@ -1,5 +1,5 @@
 import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
-import type { SupabaseClient } from '@supabase/supabase-js'
+import type { PostgrestError, SupabaseClient } from '@supabase/supabase-js'
 import { resolveCompanyEntityType } from '@/lib/company/entity-type'
 import { refusedByCompanyContext } from '@/lib/company/company-context-refusal'
 import { evaluateMappingRules } from '@/lib/bookkeeping/mapping-engine'
@@ -36,6 +36,7 @@ import { physicalAccountKey, reenableIfUnused, resolveDefaultCashAccount, sameCa
 import type { Transaction, RawTransaction, IngestResult, IngestOptions, IngestSkipReason, IngestSkippedRow, SupplierInvoice, Currency, ExchangeRate } from '@/types'
 import { MATCHABLE_SUPPLIER_INVOICE_STATUSES } from '@/lib/bookkeeping/matchable-statuses'
 import { linkBasisColumns } from '@/lib/links/stamp'
+import { autoBookByRule, companyHasAutoRule, ruleAutopilotEnabled } from '@/lib/rules/autopilot'
 
 /**
  * Sentinel for a (date, öre) bucket whose incoming rows carry more than one
@@ -1163,6 +1164,25 @@ function isExternalIdConflict(error: { code?: string | null; message?: string | 
 }
 
 /**
+ * What insert_bank_transaction refuses about the bank route itself, before it
+ * reads the row: resolve_bank_ingest_route (the connection was replaced or
+ * ended, an account or its identity changed, the account no longer resolves
+ * to a cash account) and the route token check. The route is the same for
+ * every row of a batch, so one such refusal holds for all the rows after it.
+ */
+const BANK_ROUTE_REFUSALS: ReadonlySet<string> = new Set([
+  'BANK_INGEST_CONNECTION_CHANGED',
+  'BANK_INGEST_ACCOUNT_CHANGED',
+  'BANK_INGEST_ROUTE_UNRESOLVED',
+  'BANK_INGEST_IDENTITY_CHANGED',
+  'BANK_INGEST_ROUTE_CHANGED',
+])
+
+function isBankRouteRefusal(error: { code?: string | null; message?: string | null } | null): boolean {
+  return error?.code === 'PT409' && BANK_ROUTE_REFUSALS.has(error.message ?? '')
+}
+
+/**
  * Generic transaction ingestion pipeline.
  *
  * Handles:
@@ -1277,6 +1297,8 @@ export async function ingestTransactions(
   // were skipped; `hinted`: a weak hint, the next passes still ran; `failed`:
   // the pass threw and the batch went on.
   const passHits: Record<string, { explained: number; hinted: number; failed: number }> = {}
+  /** Whether the company has a rule on 'auto', read once per batch on the first row that asks. */
+  let hasAutoRule: Promise<boolean> | null = null
   const tallyPass = (pass: string, outcome: 'explained' | 'hinted' | 'failed') => {
     const hits = (passHits[pass] ??= { explained: 0, hinted: 0, failed: 0 })
     hits[outcome]++
@@ -1659,6 +1681,12 @@ export async function ingestTransactions(
     }
   }
 
+  // The bank route's own refusal, once the database gave one (isBankRouteRefusal):
+  // every row after it is counted as that error without asking again. A
+  // replaced connection otherwise cost one refused call per row, a thousand
+  // in twenty seconds for one sync.
+  let routeRefusal: PostgrestError | null = null
+
   for (let index = 0; index < rawTransactions.length; index++) {
     const raw = rawTransactions[index]
     // Normalize the source title once. Guarantees a non-empty, Swedish-first
@@ -1857,13 +1885,16 @@ export async function ingestTransactions(
         enriched_at: raw.is_enriched === true ? new Date().toISOString() : null,
     }
     const route = options?.bankRoute
-    const { data: newTransaction, error: insertError } = route
-      ? await supabase.rpc('insert_bank_transaction', {
-          p_company_id: companyId, p_user_id: userId, p_connection_id: route.connectionId,
-          p_account_uid: route.accountUid, p_currency: route.currency, p_route_token: route.token,
-          p_transaction: insertPayload,
-        })
-      : await supabase.from('transactions').insert(insertPayload).select().single()
+    const inserted: { data: Transaction | null; error: PostgrestError | null } = routeRefusal
+      ? { data: null, error: routeRefusal }
+      : route
+        ? await supabase.rpc('insert_bank_transaction', {
+            p_company_id: companyId, p_user_id: userId, p_connection_id: route.connectionId,
+            p_account_uid: route.accountUid, p_currency: route.currency, p_route_token: route.token,
+            p_transaction: insertPayload,
+          })
+        : await supabase.from('transactions').insert(insertPayload).select().single()
+    const { data: newTransaction, error: insertError } = inserted
 
     if (insertError || !newTransaction) {
       // Layer 1, settled by the unique index instead of the pre-fetch: another
@@ -1892,6 +1923,7 @@ export async function ingestTransactions(
         result.rows_left_at_company_switch = rawTransactions.length - index
         break
       }
+      if (route && insertError && isBankRouteRefusal(insertError)) routeRefusal = insertError
       result.errors++
       if (!result.first_error && insertError) {
         result.first_error = {
@@ -1929,6 +1961,23 @@ export async function ingestTransactions(
     // lib/composition/ingest-matchers.ts). A row one of them explains skips
     // the mapping engine.
     if (await matchers.match({ tx: newTransaction as Transaction, raw, reread: false })) continue
+
+    // 3b. A rule a person set to book on its own (the rules ladder's 'auto'),
+    // when it has earned it and the row looks like its earlier lines
+    // (lib/rules/autopilot.ts). Only a bank connection's sync: a file import
+    // or a hand-entered row is someone's own work. A row it does not book
+    // keeps the suggestion it gets today.
+    if (options?.bankRoute && !options.skipAutoCategorization && ruleAutopilotEnabled()) {
+      hasAutoRule ??= companyHasAutoRule(supabase, companyId)
+      if (await hasAutoRule) {
+        const byRule = await autoBookByRule(supabase, companyId, userId, newTransaction as Transaction, { log })
+        if (byRule.booked) {
+          result.auto_categorized++
+          tallyPass('rule-autopilot', 'explained')
+          continue
+        }
+      }
+    }
 
     // 4. Evaluate mapping rules for auto-categorization
     // Production-disabled: auto-booking only runs in local dev (and tests).

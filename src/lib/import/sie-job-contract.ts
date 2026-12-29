@@ -24,7 +24,12 @@ export const SIE_LIMITS = Object.freeze({
   voucherBytes: 8 * 1024 * 1024,
 })
 
-/** The source ordinals of the two entries a job writes after the file's vouchers. */
+/**
+ * The source ordinals of the two entries a job writes after the file's
+ * vouchers. A year that carries last year's balance forward has no IB entry,
+ * and its slot holds the booked difference from the file's #IB instead
+ * (source type 'import', sie-opening-difference.ts).
+ */
 export interface SIEFinalOrdinals { openingBalance: number; adjustment: number }
 
 const LEGACY_FINAL_ORDINALS: SIEFinalOrdinals = Object.freeze({ openingBalance: 50_000, adjustment: 50_001 })
@@ -217,16 +222,4 @@ export function* chunkSIEEntries<T extends { sourceId: string; lines: unknown[] 
     chunk.push(entry)
   }
   if (chunk.length) yield chunk
-}
-
-/** A response loss preserves the phase, including a partially completed undo. */
-export function resumedSIEState(phase: SIEJobPhase, done: number, total: number): SIEJobState {
-  if (phase === 'undo') return 'undoing'
-  if (phase === 'prepare') return 'preparing'
-  if (phase === 'finalize' || done === total) return 'finalizing'
-  return 'running'
-}
-
-export function sieRetryDelaySeconds(failures: number): number {
-  return Math.min(15 * 2 ** Math.min(Math.max(failures - 1, 0), 8), 3600)
 }

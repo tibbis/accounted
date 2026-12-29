@@ -15,6 +15,11 @@ import { getActor, type CommitActor } from '@/lib/bookkeeping/actor-context'
 
 // Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
 vi.mock('@/lib/invoices/unlinked-verifikat', () => ({ unlinkedVerifikatRefusal: vi.fn(async () => null) }))
+// The draft was not saved again in these tests: invoice-as-read.test.ts covers the check itself.
+vi.mock('@/lib/invoices/invoice-as-read', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/invoices/invoice-as-read')>()),
+  invoiceLinesAsRead: vi.fn(async () => true),
+}))
 
 const { supabase: mockSupabase, enqueue, reset, findCalls } = createQueuedMockSupabase()
 // The restore of an unbooked draft asks the books on the service role first.
@@ -101,8 +106,10 @@ const mockSendTrackedInvoiceEmail = vi.fn(async (input: {
   documentId: 'document-1',
 }))
 const mockReserveInvoiceDelivery = vi.fn().mockResolvedValue('delivery-1')
+const mockReleaseInvoiceDelivery = vi.fn()
 vi.mock('@/lib/invoices/invoice-deliveries', () => ({
   InvoiceDeliverySnapshotError: class InvoiceDeliverySnapshotError extends Error {},
+  releaseInvoiceDelivery: (...args: unknown[]) => mockReleaseInvoiceDelivery(...args),
   reserveInvoiceDelivery: (...args: unknown[]) => mockReserveInvoiceDelivery(...args),
   sendTrackedInvoiceEmail: (...args: unknown[]) => mockSendTrackedInvoiceEmail(...args as [never]),
 }))
@@ -156,10 +163,17 @@ vi.mock('@/lib/sandbox/guard', () => ({
   sandboxBlockedResponse: vi.fn(),
 }))
 
+// No rate to be had unless a test gives one: a foreign draft keeps the one it holds.
+const mockFetchExchangeRate = vi.fn()
+vi.mock('@/lib/currency/riksbanken', () => ({
+  fetchExchangeRate: (...args: unknown[]) => mockFetchExchangeRate(...args),
+}))
+
 // Every plan emails; the month's free emails are their own tests (lib/usage).
 const freeEmailLimitRefusal = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
 vi.mock('@/lib/usage/free-email', async () => ({ ...(await import('@/tests/free-email-fake')), freeEmailLimitRefusal }))
 
+import { bookingRowsMadeFrom } from '@/lib/invoices/invoice-as-read'
 import { POST } from '../route'
 
 describe('POST /api/invoices/[id]/send', () => {
@@ -438,6 +452,54 @@ describe('POST /api/invoices/[id]/send', () => {
     },
   )
 
+  it('sends and books a foreign draft saved without a rate at the one read now', async () => {
+    const atItsRate = { exchange_rate: 11.2465, exchange_rate_date: '2026-12-21', subtotal_sek: 112465, vat_amount_sek: 28116.25, total_sek: 140581.25 }
+    mockFetchExchangeRate.mockResolvedValueOnce({ currency: 'EUR', rate: 11.2465, date: '2026-12-21' })
+    mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-1' })
+    mockSendEmail.mockResolvedValue({ success: true, messageId: 'msg-1' })
+    enqueue({ data: makeInvoice({ ...invoice, currency: 'EUR', invoice_date: '2026-12-21' }), error: null })
+    enqueue({ data: { ...company, invoice_payment_accounts: { EUR: { iban: 'SE4550000000058398257466', bic: 'ESSESESS' } } }, error: null })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // the rate, on the draft
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip
+    enqueue({ data: null, error: null }) // journal_entry_id link
+
+    const response = await POST(createMockRequest('/api/invoices/inv-1/send', { method: 'POST' }), createMockRouteParams({ id: 'inv-1' }))
+
+    expect(response.status).toBe(200)
+    expect(findCalls('invoices', 'update')).toEqual([[atItsRate], [{ status: 'sent' }], [{ journal_entry_id: 'je-1' }]])
+    // The PDF the customer gets and the verifikat state the same kronor.
+    expect(vi.mocked(InvoicePDF).mock.calls.at(-1)![0].invoice).toMatchObject(atItsRate)
+    expect(mockCreateInvoiceJournalEntry.mock.calls[0]![3]).toMatchObject(atItsRate)
+  })
+
+  it('sends edited lines at the rate they were worked out at', async () => {
+    const draft = makeInvoice({
+      ...invoice,
+      currency: 'EUR',
+      invoice_date: '2026-12-21',
+      exchange_rate: 11.2235,
+      exchange_rate_date: '2026-12-18',
+      total_sek: 140293.75,
+    })
+    mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-1' })
+    mockSendEmail.mockResolvedValue({ success: true, messageId: 'msg-1' })
+    enqueue({ data: draft, error: null })
+    enqueue({ data: { ...company, invoice_payment_accounts: { EUR: { iban: 'SE4550000000058398257466', bic: 'ESSESESS' } } }, error: null })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip
+    enqueue({ data: null, error: null }) // journal_entry_id link
+
+    const lines = [
+      { account_number: '1510', debit_amount: 140293.75, credit_amount: 0 },
+      { account_number: '3041', debit_amount: 0, credit_amount: 140293.75 },
+    ]
+    const request = createMockRequest('/api/invoices/inv-1/send', { method: 'POST', body: { lines, made_from: bookingRowsMadeFrom(draft) } })
+    const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
+
+    expect(response.status).toBe(200)
+    expect(mockFetchExchangeRate).not.toHaveBeenCalled()
+    expect(findCalls('invoices', 'update')).toEqual([[{ status: 'sent' }], [{ journal_entry_id: 'je-1' }]])
+  })
+
   it('does not allocate a number or send when the registered company has no VAT number', async () => {
     enqueue({ data: makeInvoice({ ...invoice, invoice_number: null }), error: null })
     enqueue({ data: { ...company, vat_registered: true, vat_number: null }, error: null })
@@ -631,7 +693,7 @@ describe('POST /api/invoices/[id]/send', () => {
         cc: ['fixed-copy@test.se', 'case-owner@test.se'],
         bcc: ['fixed-archive@test.se', 'extra-archive@test.se'],
         // No company email and no configured reply address: the sender is
-        // the Reply-To, so "Svara direkt på detta mejl" actually works.
+        // the Reply-To, so "Svara direkt på det här mejlet" actually works.
         replyTo: 'test@test.se',
       }),
     )
@@ -776,9 +838,9 @@ describe('POST /api/invoices/[id]/send', () => {
   // year to create, the send passes it on, and nothing is emailed.
   it('answers 400 INVOICE_BOOK_NO_FISCAL_PERIOD, naming the date, for a credit note dated where no fiscal year exists', async () => {
     const noYearSv =
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
     const noYearEn =
-      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.'
+      'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.'
     const creditNote = makeInvoice({
       id: 'credit-1',
       invoice_number: 'KR-F-2024001',
@@ -1097,7 +1159,7 @@ describe('POST /api/invoices/[id]/send', () => {
     expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
     expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
     expect(body.error.message).toContain('fakturadatumet 2027-01-07')
-    expect(body.error.message).toContain('Inställningar → Bokföring → Räkenskapsår')
+    expect(body.error.message).toContain('Inställningar → Bokföring och skatt → Räkenskapsår')
     expect(body.error.message_en).toContain('the invoice date 2027-01-07')
     expect(mockSendEmail).not.toHaveBeenCalled()
     expect(findCalls('invoices', 'update')).toEqual([[{ status: 'sent' }], [{ status: 'draft' }]])
@@ -1383,8 +1445,47 @@ describe('POST /api/invoices/[id]/send', () => {
     expect(status).toBe(500)
     expect(body.error.code).toBe('INVOICE_SEND_SNAPSHOT_FAILED')
     expect(mockSupabase.rpc).not.toHaveBeenCalledWith('generate_invoice_number', expect.anything())
+    expect(mockReleaseInvoiceDelivery).not.toHaveBeenCalled()
     expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
     expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
+  it('gives the reservation back when the send stops before the email', async () => {
+    enqueue({ data: invoice, error: null })
+    enqueue({ data: company, error: null })
+    mockCreateInvoiceJournalEntry.mockResolvedValue({ id: 'je-1' })
+    enqueue({ data: [{ id: 'inv-1' }], error: null }) // status flip draft -> sent
+    enqueue({ data: null, error: null }) // journal_entry_id link
+    mockSendTrackedInvoiceEmail.mockRejectedValueOnce(new Error('the file could not be stored'))
+
+    const response = await POST(
+      createMockRequest('/api/invoices/inv-1/send', { method: 'POST' }),
+      createMockRouteParams({ id: 'inv-1' }),
+    )
+
+    expect(response.status).toBeGreaterThanOrEqual(400)
+    expect(mockSendTrackedInvoiceEmail).toHaveBeenCalledTimes(1)
+    expect(mockReleaseInvoiceDelivery).toHaveBeenCalledExactlyOnceWith({
+      companyId: 'company-1',
+      userId: 'user-1',
+      deliveryId: 'delivery-1',
+    })
+  })
+
+  it('gives the reservation back when a step after it throws', async () => {
+    enqueue({ data: invoice, error: null })
+    enqueue({ data: company, error: null })
+    // It has its number, so this is the render that makes the emailed PDF.
+    mockRenderToBuffer.mockRejectedValueOnce(new Error('PDF render exploded'))
+
+    const response = await POST(
+      createMockRequest('/api/invoices/inv-1/send', { method: 'POST' }),
+      createMockRouteParams({ id: 'inv-1' }),
+    )
+
+    expect(response.status).toBe(500)
+    expect(mockSendTrackedInvoiceEmail).not.toHaveBeenCalled()
+    expect(mockReleaseInvoiceDelivery).toHaveBeenCalledTimes(1)
   })
 
   it('emails the invoice\'s own attachments with the delivery (crm#1269)', async () => {
@@ -1411,6 +1512,8 @@ describe('POST /api/invoices/[id]/send', () => {
     expect(mockSendTrackedInvoiceEmail).toHaveBeenCalledWith(
       expect.objectContaining({ extraAttachments: [timeReport] }),
     )
+    // The email was captured: there is no reservation left to give back.
+    expect(mockReleaseInvoiceDelivery).not.toHaveBeenCalled()
     // Read before anything irreversible: the reservation (and the number
     // after it) come only once the files are in hand.
     expect(mockLoadInvoiceEmailAttachments.mock.invocationCallOrder[0]).toBeLessThan(
@@ -1470,6 +1573,29 @@ describe('POST /api/invoices/[id]/send', () => {
     expect(mockSendEmail).not.toHaveBeenCalled()
   })
 
+  it('returns 409 before anything is numbered, booked or sent when the lines were edited for the invoice as it was before a change', async () => {
+    enqueue({ data: invoice, error: null })
+    const request = createMockRequest('/api/invoices/inv-1/send', {
+      method: 'POST',
+      body: {
+        lines: [
+          { account_number: '1510', debit_amount: 12500, credit_amount: 0 },
+          { account_number: '3001', debit_amount: 0, credit_amount: 10000 },
+          { account_number: '2611', debit_amount: 0, credit_amount: 2500 },
+        ],
+        made_from: bookingRowsMadeFrom({ ...invoice, vat_treatment: 'reverse_charge' }),
+      },
+    })
+    const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(response)
+
+    expect(status).toBe(409)
+    expect(body.error.code).toBe('INVOICE_CHANGED_DURING_ISSUE')
+    expect(mockSupabase.rpc).not.toHaveBeenCalledWith('generate_invoice_number', expect.anything())
+    expect(mockCreateInvoiceJournalEntry).not.toHaveBeenCalled()
+    expect(mockSendEmail).not.toHaveBeenCalled()
+  })
+
   it('books user-edited lines verbatim and skips accrual schedules', async () => {
     enqueue({ data: invoice, error: null }) // fetch invoice
     enqueue({ data: company, error: null }) // settings
@@ -1485,7 +1611,7 @@ describe('POST /api/invoices/[id]/send', () => {
     ]
     const request = createMockRequest('/api/invoices/inv-1/send', {
       method: 'POST',
-      body: { lines },
+      body: { lines, made_from: bookingRowsMadeFrom(invoice) },
     })
     const response = await POST(request, createMockRouteParams({ id: 'inv-1' }))
     const { status, body } = await parseJsonResponse<{ success: boolean }>(response)

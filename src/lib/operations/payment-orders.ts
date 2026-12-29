@@ -44,6 +44,7 @@ import {
   type PersonApprovalOrderRow,
 } from '@/lib/payments/orders/person-approval'
 import { APPROVAL_NOTE_MAX_LENGTH, ApprovalNoteSchema } from '@/lib/payments/orders/approval-note'
+import { NO_ENDING, paymentOrderEndings, type PaymentOrderEnding } from '@/lib/payments/orders/order-ending'
 import { preparePaymentOrders } from '@/lib/payments/orders/prepare'
 import { prepareSkattekontoPaymentOrder } from '@/lib/payments/orders/prepare-skattekonto'
 import { refineSkattekontoSource, SKATTEKONTO_SOURCE_FIELDS, toSkattekontoSource } from '@/lib/payments/orders/skattekonto-sources'
@@ -141,6 +142,32 @@ export const OrderOut = z.object({
   signed_at: z.string().nullable(),
   executed_at: z.string().nullable(),
   cancelled_at: z.string().nullable(),
+  cancelled_by: z
+    .enum(['person', 'at_bank', 'accounted'])
+    .nullable()
+    .describe(
+      'On a cancelled order, who cancelled it. person: a user of the company asked for it, in Accounted or through an API key or agent; ' +
+        'provider_status CANC then only confirms the cancel. at_bank: the bank refused the payment (provider_error_code says why), or it was ' +
+        'closed at the bank, by the bank or by someone in the online bank, and not on a cancel made in Accounted. accounted: Accounted by itself ' +
+        '(invoice closed, draft replaced, salary run recalled, or a signing it stopped). null on other statuses, or when the history does not say or could not be read.',
+    ),
+  last_signing_failure: z
+    .object({
+      code: z
+        .string()
+        .describe(
+          'The bank\'s code, verbatim, or Accounted\'s own when the bank gave none. SCA_FAILED: the bank gave no reason code. ' +
+            'SIGNING_ABANDONED (Accounted): nobody finished the BankID. ORDER_MOVED_DURING_SIGNING_START (Accounted): a payment in the ' +
+            'signing changed while BankID started, so the signing was stopped.',
+        ),
+      at: z.string(),
+    })
+    .nullable()
+    .describe(
+      'The order\'s latest signing, when its BankID ended without a signature, or the bank refused to start it, and no new one is known to have started since. ' +
+        'On awaiting_second_signer it is the second signatory\'s: the first signature stands. null otherwise, also on a payment a person cancelled ' +
+        'before its BankID ended, when the end is not on record, and on an order the bank accepted, paid, rejected or failed.',
+    ),
   matched_at: z.string().nullable().describe('When the bank debit was matched to the invoice, which settles the order.'),
   created_at: z.string(),
   updated_at: z.string(),
@@ -233,8 +260,11 @@ function payeeLabel(row: OrderSelectRow): string {
   }
 }
 
-/** An order row (with or without its invoice join) in the door's shape. */
-export function toOrderOut(row: OrderSelectRow): OrderOutT {
+/**
+ * An order row (with or without its invoice join) in the door's shape.
+ * ending: what the order's history says (paymentOrderEndings); a new draft has none.
+ */
+export function toOrderOut(row: OrderSelectRow, ending: PaymentOrderEnding = NO_ENDING): OrderOutT {
   const invoice = row.supplier_invoice ?? null
   const supplier = invoice ? (Array.isArray(invoice.supplier) ? invoice.supplier[0] ?? null : invoice.supplier) : null
   const signing = Array.isArray(row.signing) ? (row.signing[0] ?? null) : (row.signing ?? null)
@@ -266,6 +296,8 @@ export function toOrderOut(row: OrderSelectRow): OrderOutT {
     signed_at: row.signed_at ?? null,
     executed_at: row.executed_at ?? null,
     cancelled_at: row.cancelled_at ?? null,
+    cancelled_by: ending.cancelled_by,
+    last_signing_failure: ending.last_signing_failure,
     matched_at: row.matched_at ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -276,6 +308,20 @@ export function toOrderOut(row: OrderSelectRow): OrderOutT {
           supplier_name: supplier?.name ?? null,
         }
       : null,
+  }
+}
+
+/**
+ * Who cancelled the orders and how their latest signings ended
+ * (paymentOrderEndings). Advisory: a failed read answers the orders without
+ * it, never no orders.
+ */
+async function orderEndingsOrNone(ctx: OperationContext, rows: readonly OrderSelectRow[]): Promise<Map<string, PaymentOrderEnding>> {
+  try {
+    return await paymentOrderEndings(ctx.supabase, ctx.companyId, rows)
+  } catch (err) {
+    ctx.log.warn('payment orders: history not read', { reason: (err as { message?: string })?.message })
+    return new Map()
   }
 }
 
@@ -311,6 +357,8 @@ const EXAMPLE_ORDER = {
   signed_at: null,
   executed_at: null,
   cancelled_at: null,
+  cancelled_by: null,
+  last_signing_failure: null,
   matched_at: null,
   created_at: '2026-10-10T09:00:00Z',
   updated_at: '2026-10-10T09:00:00Z',
@@ -353,6 +401,8 @@ export const paymentOrdersList = defineOperation({
       'An executed order stays open until its bank debit is matched to the invoice (matched_at); the invoice shows as unpaid until then.',
       'outcome_unknown true means the bank may hold the payment while its answer was lost: nobody should pay the invoice again; a person resolves it in Accounted.',
       'awaiting_signature with bank_confirming true is signed: the bank answers RCVD for a while after the BankID, and nothing waits for a person. submitted is unsigned, and the online bank does not show it.',
+      'provider_status CANC does not say who cancelled: a cancel made in Accounted ends there too. Read cancelled_by, and last_signing_failure for why a BankID ended unsigned.',
+      'cancelled_by at_bank does not say whether the bank or someone in the online bank cancelled it: ask before paying it again.',
     ],
     example: {
       response: { data: { payment_orders: [EXAMPLE_ORDER], next_cursor: null }, meta: META },
@@ -417,9 +467,11 @@ export const paymentOrdersList = defineOperation({
     if (error) return { ok: false, code: 'INTERNAL_ERROR', error }
     const rows = (data ?? []) as unknown as Array<OrderSelectRow & { created_at: string; id: string }>
     const nextCursor = nextCursorFromPage(rows, input.limit)
+    const page = rows.slice(0, input.limit)
+    const endings = await orderEndingsOrNone(ctx, page)
     return {
       ok: true,
-      data: { payment_orders: rows.slice(0, input.limit).map(toOrderOut), next_cursor: nextCursor },
+      data: { payment_orders: page.map((row) => toOrderOut(row, endings.get(row.id))), next_cursor: nextCursor },
     }
   },
 })
@@ -434,10 +486,15 @@ export const paymentOrdersGet = defineOperation({
     summary: 'Read one bank payment order.',
     description:
       'Returns the order with its payee (as the order carries it, with its check), reference, status, the bank\'s own status and ' +
-      'error code, its timestamps and the supplier invoice it pays.',
+      'error code, its timestamps, who cancelled it (cancelled_by), how its latest BankID ended unsigned (last_signing_failure) ' +
+      'and the supplier invoice it pays.',
     useWhen: 'Checking where one payment stands.',
     doNotUseFor: 'Several orders at once (GET /payment-orders).',
-    pitfalls: ['An order of another company answers 404, like one that does not exist.'],
+    pitfalls: [
+      'An order of another company answers 404, like one that does not exist.',
+      'provider_status CANC does not say who cancelled: a cancel made in Accounted ends there too. Read cancelled_by.',
+      'cancelled_by at_bank does not say whether the bank or someone in the online bank cancelled it: ask before paying it again.',
+    ],
     example: { response: { data: EXAMPLE_ORDER, meta: META } },
   },
   input: z.object({ payment_order_id: ORDER_ID }),
@@ -452,7 +509,7 @@ export const paymentOrdersGet = defineOperation({
     name: 'gnubok_get_payment_order',
     title: 'Get Payment Order',
     description:
-      'Read one bank payment by payment_order_id: payee as the order carries it (with its check), reference, status, the bank\'s own status and error code, timestamps and the supplier invoice it pays. Several at once: gnubok_list_payment_orders.',
+      'Read one bank payment by payment_order_id: payee (with its check), reference, status, the bank\'s own status and error code, timestamps, who cancelled it (cancelled_by), why its last BankID ended unsigned, and the invoice it pays. Several at once: gnubok_list_payment_orders.',
     keywords: ['bankbetalning', 'en betalning', 'betalstatus', 'betalningsuppdrag', 'var är betalningen'],
   },
   run: async (ctx, { payment_order_id }) => {
@@ -464,7 +521,9 @@ export const paymentOrdersGet = defineOperation({
       .maybeSingle()
     if (error) return { ok: false, code: 'INTERNAL_ERROR', error }
     if (!data) return { ok: false, code: 'PAYMENT_ORDER_NOT_FOUND' }
-    return { ok: true, data: toOrderOut(data as unknown as OrderSelectRow) }
+    const row = data as unknown as OrderSelectRow
+    const endings = await orderEndingsOrNone(ctx, [row])
+    return { ok: true, data: toOrderOut(row, endings.get(row.id)) }
   },
 })
 
@@ -482,6 +541,7 @@ const SKIP_REASON = z
     'payee_invalid',
     'reference_missing',
     'attest_required',
+    'payment_already_booked',
     'payee_unconfirmed',
     'payee_rejected',
     'not_found',
@@ -502,7 +562,8 @@ const SKIP_REASON = z
       'foreign IBAN, the BIC, the bank name or a whole postal address); abroad_over_reporting_limit (a payment abroad above 150 000 kr, paid in ' +
       'the online bank); abroad_rate_missing (the invoice has no exchange rate); payee_missing / payee_invalid ' +
       '(the supplier card has no valid bankgiro, plusgiro or clearing + account); reference_missing; attest_required (the attest policy requires ' +
-      'attest and it has not been given); payee_unconfirmed / payee_rejected (the invoice states bank details the supplier card lacks, not ' +
+      'attest and it has not been given); payment_already_booked (the books hold a payment verifikat the invoice does not name: link or reverse ' +
+      'it first); payee_unconfirmed / payee_rejected (the invoice states bank details the supplier card lacks, not ' +
       'approved or rejected by a person: gnubok_confirm_supplier_payee stages the approval); not_found; in_payment_file (sits in an active ' +
       'betalfil: cancel it first); already_in_payment (an open bank payment covers the invoice); at_payment_provider (handed over to a connected ' +
       'payment provider to be paid there: a person takes it back first); plusgiro_account_required (Nordea takes ' +
@@ -680,7 +741,8 @@ export const paymentOrdersPrepare = defineOperation({
       'changed accounts need that person\'s confirmation at approval. Invoices that cannot be paid are skipped with a reason; the ' +
       'request fails only when nothing is payable. Dry-runnable: ?dry_run=true answers the lines without creating anything; each ' +
       'line carries document: what the invoice document states (document_id, the account and the OCR read off it, its total and due ' +
-      'date) and checks (same, differs or missing) for the account and the reference against what would be paid. ' +
+      'date) and checks (same, differs or missing) for the account and the reference against what would be paid; and looks_paid: the ' +
+      'open bank transactions the invoice looks paid by already (transaction_id, date, text), empty when there are none. ' +
       'With skattekonto instead of supplier_invoice_ids it creates one draft payment in to the skattekonto: Skatteverket\'s bankgiro ' +
       '5050-1055 with the company\'s OCR number (set by Accounted, never typed). skattekonto.source names what it pays: next_charge ' +
       '(default: a skattekonto that has stood below zero for three banking days, else what it lacks for its next charge, less payments ' +
@@ -704,6 +766,7 @@ export const paymentOrdersPrepare = defineOperation({
       'PAYMENT_DATE_TOO_FAR_AHEAD: execution_date, or the day before the skattekonto due date, is more than twelve months ahead, which the bank refuses; details.latest_execution_date is the last day it takes. Nothing is created and the day is never moved: prepare that payment when its day is nearer. An invoice whose own due date is that far ahead is skipped (payment_date_too_far_ahead).',
       'PAYMENT_ORDERS_INELIGIBLE: no invoice in the selection is payable; details.skipped names each reason.',
       'An invoice already in an open bank payment or an active betalfil is skipped (already_in_payment, in_payment_file), never paid twice.',
+      'looks_paid on a dry run line names the open bank transactions of exactly the amount, dated on or after the invoice date and matched to no invoice (at most three): the invoice may have been paid outside Accounted already. Tell the person their dates and texts before they sign. When one is the payment, match it to the invoice (POST /transactions/{id}/match-supplier-invoice) instead of paying again. A warning: the payment can be made all the same.',
       'use_stated_payee_for pays the account the invoice states instead of the supplier card for the listed invoices; the database then marks the order\'s payee changed and a person confirms it at approval.',
       'SEK invoices; another currency only where availability says cross_border (paid abroad from the SEK account under the bank\'s exchange quote, one payment per BankID); at most 100 invoices per call; execution_date may not be in the past.',
       'Send supplier_invoice_ids or skattekonto, never both.',
@@ -789,8 +852,8 @@ export const paymentOrdersPrepare = defineOperation({
     title: 'Prepare Bank Payments',
     description:
       'Stage draft bank payments for supplier invoices, or one payment in to the skattekonto (moms or AGI after filing, or any ' +
-      'sum). Nothing reaches the bank: drafts are approved (gnubok_approve_payment_orders, or a person on Betalningar) ' +
-      'and a person signs with BankID.',
+      'sum). Nothing reaches the bank until approved (gnubok_approve_payment_orders, or Betalningar) and signed with BankID. ' +
+      'looks_paid: a bank row may have paid it.',
     keywords: [
       'betala via banken',
       'bankbetalning',
@@ -1129,8 +1192,8 @@ function agentApprovalRefusal(ids: readonly string[], rows: readonly AgentApprov
  * staging pins each order's amount, currency, paying account and day, and the
  * banking day the preview showed (pinParams), and the commit refuses an order
  * that changed since, such as a skattekonto order another due amount was
- * added to, or one approved a banking day later than staged, which would pay
- * on another day than the one shown. Nothing reaches the bank:
+ * added to, or a skattekonto order approved a banking day later than staged,
+ * which may pay after its due date (changedSinceStaged). Nothing reaches the bank:
  * a person still signs with BankID, on Betalningar or through
  * gnubok_request_payment_signature.
  */
@@ -1158,8 +1221,8 @@ export const paymentOrdersAttest = defineOperation({
       'skattekonto. A new or changed account, or an employee account no salary was paid to yet, is refused: stage ' +
       'gnubok_request_payment_approval for those, one proposal per account, which only a person approves, with their own BankID or in Accounted. Approving the ' +
       'proposal checks each payment again: one that is no ' +
-      'longer a draft, whose amount, currency, paying account or day changed after staging, or that would get another banking ' +
-      'day than the preview\'s execution_date (approved a banking day later than staged) is refused. ' +
+      'longer a draft, or whose amount, currency, paying account or day changed after staging, is refused. Approved a banking day ' +
+      'later than staged, a payment gets the next banking day; one in to the skattekonto is refused then, as it may be late. ' +
       'Approved, the orders wait for a BankID signing; a person takes an approval back on Betalningar. ' +
       'When the approval relays one made in your own system, name that person in approval_note: it is kept in each payment\'s history.',
     useWhen:
@@ -1170,7 +1233,7 @@ export const paymentOrdersAttest = defineOperation({
     pitfalls: [
       'PAYMENT_ORDERS_PAYEE_CONFIRMATION_REQUIRED: details.orders lists the payments to an account no person has confirmed and details.accounts groups them by account; stage gnubok_request_payment_approval once per account (a person approves each with BankID, or on Betalningar: details.approve_in_app) and the rest here without them.',
       'PAYMENT_ORDERS_WRONG_STATUS: an order is no longer a draft (details.orders); read the orders again.',
-      'PAYMENT_ORDERS_CHANGED_SINCE_STAGED: a payment changed after staging, such as a skattekonto payment another due amount was added to, or approving it now would give it another banking day than the preview showed (details.orders shows each as it is now, its execution_date now and the staged_execution_date shown); read the orders again and stage a new approval.',
+      'PAYMENT_ORDERS_CHANGED_SINCE_STAGED: a payment changed after staging, such as a skattekonto payment another due amount was added to, or a skattekonto payment would get another banking day than the preview showed if approved now (details.orders shows each as it is now, its execution_date now and the staged_execution_date shown); read the orders again and stage a new approval.',
       'SKATTEKONTO_PAYMENT_DAY_TAKEN: a skattekonto draft whose day passed would move onto a day that already has an open skattekonto payment; cancel it and prepare it again.',
     ],
     example: {
@@ -1256,7 +1319,7 @@ export const paymentOrdersAttest = defineOperation({
       const rows = (data ?? []) as unknown as OrderSelectRow[]
       const refusal = agentApprovalRefusal(ids, rows)
       if (refusal) return refusal
-      const orders = rows.map(toOrderOut)
+      const orders = rows.map((row) => toOrderOut(row))
       const currencies = new Set(orders.map((o) => o.currency))
       const today = todayIsoStockholm()
       return {
@@ -1407,9 +1470,8 @@ export const paymentOrdersRequestApproval = defineOperation({
       'through the answer\'s bankid_approval.url (no Accounted login needed), or in Accounted. They see each payment with the ' +
       'payee, the account, the amount, the day and the paying account before they approve, and approving confirms the account. ' +
       'An employee\'s account shows in full only in Accounted, to someone who may approve; the link shows its clearing number ' +
-      'and last four digits, as Betalningar does. A payment that is no longer a draft, that changed after staging, or that ' +
-      'would get another banking day than the preview\'s execution_date (approved a banking day later than staged) is ' +
-      'refused. Approved, the payments wait for a BankID signing.',
+      'and last four digits, as Betalningar does. A payment that is no longer a draft, or that changed after staging, is ' +
+      'refused; one approved after its day has passed gets the next banking day. Approved, the payments wait for a BankID signing.',
     useWhen:
       'gnubok_approve_payment_orders answered PAYMENT_ORDERS_PAYEE_CONFIRMATION_REQUIRED for drafts the user wants paid: stage this ' +
       'once per account in its details.accounts and hand the person who approves payments each bankid_approval.url, for example in ' +
@@ -1423,7 +1485,7 @@ export const paymentOrdersRequestApproval = defineOperation({
       `At most ${PERSON_PAYMENT_APPROVAL_MAX_ORDERS} payments to the account per proposal, so the BankID app shows every payment the person signs for; stage another proposal for more.`,
       'PAYMENT_ORDERS_NO_PERSON_NEEDED: an order goes to an account paid before or in to the skattekonto (details.orders); stage those with gnubok_approve_payment_orders.',
       'PAYMENT_ORDERS_WRONG_STATUS: an order is no longer a draft (details.orders); read the orders again.',
-      'PAYMENT_ORDERS_CHANGED_SINCE_STAGED: a payment changed after staging, or approving it now would give it another banking day than the preview showed (details.orders shows each as it is now, its execution_date now and the staged_execution_date shown); read the orders again and stage a new proposal.',
+      'PAYMENT_ORDERS_CHANGED_SINCE_STAGED: a payment changed after staging: its amount, account, day, invoice or payee (details.orders shows each as it is now); read the orders again and stage a new proposal.',
       'A new or changed account is how invoice fraud gets paid: the person checks each account with the payee on a channel they already know, never through the invoice or the e-mail it came with.',
     ],
     example: {
@@ -1788,7 +1850,7 @@ export const paymentsUsage = defineOperation({
       'sent it to the provider, not the month it was drafted. included_payments is what the month includes (10 unless raised ' +
       'for the company) and cap_payments the hard stop: the same number, or a higher safety ceiling once billed_above_included ' +
       'is true and payments above what is included cost unit_price_ore each, billed in arrears. extra_offered says that charge ' +
-      'is on offer: a person opens it under Settings → Connections → Bank payments (Fler betalningar), at the price stated there; an agent cannot. byra_name is there when a byrå pays for the company, and then only the byrå\'s own people open it. subscription_required says ' +
+      'is on offer: a person opens it under Settings → Sources → Bank payments (Fler betalningar), at the price stated there; an agent cannot. byra_name is there when a byrå pays for the company, and then only the byrå\'s own people open it. subscription_required says ' +
       'it would be, but the company has no subscription of its own (a trial or a free period) and stops at what is included until a ' +
       'person starts one under Settings → Company → Subscription. subscription_starting says the company has one, started during the trial, and ' +
       'stops at what is included until its first charge at the end of the trial; nothing is to be started. remaining_payments is what the ' +
@@ -1798,7 +1860,7 @@ export const paymentsUsage = defineOperation({
     useWhen: 'Before a batch of bank payments, to see how many the month still takes.',
     doNotUseFor: 'Payment files (pain.001): they are not bank payments and are neither counted nor capped.',
     pitfalls: [
-      'A person opens more under Settings, Connections, Bank payments; no API raises the cap or opens the charge.',
+      'A person opens more under Settings, Sources, Bank payments; no API raises the cap or opens the charge.',
       'extra_payments counts payments above what is included: billed when billed_above_included, otherwise non-zero only when two signings raced past the cap or the cap was lowered mid-month. The counter is read from the orders, never edited.',
     ],
     example: {

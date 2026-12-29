@@ -8,6 +8,7 @@ import { EllipsisHorizontalIcon, ShoppingCartIcon } from '@/components/icons'
 import { PageHeader } from '@/components/ui/page-header'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { BulkSelectionBar } from '@/components/ui/bulk-selection-bar'
 import {
   DropdownMenu,
@@ -24,6 +25,7 @@ import { ContextPicker } from '@/components/common/ContextPicker'
 import { TH_CLASS, TD_CLASS, RowSelectCheckbox, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
 import { useBulkSelection } from '@/lib/hooks/use-bulk-selection'
 import { cn, formatDate, formatRowAmount } from '@/lib/utils'
+import { BUTTON_LABEL_CLASS } from '@/components/transactions/list-widths'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { getCountryName } from '@/lib/vat/country-codes'
@@ -38,7 +40,7 @@ import {
 import { ENABLED_EXTENSION_IDS } from '@/lib/extensions/_generated/enabled-extensions'
 import type { WebshopOrder, WebshopStoreSettings } from '@/types'
 
-/** What "Anslut webshop" connects, by its logos: the shop platforms whose extension is on. */
+/** What "Anslut webbutik" connects, by its logos: the shop platforms whose extension is on. */
 const SHOP_LOGOS = [
   { extension: 'shopify', src: '/logos/shopify-logo.svg', height: 24 },
   { extension: 'woocommerce', src: '/logos/woocommerce-logo.svg', height: 24 },
@@ -66,7 +68,7 @@ type OrderListRow = WebshopOrder & { booking_released?: boolean }
 /**
  * Where a row's verifikat leaves it. A storno releases the order from the
  * verifikat it names (booking_released, isWebshopBookingReleased): it is not
- * booked and books again with Bokför, while Skapa faktura, Skapa
+ * booked and books again with Granska och bokför, while Skapa faktura, Skapa
  * kontantfaktura, the mark and the void (isVoidable) stay closed as long as it
  * names one, since deleting the storno posts that verifikat again.
  */
@@ -78,13 +80,13 @@ function bookingOf(order: OrderListRow): { booked: boolean; namesVerifikat: bool
 }
 
 /**
- * A row can join the booking sweep exactly when its single-row Bokför button
- * would render: unbooked, uninvoiced, not marked as booked outside the
+ * A row can join the booking sweep exactly when its own Granska och bokför
+ * button would render: unbooked, uninvoiced, not marked as booked outside the
  * integration, and either a refund or a paid order. Legacy-overlap rows stay
  * selectable on purpose: the server guard decides and the per-order failure
  * report explains (no dead-end soft guard). An order the store cancelled
  * without a refund is left out: the sweep refuses it, and its row offers
- * Markera som makulerad instead (Bokför sits in its menu). A hidden row
+ * Markera som makulerad instead (booking it sits in its menu). A hidden row
  * (Dölj) books nothing until it is shown again.
  */
 function isBulkBookable(order: OrderListRow, canWrite: boolean): boolean {
@@ -140,6 +142,7 @@ function tabQuery(tab: StatusTab): string {
 export default function OrdersPage() {
   const t = useTranslations('webshop_orders')
   const tCommon = useTranslations('common')
+  const tNav = useTranslations('nav')
   const errorLocale = useLocale() as ErrorLocale
   const { canWrite } = useCanWrite()
   const { toast } = useToast()
@@ -209,6 +212,8 @@ export default function OrdersPage() {
   }, [load])
   // The list the page shows now: an action that finishes after a filter
   // change refreshes the new filter, not the one it started under.
+  // An order action that failed says so in a row under the order (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   const loadRef = useRef(load)
   useEffect(() => {
     loadRef.current = load
@@ -242,35 +247,29 @@ export default function OrdersPage() {
   // objects were created, so this simply returns the row to the to-book list.
   const unmarkOrder = useCallback(
     async (order: WebshopOrder) => {
+      clearRowFailure()
       try {
         const res = await fetch(`/api/webshop-orders/${order.id}/mark-booked`, {
           method: 'DELETE',
         })
         const json = await res.json()
         if (!res.ok || json.error) {
-          toast({
-            title: t('unmark_failed'),
-            description: getErrorMessage(json, {
-              context: 'transaction',
-              statusCode: res.status,
-              locale: errorLocale,
-            }),
-            variant: 'destructive',
-          })
+          failRow(order.id, `${t('unmark_failed')}: ${getErrorMessage(json, { context: 'transaction', statusCode: res.status, locale: errorLocale })}`)
           return
         }
         void loadRef.current()
       } catch {
-        toast({ title: t('unmark_failed'), variant: 'destructive' })
+        failRow(order.id, t('unmark_failed'))
       }
     },
-    [t, toast, errorLocale],
+    [t, errorLocale, failRow, clearRowFailure],
   )
 
   // Markera som makulerad: an order the store cancelled leaves Att bokföra
   // without a verifikat. Undone like the booked mark (unmarkOrder).
   const voidOrder = useCallback(
     async (order: WebshopOrder) => {
+      clearRowFailure()
       try {
         const res = await fetch(`/api/webshop-orders/${order.id}/mark-booked`, {
           method: 'POST',
@@ -279,30 +278,23 @@ export default function OrdersPage() {
         })
         const json = await res.json().catch(() => null)
         if (!res.ok || json?.error) {
-          toast({
-            title: t('void_failed'),
-            description: getErrorMessage(json, {
-              context: 'transaction',
-              statusCode: res.status,
-              locale: errorLocale,
-            }),
-            variant: 'destructive',
-          })
+          failRow(order.id, `${t('void_failed')}: ${getErrorMessage(json, { context: 'transaction', statusCode: res.status, locale: errorLocale })}`)
           return
         }
         toast({ title: t('void_done', { number: order.order_number }) })
         void loadRef.current()
       } catch {
-        toast({ title: t('void_failed'), variant: 'destructive' })
+        failRow(order.id, t('void_failed'))
       }
     },
-    [t, toast, errorLocale],
+    [t, toast, errorLocale, failRow, clearRowFailure],
   )
 
   // Dölj and Visa igen: one write, answered false after its failure toast.
   const writeHidden = useCallback(
     async (order: WebshopOrder, hidden: boolean): Promise<boolean> => {
       const failedTitle = hidden ? t('hide_failed') : t('unhide_failed')
+      clearRowFailure()
       try {
         const res = await fetch(`/api/webshop-orders/${order.id}/hidden`, {
           method: 'PUT',
@@ -311,24 +303,16 @@ export default function OrdersPage() {
         })
         const json = await res.json().catch(() => null)
         if (!res.ok || json?.error) {
-          toast({
-            title: failedTitle,
-            description: getErrorMessage(json, {
-              context: 'transaction',
-              statusCode: res.status,
-              locale: errorLocale,
-            }),
-            variant: 'destructive',
-          })
+          failRow(order.id, `${failedTitle}: ${getErrorMessage(json, { context: 'transaction', statusCode: res.status, locale: errorLocale })}`)
           return false
         }
         return true
       } catch {
-        toast({ title: failedTitle, variant: 'destructive' })
+        failRow(order.id, failedTitle)
         return false
       }
     },
-    [t, toast, errorLocale],
+    [t, errorLocale, failRow, clearRowFailure],
   )
 
   // Dölj: an order that is never booked (a test order, one the customer
@@ -365,31 +349,24 @@ export default function OrdersPage() {
   // one answers already_attached and nothing is filed twice.
   const createUnderlag = useCallback(
     async (order: WebshopOrder) => {
+      clearRowFailure()
       try {
         const res = await fetch(`/api/webshop-orders/${order.id}/underlag`, { method: 'POST' })
         const json = (await res.json().catch(() => null)) as {
           data?: { already_attached: boolean }
         } | null
         if (!res.ok || !json?.data) {
-          toast({
-            title: t('underlag_create_failed'),
-            description: getErrorMessage(json, {
-              context: 'transaction',
-              statusCode: res.status,
-              locale: errorLocale,
-            }),
-            variant: 'destructive',
-          })
+          failRow(order.id, `${t('underlag_create_failed')}: ${getErrorMessage(json, { context: 'transaction', statusCode: res.status, locale: errorLocale })}`)
           return
         }
         toast({
           title: json.data.already_attached ? t('underlag_already_attached') : t('underlag_attached'),
         })
       } catch {
-        toast({ title: t('underlag_create_failed'), variant: 'destructive' })
+        failRow(order.id, t('underlag_create_failed'))
       }
     },
-    [t, toast, errorLocale],
+    [t, toast, errorLocale, failRow, clearRowFailure],
   )
 
   // Every row a bulk action takes can be selected, and each action acts on
@@ -416,7 +393,7 @@ export default function OrdersPage() {
 
   return (
     <div className="space-y-8">
-      <PageHeader title={t('title')} />
+      <PageHeader title={tNav('webshop_orders')} />
 
       {/* Toolbar: the status views live behind one filter chip, like the
           invoice lists; the store scope sits far right and only when there
@@ -512,7 +489,7 @@ export default function OrdersPage() {
               scroller reaches exactly the panel padding. The scroller clips
               whatever hangs outside the table, so the selection checkbox
               has a column of its own (transactions-page pattern). */}
-          <div className="-mx-4 overflow-x-auto px-2 md:-mx-6 md:px-4">
+          <div className="@container -mx-4 overflow-x-auto px-2 md:-mx-6 md:px-4">
           <table className="w-full border-collapse text-[13px]">
             <thead>
               <tr>
@@ -553,6 +530,7 @@ export default function OrdersPage() {
                   onShow={() => void setOrderHidden(order, false)}
                   onUnmark={() => void unmarkOrder(order)}
                   onCreateUnderlag={() => void createUnderlag(order)}
+                  failure={failureFor(order.id)}
                   t={t}
                 />
               ))}
@@ -669,6 +647,7 @@ function OrderRow({
   onShow,
   onUnmark,
   onCreateUnderlag,
+  failure,
   t,
 }: {
   order: OrderListRow
@@ -686,6 +665,8 @@ function OrderRow({
   onShow: () => void
   onUnmark: () => void
   onCreateUnderlag: () => void
+  /** Why this order's last action failed, said in a row under it (RowFailure). */
+  failure: string | null
   t: ReturnType<typeof useTranslations<'webshop_orders'>>
 }) {
   const locale = useLocale() === 'en' ? 'en' : 'sv'
@@ -715,7 +696,7 @@ function OrderRow({
   // being marked as booked.
   const hideable = canWrite && isHideable(order)
   // The store cancelled the order and refunded nothing: Markera som
-  // makulerad holds the button, and Bokför and Skapa faktura move to the
+  // makulerad holds the button, and booking it and Skapa faktura move to the
   // menu (the status says Avbruten, so booking it is the exception).
   const voidable = canWrite && !hidden && isVoidable(order)
   const primary =
@@ -729,7 +710,7 @@ function OrderRow({
             ? 'invoice'
             : null
   // Whatever does not hold the button is offered in the menu: Skapa faktura
-  // on a paid order (Bokför holds it), both on a voidable one.
+  // on a paid order (booking holds it), both on a voidable one.
   const bookViaMenu = bookable && primary !== 'book'
   const invoiceViaMenu = invoiceable && primary !== 'invoice'
   // Skapa kontantfaktura (crm#2322): only for an order the customer has paid
@@ -737,6 +718,7 @@ function OrderRow({
   const cashInvoiceable = invoiceable && order.is_paid
 
   return (
+    <>
     <tr
       className={cn(
         'group transition-colors duration-150 hover:bg-secondary/35',
@@ -792,7 +774,7 @@ function OrderRow({
         }
       >
         {order.customer_company || order.customer_name || (
-          <span className="text-muted-foreground">{'–'}</span>
+          <span className="text-muted-foreground">{'-'}</span>
         )}
       </td>
       {/* ISO code in the cell, the country name in the native tooltip. For
@@ -813,12 +795,12 @@ function OrderRow({
       <td className={cn(TD_CLASS, 'whitespace-nowrap')}>
         <OrderStatus order={order} t={t} />
       </td>
-      {/* One action per row: Bokför when the money event is bookable, else
-          Skapa faktura for unpaid invoice-flow orders. Two buttons side by
+      {/* One action per row: Granska och bokför when the money event is bookable,
+          else Skapa faktura for unpaid invoice-flow orders. Two buttons side by
           side pushed the table past the panel width and the overflow clip
           swallowed single-button cells. A paid order can still go the
           invoice route (a kontantfaktura for the customer, a kundfaktura
-          settled by the same money), so when Bokför takes the button slot,
+          settled by the same money), so when booking takes the button slot,
           Skapa faktura moves into the overflow menu instead of vanishing. */}
       <td className={cn(TD_CLASS, 'whitespace-nowrap text-right')}>
         <div className="flex items-center justify-end gap-1">
@@ -835,7 +817,9 @@ function OrderRow({
             </Button>
           ) : primary === 'book' ? (
             <Button variant="outline" className={HOVER_REVEAL_CLASS} onClick={onBook}>
-              {t('action_book')}
+              {/* It opens the verifikat to look through, so never a bare Bokför. */}
+              <span className={BUTTON_LABEL_CLASS.normal.short}>{t('action_review')}</span>
+              <span className={BUTTON_LABEL_CLASS.normal.whole}>{t('action_review_and_book')}</span>
             </Button>
           ) : primary === 'invoice' ? (
             <Button variant="outline" className={HOVER_REVEAL_CLASS} onClick={onInvoice}>
@@ -858,7 +842,7 @@ function OrderRow({
               <DropdownMenuContent align="end">
                 {bookViaMenu && (
                   <DropdownMenuItem onSelect={onBook}>
-                    {t('action_book')}
+                    {t('action_review_and_book')}
                   </DropdownMenuItem>
                 )}
                 {invoiceViaMenu && (
@@ -909,6 +893,14 @@ function OrderRow({
         </div>
       </td>
     </tr>
+    {failure && (
+      <tr>
+        <td colSpan={multiStore ? 10 : 9} className="px-4 pb-2">
+          <RowFailure>{failure}</RowFailure>
+        </td>
+      </tr>
+    )}
+    </>
   )
 }
 
@@ -939,7 +931,7 @@ function OrderStatus({
       return order.manually_booked_journal_entry_id ? (
         <Link
           href={`/bookkeeping/${order.manually_booked_journal_entry_id}`}
-          className="text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-4 hover:text-foreground"
+          className="text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-[3px] hover:text-foreground"
         >
           {t('status_marked_booked')}
         </Link>
@@ -967,7 +959,7 @@ function OrderStatus({
       return (
         <Link
           href={`/invoices/${order.invoice_id}`}
-          className="text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-4 hover:text-foreground"
+          className="text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-[3px] hover:text-foreground"
         >
           {t('status_invoiced')}
         </Link>

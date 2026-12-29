@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
 import {
+  correctedChainOf,
   correctedOriginalOf,
+  correctedVouchersOf,
   correctionChainDepth,
   CORRECTION_CHAIN_GUARD_DEPTH,
   liveEntryOf,
@@ -147,16 +149,45 @@ describe('correctionChainDepth', () => {
   })
 })
 
-describe('correctedOriginalOf', () => {
-  function sourced(
-    id: string,
-    links: { correction_of_id?: string | null; reverses_id?: string | null },
-    source: { source_type: string; source_id: string | null },
-  ) {
-    const base = row(id, links)
-    return { data: { ...(base.data as object), ...source }, error: null }
-  }
+function sourced(
+  id: string,
+  links: { correction_of_id?: string | null; reverses_id?: string | null },
+  source: { source_type: string; source_id: string | null },
+) {
+  const base = row(id, links)
+  return { data: { ...(base.data as object), ...source }, error: null }
+}
 
+describe('correctedVouchersOf', () => {
+  it('answers every verifikat on the way back to the original, the nearest first', async () => {
+    results = [
+      sourced('c1', { correction_of_id: 'orig' }, { source_type: 'correction', source_id: null }),
+      sourced('orig', {}, { source_type: 'invoice_created', source_id: 'inv-1' }),
+    ]
+    const supabase = makeClient()
+    expect(await correctedVouchersOf(supabase as never, 'company-1', { id: 'c2', correction_of_id: 'c1' })).toEqual([
+      { id: 'c1', source_type: 'correction', source_id: null },
+      { id: 'orig', source_type: 'invoice_created', source_id: 'inv-1' },
+    ])
+  })
+
+  it('answers none, without a read, for one that corrects nothing', async () => {
+    const supabase = makeClient()
+    expect(await correctedVouchersOf(supabase as never, 'company-1', { id: 'orig' })).toEqual([])
+    expect(supabase.from).not.toHaveBeenCalled()
+  })
+
+  it('answers null, not the part it read, when a parent is not found', async () => {
+    results = [
+      sourced('c1', { correction_of_id: 'gone' }, { source_type: 'correction', source_id: null }),
+      { data: null, error: { message: 'no rows', code: 'PGRST116' } },
+    ]
+    const supabase = makeClient()
+    expect(await correctedVouchersOf(supabase as never, 'company-1', { id: 'c2', correction_of_id: 'c1' })).toBeNull()
+  })
+})
+
+describe('correctedOriginalOf', () => {
   it('answers the verifikat a correction corrects, with its source columns, in one read', async () => {
     results = [sourced('orig', {}, { source_type: 'supplier_invoice_registered', source_id: 'si-1' })]
     const supabase = makeClient()
@@ -208,10 +239,42 @@ describe('correctedOriginalOf', () => {
   })
 })
 
+describe('correctedChainOf', () => {
+  // Oldest last, as the walk reads them: the status each corrected verifikat
+  // has. 'posted' is one behind a lock, which the rättelse left as it was.
+  it.each([
+    ['an open month', ['reversed'], 'c'],
+    ['a locked month', ['posted'], 'v1'],
+    ['a locked month, then corrected again', ['reversed', 'posted'], 'v2'],
+    ['an open month, then corrected again behind a lock', ['posted', 'reversed'], 'v1'],
+    ['a locked month, twice', ['posted', 'posted'], 'v2'],
+    ['an open month, twice', ['reversed', 'reversed'], 'c'],
+  ])('names the verifikat the records are on: %s', async (_, statuses, holder) => {
+    results = statuses.map((status, i) => {
+      const last = i === statuses.length - 1
+      const answer = sourced(`v${i + 1}`, last ? {} : { correction_of_id: `v${i + 2}` }, {
+        source_type: last ? 'invoice_paid' : 'correction', source_id: last ? 'inv-1' : null,
+      })
+      return { ...answer, data: { ...answer.data, status } }
+    })
+    expect(await correctedChainOf(makeClient() as never, 'company-1', { id: 'c', correction_of_id: 'v1' })).toEqual({
+      original: { id: `v${statuses.length}`, source_type: 'invoice_paid', source_id: 'inv-1' },
+      recordsEntryId: holder,
+    })
+  })
+
+  it('answers null for a chain it cannot follow, and throws when a read fails', async () => {
+    results = [{ data: null, error: { message: 'no rows', code: 'PGRST116' } }]
+    expect(await correctedChainOf(makeClient() as never, 'company-1', { id: 'c', correction_of_id: 'gone' })).toBeNull()
+    results = [{ data: null, error: { message: 'timeout', code: '57014' } }]
+    await expect(correctedChainOf(makeClient() as never, 'company-1', { id: 'c', correction_of_id: 'v1' })).rejects.toThrow('timeout')
+  })
+})
+
 describe('liveEntryOf', () => {
-  it('answers a posted verifikat with itself, in one read', async () => {
+  it('answers a posted verifikat no storno reverses with itself', async () => {
     const { supabase, enqueueMany } = createQueuedMockSupabase()
-    enqueueMany([{ data: { id: 'e1', status: 'posted' } }])
+    enqueueMany([{ data: { id: 'e1', status: 'posted' } }, { data: [] }])
 
     expect(await liveEntryOf(supabase as never, 'company-1', 'e1')).toEqual({ id: 'e1' })
   })
@@ -224,9 +287,33 @@ describe('liveEntryOf', () => {
       { data: { id: 'c1', status: 'reversed' } },
       { data: [{ id: 'c2' }] },
       { data: { id: 'c2', status: 'posted' } },
+      { data: [] },
     ])
 
     expect(await liveEntryOf(supabase as never, 'company-1', 'e1')).toEqual({ id: 'c2' })
+  })
+
+  it('follows a verifikat corrected out of a locked year, which stays posted, to its rättelse', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: { id: 'e1', status: 'posted' } },
+      { data: [{ id: 's1' }] },
+      { data: [{ id: 'c1' }] },
+      { data: { id: 'c1', status: 'posted' } },
+      { data: [] },
+    ])
+
+    expect(await liveEntryOf(supabase as never, 'company-1', 'e1')).toEqual({ id: 'c1' })
+  })
+
+  it('throws when the stornos cannot be read, so a posted verifikat is not taken as standing on a guess', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany([
+      { data: { id: 'e1', status: 'posted' } },
+      { error: { message: 'canceling statement due to statement timeout', code: '57014' } },
+    ])
+
+    await expect(liveEntryOf(supabase as never, 'company-1', 'e1')).rejects.toMatchObject({ code: '57014' })
   })
 
   it('answers none for a storno without a correction: nothing stands for the verifikat', async () => {
@@ -237,6 +324,18 @@ describe('liveEntryOf', () => {
     ])
 
     expect(await liveEntryOf(supabase as never, 'company-1', 'e1')).toEqual({ none: true })
+  })
+
+  it('answers exhausted, not none, for a chain longer than the walk follows', async () => {
+    const { supabase, enqueueMany } = createQueuedMockSupabase()
+    enqueueMany(
+      Array.from({ length: MAX_CHAIN_WALK + 1 }, (_, hop) => [
+        { data: { id: `e${hop}`, status: 'reversed' } },
+        { data: [{ id: `e${hop + 1}` }] },
+      ]).flat(),
+    )
+
+    expect(await liveEntryOf(supabase as never, 'company-1', 'e0')).toEqual({ exhausted: true })
   })
 
   it('answers exhausted when the shared hop budget runs out', async () => {

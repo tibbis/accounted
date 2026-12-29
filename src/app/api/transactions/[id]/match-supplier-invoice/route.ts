@@ -18,7 +18,9 @@ import type { SupplierInvoice } from '@/types'
  * MATCH_SI_TX_ALREADY_BOOKED; the dialog then offers to reverse the row's own
  * categorization and resends with storno_existing. A verifikat that already
  * books the payment answers 409 MATCH_SI_POSSIBLE_DUPLICATE; the dialog shows
- * it and "Skapa ny verifikation ändå" resends with force bound to it.
+ * it and "Skapa ny verifikation ändå" resends with force bound to it. A row
+ * the bank names as another payment answers 409 BANK_ROW_NAMES_OTHER_PAYMENT;
+ * "Matcha ändå" resends with expected_payment_order_id.
  */
 export const POST = withRouteContext(
   'transaction.match_supplier_invoice',
@@ -31,7 +33,7 @@ export const POST = withRouteContext(
       operation: 'transaction.match_supplier_invoice',
     })
     if (!validation.success) return validation.response
-    const { supplier_invoice_id, lines: customLines, storno_existing, force, expected_journal_entry_id } = validation.data
+    const { supplier_invoice_id, lines: customLines, storno_existing, force, expected_journal_entry_id, expected_payment_order_id } = validation.data
 
     const txLog = log.child({ transactionId, supplierInvoiceId: supplier_invoice_id })
 
@@ -92,14 +94,18 @@ export const POST = withRouteContext(
       // The dialog's "Skapa ny verifikation ändå", bound to the verifikat the guard named.
       force,
       expectedJournalEntryId: expected_journal_entry_id ?? null,
+      // The payment BANK_ROW_NAMES_OTHER_PAYMENT asked about, answered.
+      expectedPaymentOrderId: expected_payment_order_id ?? null,
     })
+    // What a registration this match booked first left undone: said on a refusal too, since it stands.
+    const warnings = (outcome.warnings ?? []).map((w) => ({ code: w.code, message: w.message_sv, message_en: w.message_en }))
     if (!outcome.ok) {
-      if (outcome.error !== undefined) return errorResponse(outcome.error, txLog, { requestId })
-      return errorResponseFromCode(
-        outcome.code,
-        txLog,
-        outcome.details ? { requestId, details: outcome.details } : { requestId },
-      )
+      const refusal =
+        outcome.error !== undefined
+          ? errorResponse(outcome.error, txLog, { requestId })
+          : errorResponseFromCode(outcome.code, txLog, outcome.details ? { requestId, details: outcome.details } : { requestId })
+      if (warnings.length === 0) return refusal
+      return NextResponse.json({ ...((await refusal.json()) as object), warnings }, { status: refusal.status, headers: refusal.headers })
     }
 
     return NextResponse.json({
@@ -112,6 +118,7 @@ export const POST = withRouteContext(
       ...(outcome.registrationJournalEntryId
         ? { registration_journal_entry_id: outcome.registrationJournalEntryId }
         : {}),
+      ...(warnings.length > 0 ? { warnings } : {}),
     })
   },
   { requireWrite: true },

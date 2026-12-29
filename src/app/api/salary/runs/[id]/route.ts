@@ -9,6 +9,8 @@ import { dbError } from '@/lib/errors/db-error'
 import { updateDraftSalaryRun, type SalaryRunHeaderPatch } from '@/lib/salary/update-run'
 import { deleteDraftSalaryRun } from '@/lib/salary/delete-run'
 import { isPayslipSentStatus, isUnconfirmedPayslipDelivery } from '@/lib/salary/payslips/delivery-status'
+import { readAgiFilingMark } from '@/lib/deadlines/agi-period-filed'
+import { agiReportingPeriod } from '@/lib/deadlines/agi-reporting-period'
 
 export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   'salary.runs.get',
@@ -23,10 +25,10 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
       .single()
 
     if (error || !run) {
-      return NextResponse.json({ error: 'Lönekörning hittades inte' }, { status: 404 })
+      return NextResponse.json({ error: 'Lönekörningen hittades inte' }, { status: 404 })
     }
 
-    // These five reads only depend on `run` (already fetched) + companyId, so
+    // These six reads only depend on `run` (already fetched) + companyId, so
     // fire them concurrently - the detail GET is on the hot path for every
     // status transition, and serial round-trips dominated its latency.
     type PreviousRun = {
@@ -36,7 +38,7 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
       by_employee: Record<string, { gross: number; tax: number; net: number }>
     }
 
-    const [employeesResult, arbetsgivare, previousRun, correctedByRunId, deliveriesResult] =
+    const [employeesResult, arbetsgivare, previousRun, correctedByRunId, deliveriesResult, filingMark] =
       await Promise.all([
         // Employees with line items. A failed embed here (e.g. a schema/column
         // mismatch on the joined tables) must surface - silently returning an
@@ -44,7 +46,7 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
         // client offer an already-added employee and get a confusing 409.
         supabase
           .from('salary_run_employees')
-          .select('*, employee:employees(id, first_name, last_name, personnummer, employment_type, default_dimensions, f_skatt_status, salary_type, monthly_salary, hourly_rate, employment_degree, fora_fok_id), line_items:salary_line_items(*)')
+          .select('*, employee:employees(id, first_name, last_name, personnummer, employment_type, default_dimensions, salary_type, monthly_salary, hourly_rate, employment_degree, fora_fok_id, rd_deduction), line_items:salary_line_items(*)')
           .eq('salary_run_id', id)
           .order('created_at'),
         // Skatteverket arbetsgivare ID for AGI submission. A number that does
@@ -96,17 +98,22 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
             by_employee: byEmployee,
           }
         })(),
-        // Reverse correction link so corrected originals can point forward.
-        (async (): Promise<string | null> => {
+        // Reverse correction link so corrected originals can point forward. A
+        // corrected run without one (its draft was deleted) is offered to be
+        // corrected again, so an unread one is left out rather than null.
+        (async (): Promise<string | null | undefined> => {
           if (run.status !== 'corrected') return null
-          // read-error-ignored: only the page's link from a corrected run to its correction; nothing is decided or written
-          const { data: correction } = await supabase
+          const { data: correction, error: correctionError } = await supabase
             .from('salary_runs')
             .select('id')
             .eq('company_id', companyId)
             .eq('corrects_run_id', id)
             .limit(1)
             .maybeSingle()
+          if (correctionError) {
+            log.warn('the correction of a corrected run was not read', { salaryRunId: id, reason: correctionError.message })
+            return undefined
+          }
           return correction?.id ?? null
         })(),
         // Latest payslip delivery per employee → counts for the Lönebesked step.
@@ -116,6 +123,12 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
           .eq('salary_run_id', id)
           .eq('company_id', companyId)
           .order('sent_at', { ascending: false }),
+        // Whether the month's AGI is marked as filed outside Accounted, and the
+        // deadline that carries the mark. A correction declares the month anew:
+        // the mark is not about it (agiPeriodMarkedFiled).
+        run.status === 'booked' && !run.is_correction
+          ? readAgiFilingMark(supabase, companyId, agiReportingPeriod(run), run.paid_at ?? null)
+          : { ok: true as const, mark: null },
       ])
 
     const { data: employees, error: employeesError } = employeesResult
@@ -129,6 +142,8 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
     // The Lönebesked step and the unapprove warning count sent payslips: an
     // unread list would show none sent and invite sending them again.
     if (deliveriesResult.error) return errorResponse(dbError(deliveriesResult.error, 'salary_payslip_deliveries read failed'), log)
+    // The AGI step says filed or not from it: an unread mark is not "not filed".
+    if (!filingMark.ok) return errorResponse(dbError(filingMark.error, 'deadlines read failed'), log)
     const deliveries = deliveriesResult.data
     const latestByEmployee = new Map<string, NonNullable<typeof deliveries>[number]>()
     for (const d of deliveries || []) {
@@ -142,14 +157,21 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
       // Of failed, the emails that may have arrived all the same.
       unconfirmed: 0,
       skipped: 0,
+      // Whose payslip did not reach them: refused at the send, or bounced after it.
+      not_reached: [] as string[],
       last_sent_at: deliveries?.[0]?.sent_at ?? null,
     }
+    const nameById = new Map<string, string>(
+      (employees || []).map((row) => [row.employee_id, [row.employee?.first_name, row.employee?.last_name].filter(Boolean).join(' ')]),
+    )
     for (const latest of latestByEmployee.values()) {
       if (isPayslipSentStatus(latest.status)) deliveriesSummary.sent++
       else if (latest.status === 'skipped') deliveriesSummary.skipped++
       else {
         deliveriesSummary.failed++
+        const name = nameById.get(latest.employee_id)
         if (isUnconfirmedPayslipDelivery(latest)) deliveriesSummary.unconfirmed++
+        else if (name) deliveriesSummary.not_reached.push(name)
       }
     }
 
@@ -160,6 +182,7 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
         previous_run: previousRun,
         corrected_by_run_id: correctedByRunId,
         payslip_deliveries_summary: deliveriesSummary,
+        agi_filing_mark: filingMark.mark,
         // maskEmployeeForResponse drops the ciphertext and personnummer_last4
         // from every embedded employee, exposing only `personnummer_masked`.
         employees: (employees || []).map(emp => ({
@@ -228,10 +251,10 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
     if (!result.ok) {
       switch (result.code) {
         case 'SALARY_RUN_NOT_FOUND':
-          return NextResponse.json({ error: 'Lönekörning hittades inte' }, { status: 404 })
+          return NextResponse.json({ error: 'Lönekörningen hittades inte' }, { status: 404 })
         case 'DB_ERROR':
-          // A delete the database refuses on purpose (late days carried to
-          // the run, a payment file kept for seven years): a 409 with the
+          // A delete the database refuses on purpose (late days carried to the
+          // run, a payment file, a bank payment or an AGI kept): a 409 with the
           // registry's code and sentence, as the v1 DELETE answers, not a 500.
           if (foreignKeyRefusal(result.error)) {
             return errorResponse(result.error, log, { requestId, details: { salary_run_id: id } })
@@ -240,7 +263,7 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
         default:
           // Not a draft, or it left draft (or got a verifikat) after the check.
           return NextResponse.json(
-            { error: 'Bara utkast kan raderas. En bokförd lönekörning måste vändas (storno).' },
+            { error: 'Bara utkast kan raderas. En bokförd lönekörning måste återföras (storno).' },
             { status: 400 }
           )
       }

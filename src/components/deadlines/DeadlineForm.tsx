@@ -1,12 +1,15 @@
 'use client'
 
 import { useState, useEffect } from 'react'
+import { useTranslations } from 'next-intl'
 import {
   Dialog,
   DialogContent,
   DialogHeader,
   DialogTitle,
   DialogFooter,
+  DialogFailure,
+  useDialogFailure,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -19,8 +22,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Deadline, DeadlineType, DeadlinePriority } from '@/types'
-import { formatDateISO, DEADLINE_TYPE_LABELS, PRIORITY_LABELS } from '@/lib/calendar/utils'
+import { Deadline, DeadlineType } from '@/types'
+import { DEADLINE_TYPES } from '@/lib/calendar/utils'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import CustomerCombobox from '@/components/customers/CustomerCombobox'
 import { LockClosedIcon } from '@/components/icons'
@@ -34,16 +37,17 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
  */
 export type DeadlineFormValues = Pick<
   Deadline,
-  'title' | 'due_date' | 'due_time' | 'deadline_type' | 'priority' | 'customer_id' | 'notes'
+  'title' | 'due_date' | 'due_time' | 'deadline_type' | 'customer_id' | 'notes'
 >
 
 interface DeadlineFormProps {
   open: boolean
   onOpenChange: (open: boolean) => void
-  onSubmit: (data: DeadlineFormValues) => Promise<void>
-  onDelete?: (deadline: Partial<Deadline>) => void
+  /** Answers why it failed, or null: a reason keeps the form open and says it in the footer. */
+  onSubmit: (data: DeadlineFormValues) => Promise<string | null>
+  /** Same contract as onSubmit: a reason keeps the form open with it. */
+  onDelete?: (deadline: Partial<Deadline>) => Promise<string | null>
   initialData?: Partial<Deadline>
-  initialDate?: Date | null
   customers: { id: string; name: string }[]
 }
 
@@ -53,9 +57,10 @@ export function DeadlineForm({
   onSubmit,
   onDelete,
   initialData,
-  initialDate,
   customers,
 }: DeadlineFormProps) {
+  const t = useTranslations('deadlines')
+  const [failure, setFailure] = useDialogFailure(open)
   const { canWrite } = useCanWrite()
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [isLoading, setIsLoading] = useState(false)
@@ -64,7 +69,6 @@ export function DeadlineForm({
     due_date: '',
     due_time: '',
     deadline_type: 'other' as DeadlineType,
-    priority: 'normal' as DeadlinePriority,
     customer_id: '',
     notes: '',
   })
@@ -73,54 +77,32 @@ export function DeadlineForm({
   useEffect(() => {
     if (open) {
       setConfirmDelete(false)
-      if (initialData) {
-        setFormData({
-          title: initialData.title || '',
-          due_date: initialData.due_date || todayIsoStockholm(),
-          due_time: initialData.due_time || '',
-          deadline_type: initialData.deadline_type || 'other',
-          priority: initialData.priority || 'normal',
-          customer_id: initialData.customer_id || '',
-          notes: initialData.notes || '',
-        })
-      } else if (initialDate) {
-        setFormData({
-          title: '',
-          due_date: formatDateISO(initialDate),
-          due_time: '',
-          deadline_type: 'other',
-          priority: 'normal',
-          customer_id: '',
-          notes: '',
-        })
-      } else {
-        setFormData({
-          title: '',
-          due_date: todayIsoStockholm(),
-          due_time: '',
-          deadline_type: 'other',
-          priority: 'normal',
-          customer_id: '',
-          notes: '',
-        })
-      }
+      setFormData({
+        title: initialData?.title || '',
+        due_date: initialData?.due_date || todayIsoStockholm(),
+        due_time: initialData?.due_time || '',
+        deadline_type: initialData?.deadline_type || 'other',
+        customer_id: initialData?.customer_id || '',
+        notes: initialData?.notes || '',
+      })
     }
-  }, [open, initialData, initialDate])
+  }, [open, initialData])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
+    setFailure(null)
     setIsLoading(true)
 
     try {
-      await onSubmit({
+      const reason = await onSubmit({
         title: formData.title,
         due_date: formData.due_date,
         due_time: formData.due_time || null,
         deadline_type: formData.deadline_type,
-        priority: formData.priority,
         customer_id: formData.customer_id || null,
         notes: formData.notes || null,
       })
+      if (reason) setFailure(reason)
     } finally {
       setIsLoading(false)
     }
@@ -138,17 +120,17 @@ export function DeadlineForm({
       <DialogContent size="confirm">
         <DialogHeader>
           <DialogTitle>
-            {initialData?.id ? 'Redigera deadline' : 'Ny deadline'}
+            {initialData?.id ? t('form_edit_title') : t('new_deadline')}
           </DialogTitle>
         </DialogHeader>
 
         <form onSubmit={handleSubmit} className="space-y-4">
           {/* Title */}
           <div className="space-y-2">
-            <Label htmlFor="title">Titel *</Label>
+            <Label htmlFor="title">{t('form_title')} *</Label>
             <Input
               id="title"
-              placeholder="t.ex. Leverera video till Företag AB"
+              placeholder={t('form_title_placeholder')}
               value={formData.title}
               onChange={(e) => updateField('title', e.target.value)}
               required
@@ -158,7 +140,7 @@ export function DeadlineForm({
           {/* Date and Time */}
           <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
             <div className="space-y-2">
-              <Label htmlFor="due_date">Datum *</Label>
+              <Label htmlFor="due_date">{t('form_date')} *</Label>
               <Input
                 id="due_date"
                 type="date"
@@ -168,7 +150,7 @@ export function DeadlineForm({
               />
             </div>
             <div className="space-y-2">
-              <Label htmlFor="due_time">Tid (valfritt)</Label>
+              <Label htmlFor="due_time">{t('form_time')}</Label>
               <Input
                 id="due_time"
                 type="time"
@@ -178,68 +160,50 @@ export function DeadlineForm({
             </div>
           </div>
 
-          {/* Type and Priority */}
-          <div className="grid gap-4 grid-cols-1 sm:grid-cols-2">
+          {/* A tax deadline's type is not a choice: the system keeps it. */}
+          {formData.deadline_type !== 'tax' && (
             <div className="space-y-2">
-              <Label>Typ *</Label>
+              <Label htmlFor="deadline-type">{t('form_type')}</Label>
               <Select
                 value={formData.deadline_type}
                 onValueChange={(v) => { if (v) updateField('deadline_type', v as DeadlineType) }}
               >
-                <SelectTrigger>
+                <SelectTrigger id="deadline-type">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
-                  {Object.entries(DEADLINE_TYPE_LABELS).map(([value, label]) => (
+                  {DEADLINE_TYPES.map((value) => (
                     <SelectItem key={value} value={value}>
-                      {label}
+                      {t(`type_${value}`)}
                     </SelectItem>
                   ))}
                 </SelectContent>
               </Select>
             </div>
-            <div className="space-y-2">
-              <Label>Prioritet</Label>
-              <Select
-                value={formData.priority}
-                onValueChange={(v) => { if (v) updateField('priority', v as DeadlinePriority) }}
-              >
-                <SelectTrigger>
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  {Object.entries(PRIORITY_LABELS).map(([value, label]) => (
-                    <SelectItem key={value} value={value}>
-                      {label}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
+          )}
 
           {/* Customer */}
           {customers.length > 0 && (
             <div className="space-y-2">
-              <Label htmlFor="deadline-customer">Kund (valfritt)</Label>
+              <Label htmlFor="deadline-customer">{t('form_customer')}</Label>
               <CustomerCombobox
                 id="deadline-customer"
                 value={formData.customer_id || ''}
                 customers={customers}
                 keepId={initialData?.customer_id}
                 onChange={(v) => updateField('customer_id', v)}
-                placeholder="Välj kund..."
-                noneLabel="Ingen kund"
+                placeholder={t('form_customer_placeholder')}
+                noneLabel={t('form_customer_none')}
               />
             </div>
           )}
 
           {/* Notes */}
           <div className="space-y-2">
-            <Label htmlFor="notes">Anteckningar (valfritt)</Label>
+            <Label htmlFor="notes">{t('form_notes')}</Label>
             <Textarea
               id="notes"
-              placeholder="Lägg till anteckningar..."
+              placeholder={t('form_notes_placeholder')}
               value={formData.notes}
               onChange={(e) => updateField('notes', e.target.value)}
               rows={3}
@@ -247,28 +211,31 @@ export function DeadlineForm({
           </div>
 
           <DialogFooter className="flex-row flex-wrap justify-between sm:justify-between gap-2">
+            {failure && <DialogFailure className="basis-full">{failure}</DialogFailure>}
             {/* Delete (only when editing an existing deadline) */}
             {initialData?.id && onDelete ? (
               <div className="flex items-center gap-2">
                 {confirmDelete ? (
                   <>
-                    <span className="text-sm text-muted-foreground mr-1">Ta bort?</span>
+                    <span className="text-sm text-muted-foreground mr-1">{t('form_delete_question')}</span>
                     <Button
                       type="button"
                       variant="ghost"
                       onClick={() => setConfirmDelete(false)}
                     >
-                      Avbryt
+                      {t('form_cancel')}
                     </Button>
                     <Button
                       type="button"
                       variant="destructive"
-                      onClick={() => {
-                        onDelete(initialData)
-                        onOpenChange(false)
+                      onClick={async () => {
+                        setFailure(null)
+                        const reason = await onDelete(initialData)
+                        if (reason) setFailure(reason)
+                        else onOpenChange(false)
                       }}
                     >
-                      Ta bort
+                      {t('form_delete')}
                     </Button>
                   </>
                 ) : (
@@ -278,7 +245,7 @@ export function DeadlineForm({
                     className="text-destructive hover:text-destructive hover:bg-destructive/10"
                     onClick={() => setConfirmDelete(true)}
                   >
-                    Ta bort
+                    {t('form_delete')}
                   </Button>
                 )}
               </div>
@@ -289,18 +256,19 @@ export function DeadlineForm({
             <div className="flex items-center gap-2">
               <Button
                 type="button"
-                variant="outline"
+                variant="ghost"
                 onClick={() => onOpenChange(false)}
               >
-                Avbryt
+                {t('form_cancel')}
               </Button>
               <Button
                 type="submit"
-                disabled={isLoading || !formData.title || !canWrite}
-                title={!canWrite ? 'Du har endast läsbehörighet i detta företag' : undefined}
+                loading={isLoading}
+                disabled={!formData.title || !canWrite}
+                title={!canWrite ? t('read_only_tooltip') : undefined}
               >
                 {!canWrite && <LockClosedIcon className="h-4 w-4" />}
-                {isLoading ? 'Sparar...' : initialData?.id ? 'Spara' : 'Skapa'}
+                {initialData?.id ? t('form_save') : t('form_create')}
               </Button>
             </div>
           </DialogFooter>

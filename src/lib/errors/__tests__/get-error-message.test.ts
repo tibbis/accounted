@@ -5,6 +5,7 @@ import {
   isSwedishUserMessage,
   looksLikeUserFacingSwedish,
 } from '../get-error-message'
+import { getErrorMessageAfter } from '../get-error-message-after'
 import { getErrorEntry, listErrorCodes, SI_CREATE_INVALID_INPUT_REASONS } from '../structured-errors'
 import { errorResponse, errorResponseFromCode, getStructuredError } from '../get-structured-error'
 import {
@@ -14,6 +15,7 @@ import {
   CannotReverseStornoError,
   JournalEntryNotBalancedError,
   TargetPeriodClosedError,
+  bookkeepingErrorResponse,
 } from '@/lib/bookkeeping/errors'
 import { OPEN_BANKING_FAILURE_TEXTS } from '@/lib/bank-feed/failure-text'
 
@@ -49,7 +51,7 @@ describe('getErrorMessage: typed bookkeeping error codes', () => {
 
   it('FISCAL_PERIOD_NOT_FOUND → Swedish message', () => {
     const msg = getErrorMessage({ error: { code: 'FISCAL_PERIOD_NOT_FOUND', message: '...' } })
-    expect(msg).toBe('Räkenskapsperioden kunde inte hittas.')
+    expect(msg).toBe('Räkenskapsåret hittades inte.')
   })
 
   it('ENTRY_DATE_OUTSIDE_FISCAL_PERIOD → Swedish message', () => {
@@ -64,7 +66,7 @@ describe('getErrorMessage: typed bookkeeping error codes', () => {
 
   it('CANNOT_REVERSE_NON_POSTED → Swedish message', () => {
     const msg = getErrorMessage({ error: { code: 'CANNOT_REVERSE_NON_POSTED', message: '...' } })
-    expect(msg).toBe('Endast bokförda verifikationer kan stornas.')
+    expect(msg).toBe('Bara bokförda verifikationer kan återföras (storno).')
   })
 
   it('CANNOT_CORRECT_NON_POSTED → Swedish message', () => {
@@ -74,13 +76,13 @@ describe('getErrorMessage: typed bookkeeping error codes', () => {
 
   it('ENTRY_ALREADY_REVERSED → Swedish concurrent-conflict message', () => {
     const msg = getErrorMessage({ error: { code: 'ENTRY_ALREADY_REVERSED', message: '...' } })
-    expect(msg).toContain('redan stornats')
+    expect(msg).toContain('redan återförd')
     expect(msg).toContain('Ladda om sidan')
   })
 
   it('CURRENCY_REVALUATION_ALREADY_EXISTS → Swedish message', () => {
     const msg = getErrorMessage({ error: { code: 'CURRENCY_REVALUATION_ALREADY_EXISTS', message: '...' } })
-    expect(msg).toBe('En valutaomvärdering finns redan för denna period.')
+    expect(msg).toBe('En valutaomvärdering finns redan för den här perioden.')
   })
 
   it('INVALID_MAPPING_RESULT → Swedish message', () => {
@@ -238,9 +240,66 @@ describe('getErrorMessage: a verifikat that is posted and not linked', () => {
     expect(getErrorMessage(refusal, { locale: 'en' })).toBe(`${entry.message_en} The voucher is A7.`)
   })
 
+  it('names the payment that is on the invoice already the same way', () => {
+    const recorded = getErrorEntry('PAYMENT_ALREADY_RECORDED')!
+    const refusal = { error: { code: 'PAYMENT_ALREADY_RECORDED', message: recorded.message_sv, message_en: recorded.message_en, details: { voucher: 'E7' } } }
+    expect(getErrorMessage(refusal, { locale: 'sv' })).toBe(`${recorded.message_sv} Verifikationen är E7.`)
+    expect(getErrorMessage(refusal, { locale: 'en' })).toBe(`${recorded.message_en} The voucher is E7.`)
+  })
+
   it('leaves a sentence that names it already, and one without a number, as they are', () => {
     expect(getErrorMessage(body('Verifikation A7 är bokförd.', { voucher: 'A7' }), { locale: 'sv' })).toBe('Verifikation A7 är bokförd.')
     expect(getErrorMessage(body(entry.message_sv, {}), { locale: 'sv' })).toBe(entry.message_sv)
+  })
+})
+
+describe('getErrorMessage: a verifikat posted before something after it failed', () => {
+  const entry = getErrorEntry('VOUCHER_POSTED_THEN_FAILED')!
+
+  it("names it in the registry's sentence, never in the engine's English", async () => {
+    const error = new BookkeepingDatabaseError('post_reversal_entry', 'fetch failed', undefined, 'je-1', 'A7')
+    const body = await bookkeepingErrorResponse(error)!.json()
+
+    expect(getErrorMessage(body, { locale: 'sv' })).toBe(`${entry.message_sv} Verifikationen är A7.`)
+    expect(getErrorMessage(body, { locale: 'en' })).toBe(`${entry.message_en} The voucher is A7.`)
+  })
+
+  it('names it when the error itself is given', () => {
+    const error = new BookkeepingDatabaseError('post_reversal_entry', 'fetch failed', undefined, 'je-1', 'A7')
+
+    expect(getErrorMessage(error, { locale: 'sv' })).toBe(`${entry.message_sv} Verifikationen är A7.`)
+    expect(getErrorMessage(error, { locale: 'en' })).toBe(`${entry.message_en} The voucher is A7.`)
+  })
+
+  // The browser has the registry's sentences only a moment after the page.
+  it('is answered with the sentence itself, for a page that does not have the registry yet', async () => {
+    const error = new BookkeepingDatabaseError('post_reversal_entry', 'fetch failed', undefined, 'je-1', 'A7')
+    const body = await bookkeepingErrorResponse(error)!.json()
+
+    expect(body.error).toMatchObject({ message: entry.message_sv, message_en: entry.message_en })
+  })
+
+  it('names both when a rättelse left its storno and the corrected one', async () => {
+    const body = await bookkeepingErrorResponse(new BookkeepingDatabaseError('post_corrected_entry', 'x', undefined, 'je-1', 'A13, A14'))!.json()
+
+    expect(getErrorMessage(body, { locale: 'sv' })).toBe(`${entry.message_sv} Verifikationerna är A13, A14.`)
+    expect(getErrorMessage(body, { locale: 'en' })).toBe(`${entry.message_en} The vouchers are A13, A14.`)
+  })
+
+  it("comes without the page's lead, which says that nothing was saved", async () => {
+    const posted = await bookkeepingErrorResponse(new BookkeepingDatabaseError('post_corrected_entry', 'x', undefined, 'je-1', 'A7'))!.json()
+    const refused = await bookkeepingErrorResponse(new BookkeepingDatabaseError('post_corrected_entry', 'x'))!.json()
+
+    expect(getErrorMessageAfter('Kunde inte spara', posted)).toBe(`${entry.message_sv} Verifikationen är A7.`)
+    expect(getErrorMessageAfter('Kunde inte spara', refused)).toBe(`Kunde inte spara: ${getErrorMessage(refused)}`)
+  })
+
+  it('says it without a number when none is known', async () => {
+    const error = new BookkeepingDatabaseError('post_reversal_entry', 'fetch failed', undefined, 'je-1')
+    const body = await bookkeepingErrorResponse(error)!.json()
+
+    expect(getErrorMessage(body, { locale: 'sv' })).toBe(entry.message_sv)
+    expect(getErrorMessage(body, { locale: 'en' })).toBe(entry.message_en)
   })
 })
 
@@ -258,7 +317,7 @@ describe('getErrorMessage: English locale uses registry English (C9)', () => {
 
   it('leaves the Swedish (default-locale) message identical to before', () => {
     expect(getErrorMessage({ error: { code: 'CANNOT_REVERSE_NON_POSTED', message: '...' } })).toBe(
-      'Endast bokförda verifikationer kan stornas.',
+      'Bara bokförda verifikationer kan återföras (storno).',
     )
   })
 })
@@ -283,7 +342,7 @@ describe('getErrorMessage: accumulated validation details', () => {
   it('surfaces the specific per-item reasons instead of the generic 400 message', () => {
     const msg = getErrorMessage(
       {
-        error: 'Valideringsfel: korrigera innan godkännande',
+        error: 'Något i lönekörningen stämmer inte. Rätta det innan du godkänner',
         details: ['Anna Andersson: Bankuppgifter saknas (clearingnummer och/eller kontonummer)'],
         warnings: [],
       },
@@ -291,7 +350,7 @@ describe('getErrorMessage: accumulated validation details', () => {
     )
     expect(msg).toContain('Anna Andersson')
     expect(msg).toContain('Bankuppgifter saknas')
-    expect(msg).toContain('Valideringsfel')
+    expect(msg).toContain('Något i lönekörningen stämmer inte')
     // Must NOT collapse to the generic HTTP-400 fallback.
     expect(msg).not.toBe('Några uppgifter stämmer inte. Kontrollera fälten och försök igen.')
   })
@@ -367,6 +426,21 @@ describe('getErrorMessage: the paying account of a payment file (crm#1483)', () 
   })
 })
 
+describe('getErrorMessage: an employee account the bank would not pay', () => {
+  it('names the employee and what to correct, in the language of the screen', () => {
+    const body = {
+      error: {
+        code: 'SALARY_RUN_BANK_PAYMENT_EMPLOYEE_BANK_INVALID',
+        message: 'Anna Berg: clearingnumret börjar med 8 men har bara fyra siffror.',
+        message_en: 'Anna Berg: the clearing number starts with 8 but has only four digits.',
+        details: { employees: [{ employee_id: 'emp-1', name: 'Anna Berg', problem: 'clearing_fifth_digit' }] },
+      },
+    }
+    expect(getErrorMessage(body, { locale: 'sv' })).toBe(body.error.message)
+    expect(getErrorMessage(body, { locale: 'en' })).toBe(body.error.message_en)
+  })
+})
+
 describe('getErrorMessage: a mailbox send refused while sending is not active', () => {
   const body = {
     error: {
@@ -415,6 +489,36 @@ describe('getErrorMessage: a finance lease the register refuses, by name', () =>
   })
 })
 
+describe('getErrorMessage: a VAT registration that refuses an account, by name', () => {
+  it.each([
+    ['ACCOUNT_IN_VAT_REGISTRATION', 'Konto 3110 hör redan till momsregistreringen i Nederländerna.', 'Account 3110 already belongs to another VAT registration (Netherlands).'],
+    ['ACCOUNT_HAS_VAT_CODE', 'Konto 3001 hör till den svenska momsdeklarationen eller OSS.', 'Account 3001 belongs to the Swedish VAT return or OSS.'],
+    ['VAT_REGISTRATION_EXISTS', 'Bolaget har redan en momsregistrering i Nederländerna: NL123456789B01.', 'The company already has a VAT registration there: Netherlands, NL123456789B01.'],
+  ] as const)('shows the sentence of %s in either language', (code, message, message_en) => {
+    const body = { error: { code, message, message_en } }
+    expect(getErrorMessage(body, { locale: 'sv', statusCode: 409 })).toBe(message)
+    expect(getErrorMessage(body, { locale: 'en', statusCode: 409 })).toBe(message_en)
+  })
+})
+
+describe('getErrorMessage: an invoice that cannot be linked to a verifikat', () => {
+  it.each(['SI_BOOK_NOT_BOOKABLE', 'SI_BOOK_CONFLICT', 'INVOICE_BOOK_NOT_BOOKABLE', 'INVOICE_REGISTER_VOUCHER_NOT_SALE'] as const)(
+    'shows the sentence written with %s in either language, and the registry\'s when none was',
+    (code) => {
+      const body = {
+        error: {
+          code,
+          message: 'Fakturan har periodiserade rader. Den kan inte kopplas till ett verifikat än.',
+          message_en: 'The invoice has accrued rows. It cannot be linked to a voucher yet.',
+        },
+      }
+      expect(getErrorMessage(body, { locale: 'sv', statusCode: 400 })).toBe(body.error.message)
+      expect(getErrorMessage(body, { locale: 'en', statusCode: 400 })).toBe(body.error.message_en)
+      expect(getErrorMessage({ error: { code, message: 'x' } }, { locale: 'en', statusCode: 400 })).toBe(getErrorEntry(code)?.message_en)
+    },
+  )
+})
+
 describe('getErrorMessage: existing patterns still work', () => {
   it('regex match for "Entry date ... outside fiscal period" on plain string', () => {
     const msg = getErrorMessage('Entry date 2024-06-15 is outside fiscal period "FY 2025"')
@@ -458,7 +562,7 @@ describe('getErrorMessage: existing patterns still work', () => {
 
   it('falls through to generic message', () => {
     const msg = getErrorMessage(null)
-    expect(msg).toBe('Något gick fel. Försök igen, och kontakta support om det fortsätter.')
+    expect(msg).toBe('Något gick fel. Försök igen, och kontakta supporten om det fortsätter.')
   })
 })
 
@@ -483,7 +587,7 @@ describe('getErrorMessage: API response body vs new Error(body.error)', () => {
     error: {
       code: 'TARGET_PERIOD_LOCKED',
       message:
-        'Räkenskapsperioden för det valda datumet är låst (t.o.m. 2026-03-31). Lås upp perioden för att flytta verifikationen dit.',
+        'Räkenskapsperioden för det valda datumet är låst (t.o.m. 2026-03-31). Lås upp perioden och försök igen.',
       message_en: 'The fiscal period for the selected date is locked.',
       requestId: 'req_00000000-0000-4000-8000-000000000000',
       details: { lockDate: '2026-03-31' },
@@ -494,13 +598,18 @@ describe('getErrorMessage: API response body vs new Error(body.error)', () => {
     const msg = getErrorMessage(envelope, { statusCode: 409 })
     expect(msg).toContain('låst')
     expect(msg).toContain('2026-03-31')
-    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta support om det fortsätter.')
+    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta supporten om det fortsätter.')
+  })
+
+  it('a year locked on its own carries the moment it was locked, which is no "t.o.m." date', () => {
+    const msg = getErrorMessage({ error: { ...envelope.error, details: { lockDate: '2026-01-20T10:00:00.123456+00:00' } } }, { statusCode: 409 })
+    expect(msg).toBe('Räkenskapsperioden för det valda datumet är låst. Lås upp perioden och försök igen.')
   })
 
   it('the inner error object alone also resolves (forwarded body.error)', () => {
     const msg = getErrorMessage(envelope.error, { statusCode: 409 })
     expect(msg).toContain('låst')
-    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta support om det fortsätter.')
+    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta supporten om det fortsätter.')
   })
 
   // A body the platform rejects never reaches a route, and the 413 it answers
@@ -521,7 +630,7 @@ describe('getErrorMessage: API response body vs new Error(body.error)', () => {
 
   it('new Error(body.error) discards the reason and yields the generic fallback', () => {
     const thrown = new Error(envelope.error as unknown as string)
-    expect(getErrorMessage(thrown)).toBe('Något gick fel. Försök igen, och kontakta support om det fortsätter.')
+    expect(getErrorMessage(thrown)).toBe('Något gick fel. Försök igen, och kontakta supporten om det fortsätter.')
   })
 
   it('new Error(body.error) is not rescued by passing statusCode either', () => {
@@ -534,9 +643,9 @@ describe('getErrorMessage: API response body vs new Error(body.error)', () => {
   })
 
   it('the same call handles the deprecated bare { error: string } shape', () => {
-    const body = { error: 'Du har endast läsbehörighet i detta företag.' }
+    const body = { error: 'Du har bara läsbehörighet i det här företaget.' }
     expect(getErrorMessage(body, { statusCode: 403 })).toBe(
-      'Du har endast läsbehörighet i detta företag.',
+      'Du har bara läsbehörighet i det här företaget.',
     )
   })
 
@@ -614,12 +723,12 @@ describe('getErrorMessage: Swedish heuristic covers real route sentences', () =>
     }
     const msg = getErrorMessage(body, { statusCode: 423 })
     expect(msg).toContain('låst eller saknad räkenskapsperiod')
-    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta support om det fortsätter.')
+    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta supporten om det fortsätter.')
   })
 
   it('an English body still falls to the status map, not passthrough', () => {
     expect(getErrorMessage({ error: 'Extension context required' }, { statusCode: 500 })).toBe(
-      'Ett oväntat fel uppstod. Försök igen om en stund, och kontakta support om det fortsätter.',
+      'Ett oväntat fel uppstod. Försök igen om en stund, och kontakta supporten om det fortsätter.',
     )
   })
 
@@ -633,7 +742,7 @@ describe('getErrorMessage: Swedish heuristic covers real route sentences', () =>
     )
     const msg = getErrorMessage(thrown)
     expect(msg).toContain('0 verifikationer')
-    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta support om det fortsätter.')
+    expect(msg).not.toBe('Något gick fel. Försök igen, och kontakta supporten om det fortsätter.')
   })
 })
 
@@ -663,7 +772,7 @@ describe('getErrorMessage: GoTrue auth error patterns', () => {
     })
     const msg = getErrorMessage(authError, { context: 'auth', statusCode: 502 })
     expect(msg).toBe(
-      'E-postmeddelandet kunde inte skickas av autentiseringstjänsten. Kontrollera installationens SMTP-inställningar och försök igen.',
+      'Inloggningstjänsten kunde inte skicka mejlet. Kontrollera installationens SMTP-inställningar och försök igen.',
     )
   })
 })
@@ -705,7 +814,7 @@ describe('getErrorMessage: INVOICE_SEND_PAYMENT_ACCOUNT_MISSING (#2126)', () => 
   it('SEK invoice: names bankgiro/plusgiro/Swish, not a currency account', () => {
     const msg = getErrorMessage(envelope('SEK'), { statusCode: 400 })
     expect(msg).toContain('bankgiro')
-    expect(msg).toContain('Inställningar → Försäljning → Fakturor')
+    expect(msg).toContain('Inställningar → Försäljning och inköp → Fakturor')
     expect(msg).not.toMatch(/valuta/i)
   })
 
@@ -718,7 +827,7 @@ describe('getErrorMessage: INVOICE_SEND_PAYMENT_ACCOUNT_MISSING (#2126)', () => 
   it('English locale gets the currency-specific English text, not the registry fallback', () => {
     const msg = getErrorMessage(envelope('SEK'), { statusCode: 400, locale: 'en' })
     expect(msg).toContain('bankgiro')
-    expect(msg).toContain('Settings → Sales → Invoices')
+    expect(msg).toContain('Settings → Sales and purchases → Invoices')
     expect(msg).not.toMatch(/currency/i)
   })
 
@@ -839,7 +948,7 @@ describe('getErrorMessage: Swedish route messages without a keyword pass through
   it.each([
     'Datumet ligger utanför det valda räkenskapsåret.',
     'Rättelsen motsvarar ingen ekonomisk händelse: det finns inget att rätta.',
-    'Funktionen är inte implementerad ännu.',
+    'Funktionen finns inte ännu.',
   ])('passes through %s', (text) => {
     expect(getErrorMessage({ error: text }, { statusCode: 400 })).toBe(text)
     expect(getErrorMessage({ message: text }, { statusCode: 400 })).toBe(text)
@@ -847,18 +956,18 @@ describe('getErrorMessage: Swedish route messages without a keyword pass through
 
   it('still hides English and technical text behind the status/context fallback', () => {
     expect(getErrorMessage({ error: 'Failed to fetch customer' }, { statusCode: 500 })).toBe(
-      'Ett oväntat fel uppstod. Försök igen om en stund, och kontakta support om det fortsätter.',
+      'Ett oväntat fel uppstod. Försök igen om en stund, och kontakta supporten om det fortsätter.',
     )
     expect(
       getErrorMessage({ error: 'TypeError: Cannot read properties of undefined (reading "id")' }, { statusCode: 500 }),
-    ).toBe('Ett oväntat fel uppstod. Försök igen om en stund, och kontakta support om det fortsätter.')
+    ).toBe('Ett oväntat fel uppstod. Försök igen om en stund, och kontakta supporten om det fortsätter.')
     // Swedish words next to a leak are still a leak.
     expect(
       getErrorMessage({ error: 'Kontot är trasigt: TypeError: x is not a function' }, { statusCode: 500 }),
-    ).toBe('Ett oväntat fel uppstod. Försök igen om en stund, och kontakta support om det fortsätter.')
+    ).toBe('Ett oväntat fel uppstod. Försök igen om en stund, och kontakta supporten om det fortsätter.')
     expect(
       getErrorMessage({ error: 'Det gick inte att läsa relation "public.invoices"' }, { statusCode: 500 }),
-    ).toBe('Ett oväntat fel uppstod. Försök igen om en stund, och kontakta support om det fortsätter.')
+    ).toBe('Ett oväntat fel uppstod. Försök igen om en stund, och kontakta supporten om det fortsätter.')
   })
 
   it('looksLikeUserFacingSwedish scores on å/ä/ö, a strong Swedish word, or two weak ones, never on English', () => {
@@ -890,7 +999,7 @@ describe('SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS', () => {
     const body = {
       error: {
         code: 'SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS',
-        message: 'Konton med belopp måste mappas till konton 1000-8999 före import.',
+        message: 'Konton med belopp måste kopplas till konton 1000-8999 före importen.',
         details: { account_numbers: ['9999'] },
       },
     }
@@ -906,11 +1015,11 @@ describe('SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS', () => {
   it('does not send the user to a page outside their flow', () => {
     const sv = getErrorMessage({ error: { code: 'SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS', message: 'x', details: { account_numbers: ['9998'] } } })
     expect(sv).not.toContain('Import, SIE-fil')
-    expect(sv).toContain('i kontomappningen')
+    expect(sv).toContain('i kontokopplingen')
   })
 
   it('falls back to the registry sentence without details', () => {
-    expect(getErrorMessage({ error: { code: 'SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS', message: 'Konton med belopp måste mappas till konton 1000-8999 före import.' } }))
+    expect(getErrorMessage({ error: { code: 'SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS', message: 'Konton med belopp måste kopplas till konton 1000-8999 före importen.' } }))
       .toContain('1000-8999')
   })
 })
@@ -1110,7 +1219,7 @@ describe('getErrorMessage: TARGET_PERIOD_CLOSED (crm#1290)', () => {
     const msg = getErrorMessage(await routeBody(), { statusCode: 409, context: 'journal_entry' })
     expect(msg).toBe(getErrorEntry('TARGET_PERIOD_CLOSED')?.message_sv)
     expect(msg).toContain('inte undertecknad, fastställd eller inskickad')
-    expect(msg).toContain('företagets ägare öppna året igen under Inställningar → Bokföring → Räkenskapsår')
+    expect(msg).toContain('företagets ägare eller en administratör på redovisningsbyrån öppna året igen under Inställningar → Bokföring och skatt → Räkenskapsår')
     expect(msg).toContain('Rätta rader: stornot och det rättade verifikatet bokförs då i första öppna period')
     expect(msg).not.toMatch(/kan inte (åter)?öppnas/)
   })
@@ -1118,7 +1227,7 @@ describe('getErrorMessage: TARGET_PERIOD_CLOSED (crm#1290)', () => {
   it('the route answer reads as the registry sentence in English', async () => {
     const msg = getErrorMessage(await routeBody(), { statusCode: 409, locale: 'en' })
     expect(msg).toBe(getErrorEntry('TARGET_PERIOD_CLOSED')?.message_en)
-    expect(msg).toContain('Settings → Bookkeeping → Fiscal years')
+    expect(msg).toContain('Settings → Bookkeeping and tax → Fiscal years')
     expect(msg).not.toMatch(/cannot be reopened/i)
   })
 
@@ -1139,9 +1248,9 @@ describe('getErrorMessage: TARGET_PERIOD_CLOSED (crm#1290)', () => {
   it('the unlock and reopen refusals for a closed year name the same way on', () => {
     for (const code of ['PERIOD_UNLOCK_CLOSED', 'PERIOD_REOPEN_NOT_EXTERNAL']) {
       const entry = getErrorEntry(code)
-      expect(entry?.message_sv, code).toContain('Inställningar → Bokföring → Räkenskapsår')
+      expect(entry?.message_sv, code).toContain('Inställningar → Bokföring och skatt → Räkenskapsår')
       expect(entry?.message_sv, code).toContain('nya verifikat i det öppna räkenskapsåret')
-      expect(entry?.message_en, code).toContain('Settings → Bookkeeping → Fiscal years')
+      expect(entry?.message_en, code).toContain('Settings → Bookkeeping and tax → Fiscal years')
       expect(entry?.message_sv, code).not.toContain('supporten')
     }
   })
@@ -1207,7 +1316,7 @@ describe('getErrorMessage: a bank\'s refusal reads in the reader\'s language (BA
   it('names what the bank said in both languages (Swedbank, 2026-11-12: a BankID session from a cancelled attempt was still open)', async () => {
     const body = await refusal('BANK_PROVIDER_REFUSED', 'AUTHENTICATION_SESSION_ONGOING')
     expect(getErrorMessage(body, { locale: 'en' })).toBe('Another login session is already in progress. Wait a few minutes and try again.')
-    expect(getErrorMessage(body, { locale: 'sv' })).toBe('En annan inloggningssession pågår redan. Vänta några minuter och försök igen.')
+    expect(getErrorMessage(body, { locale: 'sv' })).toBe('En annan inloggning pågår redan. Vänta några minuter och försök igen.')
   })
 
   it('every code the bank feed has a sentence for reaches an English reader as that sentence, never the generic line', async () => {

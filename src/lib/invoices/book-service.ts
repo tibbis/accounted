@@ -43,8 +43,11 @@ import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { failedForCompanyContext } from '@/lib/company/company-context-refusal'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { bookInvoiceDeferred, invoiceEntryText, INVOICE_BOOKABLE_STATUSES, standingSaleOf } from '@/lib/invoices/book-invoice-deferred'
+import { bulkSendIds } from '@/lib/invoices/bulk-send'
 import { isCreditNoteDocument } from '@/lib/bookkeeping/credit-note-state'
-import { issuable, issueAndBookInvoice, type IssuableInvoice } from '@/lib/invoices/issue-and-book-invoice'
+import { issuable, issueAndBookInvoice, issueStandingRefusal, type IssuableInvoice } from '@/lib/invoices/issue-and-book-invoice'
+import { refreshDraftRate } from '@/lib/invoices/refresh-draft-rate'
+import { registrationIssueRefusal } from '@/lib/invoices/registration-issue'
 import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib/operations/types'
 import type { CompanySettings, EntityType, Invoice } from '@/types'
 import { roundOre } from '@/lib/money'
@@ -421,12 +424,32 @@ export async function bulkBookInvoices(
     }
 
     if (options.dryRun) {
+      // A draft is booked at the rate it is issued at, read here without a write.
+      if (action === 'issue_and_book') await refreshDraftRate(supabase, companyId, invoice, { persist: false })
       // The issuance guards that need no write; the payee snapshot (which
       // writes the frozen payee onto the draft) runs at commit only.
-      const refused = action === 'issue_and_book' ? issuable(invoice as Invoice, settings) : null
+      const refused =
+        action === 'issue_and_book'
+          ? (issuable(invoice as Invoice, settings) ?? (await registrationIssueRefusal(supabase, companyId, invoice)))
+          : null
       if (refused) {
         push(failItem(id, refused.code))
         continue
+      }
+      // A verifikat already posted for it refuses the commit, so the preview
+      // too: the issue step's check for a draft, the Bokför step's otherwise.
+      if (action === 'issue_and_book') {
+        const standing = await issueStandingRefusal(supabase, companyId, invoice, settings, false, log)
+        if (standing) {
+          push(failItem(id, standing.code))
+          continue
+        }
+      } else {
+        const standing = await standingSaleOf(supabase, companyId, invoice, log)
+        if (!standing.ok) {
+          push(failItem(id, standing.refusal?.code ?? 'INVOICE_BOOK_FAILED'))
+          continue
+        }
       }
       const preview = await previewInvoiceEntry(ctx, invoice, entityType)
       if (!preview.ok) {
@@ -511,4 +534,21 @@ export async function bulkBookInvoices(
       },
     },
   }
+}
+
+/**
+ * A staged bulk Bokför priced at dispatch, for a key's ceiling: what the batch
+ * would post now, never below its staged price, or null when the batch cannot
+ * be read. A foreign draft's rate is read again when it is issued
+ * (refreshDraftRate), so one that had none at staging, and counted as nothing
+ * there, can be booked now, and the others can post more than they did then.
+ */
+export async function bulkBookPriceAtDispatch(
+  ctx: OperationContext,
+  params: Record<string, unknown> | null | undefined,
+  preview: Record<string, unknown> | null | undefined,
+): Promise<number | null> {
+  const now = await bulkBookInvoices(ctx, bulkSendIds(params?.invoice_ids), { dryRun: true })
+  const totals = [preview?.total_debit, now.ok && now.dryRun ? now.preview.total_debit : null]
+  return totals.every((total): total is number => typeof total === 'number') ? Math.max(...totals) : null
 }

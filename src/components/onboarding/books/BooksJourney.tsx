@@ -5,9 +5,10 @@ import { useRouter } from 'next/navigation'
 import { useTranslations } from 'next-intl'
 import type { BooksFindings } from '@/lib/onboarding/findings'
 import { singleFlight } from '@/lib/onboarding/single-flight'
+import { useDoubleClickGuard } from '@/lib/hooks/use-double-click-guard'
 import { useOnboardingNavigation } from '@/lib/hooks/use-onboarding-navigation'
 import { useOnboardingStepEvent } from '@/lib/hooks/use-onboarding-step-event'
-import { reconcileBooksDraft } from '@/lib/onboarding-books/resume'
+import { reconcileBooksDraft, stripLanding } from '@/lib/onboarding-books/resume'
 import { booksSkip, skipShown } from '@/lib/onboarding-books/skip'
 import { booksMoveStopOf, type BooksMoveStop } from '@/lib/onboarding-books/move-stop'
 import { persistUiState } from '@/lib/ui-state/client'
@@ -136,10 +137,14 @@ export default function BooksJourney(props: BooksJourneyProps) {
     state,
     restore: (saved) => dispatch({ type: 'RESTORE', state: saved }),
     blocked: state.working || leaving,
-    resetOnMount: !!(props.initialStation || props.landedFromProvider || props.selectAccounts || props.skvConnected || props.resumeImportId),
+    // A landing opens its own step, whatever this tab remembers. The one on the
+    // bank step may be the way back from the bank's own page: reconcileBooksDraft
+    // keeps the draft that was left there.
+    resetOnMount: !!((props.initialStation && props.initialStation !== 'bank') || props.landedFromProvider || props.selectAccounts || props.skvConnected || props.resumeImportId),
     reconcileDraft: (draft) => reconcileBooksDraft(draft, entry),
   })
   const clearDraft = navigation.clear
+  const dropSecondClick = useDoubleClickGuard(state.step)
 
   /* ── where the move waits: for Hem, the next visit, the bank's way back ── */
   // Written only when it changes from what the server holds, so walking the
@@ -182,16 +187,12 @@ export default function BooksJourney(props: BooksJourneyProps) {
     }).catch(() => {}) // The exit records the same answer.
   }, [navigation.ready, recordsPath, state.path])
 
-  // Kom igång's ?station=sie is read once, by initialState: a reload later in
-  // the act follows the act (its draft, the books), never the link again.
+  // Where the page landed is read once, by initialState.
   useEffect(() => {
-    if (props.initialStation !== 'sie') return
-    const url = new URL(window.location.href)
-    if (url.searchParams.get('station') !== 'sie') return
-    url.searchParams.delete('station')
+    if (!props.initialStation && !props.landedError) return
     // Keep the entry's state: it carries the act's place for Tillbaka.
-    window.history.replaceState(window.history.state, '', url.pathname + url.search)
-  }, [props.initialStation])
+    window.history.replaceState(window.history.state, '', stripLanding(window.location.href))
+  }, [props.initialStation, props.landedError])
 
   /* ── findings: the verdict every station ends on ─────────────────── */
   // Single flight: a step change and the action that caused it both ask, and
@@ -320,7 +321,8 @@ export default function BooksJourney(props: BooksJourneyProps) {
     loadingFindings,
     findingsFailed,
     loadFindings,
-    landedError: props.landedError,
+    // What a callback says belongs to the step it landed on, not to the next one.
+    landedError: state.step === props.initialStation ? props.landedError : null,
     isLeaving: () => leavingRef.current,
     leaveTo: (href) => void leave('skipped', href, { keepPlace: true }),
   }
@@ -382,7 +384,7 @@ export default function BooksJourney(props: BooksJourneyProps) {
             </Button>
           )}
         </div>
-        <div className="bks-qarea" ref={areaRef} key={state.step}>
+        <div className="bks-qarea" ref={areaRef} key={state.step} onClickCapture={dropSecondClick}>
           {navigation.ready ? renderStep() : null}
           {leaveError && <p className="mt-4 text-center text-sm text-destructive" role="alert">{t('exit_failed')}</p>}
         </div>

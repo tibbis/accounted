@@ -2,11 +2,12 @@
  * Stepping a salary run back one status, for correction before anything
  * legally binding has happened:
  *
- *   revert    : review   -> draft   (unlock the calculated run for editing)
- *   unapprove : approved -> review  (recall the approval)
+ *   revert      : review   -> draft    (unlock the calculated run for editing)
+ *   unapprove   : approved -> review   (recall the approval)
+ *   unmark-paid : paid     -> approved (take back "Markera som betald")
  *
  * One implementation behind the dashboard routes
- * (POST /api/salary/runs/[id]/revert and /unapprove), the v1 operations
+ * (POST /api/salary/runs/[id]/revert, /unapprove and /unmark-paid), the v1 operations
  * salary-runs.revert and salary-runs.unapprove and their MCP tools
  * (lib/operations/salary-run-lifecycle.ts). No amount is recomputed here:
  * a reverted run is recalculated by the normal calculate step.
@@ -15,13 +16,17 @@
  * (submitted/accepted, exported, or the run stamped agi_submitted_at): the
  * period must then be redone via a correction AGI with the same
  * specifikationsnummer.
- * A paid or booked run is never unapproved: it is corrected through the
- * correction flow. Nor is one with a bank payment approved, at the bank or
+ * A paid or booked run is never unapproved: a paid run that nothing has
+ * booked is first taken back to approved (unmark-paid below), a booked one is
+ * corrected through the correction flow. Nor is one with a bank payment approved, at the bank or
  * executed (SALARY_RUN_IN_BANK_PAYMENT, refused by the database,
  * 20261027100000); the run's bank payment drafts are cancelled with it. On success it clears the approver, the AGI generation
  * stamp and the payment-file tracking, and deletes an AGI declaration that is
  * only generated, which now carries stale amounts (a correction run's is
- * kept: it is the period's row).
+ * kept: it is the period's row). It also clears the run's calculation: what
+ * the run reads can have changed while it was approved, when a write to it
+ * clears nothing (invalidate-calculation.ts), so the run is calculated again
+ * before it can be approved again.
  *
  * Revert does the same with that declaration, since an AGI can be generated
  * from review: a draft holds none. Its figures are about to be recalculated,
@@ -40,6 +45,11 @@
  * (20261203162500_agi_declarations_delete_unfiled.sql); v1 and MCP delete on
  * the service role, held by the same checks here and in the delete itself.
  *
+ * Unmark-paid has no machine door yet: the dashboard's run menu only. It is
+ * the run page's way back from a paid run that nothing has booked, so the run
+ * can be unapproved and changed without first booking wrong figures and then
+ * correcting them (see unmarkSalaryRunPaid).
+ *
  * A dry run reads and checks and answers what would change; it writes
  * nothing (it is also the MCP staging preview).
  */
@@ -47,7 +57,9 @@ import { dbError } from '@/lib/errors/db-error'
 import { formatAgiPeriodCompact, formatAgiPeriodDashed } from '@/lib/deadlines/agi-reporting-period'
 import type { OperationContext, OperationOutcome } from '@/lib/operations/types'
 import { eventBus } from '@/lib/events'
-import { isSalaryInBankPaymentError } from '@/lib/salary/payment/in-bank-payment'
+import { isSalaryInBankPaymentError, SALARY_BANK_PAYMENT_LIVE_STATUSES } from '@/lib/salary/payment/in-bank-payment'
+import { claimSalaryRunBooking, releaseSalaryRunBooking } from '@/lib/salary/book-run'
+import { clearsOpenRuns } from '@/lib/salary/open-run'
 import { PAYSLIP_SEND_UNCONFIRMED, PAYSLIP_SENT_STATUSES } from '@/lib/salary/payslips/delivery-status'
 
 /**
@@ -503,7 +515,7 @@ export async function unapproveSalaryRun(
         salary_run_id: salaryRunId,
         would_change_status_from: 'approved',
         would_change_status_to: 'review',
-        would_clear: ['approved_by', 'approved_at', 'agi_generated_at', 'payment_file_format', 'payment_file_generated_at'],
+        would_clear: ['approved_by', 'approved_at', 'agi_generated_at', 'payment_file_format', 'payment_file_generated_at', 'calculation_breakdown'],
         would_delete_agi_declaration_id: removeAgi?.id ?? null,
         payment_file_generated_at: runRow.payment_file_generated_at,
         payslips_already_sent: payslipsSent ?? 0,
@@ -537,7 +549,7 @@ export async function unapproveSalaryRun(
   // as current after re-approval even though the amounts may change. Whether
   // the file already reached the bank is outside the app's knowledge: the UI
   // makes the user confirm that before calling this.
-  const { data: updatedRun, error } = await supabase
+  const recall = supabase
     .from('salary_runs')
     .update({
       status: 'review',
@@ -556,6 +568,10 @@ export async function unapproveSalaryRun(
     .is('agi_submitted_at', null)
     .select()
     .single()
+  // The statement that opens the run again clears its calculation, for every
+  // employee: a write to what the run reads cleared nothing while it was
+  // approved, so nothing says that the figures are those of today's inputs.
+  const { data: updatedRun, error } = await clearsOpenRuns(recall)
 
   if (error || !updatedRun) {
     // Zero rows matched (PGRST116): the run moved on concurrently (marked
@@ -590,4 +606,174 @@ export async function unapproveSalaryRun(
   })
 
   return { ok: true, data: { run: updatedRun as Record<string, unknown>, deletedAgiDeclarationId } }
+}
+
+// ---------------------------------------------------------------------------
+// paid -> approved
+// ---------------------------------------------------------------------------
+
+export interface UnmarkedPaidSalaryRun {
+  /** The updated salary_runs row (the dashboard merges it into its state). */
+  run: Record<string, unknown>
+}
+
+/**
+ * Take back "Markera som betald": a paid run that nothing has booked goes back
+ * to approved, where Ångra godkännande and the rest of the way back are open
+ * again. Marking paid only records a status and paid_at (lib/salary/mark-paid.ts);
+ * it posts nothing and pays nothing, so undoing it changes nothing in the
+ * ledger, the AGI or the bank. Who did it, and when the run had been marked
+ * paid, goes to the event log (salary_run.paid_mark_reverted): the cleared
+ * paid_at is otherwise gone.
+ *
+ * Refused, with nothing written:
+ *   - a run that is not paid (SALARY_RUN_UNMARK_PAID_NOT_PAID);
+ *   - a run whose AGI Skatteverket has, or is signing
+ *     (SALARY_RUN_UNMARK_PAID_AGI_FILED): the next step back, unapprove,
+ *     refuses it, so the run could only be booked and corrected anyway;
+ *   - a run with a verifikat of its own posted (or reversed), or a booking in
+ *     flight (SALARY_RUN_UNMARK_PAID_BOOKED): an interrupted booking leaves a
+ *     run paid with posted vouchers, which the next booking adopts only when
+ *     they match it exactly (createSalaryRunEntries). Changed figures would
+ *     leave them orphaned and the salary booked twice; such a run is booked
+ *     and corrected instead. The same ledger test as restoreWalkedRun in
+ *     lib/salary/book-run.ts, the one other step from paid back to approved;
+ *   - a run with a bank payment approved, at the bank or executed
+ *     (SALARY_RUN_UNMARK_PAID_BANK_PAYMENT): the salary is being paid, or was
+ *     paid, through the bank, which is what paid then says
+ *     (salary_run_paid_by_bank, 20261027213117).
+ *
+ * The run is held with the booking claim (claim_salary_run_booking) from
+ * before the ledger is read until the status moves: only the claim's holder
+ * posts a salary voucher, so no booking can post between the read and the
+ * update, and the update lands only with this call's token. A refusal hands
+ * the claim back. A claim left by a booking that died is taken over after 15
+ * minutes, as a booking takes it over, and whatever that booking posted is
+ * then seen in the ledger.
+ */
+export async function unmarkSalaryRunPaid(
+  ctx: OperationContext,
+  salaryRunId: string,
+): Promise<OperationOutcome<UnmarkedPaidSalaryRun>> {
+  const { supabase, companyId, userId, log } = ctx
+
+  const { data: existing, error: existingError } = await supabase
+    .from('salary_runs')
+    .select('id, status, is_correction, agi_submitted_at, paid_at, salary_entry_id, avgifter_entry_id, vacation_entry_id, pension_entry_id')
+    .eq('id', salaryRunId)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  if (existingError) return { ok: false, code: 'UNKNOWN_ERROR', error: dbError(existingError, 'Salary run') }
+  if (!existing) return { ok: false, code: 'SALARY_RUN_NOT_FOUND' }
+  const runRow = existing as {
+    status: string
+    is_correction?: boolean | null
+    agi_submitted_at: string | null
+    paid_at: string | null
+    salary_entry_id: string | null
+    avgifter_entry_id: string | null
+    vacation_entry_id: string | null
+    pension_entry_id: string | null
+  }
+  if (runRow.status !== 'paid') {
+    return { ok: false, code: 'SALARY_RUN_UNMARK_PAID_NOT_PAID', details: { current_status: runRow.status } }
+  }
+  if (runRow.salary_entry_id || runRow.avgifter_entry_id || runRow.vacation_entry_id || runRow.pension_entry_id) {
+    return { ok: false, code: 'SALARY_RUN_UNMARK_PAID_BOOKED', details: { reason: 'vouchers_posted' } }
+  }
+
+  // A failed read refuses: whether the AGI is filed is then unknown.
+  const read = await readRunAgiDeclarations(supabase, companyId, salaryRunId)
+  if (!read.ok) {
+    log.error('salary run unmark paid: AGI declaration read failed', read.error as Error)
+    return { ok: false, code: 'UNKNOWN_ERROR', error: read.error }
+  }
+  const filedAgi = planAgiStepBack(read.declarations, salaryRunId, Boolean(runRow.is_correction)).filed
+  if (runRow.agi_submitted_at || filedAgi) {
+    return {
+      ok: false,
+      code: 'SALARY_RUN_UNMARK_PAID_AGI_FILED',
+      details: { agi_status: filedAgi?.status ?? null, agi_submitted_at: runRow.agi_submitted_at },
+    }
+  }
+
+  const claim = await claimSalaryRunBooking(supabase, companyId, salaryRunId)
+  if (!claim.ok) {
+    if (claim.reason === 'in_progress') {
+      return { ok: false, code: 'SALARY_RUN_UNMARK_PAID_BOOKED', details: { reason: 'booking_in_progress' } }
+    }
+    if (claim.reason === 'not_paid') {
+      return { ok: false, code: 'SALARY_RUN_STATUS_CHANGED', details: { expected_status: 'paid' } }
+    }
+    log.error('salary run unmark paid: claim failed', claim.dbError as Error)
+    return { ok: false, code: 'UNKNOWN_ERROR', error: claim.dbError }
+  }
+  const refuse = async (
+    outcome: Extract<OperationOutcome<UnmarkedPaidSalaryRun>, { ok: false }>,
+  ): Promise<OperationOutcome<UnmarkedPaidSalaryRun>> => {
+    await releaseSalaryRunBooking(supabase, companyId, salaryRunId, claim.claimId, log)
+    return outcome
+  }
+
+  // A failed read refuses: a voucher that cannot be seen cannot be ruled out.
+  const { data: posted, error: postedError } = await supabase
+    .from('journal_entries')
+    .select('id')
+    .eq('company_id', companyId)
+    .eq('source_type', 'salary_payment')
+    .eq('source_id', salaryRunId)
+    .in('status', ['posted', 'reversed'])
+    .limit(1)
+  if (postedError) {
+    log.error('salary run unmark paid: ledger read failed', postedError as Error)
+    return refuse({ ok: false, code: 'UNKNOWN_ERROR', error: postedError })
+  }
+  if ((posted ?? []).length > 0) {
+    return refuse({ ok: false, code: 'SALARY_RUN_UNMARK_PAID_BOOKED', details: { reason: 'vouchers_posted' } })
+  }
+
+  const { data: live, error: liveError } = await supabase
+    .from('payment_orders')
+    .select('id')
+    .eq('company_id', companyId)
+    .eq('salary_run_id', salaryRunId)
+    .eq('purpose', 'salary')
+    .in('status', [...SALARY_BANK_PAYMENT_LIVE_STATUSES])
+    .limit(1)
+  if (liveError) {
+    log.error('salary run unmark paid: bank payment read failed', liveError as Error)
+    return refuse({ ok: false, code: 'UNKNOWN_ERROR', error: liveError })
+  }
+  if ((live ?? []).length > 0) {
+    return refuse({ ok: false, code: 'SALARY_RUN_UNMARK_PAID_BANK_PAYMENT' })
+  }
+
+  const { data: run, error } = await supabase
+    .from('salary_runs')
+    .update({ status: 'approved', paid_at: null, booking_claim_id: null, booking_claimed_at: null })
+    .eq('id', salaryRunId)
+    .eq('company_id', companyId)
+    .eq('status', 'paid')
+    .eq('booking_claim_id', claim.claimId)
+    // The claim does not hold an AGI filing, so one may have landed since the
+    // read above: re-assert it has not, as unapprove does.
+    .is('agi_submitted_at', null)
+    .select()
+    .single()
+
+  if (error || !run) {
+    // Zero rows: the claim was taken over or the run moved on since the claim.
+    if (!error || isNoRowsError(error)) {
+      return refuse({ ok: false, code: 'SALARY_RUN_STATUS_CHANGED', details: { expected_status: 'paid' } })
+    }
+    log.error('salary run unmark paid: update failed', error as Error)
+    return refuse({ ok: false, code: 'UNKNOWN_ERROR', error })
+  }
+
+  await eventBus.emit({
+    type: 'salary_run.paid_mark_reverted',
+    payload: { salaryRunId, revertedBy: userId, markedPaidAt: runRow.paid_at, userId, companyId },
+  })
+
+  return { ok: true, data: { run: run as Record<string, unknown> } }
 }

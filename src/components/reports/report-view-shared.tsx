@@ -4,6 +4,7 @@
 // own chunk, loaded only when FocusedReport opens that report; anything two or
 // more views share lives here instead of in a common barrel.
 
+import { useTranslations } from 'next-intl'
 import React, { useEffect, useState } from 'react'
 import { createPortal } from 'react-dom'
 import Link from 'next/link'
@@ -137,11 +138,12 @@ export function ReportSectionTable({
    */
   footer?: { label: string; amount: number; negate?: boolean; headline?: boolean }
 }) {
+  const t = useTranslations('reports')
   const fmt = (amount: number, neg?: boolean) =>
     neg ? `-${formatAmount(amount)}` : formatAmount(amount)
 
   if (sections.length === 0) {
-    return <p className="text-[13px] text-muted-foreground">Inga poster.</p>
+    return <p className="text-[13px] text-muted-foreground">{t('view_no_items')}</p>
   }
 
   // One ledger table with group-band rows (board Rapporter-v3): cells 8px in
@@ -154,7 +156,7 @@ export function ReportSectionTable({
         <tbody>
           {sections.map((section) => (
             <React.Fragment key={section.title}>
-              <tr className="bg-muted/40">
+              <tr>
                 <td colSpan={3} className="h-8 px-2 align-middle text-xs font-medium text-muted-foreground border-b-hairline">
                   {section.title}
                 </td>
@@ -176,7 +178,7 @@ export function ReportSectionTable({
               {/* A one-account group gets no Summa row: it would repeat the line. */}
               {section.rows.length > 1 && (
                 <tr>
-                  <td colSpan={2} className={cn(cell, 'text-right text-muted-foreground')}>Summa</td>
+                  <td colSpan={2} className={cn(cell, 'text-right text-muted-foreground')}>{t('table_sum')}</td>
                   <td translate="no" className={cn(cell, 'text-right font-medium text-strong tabular-nums whitespace-nowrap')}>
                     {fmt(section.subtotal, negate)} kr
                   </td>
@@ -241,11 +243,12 @@ export function ReskontraErrorCard({
 }
 
 export function ReskontraToolbar({ asOfDate, onAsOfDateChange, inputId, exportBase }: ReskontraToolbarProps) {
+  const t = useTranslations('reports')
   return (
     <div className="flex flex-wrap items-end justify-between gap-4">
       <div className="space-y-1">
         <Label htmlFor={inputId} className="text-xs text-muted-foreground">
-          Per datum
+          {t('reskontra_as_of')}
         </Label>
         <Input
           id={inputId}

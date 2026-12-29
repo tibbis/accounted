@@ -4,10 +4,12 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import { SettingsGroup } from '@/components/settings/SettingsRows'
 import { AttnLine } from '@/components/ui/attn-line'
+import { useRowFailure } from '@/components/ui/row-failure'
 import { LoadError } from '@/components/ui/empty-state'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
 import { useToast } from '@/components/ui/use-toast'
 import { useCompany } from '@/contexts/CompanyContext'
+import { answerOf } from '@/lib/browser/answer'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { useEmployees } from '@/lib/reference-data/hooks'
 import {
@@ -36,11 +38,14 @@ async function loadRules(): Promise<ShiftPremiumRule[] | null> {
  */
 export function ShiftPremiumRulesPanel() {
   const t = useTranslations('premium_rules')
+  const tCommon = useTranslations('common')
   const locale = useLocale() === 'en' ? 'en' : 'sv'
   const { toast } = useToast()
   const { role } = useCompany()
   const canWrite = role !== null && role !== 'viewer'
   const { dialogProps, confirm } = useDestructiveConfirm()
+  // A row action that failed says so under its row (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
 
   const [today] = useState(todayIsoStockholm)
   const [rules, setRules] = useState<ShiftPremiumRule[]>([])
@@ -86,27 +91,28 @@ export function ShiftPremiumRulesPanel() {
     if (!editing) return
     setSaving(true)
     setServerError(null)
-    const res = await fetch(editing.id ? `/api/salary/premium-rules/${editing.id}` : '/api/salary/premium-rules', {
-      method: editing.id ? 'PATCH' : 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(premiumRuleRequestBody(editing.draft)),
-    })
-    if (res.ok) {
-      setEditing(null)
-      await reload()
-    } else {
-      setServerError(await failureText(res))
-    }
+    const { ok, status, result, lost } = await answerOf(
+      fetch(editing.id ? `/api/salary/premium-rules/${editing.id}` : '/api/salary/premium-rules', {
+        method: editing.id ? 'PATCH' : 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(premiumRuleRequestBody(editing.draft)),
+      }),
+    )
+    if (ok) setEditing(null)
+    else setServerError(lost ? tCommon('save_no_answer') : getErrorMessage(result, { statusCode: status, locale }))
+    // Lost: it may be saved, which the list then says.
+    if (ok || lost) await reload().catch(() => applyLoaded(null))
     setSaving(false)
   }
 
   async function handleToggleActive(rule: ShiftPremiumRule) {
+    clearRowFailure()
     const res = await fetch(`/api/salary/premium-rules/${rule.id}`, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ is_active: !rule.is_active }),
     })
-    if (!res.ok) toast({ title: await failureText(res), variant: 'destructive' })
+    if (!res.ok) failRow(rule.id, await failureText(res))
     await reload()
   }
 
@@ -119,12 +125,10 @@ export function ShiftPremiumRulesPanel() {
       },
       async () => {
         const res = await fetch(`/api/salary/premium-rules/${rule.id}`, { method: 'DELETE' })
-        if (!res.ok) {
-          toast({ title: await failureText(res), variant: 'destructive' })
-        } else {
-          const body = (await res.json().catch(() => ({}))) as { data?: { deactivated?: boolean } }
-          if (body.data?.deactivated) toast({ title: t('deactivated_instead') })
-        }
+        // A refusal stays in the confirm, said in its footer.
+        if (!res.ok) return await failureText(res)
+        const body = (await res.json().catch(() => ({}))) as { data?: { deactivated?: boolean } }
+        if (body.data?.deactivated) toast({ title: t('deactivated_instead') })
         await reload()
       },
     )
@@ -156,6 +160,7 @@ export function ShiftPremiumRulesPanel() {
             setEditing({ id: rule.id, draft: draftFromRule(rule) })
           }}
           onToggleActive={(rule) => void handleToggleActive(rule)}
+          failureFor={failureFor}
           onDelete={(rule) => void handleDelete(rule)}
         />
       )}

@@ -54,11 +54,11 @@ The skills are deliberately thin: the deep procedural and regulatory content (mo
 
 ## How writes work
 
-Every write that touches the books stages a **pending operation** with a preview instead of booking directly. A few writes outside the ledger (uploading a document, saving a memory, creating the company after your confirm) run at once. Claude shows you the preview; nothing is booked until you approve it, under Att göra › Rutin in Accounted or, on a connection where you ticked Approve, in chat through `accounted_approve_pending_operation`. Period locks and Swedish accounting law (immutable vouchers, balanced entries, sequential voucher numbers) are enforced by the product itself.
+Every write that touches the books stages a **pending operation** with a preview instead of booking directly. A few writes outside the ledger (uploading a document, saving a memory, creating the company after your confirm) run at once. Claude shows you the preview; nothing is booked until you approve it, in Accounted under Att göra › Inkorg › Godkänn (Att göra › Att godkänna in a menu without Inkorg) or, on a connection where you ticked Approve, in chat through `accounted_approve_pending_operation`. Period locks and Swedish accounting law (immutable vouchers, balanced entries, sequential voucher numbers) are enforced by the product itself.
 
 ## Several companies, one connection
 
-The connection belongs to you, not to a company: one sign-in reaches every company you are a member of, and every tool result starts with `company: { company_id, name, is_default }` so you always see whose books an answer came from. When you have more than one company, the flows ask once which company the task concerns (or whether it spans all of them) before writing anything.
+The connection belongs to you, not to a company: one sign-in reaches every company you are a member of, and when it reaches several, every tool result starts with `company: { company_id, name, org_number, is_default }` so you always see whose books an answer came from. On a connection that works on one company, the answers to proposals and writes do. When you have more than one company, the flows ask once which company the task concerns (or whether it spans all of them) before writing anything.
 
 Skip that question by pinning a folder:
 

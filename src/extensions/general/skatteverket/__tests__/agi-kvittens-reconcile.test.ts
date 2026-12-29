@@ -72,6 +72,8 @@ function makeSupabase(opts: {
   runReadError?: { message: string } | null
   /** Other runs of that month already filed (their agi_submitted_at). */
   filedRuns?: Array<{ agi_submitted_at: string }>
+  /** company_settings.is_sandbox. */
+  sandbox?: boolean
 } = {}) {
   const mutatedTables: string[] = []
   const claimStatuses: unknown[] = []
@@ -119,7 +121,7 @@ function makeSupabase(opts: {
         chain.single = vi.fn(async () => ({
           data:
             table === 'company_settings'
-              ? { org_number: '556123-4567', entity_type: 'aktiebolag' }
+              ? { org_number: '556123-4567', entity_type: 'aktiebolag', is_sandbox: opts.sandbox ?? false }
               : null,
           error: null,
         }))
@@ -194,7 +196,7 @@ describe('reconcileAgiDeclaration: claim semantics', () => {
     expect(mutatedTables).toEqual(['agi_kvittenser', 'agi_declarations', 'salary_runs', 'extension_data'])
     // The period's cached state and its tracked inlämning: the draft is signed
     // now, so nothing of ours is left in Eget utrymme to take out first.
-    expect(clearedKeys).toEqual([['agi_submission_202605', 'agi_inlamning_202605']])
+    expect(clearedKeys).toEqual([['agi_submission_202605', 'agi_inlamning_202605', 'agi_upload_202605']])
     // Background runs only ever claim a declaration that is awaiting signature.
     expect(claimStatuses).toEqual([['pending_signature']])
     expect(mockCompleteTaxDeadline).toHaveBeenCalledTimes(1)
@@ -283,6 +285,16 @@ describe('reconcileAgiDeclaration: claim semantics', () => {
     const outcome = await reconcileAgiDeclaration(supabase, DECL, { reconciledBy: 'cron' })
 
     expect(outcome).toEqual({ status: 'still_pending' })
+    expect(mutatedTables).toEqual([])
+  })
+
+  it('never asks Skatteverket for a sandbox company, connected or not', async () => {
+    const { supabase, mutatedTables } = makeSupabase({ sandbox: true })
+
+    const outcome = await reconcileAgiDeclaration(supabase, DECL, { reconciledBy: 'cron' })
+
+    expect(outcome).toEqual({ status: 'sandbox' })
+    expect(mockAgiGetKvittenser).not.toHaveBeenCalled()
     expect(mutatedTables).toEqual([])
   })
 

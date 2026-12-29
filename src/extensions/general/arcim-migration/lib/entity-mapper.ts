@@ -241,15 +241,6 @@ export function isUntypedPrivatePerson(party: PartyDto, vatNumber?: string | nul
 }
 
 /**
- * The type of the customer stub the migration creates for an invoice's
- * customer, which no register record typed (see isUntypedPrivatePerson).
- */
-export function invoiceStubCustomerType(party: PartyDto, vatNumber?: string): CustomerType {
-  if (isUntypedPrivatePerson(party, vatNumber)) return 'individual'
-  return inferTypeFromParty(party, vatNumber)
-}
-
-/**
  * Where a customer's identity number is stored. A business keeps it in
  * org_number. A privatperson has no org number: the personnummer goes into
  * personal_number, encrypted, since customers_personal_number_check (migration
@@ -1054,6 +1045,11 @@ export function mapSalesInvoice(
     vat_amount_sek: toSek(vatAmount, fx.sekFactor),
     total,
     total_sek: toSek(total, fx.sekFactor),
+    // The customer holds the source system's document and pays what it asks for:
+    // its own total, not that total in whole kronor by the company's setting,
+    // which a row without a choice gets (invoices_freeze_ore_rounding). A draft
+    // has asked nobody yet: issued here, it follows the setting.
+    ore_rounding: status === 'draft' ? null : false,
     vat_treatment: vat.treatment,
     // null, not 25, when the payload established no rate. The column is
     // nullable and defaults to 25; writing the default explicitly is what made

@@ -17,6 +17,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { AccountingFramework, AccountingMethod, CompanyRole, EntityType, JournalEntrySourceType, MomsPeriod, WebshopStoreSettings } from '@/types'
+import { dbError } from '@/lib/errors/db-error'
 import { createLogger } from '@/lib/logger'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { providerBalanceLedger } from '@/lib/cash-accounts/provider-balance-read'
@@ -41,6 +42,7 @@ import {
   INVOICE_NUMBER_RULES,
   KONTANTMETOD_CUTOFF_RULES,
   KONTANTMETOD_EU_GOODS_RULE,
+  EXTERNAL_INVOICE_TOTAL_RULE,
   ROUNDED_INVOICE_TOTAL_RULE,
   vacationLiabilityRuleText,
   SIE_IMPORT_RULES,
@@ -341,6 +343,7 @@ export function buildSystemdokumentation(facts: SystemdokumentationFacts): Syste
     { rubrik: 'Fakturanummer, unika och i ordning', text: `${INVOICE_NUMBER_RULES.unikt} ${INVOICE_NUMBER_RULES.ordning}` },
     { rubrik: 'Fakturanummer, införande', text: INVOICE_NUMBER_RULES.andring },
     { rubrik: 'Öresavrundning på kundfakturor', text: `${oreDefault ? 'Företagsinställningen avrundar fakturabeloppet till hel krona; skillnaden bokförs på 3740 utan moms.' : 'Företagsinställningen är avstängd: kundfakturor avrundas inte till hel krona.'} ${ROUNDED_INVOICE_TOTAL_RULE}` },
+    { rubrik: 'Öresavrundning på fakturor från andra system', text: EXTERNAL_INVOICE_TOTAL_RULE },
     { rubrik: 'Öresavrundning på leverantörsfakturor', text: SUPPLIER_INVOICE_ROUNDING_RULES.val },
     { rubrik: 'Öresavrundning, registrering', text: SUPPLIER_INVOICE_ROUNDING_RULES.registrering },
     { rubrik: 'Öresavrundning och moms', text: `${SUPPLIER_INVOICE_ROUNDING_RULES.moms} ${SUPPLIER_INVOICE_ROUNDING_RULES.omfattning}` },
@@ -535,7 +538,7 @@ async function optional<T>(companyId: string, what: string, query: PromiseLike<R
 /** A read the document cannot do without: members, series, bank accounts. An empty section would be a wrong document, not a degraded one. */
 async function required<T>(what: string, query: PromiseLike<Rows<T>>): Promise<T[]> {
   const { data, error } = await query
-  if (error) throw new Error(`Kunde inte hämta ${what}: ${error.message}`)
+  if (error) throw new Error(`Kunde inte hämta ${what}: ${error.message}`, { cause: dbError(error, null) })
   return data ?? []
 }
 
@@ -557,7 +560,7 @@ export async function loadSystemdokumentationFacts(
       .eq('company_id', companyId)
       .maybeSingle(),
   ])
-  if (periodError) throw new Error(`Kunde inte hämta räkenskapsår: ${periodError.message}`)
+  if (periodError) throw new Error(`Kunde inte hämta räkenskapsår: ${periodError.message}`, { cause: dbError(periodError, null) })
   const period = periodData as SystemdokumentationPeriodRow | null
   if (!period) return null
 
@@ -614,7 +617,7 @@ export async function loadSystemdokumentationFacts(
 
   // Vouchers only a switched rule writes (drafts are no vouchers). Required:
   // leaving a used series out would be a wrong document, not a degraded one.
-  const [settlementVouchers, customerLossVouchers, cashPartialVouchers, setoffVouchers] = await Promise.all([
+  const [settlementVouchers, customerLossVouchers, cashPartialVouchers, setoffVouchers, pooledInstallments] = await Promise.all([
     required<{ id: string }>('verifikationer', supabase.from('journal_entries').select('id').eq('company_id', companyId).eq('source_type', 'collection_settlement').neq('status', 'draft').limit(1)),
     required<{ id: string }>('verifikationer', supabase.from('journal_entries').select('id').eq('company_id', companyId).eq('source_type', 'customer_loss').neq('status', 'draft').limit(1)),
     required<{ id: string }>(
@@ -629,6 +632,14 @@ export async function loadSystemdokumentationFacts(
         .limit(1),
     ),
     required<{ id: string }>('verifikationer', supabase.from('journal_entries').select('id').eq('company_id', companyId).eq('source_type', 'counterparty_setoff').neq('status', 'draft').limit(1)),
+    // A part payment in a deposit stands in a samlingsverifikat, whose text
+    // does not say so: its payment row does. Optional: a database without the
+    // column (20261229155351) has none.
+    optional<{ id: string }>(
+      companyId,
+      'invoice_payments.cash_installment',
+      supabase.from('invoice_payments').select('id').eq('company_id', companyId).not('cash_installment', 'is', null).limit(1),
+    ),
   ])
   const switchedRules: SystemdokumentationSwitchedRules = {
     switches: {
@@ -638,7 +649,7 @@ export async function loadSystemdokumentationFacts(
       counterpartySetoff: counterpartySetoffEnabled(),
     },
     vouchers: {
-      cashPartialPayments: cashPartialVouchers.length > 0,
+      cashPartialPayments: cashPartialVouchers.length > 0 || pooledInstallments.length > 0,
       collectionSettlement: settlementVouchers.length > 0,
       customerLoss: customerLossVouchers.length > 0,
       counterpartySetoff: setoffVouchers.length > 0,

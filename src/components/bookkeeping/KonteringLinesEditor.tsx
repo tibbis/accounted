@@ -138,8 +138,9 @@ interface KonteringLinesEditorProps {
   /** One read-only column after the amounts, e.g. the account's saldo. */
   extraColumn?: { label: string; render: (index: number) => ReactNode }
   /**
-   * Row controls placed before the remove button: at most two icon-sm
-   * buttons, the width the column keeps on every row (kontering-grid.ts).
+   * Row controls placed before the remove button: at most two, an icon button
+   * and the word "Moms", the width the column keeps on every row
+   * (kontering-grid.ts).
    */
   renderRowActions?: (index: number) => ReactNode
   /** Rows a line generates, listed under it in the same columns. */
@@ -307,7 +308,7 @@ export function KonteringLinesEditor({
           // beside the editor (components/bookkeeping/BookingFigures.tsx).
           data-kontering-account={line.account_number || undefined}
           className={cn(
-            'grid grid-cols-[minmax(0,1fr)_auto] gap-2 border-b pb-3 last:border-0 sm:items-start sm:border-0 sm:pb-0',
+            'grid grid-cols-[minmax(0,1fr)_auto] gap-2 border-b-hairline pb-3 last:border-0 sm:items-start sm:border-0 sm:pb-0',
             columns,
           )}
         >
@@ -357,7 +358,7 @@ export function KonteringLinesEditor({
               disabled={lines.length <= minLines}
               aria-label={labels.removeRow}
             >
-              <TrashIcon className="h-3.5 w-3.5" />
+              <TrashIcon className="h-4 w-4" />
             </Button>
           </div>
           {readOnlyRows(index)}
@@ -387,7 +388,7 @@ export function KonteringLinesEditor({
 
       <div className="flex flex-wrap gap-2">
         <Button type="button" variant="outline" onClick={onAdd} className={cn(!toolbar && 'w-full sm:w-auto')}>
-          <PlusIcon className="h-3.5 w-3.5" />
+          <PlusIcon className="h-4 w-4" />
           {labels.addRow}
         </Button>
         {toolbar}

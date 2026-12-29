@@ -35,7 +35,9 @@ import type { SupabaseClient } from '@supabase/supabase-js'
 import { BAS_REFERENCE } from '@/lib/bookkeeping/bas-data'
 import { toEntryPreview } from '@/lib/bookkeeping/entry-preview'
 import { resolvePeriodLockForDate } from '@/lib/core/bookkeeping/period-status'
+import { dbError } from '@/lib/errors/db-error'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
+import { storableText } from '@/lib/invariants/storable-text'
 import { createLogger } from '@/lib/logger'
 import { APPEND_IF_IMPORTED, INBOX_MAIL_ACTOR_LABEL } from '@/lib/pending-operations/inbox-proposal-actor'
 import { insertStagedOperation } from '@/lib/pending-operations/stage'
@@ -52,8 +54,10 @@ import {
   namedRefs,
   type SIEAppendGroupResult,
 } from './sie-append'
+import { class9OffZeroNoticeOf } from './sie-class9'
 import { closedPeriodRefusal, loadMappings, prepareSIEVouchers, seriesNumberedInOrder } from './sie-import'
 import type { SIEPreparedEntry } from './sie-job-contract'
+import { withoutTargetWarnings } from './sie-job-preview'
 import {
   acceptsSIEJobs,
   checkSIEJob,
@@ -65,7 +69,7 @@ import {
   type CheckedSIEJob,
   type SIEJobOptions,
 } from './sie-jobs'
-import { decodeBuffer, detectEncoding, parseSIEFile } from './sie-parser'
+import { decodeBuffer, detectEncoding, jumpsTooWideToHold, MAX_HELD_NUMBERS, parseSIEFile } from './sie-parser'
 import { remappedSIEAccounts, remappedSIEAccountsText, suggestSIEMappings } from './sie-preview-mappings'
 import { isVoucherOnlySIE } from './sie-voucher-only'
 import type { AccountMapping, ParsedSIEFile } from './types'
@@ -95,13 +99,10 @@ export const MAILED_SIE_MAX_VOUCHERS = 200
 
 /**
  * What the books can hold of a source number: the append matches a number of
- * at most nine digits (sie_append_plan), and the writer holds at most 99 999
- * numbers for verifikat missing in a file (write_sie_job_entries). Past
- * either the approved import would stop half-way, or never know the verifikat
- * again.
+ * at most nine digits (sie_append_plan). Past that the approved import would
+ * never know the verifikat again.
  */
 const MAX_SOURCE_NUMBER = 999_999_999
-const MAX_HELD_NUMBERS = 99_999
 
 /** The sender and the subject are the mail's to choose, so the card shows no more than this of them. */
 const MAX_MAIL_TEXT = 200
@@ -221,16 +222,20 @@ async function yearHolds(
  * import job itself would (SIE_IMPORT_UNFINISHED, which keeps the proposal
  * waiting): until it is done nobody knows which of the two it is.
  */
-export async function mailedSIETopsUp(supabase: SupabaseClient, companyId: string, content: string): Promise<boolean> {
+export async function mailedSIETopsUp(
+  supabase: SupabaseClient, companyId: string, content: string, mappings: AccountMapping[],
+): Promise<boolean> {
   const parsed = parseSIEFile(content)
   const held = await yearHolds(supabase, companyId, parsed)
   if (typeof held !== 'string') throw sieAdmissionRefusalError(held)
   // A top-up's plan refuses a date behind the company's lock date at the
   // approval; a year's first file has no plan, so it is asked here, as at
-  // staging. Its first verifikat with an amount is the one the job books first.
+  // staging. Its first verifikat with an amount and a target for every account
+  // is the one the job books first.
   if (held === 'no_import') {
+    const targets = mappingsToMap(mappings)
     const first = parsed.vouchers
-      .filter((voucher) => voucher.lines.some((line) => line.amount !== 0))
+      .filter((voucher) => voucher.lines.some((line) => line.amount !== 0) && voucher.lines.every((line) => targets.get(line.account)))
       .map(voucherDate)
       .sort()[0]
     if (first) await refuseLockedDate(supabase, companyId, first)
@@ -253,7 +258,7 @@ async function refuseClosedYear(supabase: SupabaseClient, companyId: string, day
     .lte('period_start', day)
     .gte('period_end', day)
     .maybeSingle()
-  if (error) throw new Error(`mailed SIE file: the fiscal year could not be read: ${error.message}`)
+  if (error) throw dbError(error, 'mailed SIE file: the fiscal year could not be read')
   const year = period as ({ id: string } & Parameters<typeof closedPeriodRefusal>[0]) | null
   const closed = year ? closedPeriodRefusal(year) : null
   if (year && closed) {
@@ -264,7 +269,8 @@ async function refuseClosedYear(supabase: SupabaseClient, companyId: string, day
 /** Refuses a first verifikat (`first`) behind the company's lock date, as a top-up's plan does. */
 async function refuseLockedDate(supabase: SupabaseClient, companyId: string, first: string): Promise<void> {
   const lock = await resolvePeriodLockForDate(supabase, companyId, first)
-  if (lock.status.lookup_failed) throw new Error('mailed SIE file: the company lock date could not be read')
+  // Says nothing of the file: the mail is tried again (isOutage).
+  if (lock.status.lookup_failed) throw Object.assign(new Error('mailed SIE file: the company lock date could not be read'), { outage: true })
   if (lock.layer === 'company_lock_date') {
     throw sieAppendRefusalError(lockDateRefusal(lock.status.lock_date ?? first, first))
   }
@@ -319,8 +325,8 @@ async function entriesToAdd(supabase: SupabaseClient, companyId: string, checked
   if (invalid.length > 0) throw sieAppendRefusalError(appendInvalidRefusal(invalid))
   if (prepared.preparedEntries.length === 0) throw new MailedSIERefusal('Filen innehåller inga verifikationer med belopp.')
   await refuseLockedDate(supabase, companyId, prepared.preparedEntries.map((entry) => entry.date).sort()[0])
-  if (heldNumbers(prepared.preparedEntries) > MAX_HELD_NUMBERS) {
-    throw new MailedSIERefusal(`Numren på filens verifikationer ligger för långt ifrån varandra för att läsas in i en serie. ${FIX_AT_SOURCE}`)
+  if (jumpsTooWideToHold(parsed.vouchers).length > 0 || heldNumbers(prepared.preparedEntries) > MAX_HELD_NUMBERS) {
+    throw new MailedSIERefusal(`Numren på filens verifikationer ligger för långt ifrån varandra för att läsas in från ett mejl. Läs in filen under ${IMPORT_PAGE} i stället.`)
   }
   return prepared.preparedEntries
 }
@@ -372,7 +378,7 @@ function refusalOf(error: unknown, parsed: ParsedSIEFile | null): string | null 
       return getErrorEntry(error.code)?.message_sv ?? error.message
     default:
       return error.message === NO_MATCHING_FISCAL_YEAR
-        ? 'Filen gäller ett räkenskapsår som inte finns här. Skapa det under Inställningar > Bokföring > Räkenskapsår och mejla filen igen.'
+        ? 'Filen gäller ett räkenskapsår som inte finns här. Skapa det under Inställningar > Bokföring och skatt > Räkenskapsår och mejla filen igen.'
         : error.message
   }
 }
@@ -392,7 +398,7 @@ async function openProposal(
     .contains('params', params)
   if (statuses) query = query.in('status', [...statuses])
   const { data, error } = await query.limit(1)
-  if (error) throw new Error(`mailed SIE file: the proposal lookup failed: ${error.message}`)
+  if (error) throw dbError(error, 'mailed SIE file: the proposal lookup failed')
   return (data as Array<{ id: string }> | null)?.[0]?.id ?? null
 }
 
@@ -405,7 +411,7 @@ async function waitingMailedFiles(supabase: SupabaseClient, companyId: string): 
     .eq('operation_type', 'import_sie')
     .eq('actor_label', INBOX_MAIL_ACTOR_LABEL)
     .eq('status', 'pending')
-  if (error) throw new Error(`mailed SIE file: the waiting proposals could not be counted: ${error.message}`)
+  if (error) throw dbError(error, 'mailed SIE file: the waiting proposals could not be counted')
   return count ?? 0
 }
 
@@ -473,6 +479,8 @@ export async function proposeMailedSIEFile(
 
     const duplicates = checked.appendPlan?.counts.possibleDuplicates ?? 0
     const remapped = remappedSIEAccounts(checked.parsed, checked.mappings)
+    // Class 9 kept off zero is named here too; an append's plan names it.
+    const class9Text = append ? null : class9OffZeroNoticeOf(checked.parsed, checked.mappings)
     const heldCount = heldNumbers(entries)
     const notes = [
       `${MAIL_DOOR_NOTE[file.door ?? 'intake_email']} Godkänn bara om beloppen stämmer med era egna underlag.`,
@@ -485,19 +493,21 @@ export async function proposeMailedSIEFile(
               : 'En annan SIE-import är inte klar, så filen har inte jämförts med det som redan är bokfört. Det görs när förslaget godkänns.',
           ]),
       ...(heldCount > 0
-        ? [`${heldCount} nummer som saknas i filen hålls tomma, så att serien följer filens numrering.`]
+        ? [`${heldCount} nummer som saknas i filen eller inte bokförs hålls tomma, så att serien följer filens numrering.`]
         : []),
       ...(duplicates > 0
         ? [`${duplicates} av filens verifikationer ser redan ut att vara bokförda (samma datum, konton och belopp) och läggs inte till.`]
         : []),
       ...(remapped.length > 0 ? [remappedSIEAccountsText(remapped)] : []),
-      ...(checked.appendPlan?.warnings ?? []),
+      ...(class9Text ? [class9Text] : []),
+      ...(checked.appendPlan ? checked.appendPlan.warnings : withoutTargetWarnings(checked.parsed, checked.mappings)),
     ]
 
     const previewData = {
       file_name: file.filename,
-      email_from: file.from?.slice(0, MAX_MAIL_TEXT) ?? null,
-      email_subject: file.subject?.slice(0, MAX_MAIL_TEXT) ?? null,
+      // After the cut: one through an emoji leaves half of it, which the database refuses.
+      email_from: storableText(file.from?.slice(0, MAX_MAIL_TEXT) ?? '') || null,
+      email_subject: storableText(file.subject?.slice(0, MAX_MAIL_TEXT) ?? '') || null,
       voucher_count: entries.length,
       journal_entries: entries.map((entry) => ({
         ...toEntryPreview({

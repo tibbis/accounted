@@ -193,7 +193,7 @@ export function PaymentPreviewLinesCard({
 
       {editor.isEditing && (
         // Plain Enter in the rows never books the dialog around them (components/ui/dialog-keyboard.ts).
-        <div data-kontering-lines="" className="space-y-2">
+        <fieldset data-kontering-lines="" disabled={disabled} className="min-w-0 space-y-2">
           {editor.lines.map((line, i) => (
             <div
               key={i}
@@ -230,7 +230,7 @@ export function PaymentPreviewLinesCard({
                   type="button"
                   onClick={() => editor.updateLine(i, { side: 'credit' })}
                   className={cn(
-                    'flex-1 px-2 text-xs font-medium border-l transition-colors',
+                    'flex-1 px-2 text-xs font-medium border-l-hairline transition-colors',
                     line.side === 'credit'
                       ? 'bg-secondary text-foreground'
                       : 'text-muted-foreground hover:bg-secondary/60',
@@ -254,14 +254,14 @@ export function PaymentPreviewLinesCard({
                 disabled={editor.lines.length <= 2}
                 aria-label={t('booking_remove_line')}
               >
-                <TrashIcon className="h-3 w-3" />
+                <TrashIcon className="h-4 w-4" />
               </Button>
             </div>
           ))}
 
           <div className="flex items-center justify-between pt-1">
             <Button variant="ghost" onClick={editor.addLine}>
-              <PlusIcon className="h-3 w-3" />
+              <PlusIcon className="h-4 w-4" />
               {t('booking_add_line')}
             </Button>
             <div className="text-xs tabular-nums text-muted-foreground">
@@ -279,7 +279,7 @@ export function PaymentPreviewLinesCard({
           {validation.accountInvalid && (
             <p className="text-xs text-destructive">{t('booking_account_invalid')}</p>
           )}
-        </div>
+        </fieldset>
       )}
     </div>
   )

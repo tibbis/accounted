@@ -7,24 +7,19 @@ import { Button } from '@/components/ui/button'
 import { AI_CLIENTS, type AiClient } from '@/lib/onboarding/ai-clients'
 import {
   COWORK_WEB, coworkLink, routinePrompt, routineSummary, routineTime, ROUTINE_DAYS,
-  type RoutineCadence, type RoutineChoice, type RoutineDay, type RoutineSent, type RoutineTarget, type RoutineTranslate,
+  type RoutineCadence, type RoutineChoice, type RoutineDay, type RoutineSent, type RoutineTarget,
 } from '@/lib/agent-skills/routine'
 import type { ItemKind } from './hues'
 import { Field, SubView } from './AgentDetail'
 import { CopyIcon } from './CopyIcon'
 import { trackInstructions } from './track'
 import { useClaudeTarget } from './claude-target'
+import { useRoutineTranslate } from './use-routine-translate'
 import styles from './skills.module.css'
 
 const CLAUDE_DOWNLOAD = 'https://claude.com/download'
 const DEFAULT_CHOICE: RoutineChoice = { cadence: 'weekly', day: 'mon', time: '07:00' }
 const CADENCE_OPTIONS = ['daily', 'weekdays', 'weekly'] as const
-
-/** The page's translator in the shape routine.ts takes, so the request is written in one place. */
-export function useRoutineTranslate(): RoutineTranslate {
-  const t = useTranslations('skills_registry')
-  return (key, values) => t(key, values)
-}
 
 /**
  * Sends the routine request to Claude from the user's click. On the web the
@@ -125,10 +120,10 @@ export function RoutinePanel({ run, name, item, kind, company, onBack, initial, 
         </div>
         <p role="status" className={`${styles.muted} empty:hidden`}>
           {status && <>{t(`routine_sent_${status}`)} {status === 'blocked'
-            ? <a className="underline underline-offset-4" href={COWORK_WEB} target="_blank" rel="noreferrer">{t('routine_open_claude')}</a>
+            ? <a className="underline underline-offset-[3px]" href={COWORK_WEB} target="_blank" rel="noreferrer">{t('routine_open_claude')}</a>
             : t('routine_after')}</>}
         </p>
-        <small className={styles.muted}>{t('routine_note')} · <a className="underline underline-offset-4" href={CLAUDE_DOWNLOAD} target="_blank" rel="noreferrer">{t('routine_download')}</a></small>
+        <small className={styles.muted}>{t('routine_note')} · <a className="underline underline-offset-[3px]" href={CLAUDE_DOWNLOAD} target="_blank" rel="noreferrer">{t('routine_download')}</a></small>
       </div>
     </SubView>
   )
@@ -203,7 +198,7 @@ export function RoutineRow({ value, onChange, target, onTarget }: {
       </span>
       {value && (
         <small className={styles.routineInlineNote}>
-          {t('routine_create_hint')}{target === 'desktop' && <> · <a className="underline underline-offset-4" href={CLAUDE_DOWNLOAD} target="_blank" rel="noreferrer">{t('routine_download')}</a></>}
+          {t('routine_create_hint')}{target === 'desktop' && <> · <a className="underline underline-offset-[3px]" href={CLAUDE_DOWNLOAD} target="_blank" rel="noreferrer">{t('routine_download')}</a></>}
         </small>
       )}
     </div>

@@ -3,6 +3,7 @@ import { eventBus } from '@/lib/events/bus'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { createLogger } from '@/lib/logger'
 import {
+  assertPaymentStornoTakesBackItsOwn,
   isCustomerPaymentSourceType,
   loadPaymentEntryLinks,
   syncInvoiceStatusFromPaymentEntry,
@@ -14,6 +15,7 @@ import { updateDraftJournalEntry } from '@/lib/core/bookkeeping/journal-entry-ed
 import { sessionFailureResponse } from '@/lib/operations/session'
 import { bookkeepingErrorResponse } from '@/lib/bookkeeping/errors'
 import { withAllLines } from '@/lib/bookkeeping/entry-lines'
+import { planAgainAfterStornoDeleted } from '@/lib/bookkeeping/accruals/supplier-invoice-plans'
 import { reanchorOrphanedSupplierInvoiceDocuments } from '@/lib/core/documents/supplier-invoice-underlag'
 import { errorResponse, errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { dbError } from '@/lib/errors/db-error'
@@ -22,6 +24,7 @@ import { conflictCode } from '@/lib/errors/structured-errors'
 import {
   SIE_DELETE_BLOCK_CODE,
   SPEND_ITEM_DELETE_BLOCK_CODE,
+  keptStornoCodeOf,
   readSieDeleteBlock,
   sieDeleteBlockFromDbError,
   spendItemDeleteBlockOf,
@@ -56,8 +59,21 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
 
 export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
   'bookkeeping.journal_entry.delete',
-  async (_request, { supabase, companyId, user, log, requestId }, { params }) => {
+  async (request, { supabase, companyId, user, log, requestId }, { params }) => {
     const { id } = await params
+
+  // The status the person confirmed the delete for (the verifikat page sends
+  // the one it shows). Given, the delete runs only while the verifikat still
+  // has it, checked under a row lock in the same transaction
+  // (delete_voucher_if_status): a draft posted meanwhile is not deleted on a
+  // confirmation that called it a draft. Absent, the delete is as before.
+  const expectedStatus = new URL(request.url).searchParams.get('expected_status')
+  if (expectedStatus !== null && expectedStatus !== 'draft' && expectedStatus !== 'posted') {
+    return errorResponseFromCode('VALIDATION_ERROR', log, {
+      requestId,
+      details: { field: 'expected_status', allowed: ['draft', 'posted'] },
+    })
+  }
 
   // Registers that hang on a verifikat live outside the GL, and their FKs are
   // ON DELETE SET NULL: without a revert they keep asserting a verifikat that
@@ -77,7 +93,7 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
   // or the document re-anchoring that hang on them.
   const { data: entryBefore, error: entryBeforeError } = await supabase
     .from('journal_entries')
-    .select('id, source_type, source_id, import_batch_id, reverses_id')
+    .select('id, status, source_type, source_id, import_batch_id, reverses_id')
     .eq('id', id)
     .eq('company_id', companyId)
     .maybeSingle()
@@ -93,6 +109,22 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
       requestId,
       details: { entry_id: id },
     })
+  }
+
+  // A posted payment verifikat no payment row names, on an invoice that came
+  // from another system with a paid amount no row records: what it put on the
+  // invoice cannot be told from the migrated payment, so neither the sync
+  // below nor delete_last_voucher can take back the right amount. Refused
+  // before anything is deleted, with the storno's own check and answer
+  // (assertPaymentStornoTakesBackItsOwn): linked to the invoice first, the
+  // verifikat has a row, and both take back exactly that. A read that fails
+  // stops the delete too.
+  if (entryBefore?.status === 'posted') {
+    try {
+      await assertPaymentStornoTakesBackItsOwn(supabase, companyId, entryBefore)
+    } catch (refusal) {
+      return errorResponse(refusal, log, { requestId })
+    }
   }
 
   const customerPaymentEntry =
@@ -121,10 +153,16 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
     .eq('journal_entry_id', id)
   if (linkedDocsError) return errorResponse(dbError(linkedDocsError, 'Linked documents'), log, { requestId })
 
-  const { data, error } = await supabase.rpc('delete_last_voucher', {
-    p_company_id: companyId,
-    p_entry_id: id,
-  })
+  const { data, error } = expectedStatus
+    ? await supabase.rpc('delete_voucher_if_status', {
+        p_company_id: companyId,
+        p_entry_id: id,
+        p_expected_status: expectedStatus,
+      })
+    : await supabase.rpc('delete_last_voucher', {
+        p_company_id: companyId,
+        p_entry_id: id,
+      })
 
   if (error) {
     // The same refusals raised by the triggers themselves (the state changed
@@ -136,10 +174,26 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
         details: { entry_id: id },
       })
     }
+    // No longer in the status the delete was confirmed for: nothing deleted.
+    if (error.code === 'PT409' && conflictCode(error.message) === 'JOURNAL_ENTRY_STATUS_CHANGED') {
+      return errorResponseFromCode('JOURNAL_ENTRY_STATUS_CHANGED', log, {
+        requestId,
+        details: { entry_id: id, expected_status: expectedStatus, status: error.details ?? null },
+      })
+    }
     // The verifikat a K3 transition was booked with: the RPC refuses it by
     // its registered name (PT409, conflictCode), and a storno undoes it.
     if (error.code === 'PT409' && conflictCode(error.message) === 'JOURNAL_ENTRY_DELETE_K3_TRANSITION') {
       return errorResponseFromCode('JOURNAL_ENTRY_DELETE_K3_TRANSITION', log, {
+        requestId,
+        details: { entry_id: id },
+      })
+    }
+    // A storno that stays (keptStornoCodeOf): a payout of utlägg, a payment
+    // or an avskrivning whose register has moved on since.
+    const keptStorno = error.code === 'PT409' ? keptStornoCodeOf(conflictCode(error.message)) : null
+    if (keptStorno) {
+      return errorResponseFromCode(keptStorno, log, {
         requestId,
         details: { entry_id: id },
       })
@@ -172,6 +226,18 @@ export const DELETE = withRouteContext<{ params: Promise<{ id: string }> }>(
       await syncInvoiceStatusFromPaymentEntry(supabase, companyId, customerPaymentEntry, paymentLinks)
     } catch (syncError) {
       logger.warn('payment status sync failed after delete', { entryId: id, error: syncError })
+    }
+  }
+
+  // A deleted storno posted a supplier invoice's registration again: the
+  // periodiseringar the storno ended are planned again with it.
+  if (entryBefore?.status === 'posted' && entryBefore.reverses_id) {
+    const planned = await planAgainAfterStornoDeleted(supabase, companyId, user.id, entryBefore.reverses_id)
+    if (planned.failed > 0 || (planned.releasesFailed ?? 0) > 0) {
+      logger.error('periodisering not fully planned again after a storno was deleted', new Error('accrual plan not restored'), {
+        entryId: id,
+        ...planned,
+      })
     }
   }
 

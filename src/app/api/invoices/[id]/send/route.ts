@@ -11,6 +11,7 @@ import {
   generateInvoiceEmailText,
   generateInvoiceEmailSubject,
 } from '@/lib/email/invoice-templates'
+import { resolveInvoiceEmailLogo } from '@/lib/email/invoice-email-logo'
 import { isBookkeepingError } from '@/lib/bookkeeping/errors'
 import {
   archiveIssuedInvoicePdf,
@@ -22,20 +23,24 @@ import {
 } from '@/lib/invoices/issue-and-book-invoice'
 import { linkToJournalEntry } from '@/lib/core/documents/document-service'
 import { ensureInvoiceNumber, invoiceNumberingFailure } from '@/lib/invoices/ensure-invoice-number'
+import { refreshDraftRate } from '@/lib/invoices/refresh-draft-rate'
+import { registrationIssueRefusal } from '@/lib/invoices/registration-issue'
 import { invoicePdfFilename } from '@/lib/invoices/pdf-filename'
 import {
   creditIssueFailureCode,
   issueCreditNote,
   type CreditNoteOriginalInvoice,
 } from '@/lib/invoices/issue-credit-note'
+import { withCurrentOreRounding } from '@/lib/invoices/partial-credit'
 import { applyPaymentLinkToInvoice } from '@/lib/extensions/payment-links'
 import {
+  releaseInvoiceDelivery,
   reserveInvoiceDelivery,
   sendTrackedInvoiceEmail,
   InvoiceDeliverySnapshotError,
 } from '@/lib/invoices/invoice-deliveries'
 import { loadInvoiceEmailAttachments } from '@/lib/invoices/invoice-attachments'
-import { withRouteContext } from '@/lib/api/with-route-context'
+import { withRouteContext, type RouteContext } from '@/lib/api/with-route-context'
 import { getActor } from '@/lib/bookkeeping/actor-context'
 import { runWithActor } from '@/lib/bookkeeping/actor-context-node'
 import { SendInvoiceSchema } from '@/lib/api/schemas'
@@ -64,9 +69,30 @@ import { scheduleCollectionForwardDrain } from '@/lib/collections/forward-hook'
 import { linkBasisColumns } from '@/lib/links/stamp'
 import { freeEmailLimitResponse } from '@/lib/usage/free-email-response'
 
+type SendParams = { params: Promise<{ id: string }> }
+
+/**
+ * Runs the send and gives its delivery reservation back on every way out
+ * before the email is captured, thrown errors included.
+ */
+function releasingReservation(
+  send: (request: Request, ctx: RouteContext, route: SendParams, reserved: (deliveryId: string | null) => void) => Promise<Response>,
+) {
+  return async (request: Request, ctx: RouteContext, route: SendParams): Promise<Response> => {
+    const held: { deliveryId: string | null } = { deliveryId: null }
+    try {
+      return await send(request, ctx, route, (deliveryId) => { held.deliveryId = deliveryId })
+    } finally {
+      if (held.deliveryId) {
+        await releaseInvoiceDelivery({ companyId: ctx.companyId, userId: ctx.user.id, deliveryId: held.deliveryId })
+      }
+    }
+  }
+}
+
 export const POST = withRouteContext(
   'invoice.send',
-  async (request, ctx, { params }: { params: Promise<{ id: string }> }) => {
+  releasingReservation(async (request, ctx, { params }, reserved) => {
     const { id } = await params
     const { user, supabase, companyId, log, requestId } = ctx
     const opLog = log.child({ invoiceId: id })
@@ -152,9 +178,13 @@ export const POST = withRouteContext(
     }
 
     const linesResult = parseCustomIssuanceLines(
-      bodyResult.data.lines ? { lines: bodyResult.data.lines } : undefined,
+      bodyResult.data.lines ? { lines: bodyResult.data.lines, made_from: bodyResult.data.made_from } : undefined,
+      invoice,
     )
     if (!linesResult.ok) {
+      if (linesResult.error === 'invoice_changed') {
+        return errorResponseFromCode('INVOICE_CHANGED_DURING_ISSUE', opLog, { requestId })
+      }
       if (linesResult.error === 'invalid_body') {
         opLog.warn('send validation failed')
         return NextResponse.json(
@@ -218,8 +248,12 @@ export const POST = withRouteContext(
       })
     }
 
-    const invoiceCurrency = (invoice as Invoice).currency
     const paymentAccountRequired = invoiceRequiresPaymentAccount(invoice as Invoice)
+
+    // The rate the invoice is issued at (no-op in kronor). Custom lines are in
+    // kronor at the rate the draft holds, so they keep it.
+    if (!customLines) await refreshDraftRate(supabase, companyId, invoice as Invoice)
+
     // Freeze the chosen bank account's payee at issue (no-op without a choice).
     const payeeSnapshot = await snapshotInvoicePayee(supabase, companyId, invoice as Invoice)
     if (!payeeSnapshot.ok) {
@@ -227,7 +261,10 @@ export const POST = withRouteContext(
     }
     ;(invoice as Invoice).payment_details = payeeSnapshot.payee
     // A linked credit note takes its own issue step below.
-    const refused = isCreditNote ? null : issuable(invoice as Invoice, company as CompanySettings)
+    const refused = isCreditNote
+      ? null
+      : (issuable(invoice as Invoice, company as CompanySettings)
+        ?? (await registrationIssueRefusal(supabase, companyId, invoice as Invoice)))
     if (refused) return errorResponseFromCode(refused.code, opLog, { requestId, details: refused.details })
 
     const hasAdditionalRecipients =
@@ -293,7 +330,7 @@ export const POST = withRouteContext(
     if (invoice.credited_invoice_id) {
       const { data: original, error: originalError } = await supabase
         .from('invoices')
-        .select('id, invoice_number, external_invoice_number, status, journal_entry_id, paid_at, paid_amount, total')
+        .select('id, invoice_number, external_invoice_number, status, journal_entry_id, paid_at, paid_amount, total, currency, deduction_total, ore_rounding, is_self_billed')
         .eq('id', invoice.credited_invoice_id)
         .eq('company_id', companyId)
         .maybeSingle()
@@ -310,6 +347,14 @@ export const POST = withRouteContext(
       // (issue #1820).
       originalInvoiceNumber =
         original.invoice_number ?? original.external_invoice_number ?? undefined
+      // The original can have been paid, or a payment reversed, while the
+      // draft lay unsent: the PDF below prints what the verifikat books.
+      try {
+        const current = await withCurrentOreRounding(supabase, companyId, invoice as Invoice, original, company as CompanySettings)
+        ;(invoice as Invoice).credited_ore_rounding = current.credited_ore_rounding
+      } catch (err) {
+        return errorResponse(err, opLog, { requestId })
+      }
     }
 
     // Preflight render: validate the PDF pipeline BEFORE consuming an F-series
@@ -350,6 +395,7 @@ export const POST = withRouteContext(
         userId: user.id,
         invoiceId: id,
       })
+      reserved(deliveryId)
     } catch (err) {
       opLog.error('failed to reserve invoice delivery before number assignment', err as Error)
       return errorResponseFromCode('INVOICE_SEND_SNAPSHOT_FAILED', opLog, {
@@ -362,8 +408,8 @@ export const POST = withRouteContext(
     try {
       await ensureInvoiceNumber(supabase, companyId!, invoice as Invoice)
     } catch (err) {
-      // A series refusal used up nothing; the reservation above is reused by
-      // this user's retry once the company has set where its series continues.
+      // A series refusal used up nothing: the draft can be sent again once the
+      // company has set where its series continues.
       opLog.error('failed to assign invoice number on send', err as Error)
       const failure = invoiceNumberingFailure(err, 'INVOICE_SEND_NUMBER_ASSIGN_FAILED')
       return errorResponseFromCode(failure.code, opLog, {
@@ -414,6 +460,7 @@ export const POST = withRouteContext(
       // This send's own subject and message, if the user edited them; not
       // stored on the invoice (the delivery history keeps the sent email).
       overrides: { subject: bodyResult.data.email_subject, body: bodyResult.data.email_body },
+      logo: await resolveInvoiceEmailLogo(company as CompanySettings),
     }
 
     const filename = invoicePdfFilename({
@@ -616,6 +663,7 @@ export const POST = withRouteContext(
         pdfBuffer,
         extraAttachments: extraAttachments.value,
       })
+      reserved(null) // Captured: the delivery row stands, there is no reservation left.
     } catch (err) {
       opLog.error('failed to persist invoice delivery snapshot before send', err as Error)
       const snapshotFailed = () =>
@@ -736,6 +784,6 @@ export const POST = withRouteContext(
       },
       { headers: { 'Cache-Control': 'private, no-store' } },
     )
-  },
+  }),
   { requireWrite: true },
 )

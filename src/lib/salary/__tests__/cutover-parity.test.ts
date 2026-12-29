@@ -106,6 +106,8 @@ const LEGACY_BOOKED_ROWS = [
     vacation_accrual: 4200,
     vacation_accrual_avgifter: 1319.64,
     avgifter_rate: 0.3142,
+    avgifter_basis: 35000,
+    avgifter_category: 'standard',
     salary_run: { period_year: 2026, period_month: 7, payment_date: '2026-07-25', status: 'booked' },
   },
   {
@@ -114,6 +116,8 @@ const LEGACY_BOOKED_ROWS = [
     vacation_accrual: 4200,
     vacation_accrual_avgifter: 1319.64,
     avgifter_rate: 0.3142,
+    avgifter_basis: 35000,
+    avgifter_category: 'standard',
     salary_run: { period_year: 2026, period_month: 8, payment_date: '2026-08-25', status: 'booked' },
   },
 ]
@@ -281,6 +285,8 @@ describe('cutover parity: payslip data with a known net', () => {
         tax_withheld: 8000,
         tax_withheld_override: null,
         avgifter_rate: 0.3142,
+        avgifter_basis: 35000,
+        avgifter_category: 'standard',
         avgifter_amount: 10997,
         avgifter_amount_override: null,
         avgifter_basis_override: null,

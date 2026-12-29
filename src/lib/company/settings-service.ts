@@ -275,6 +275,7 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     invoice_send_order: c.invoice_send_order,
     invoice_email_texts: c.invoice_email_texts,
     invoice_email_simple: c.invoice_email_simple,
+    invoice_email_show_logo: c.invoice_email_show_logo,
     invoice_email_cc_addresses: c.invoice_email_cc_addresses,
     invoice_email_bcc_addresses: c.invoice_email_bcc_addresses,
     invoice_email_reply_to: c.invoice_email_reply_to,
@@ -286,6 +287,7 @@ function toUpdatePayload(c: CompanySettingsChanges) {
     invoice_header_text: c.invoice_header_text,
     invoice_footer_text: c.invoice_footer_text,
     invoice_layout: c.invoice_layout,
+    invoice_logo_size: c.invoice_logo_size,
     send_invoice_reminders: c.send_invoice_reminders,
     reminder_days_level_1: c.reminder_days_level_1,
     reminder_days_level_2: c.reminder_days_level_2,
@@ -1029,10 +1031,11 @@ export async function withEntityTypeFallback<T extends SettingsRow>(
  * (20261204114100), receipt_voucher_series (20261204160000),
  * invoice_show_org_number (20261211005647), ink3_exempt_through
  * (20261209161347), invoice_email_simple (20261213120500),
- * income_return_required (20261214112347), vat_byraanstand (20261214120513)
- * and vat_vmb_forenklad (20261214160131). A column moves in here once its
- * migration is applied everywhere: the read without the recent columns must
- * still return every setting that is stored.
+ * income_return_required (20261214112347), vat_byraanstand (20261214120513),
+ * vat_vmb_forenklad (20261214160131), invoice_email_show_logo
+ * (20261221170500) and invoice_logo_size (20261229074633). A column moves in
+ * here once its migration is applied everywhere: the read without the recent
+ * columns must still return every setting that is stored.
  */
 const SETTINGS_READ_COLUMNS =
   'entity_type, company_name, org_number, address_line1, address_line2, postal_code, city, registered_office, country, phone, email, website, default_our_reference, tax_contact_name, tax_contact_phone, tax_contact_email, bank_name, clearing_number, account_number, bankgiro, plusgiro, swish, iban, bic, swedbank_signer_id, swedbank_corporate_pay_id, nordea_signer_id, invoice_payment_accounts, invoice_prefix, next_invoice_number, next_quote_number, next_arrival_number, invoice_default_days, invoice_default_notes, ore_rounding, invoice_show_ocr, invoice_show_bankgiro, invoice_show_plusgiro, invoice_show_swish, invoice_show_payment_qr, invoice_qr_mode, invoice_show_logo, invoice_show_article_number, invoice_show_company_name, invoice_company_name_position, invoice_late_fee_text, invoice_credit_terms_text, invoice_payment_links_enabled, invoice_email_texts, invoice_email_cc_addresses, invoice_email_bcc_addresses, invoice_email_reply_to, invoice_email_from_address, invoice_email_from_name, invoice_primary_color, invoice_accent_color, invoice_font_family, invoice_header_text, invoice_footer_text, send_invoice_reminders, reminder_days_level_1, reminder_days_level_2, reminder_days_level_3, reminder_text_overrides, reminder_fee_enabled, reminder_fee_amount, reminder_interest_rate_override, default_voucher_series, default_voucher_series_per_source_type, voucher_series_labels, sector_slug, dimensions_enabled, mileage_enabled, sales_orders_enabled, quotes_enabled, proforma_enabled, recurring_invoices_enabled, self_billing_enabled, self_billing_prefix, next_self_billing_number, self_billing_acceptance_text, salary_vacation_year_basis, f_skatt, vat_registered, vat_number, moms_period, vat_taxable_base_over_40m, vat_has_eu_trade, vat_filing_method, periodisk_sammanstallning_enabled, periodisk_sammanstallning_period, periodisk_sammanstallning_filing_method, kontrolluppgifter_enabled, rot_rut_enabled, oss_enabled, ioss_enabled, intrastat_enabled, punktskatt_enabled, fyllnadsinbetalning_enabled, fiscal_year_start_month, preliminary_tax_monthly, pays_salaries, employer_registered, employer_seasonal, accounting_method, defer_invoice_booking, aktiekapital, antal_aktier, bookkeeping_locked_through, auto_lock_period_days, onboarding_complete, nordea_agreement_id, invoice_late_fee_text_en, invoice_credit_terms_text_en, invoice_ocr_length_digit, invoice_send_order, preliminary_tax_first_due_date'
@@ -1046,9 +1049,23 @@ const SETTINGS_READ_COLUMNS =
 export async function getCompanySettings(ctx: OperationContext): Promise<OperationOutcome<SettingsRow>> {
   let read = await ctx.supabase
     .from('company_settings')
-    .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple, income_return_required, vat_byraanstand, vat_vmb_forenklad`)
+    .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple, income_return_required, vat_byraanstand, vat_vmb_forenklad, invoice_email_show_logo, invoice_logo_size`)
     .eq('company_id', ctx.companyId)
     .maybeSingle()
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple, income_return_required, vat_byraanstand, vat_vmb_forenklad, invoice_email_show_logo`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
+  if (isMissingColumnError(read.error)) {
+    read = await ctx.supabase
+      .from('company_settings')
+      .select(`${SETTINGS_READ_COLUMNS}, vat_small_business_exemption, invoice_layout, invoice_show_project, peppol_gln, receipt_voucher_series, invoice_show_org_number, ink3_exempt_through, invoice_email_simple, income_return_required, vat_byraanstand, vat_vmb_forenklad`)
+      .eq('company_id', ctx.companyId)
+      .maybeSingle()
+  }
   if (isMissingColumnError(read.error)) {
     read = await ctx.supabase
       .from('company_settings')

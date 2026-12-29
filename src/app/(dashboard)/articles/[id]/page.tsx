@@ -8,10 +8,13 @@ import { DetailColumns } from '@/components/ui/detail-columns'
 import { DetailSection, DefRow } from '@/components/ui/detail-section'
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useToast } from '@/components/ui/use-toast'
+import { useHeaderFailure } from '@/components/ui/row-failure'
 import { AttnLine } from '@/components/ui/attn-line'
 import { LoadError, NotFoundState } from '@/components/ui/empty-state'
-import { PageHeader, PageHeaderParent, PageHeaderBelow } from '@/components/ui/page-header'
+import { PageHeader, PageHeaderParent, PageHeaderBelow, PageHeaderFailure } from '@/components/ui/page-header'
 import { PageHeaderActions } from '@/components/ui/page-header-actions'
+import { PageMoreItem, PageMoreMenu } from '@/components/ui/page-more-menu'
+import { DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
 import { RecordAction } from '@/components/ui/record-header'
 import ArticleForm from '@/components/articles/ArticleForm'
 import { ActivateAccountsDialog } from '@/components/bookkeeping/ActivateAccountsDialog'
@@ -21,7 +24,7 @@ import {
 } from '@/lib/hooks/use-submit-with-account-activation'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
-import { TrashIcon } from '@/components/icons'
+import { CheckCircleIcon, NoSymbolIcon, TrashIcon } from '@/components/icons'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { formatCurrency } from '@/lib/utils'
 import { DEDUCTION_TYPE_LABEL_KEYS, articleDeductionPrefill, workTypeLabel } from '@/lib/bookkeeping/rot-rut-rules'
@@ -57,6 +60,10 @@ export default function ArticleDetailPage({
   const [notFound, setNotFound] = useState(false)
   const [isEditOpen, setIsEditOpen] = useState(false)
   const [isUpdating, setIsUpdating] = useState(false)
+  // A refused save is said in the edit dialog's submit row; Aktivera in the
+  // top bar says a refusal under the bar.
+  const [updateFailure, setUpdateFailure] = useState<string | null>(null)
+  const headerFailure = useHeaderFailure()
   const [isTogglingActive, setIsTogglingActive] = useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
   const { dialogProps: confirmDialogProps, confirm: confirmAction } = useDestructiveConfirm()
@@ -66,7 +73,9 @@ export default function ArticleDetailPage({
   }, [id])
 
   async function fetchArticle() {
-    setIsLoading(true)
+    // The skeleton is for the first load and another article: a refetch after
+    // a save reconciles behind the card on screen, as the customer card does.
+    if (!article || article.id !== id) setIsLoading(true)
     try {
       const response = await fetch(`/api/articles/${id}`)
       if (response.status === 404) {
@@ -107,6 +116,7 @@ export default function ArticleDetailPage({
 
   async function handleUpdate(data: CreateArticleInput) {
     setIsUpdating(true)
+    setUpdateFailure(null)
     pendingUpdateRef.current = data
     try {
       await runUpdate()
@@ -122,11 +132,7 @@ export default function ArticleDetailPage({
       // The user closing the activation dialog is not an error worth toasting.
       if (!(err instanceof Error && err.message === 'cancelled')) {
         const body = (err as { body?: unknown }).body
-        toast({
-          title: t('update_failed_title'),
-          description: getErrorMessage(body ?? err, { context: 'article', locale: errorLocale }),
-          variant: 'destructive',
-        })
+        setUpdateFailure(`${t('update_failed_title')}: ${getErrorMessage(body ?? err, { context: 'article', locale: errorLocale })}`)
       }
     } finally {
       setIsUpdating(false)
@@ -143,15 +149,26 @@ export default function ArticleDetailPage({
     const nextActive = !article.active
 
     if (!nextActive) {
-      const ok = await confirmAction({
-        title: t('deactivate_confirm_title', { name: article.name }),
-        description: t('deactivate_confirm_description'),
-        confirmLabel: t('deactivate_confirm_label'),
-        variant: 'warning',
-      })
-      if (!ok) return
+      // The action runs inside the confirm: a refusal stays there, said in its footer.
+      await confirmAction(
+        {
+          title: t('deactivate_confirm_title', { name: article.name }),
+          description: t('deactivate_confirm_description'),
+          confirmLabel: t('deactivate_confirm_label'),
+          variant: 'warning',
+        },
+        () => setActive(article, false),
+      )
+      return
     }
+    // Activating has no confirm: a refusal is said under the top bar, where Aktivera is.
+    headerFailure.clear()
+    const failure = await setActive(article, true)
+    if (failure) headerFailure.fail(`${t('activate_failed_title')}: ${failure}`)
+  }
 
+  /** PATCHes the article's active flag; answers why it failed, or nothing when done. */
+  async function setActive(article: Article, nextActive: boolean): Promise<string | undefined> {
     setIsTogglingActive(true)
     try {
       const response = await fetch(`/api/articles/${id}`, {
@@ -169,11 +186,9 @@ export default function ArticleDetailPage({
       })
     } catch (err) {
       const body = (err as { body?: unknown }).body
-      toast({
-        title: nextActive ? t('activate_failed_title') : t('deactivate_failed_title'),
-        description: getErrorMessage(body ?? err, { context: 'article', locale: errorLocale }),
-        variant: 'destructive',
-      })
+      const reason = getErrorMessage(body ?? err, { context: 'article', locale: errorLocale })
+      // Not swallowed: the confirm's footer or the caller's toast says it.
+      return nextActive ? reason : `${t('deactivate_failed_title')}: ${reason}`
     } finally {
       setIsTogglingActive(false)
     }
@@ -181,38 +196,38 @@ export default function ArticleDetailPage({
 
   async function handleDelete() {
     if (!article) return
-    const ok = await confirmAction({
-      title: t('delete_confirm_title', { name: article.name }),
-      description: t('delete_confirm_description'),
-      confirmLabel: t('delete_confirm_label'),
-      variant: 'destructive',
-    })
-    if (!ok) return
-
-    setIsDeleting(true)
-    try {
-      const response = await fetch(`/api/articles/${id}`, {
-        method: 'DELETE',
-      })
-
-      await throwOnStructuredError(response)
-
-      toast({
-        title: t('deleted_title'),
-        description: article.name,
-      })
-      void invalidateReferenceData('ref:articles')
-      router.push('/articles')
-    } catch (err) {
-      const body = (err as { body?: unknown }).body
-      toast({
-        title: t('delete_failed_title'),
-        description: getErrorMessage(body ?? err, { context: 'article', locale: errorLocale }),
+    // The action runs inside the confirm: a refusal stays there, said in its footer.
+    await confirmAction(
+      {
+        title: t('delete_confirm_title', { name: article.name }),
+        description: t('delete_confirm_description'),
+        confirmLabel: t('delete_confirm_label'),
         variant: 'destructive',
-      })
-    } finally {
-      setIsDeleting(false)
-    }
+      },
+      async () => {
+        setIsDeleting(true)
+        try {
+          const response = await fetch(`/api/articles/${id}`, {
+            method: 'DELETE',
+          })
+
+          await throwOnStructuredError(response)
+
+          toast({
+            title: t('deleted_title'),
+            description: article.name,
+          })
+          void invalidateReferenceData('ref:articles')
+          router.push('/articles')
+        } catch (err) {
+          const body = (err as { body?: unknown }).body
+          // Not swallowed: the confirm stays open and says it in its footer.
+          return `${t('delete_failed_title')}: ${getErrorMessage(body ?? err, { context: 'article', locale: errorLocale })}`
+        } finally {
+          setIsDeleting(false)
+        }
+      },
+    )
   }
 
   if (isLoading) {
@@ -278,11 +293,21 @@ export default function ArticleDetailPage({
 
         <PageHeaderActions className="page-header-action flex shrink-0 flex-wrap items-center justify-end gap-1">
           <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => setIsEditOpen(true)}>{t('edit')}</RecordAction>
-          <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={handleToggleActive} loading={isTogglingActive}>{article.active ? t('deactivate') : t('activate')}</RecordAction>
-          <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={handleDelete} destructive loading={isDeleting} icon={<TrashIcon className="h-4 w-4" />}>{t('delete')}</RecordAction>
+          <PageMoreMenu loading={isTogglingActive || isDeleting}>
+            <PageMoreItem
+              canWrite={canWrite}
+              onSelect={handleToggleActive}
+              icon={article.active ? <NoSymbolIcon className="h-4 w-4" /> : <CheckCircleIcon className="h-4 w-4" />}
+            >
+              {article.active ? t('deactivate') : t('activate')}
+            </PageMoreItem>
+            <DropdownMenuSeparator />
+            <PageMoreItem canWrite={canWrite} onSelect={handleDelete} destructive icon={<TrashIcon className="h-4 w-4" />}>{t('delete')}</PageMoreItem>
+          </PageMoreMenu>
         </PageHeaderActions>
       </div>
       <PageHeaderBelow>{articleFacts}</PageHeaderBelow>
+      <PageHeaderFailure>{headerFailure.failure}</PageHeaderFailure>
 
       {loadFailed && (
         <AttnLine action={{ label: tCommon('retry'), onClick: () => void fetchArticle() }}>
@@ -355,7 +380,13 @@ export default function ArticleDetailPage({
       />
 
       {/* Edit dialog */}
-      <Dialog open={isEditOpen} onOpenChange={setIsEditOpen}>
+      <Dialog
+        open={isEditOpen}
+        onOpenChange={(open) => {
+          setIsEditOpen(open)
+          if (!open) setUpdateFailure(null)
+        }}
+      >
         <DialogContent size="wide">
           <DialogHeader>
             <DialogTitle>{t('edit_dialog_title')}</DialogTitle>
@@ -363,6 +394,7 @@ export default function ArticleDetailPage({
           <ArticleForm
             onSubmit={handleUpdate}
             isLoading={isUpdating}
+            failure={updateFailure}
             onCancel={() => setIsEditOpen(false)}
             initialData={{
               article_number: article.article_number || undefined,

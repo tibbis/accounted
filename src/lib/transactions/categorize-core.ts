@@ -55,6 +55,7 @@ import {
   type BookingTemplate,
 } from '@/lib/bookkeeping/booking-templates'
 import { isSkatteverketPayment } from '@/lib/bookkeeping/skatteverket-payment'
+import { ownSkattekontoOcrFor } from '@/lib/bookkeeping/own-skattekonto-ocr'
 import { reconcileRcBasisWithCostLines, reverseChargeBoxesBooked, reverseChargeCostAccounts } from '@/lib/bookkeeping/rc-basis-reconcile'
 import { reverseChargeAccountConflict, type ReverseChargeAccountConflict } from '@/lib/bookkeeping/voucher-line-vat-code'
 import { chartVatTreatmentsLoader, type ChartVatTreatmentsLoader } from '@/lib/bookkeeping/chart-vat-treatments'
@@ -166,7 +167,7 @@ import type { VoucherWarning } from '@/lib/bookkeeping/voucher-plausibility'
 const log = createLogger('transactions/categorize-core')
 
 const ORPHAN_REVERSAL_NOTE =
-  'Kategoriseringsverifikation utan transaktionskoppling; automatisk storno misslyckades. Manuell avstämning krävs.'
+  'Kategoriseringsverifikation utan transaktionskoppling; den kunde inte återföras automatiskt. Stäm av den för hand.'
 
 // ── The service's contract ───────────────────────────────────────────
 
@@ -1013,10 +1014,18 @@ export async function buildCategorizeMapping(
   // 25 %) cannot post input VAT on one (crm#1275); the preview refuses the
   // same. A manual multi-line booking (/transactions/[id]/book) states its
   // lines itself and may settle 26xx with the payment, so it is not refused.
-  if (isSkatteverketPayment(transaction) && mappingResult.vat_lines.length > 0) {
-    return refuse('TX_CATEGORIZE_SKATTEVERKET_VAT', {
-      vatAccounts: mappingResult.vat_lines.map((line) => line.account_number),
-    })
+  if (mappingResult.vat_lines.length > 0) {
+    let ownOcr: string | null
+    try {
+      ownOcr = await ownSkattekontoOcrFor(supabase, companyId, [transaction])
+    } catch (cause) {
+      return refuse('TRANSIENT_ERROR', undefined, { cause })
+    }
+    if (isSkatteverketPayment(transaction, ownOcr)) {
+      return refuse('TX_CATEGORIZE_SKATTEVERKET_VAT', {
+        vatAccounts: mappingResult.vat_lines.map((line) => line.account_number),
+      })
+    }
   }
 
   // Issue #1643 problem 4: never book the COUNTER leg onto an orphaned
@@ -1726,7 +1735,7 @@ export async function categorizeTransaction(
   // An unattended booking is nobody's decision on a suggestion. The record is
   // written beside the link below and is in place, whatever the link does,
   // before the booking answers.
-  const decisionRecorded = options.unattended ? null : startedAhead(recordDecisions(supabase, suggestionSnapshot, [{
+  const decisionRecorded = options.unattended ? null : startedAhead(recordDecisions(suggestionSnapshot, [{
     transactionId: txId,
     actedOn: input.proposal_id ?? null,
     // Only the dashboard says; every other door leaves review_shown null.
@@ -2208,14 +2217,14 @@ export function agentDuplicateMessage(
     // (gnubok_ignore_transaction) leaves it out of the books.
     return (
       `Möjlig dubblettbokföring: ${voucher} (${candidate.entry_date}) ${claim}. ` +
-      'Transaktionen ingår troligen redan i det samlingsverifikatet: länka den till verifikationen ' +
+      'Transaktionen ingår troligen redan i det samlingsverifikatet: koppla den till verifikationen ' +
       '(gnubok_reconcile_match) eller ignorera den (gnubok_ignore_transaction) i stället för att bokföra den igen. ' +
       'Om den verkligen inte ingår, kör om med allow_duplicate=true.'
     )
   }
   return (
     `Möjlig dubblettbokföring: ${voucher} (${candidate.entry_date}) ${claim}. ` +
-    'Den här affärshändelsen ser redan ut att vara bokförd: länka transaktionen till den befintliga ' +
+    'Den här affärshändelsen ser redan ut att vara bokförd: koppla transaktionen till den befintliga ' +
     'verifikationen i stället för att bokföra den igen. Om banktransaktionen verkligen är en separat ' +
     'affärshändelse, kör om med allow_duplicate=true.'
   )
@@ -2481,11 +2490,23 @@ export async function bulkBookMatchedInboxItems(
       skipped.push({ item_id: itemId, reason: 'not_matched' })
       continue
     }
-    // The other half of this purchase (the invoice or the receipt it came with) is booked already:
-    // booking this one's row too would book the purchase twice. The detail names that verifikat.
-    const pairBooked = await refuseWhenPairBooked(supabase, companyId, itemId)
+    // The other half of this purchase (the invoice or the receipt it came with) is booked already,
+    // or an earlier utlägg of this item stands unlinked: booking this one's row too would book the
+    // purchase twice. The detail names that verifikat.
+    let pairBooked: Awaited<ReturnType<typeof refuseWhenPairBooked>>
+    try {
+      pairBooked = await refuseWhenPairBooked(supabase, companyId, itemId)
+    } catch (guardError) {
+      log.warn('bulk booking: the inbox pair guard could not read the books', {
+        itemId,
+        error: guardError instanceof Error ? guardError.message : String(guardError),
+      })
+      skipped.push({ item_id: itemId, reason: 'error', detail: 'Underlaget kunde inte läsas. Försök igen.' })
+      continue
+    }
     if (pairBooked) {
-      skipped.push({ item_id: itemId, reason: 'pair_already_booked', detail: pairBooked.messageSv })
+      const reason = pairBooked.code === 'VOUCHER_POSTED_NOT_LINKED' ? 'already_booked' : 'pair_already_booked'
+      skipped.push({ item_id: itemId, reason, detail: pairBooked.messageSv })
       continue
     }
 
@@ -2659,7 +2680,7 @@ export async function bulkBookMatchedInboxItems(
     // underlag. The item was checked unbooked above, so already_booked
     // covers both.
     const postedLines = await loadEntryLines(supabase, companyId, bookedJeId)
-    await recordInboxDecision(supabase, extractionSnapshot, {
+    await recordInboxDecision(extractionSnapshot, {
       journal_entry_id: bookedJeId,
       fields: postedLines.length > 0 ? bookedTotals(postedLines) : {},
       lines: postedLines,

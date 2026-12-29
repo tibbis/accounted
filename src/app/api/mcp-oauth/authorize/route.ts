@@ -23,7 +23,9 @@ import {
   type RedirectUriResolution,
 } from '@/lib/auth/oauth-allowlist'
 import { refuseForeignPartnerClientId } from '@/lib/auth/oauth-client-auth'
+import { unreadRfc6749Response } from '@/lib/auth/credential-unread'
 import { resolveDiscoveryBaseUrl } from '@/lib/api/v1/base-url'
+import { PROPOSALS_PLACE_SV } from '@/lib/pending-operations/proposals-place'
 import { requestCspNonce } from '@/lib/security/csp'
 import {
   ALL_SCOPES,
@@ -133,6 +135,19 @@ function verifyScopeBinding(scopeParam: string, signature: string): boolean {
 // address in request.url (http://0.0.0.0:3000 by default), so an
 // origin-relative redirect sends the browser to an unreachable host and the
 // connector's OAuth popup dies on the first unauthenticated hit.
+/**
+ * An anonymous visitor (the sandbox, /sandbox) has no account to answer for
+ * the long-lived key a consent mints, so it is refused here rather than sent
+ * to /login, which would find a session and could send it straight back.
+ */
+function refuseAnonymousConsent(user: { is_anonymous?: boolean }): Response | null {
+  if (!user.is_anonymous) return null
+  return NextResponse.json(
+    { error: 'access_denied', error_description: 'Create an account to connect an agent: a sandbox visit has none.' },
+    { status: 403 },
+  )
+}
+
 async function buildLoginRedirect(request: Request): Promise<Response> {
   const url = new URL(request.url)
   const next = `${url.pathname}${url.search}`
@@ -306,6 +321,8 @@ export async function GET(request: Request) {
   if (!user) {
     return buildLoginRedirect(request)
   }
+  const anonymous = refuseAnonymousConsent(user)
+  if (anonymous) return anonymous
 
   const mfaRedirect = await requireAal2(supabase, user, request)
   if (mfaRedirect) return mfaRedirect
@@ -317,6 +334,8 @@ export async function GET(request: Request) {
   // instance (SOC 2 CC6.1).
   const resolution = await resolveRedirectUri(redirectUri, undefined, { consentingUserId: user.id })
   if (!resolution.allowed) {
+    // Never a redirect: the URI is not checked.
+    if (resolution.unavailable) return unreadRfc6749Response('The redirect_uri', resolution.unavailable)
     return NextResponse.json(
       { error: 'invalid_request', error_description: 'redirect_uri is not allowed' },
       { status: 400 }
@@ -538,7 +557,7 @@ export async function GET(request: Request) {
   const levelLinesHtml = [
     `<li><strong>Läs:</strong> ${agentName} kan läsa och svara på frågor om bokföringen men ändrar inget.</li>`,
     ceilingHasStaging
-      ? `<li><strong>Skriv:</strong> ${agentName} förbereder bokföring som förslag som du godkänner under Att göra &rsaquo; Att godkänna. Enklare saker, som att ladda upp underlag, görs direkt.</li>`
+      ? `<li><strong>Skriv:</strong> ${agentName} förbereder bokföring som förslag som du godkänner under ${PROPOSALS_PLACE_SV}. Enklare saker, som att ladda upp underlag, görs direkt.</li>`
       : '',
     approveOffered
       ? `<li class="warn-choice"><input type="checkbox" id="${scopeInputId('pending_operations:approve')}" name="scopes" value="pending_operations:approve" data-kind="write"><label for="${scopeInputId('pending_operations:approve')}"><strong>Godkänn:</strong> ${agentName} får godkänna sina egna förslag och då bokförs det utan din granskning.</label></li>`
@@ -1196,6 +1215,8 @@ export async function POST(request: Request) {
   if (!user) {
     return buildLoginRedirect(request)
   }
+  const anonymous = refuseAnonymousConsent(user)
+  if (anonymous) return anonymous
 
   // An AAL1 session must not be able to approve consent (the GET step-up can
   // be bypassed by POSTing the form directly). The redirect lands back on the
@@ -1207,6 +1228,8 @@ export async function POST(request: Request) {
   // or a colleague's registration (SOC 2 CC6.1).
   const resolution = await resolveRedirectUri(redirectUri, undefined, { consentingUserId: user.id })
   if (!resolution.allowed) {
+    // Never a redirect: the URI is not checked.
+    if (resolution.unavailable) return unreadRfc6749Response('The redirect_uri', resolution.unavailable)
     return NextResponse.json(
       { error: 'invalid_request', error_description: 'redirect_uri is not allowed' },
       { status: 400 }

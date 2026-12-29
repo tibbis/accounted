@@ -3,12 +3,16 @@ import { z } from 'zod'
 import { withRouteContext } from '@/lib/api/with-route-context'
 import { readFormOr400 } from '@/lib/api/read-form'
 import { computeSHA256, uploadDocument, validateDocumentFile } from '@/lib/core/documents/document-service'
+import { uploadedFileType } from '@/lib/documents/uploaded-file-type'
 import { readUploadedFile } from '@/lib/core/documents/staged-upload'
 import {
+  keyAfterStrikes,
   planPermitsAttach,
+  sameBytesOnVoucher,
   UNDERLAG_FILENAME_RULE_ID,
   underlagHeldElsewhere,
   underlagHeldElsewhereMessages,
+  underlagStruckHereMessages,
   type UnderlagHeldElsewhere,
 } from '@/lib/documents/underlag-import'
 import { uploadedFileBaseName } from '@/lib/documents/upload-file-name'
@@ -30,10 +34,11 @@ const AttachFieldsSchema = z.object({
   fiscal_period_id: z.string().uuid(),
   /**
    * Set ONLY when the user resolved this file by hand because its filename
-   * carries no usable reference. Honored server-side ONLY for filenames the
-   * resolver cannot place in the declared year: a resolvable filename must
-   * land where it points, override or not. Company ownership, the year
-   * assertion and the period lock are always enforced.
+   * carries no usable reference, or found the wrong verifikat. Honored
+   * server-side ONLY for filenames a person may place (can_place_by_hand): one
+   * the resolver places on its own must land where it points, override or not.
+   * Company ownership, the year assertion and the period lock are always
+   * enforced.
    *
    * Choosing among candidates the server itself proposed is NOT an override:
    * those targets pass the check already, and flagging them would switch the
@@ -110,14 +115,15 @@ export const POST = withRouteContext(
       override,
     } = fields.data
 
-    const validationError = validateDocumentFile({ size: file.size, type: file.type })
+    const type = await uploadedFileType(file)
+    const validationError = validateDocumentFile({ size: file.size, type })
     if (validationError) {
       const code = /storlek|stor|MB/i.test(validationError)
         ? 'DOC_UPLOAD_TOO_LARGE'
         : 'DOC_UPLOAD_UNSUPPORTED_TYPE'
       return errorResponseFromCode(code, log, {
         requestId,
-        details: { reason: validationError, sizeBytes: file.size, mimeType: file.type },
+        details: { reason: validationError, sizeBytes: file.size, mimeType: type },
       })
     }
 
@@ -175,8 +181,8 @@ export const POST = withRouteContext(
     // The file must additionally land where the preview said it would. A stale
     // plan in the browser (the user re-imported SIE in another tab, say) would
     // otherwise scatter underlag across the wrong verifikat. The resolver runs
-    // on EVERY request: an override only relaxes it for filenames it cannot
-    // place at all, never for a filename that resolves elsewhere.
+    // on EVERY request: an override only relaxes it for filenames it leaves to
+    // a person, never for one it places elsewhere on its own.
     if (!override && entry.source_voucher_number == null) {
       // Not a SIE-migrated verifikat, so no filename can ever resolve to it.
       // Say that plainly instead of reporting a mismatch the user can't fix.
@@ -202,11 +208,14 @@ export const POST = withRouteContext(
     // link this route writes can never be moved.
     let buffer: ArrayBuffer
     let heldElsewhere: UnderlagHeldElsewhere | null
+    let onTarget: Awaited<ReturnType<typeof sameBytesOnVoucher>>
     try {
       buffer = await file.arrayBuffer()
-      heldElsewhere = await underlagHeldElsewhere(supabase, companyId!, await computeSHA256(buffer), entry, {
+      const sha256Hash = await computeSHA256(buffer)
+      heldElsewhere = await underlagHeldElsewhere(supabase, companyId!, sha256Hash, entry, {
         filename: override ? null : fileName,
       })
+      onTarget = await sameBytesOnVoucher(supabase, companyId!, journalEntryId, sha256Hash)
     } catch (err) {
       opLog.error('underlag attach content lookup failed', err as Error)
       return errorResponseFromCode('DOC_LINK_FAILED', opLog, { requestId })
@@ -224,13 +233,26 @@ export const POST = withRouteContext(
         details: heldElsewhere,
       })
     }
+    // A re-run, or a file put there another way: it is attached already.
+    if (onTarget.live) return NextResponse.json({ data: onTarget.live })
+    // A person struck these bytes from this verifikat. A filename does not
+    // bring them back; only a person placing the file there by hand does.
+    if (onTarget.struckIds.length > 0 && !override) {
+      opLog.warn('underlag attach refused: the link was struck on this verifikat')
+      const messages = underlagStruckHereMessages(entry)
+      return errorResponseFromCode('DOC_STRIKE_ALREADY_STRUCK', opLog, {
+        requestId,
+        messageSv: messages.message_sv,
+        messageEn: messages.message_en,
+      })
+    }
 
     try {
       const document = await uploadDocument(
         supabase,
         user.id,
         companyId!,
-        { name: fileName, buffer, type: file.type },
+        { name: fileName, buffer, type },
         {
           upload_source: 'file_upload',
           journal_entry_id: journalEntryId,
@@ -249,7 +271,7 @@ export const POST = withRouteContext(
           // Scope the deterministic id to the target verifikat: one file the
           // export lists under several verifikat backs each of them, so
           // content alone must not dedupe across them.
-          idempotency_key: journalEntryId,
+          idempotency_key: keyAfterStrikes(journalEntryId, onTarget.struckIds),
         },
       )
 

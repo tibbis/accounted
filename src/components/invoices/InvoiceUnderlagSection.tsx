@@ -1,6 +1,7 @@
 'use client'
 
 import { useCallback, useEffect, useRef, useState } from 'react'
+import dynamic from 'next/dynamic'
 import { useLocale, useTranslations } from 'next-intl'
 import { ArchiveBoxIcon, DocumentTextIcon, PaperClipIcon, SpinnerIcon, XMarkIcon } from '@/components/icons'
 import { InvoiceArchivePicker, type ArchivedAttachmentPick } from '@/components/invoices/InvoiceArchivePicker'
@@ -16,6 +17,13 @@ import { DOCUMENT_UPLOAD_ACCEPT, isAllowedDocumentFile } from '@/lib/documents/u
 import { formatAttachmentSize } from '@/lib/invoices/invoice-attachment-limits'
 import type { InvoiceUnderlag } from '@/lib/invoices/invoice-underlag'
 import { MAX_UNDERLAG_PER_CALL } from '@/lib/invoices/invoice-underlag-limits'
+import { selfBilledDocumentShown } from '@/lib/invoices/self-billed-document'
+
+// Loaded on demand: only a received självfaktura shows its file here, so the
+// preview is not in the first load of every invoice's page.
+const ReceivedInvoiceDocument = dynamic(() =>
+  import('@/components/invoices/ReceivedInvoiceDocument').then((mod) => mod.ReceivedInvoiceDocument),
+)
 
 interface PendingUpload {
   key: string
@@ -43,17 +51,27 @@ let pendingCounter = 0
  * here is the invoice's own document. The upload names the invoice
  * (self_billed_invoice_id), so it is stored straight onto that verifikat and
  * never reaches the Inkorg; the link here is the same reference. A document
- * picked from the archive stays a reference only, wherever it is. The help
+ * picked from the archive stays a reference only, wherever it is. What sits on
+ * that verifikat is listed here however it got there, and has no remove
+ * button: it stays on the verifikat, so it would only come back. The help
  * and a line under the buttons say so, and the upload takes one file, since
  * every file picked there lands on the verifikat for good.
+ *
+ * `selfBilled`: the customer made the invoice out, so its file is the invoice
+ * and is shown here as itself, as the supplier invoice's page shows its own
+ * (selfBilledDocumentShown). Last in the section: the list and the buttons
+ * stay put when it arrives.
  */
 export function InvoiceUnderlagSection({
   invoiceId,
   canWrite,
+  selfBilled = false,
   selfBilledVoucher = false,
 }: {
   invoiceId: string
   canWrite: boolean
+  /** A received självfaktura, in any state: its own file is shown in the page. */
+  selfBilled?: boolean
   /** A självfaktura whose upload goes onto the verifikat its registration posted (selfBilledDocumentVoucherId). */
   selfBilledVoucher?: boolean
 }) {
@@ -213,6 +231,7 @@ export function InvoiceUnderlagSection({
   // One write at a time: each answer replaces the list, so a late answer
   // must never land on top of a newer one.
   const busy = pending.length > 0 || removing !== null
+  const shown = selfBilled && !loading ? selfBilledDocumentShown(rows) : null
 
   return (
     <DetailSection
@@ -226,7 +245,7 @@ export function InvoiceUnderlagSection({
       }
       aside={
         rows.length > 0 ? (
-          <span className="text-[11px] tabular-nums text-muted-foreground">{t('count', { count: rows.length })}</span>
+          <span className="text-xs tabular-nums text-muted-foreground">{t('count', { count: rows.length })}</span>
         ) : undefined
       }
     >
@@ -238,7 +257,7 @@ export function InvoiceUnderlagSection({
       ) : rows.length + pending.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('empty')}</p>
       ) : (
-        <ul className="stagger-enter divide-y divide-border text-sm">
+        <ul className="stagger-enter divide-y-hairline text-sm">
           {rows.map((row) => (
             <li key={row.document_id} className="flex min-w-0 items-center gap-3 py-2">
               <DocumentTextIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -247,7 +266,7 @@ export function InvoiceUnderlagSection({
                 type="button"
                 onClick={() => open(row.document_id)}
                 title={t('open', { name: row.file_name })}
-                className="min-w-0 flex-1 truncate text-left underline-offset-4 hover:underline focus-visible:underline focus-visible:outline-none"
+                className="min-w-0 flex-1 truncate text-left underline-offset-[3px] hover:underline focus-visible:underline focus-visible:outline-none"
                 data-ph-mask=""
               >
                 {row.file_name}
@@ -260,7 +279,7 @@ export function InvoiceUnderlagSection({
               <span className="hidden shrink-0 text-xs tabular-nums text-muted-foreground sm:inline">
                 {formatAttachmentSize(row.file_size_bytes, locale)}
               </span>
-              {canWrite && (
+              {canWrite && !row.on_registration_voucher && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -319,6 +338,12 @@ export function InvoiceUnderlagSection({
         <p className="mt-2 text-sm text-destructive" role="alert">
           {error}
         </p>
+      )}
+
+      {shown && (
+        <div className="mt-4">
+          <ReceivedInvoiceDocument key={shown.document_id} documentId={shown.document_id} />
+        </div>
       )}
 
       {canWrite && (

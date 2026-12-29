@@ -5,15 +5,12 @@ import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
 import { ArrowTopRightOnSquareIcon } from '@/components/icons'
 import { Switch } from '@/components/ui/switch'
+import { RowFailure } from '@/components/ui/row-failure'
 import { useToast } from '@/components/ui/use-toast'
-import {
-  SettingsRow,
-  SettingsRowEnd,
-} from '@/components/settings/SettingsRows'
+import { SettingsRow } from '@/components/settings/SettingsRows'
 import { useSettings } from '@/components/settings/useSettings'
 import { useSaveSettings } from '@/components/settings/use-save-settings'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
-import { cn } from '@/lib/utils'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 
 /**
@@ -38,15 +35,18 @@ export function DimensionsToggle() {
   const { toast } = useToast()
   const saveSettings = useSaveSettings()
   const [isSaving, setIsSaving] = useState(false)
+  // A failed save or code import says so under the switch's row (RowFailure), never in a toast.
+  const [failure, setFailure] = useState<string | null>(null)
 
   const enabled = settings?.dimensions_enabled ?? false
 
   async function handleChange(next: boolean) {
+    setFailure(null)
     setIsSaving(true)
     try {
       const json = await saveSettings(
         { dimensions_enabled: next },
-        { failedTitle: t('settings_save_failed_title'), refreshNav: true },
+        { failedTitle: t('settings_save_failed_title'), onFailure: setFailure, refreshNav: true },
       )
       if (!json) return
       updateSettings({ dimensions_enabled: next })
@@ -82,28 +82,16 @@ export function DimensionsToggle() {
               })
             }
           } else {
-            toast({
-              title: t('settings_import_failed_title'),
-              description: getErrorMessage(importJson, { locale: errorLocale }),
-              variant: 'destructive',
-            })
+            setFailure(`${t('settings_import_failed_title')}: ${getErrorMessage(importJson, { locale: errorLocale })}`)
           }
         } catch {
-          toast({
-            title: t('settings_import_failed_title'),
-            variant: 'destructive',
-          })
+          setFailure(t('settings_import_failed_title'))
         }
       }
     } catch (err) {
-      // The save itself reports its own failures (useSaveSettings); this is
-      // for anything else that throws on the way. One toast per failed
-      // click, never two: TOAST_LIMIT is 1 (components/ui/use-toast.tsx).
-      toast({
-        title: t('settings_save_failed_title'),
-        description: getErrorMessage(err, { locale: errorLocale }),
-        variant: 'destructive',
-      })
+      // The save itself reports its own failures (useSaveSettings, onFailure);
+      // this is for anything else that throws on the way, said in the same line.
+      setFailure(`${t('settings_save_failed_title')}: ${getErrorMessage(err, { locale: errorLocale })}`)
     } finally {
       setIsSaving(false)
     }
@@ -112,30 +100,23 @@ export function DimensionsToggle() {
   const locked = isSaving || !canWrite
 
   return (
-    <SettingsRow label={t('settings_heading')} help={t('settings_toggle_help')}>
+    <SettingsRow label={t('settings_heading')} htmlFor="dimensions-enabled" help={t('settings_toggle_help')}>
+      {enabled && (
+        <Link
+          href="/dimensions"
+          className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
+        >
+          <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+          {t('settings_open_register')}
+        </Link>
+      )}
       <Switch
         id="dimensions-enabled"
         checked={enabled}
         onCheckedChange={(next) => void handleChange(next)}
         disabled={locked}
       />
-      <label
-        htmlFor="dimensions-enabled"
-        className={cn('text-sm', locked ? 'text-muted-foreground' : 'cursor-pointer')}
-      >
-        {t('settings_toggle_label')}
-      </label>
-      {enabled && (
-        <SettingsRowEnd>
-          <Link
-            href="/dimensions"
-            className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition-colors hover:text-foreground"
-          >
-            <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
-            {t('settings_open_register')}
-          </Link>
-        </SettingsRowEnd>
-      )}
+      <RowFailure className="basis-full">{failure}</RowFailure>
     </SettingsRow>
   )
 }

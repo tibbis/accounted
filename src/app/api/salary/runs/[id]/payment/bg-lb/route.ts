@@ -6,7 +6,7 @@ import {
 } from '@/lib/salary/payment/build-payment-file'
 import { fileResponse } from '@/lib/api/file-response'
 import { SALARY_IN_BANK_PAYMENT_FILE_SV } from '@/lib/salary/payment/in-bank-payment'
-import { CORRECTION_NOTHING_TO_PAY_SV } from '@/lib/salary/payment/payable'
+import { ANSWERED_SINCE_FILE_SV, CORRECTION_NOTHING_TO_PAY_SV, EARLIER_PAY_UNKNOWN_SV } from '@/lib/salary/payment/payable'
 
 /**
  * Generate Bankgirot LB-fil for a salary run.
@@ -32,27 +32,31 @@ function legacyError(result: SalaryPaymentFileError): NextResponse {
   const stage = result.code === 'DB_ERROR' ? result.stage : undefined
   switch (result.code) {
     case 'RUN_NOT_FOUND':
-      return NextResponse.json({ error: 'Lönekörning hittades inte' }, { status: 404 })
+      return NextResponse.json({ error: 'Lönekörningen hittades inte' }, { status: 404 })
     case 'RUN_NOT_READY':
-      return NextResponse.json({ error: 'Betalfil kan bara genereras efter godkännande' }, { status: 400 })
+      return NextResponse.json({ error: 'Betalfilen kan skapas först när lönekörningen är godkänd' }, { status: 400 })
     case 'COMPANY_NOT_FOUND':
       return NextResponse.json({ error: 'Företag hittades inte' }, { status: 404 })
     case 'BANKGIRO_MISSING':
       return NextResponse.json({ error: BANKGIRO_MISSING_MESSAGE }, { status: 400 })
     case 'BANKGIRO_INVALID':
       return NextResponse.json(
-        { error: 'Bankgironumret i företagsinställningar är ogiltigt (felaktig kontrollsiffra).' },
+        { error: 'Bankgironumret i företagsinställningarna är ogiltigt (fel kontrollsiffra).' },
         { status: 400 }
       )
     case 'IN_BANK_PAYMENT':
       return NextResponse.json({ error: SALARY_IN_BANK_PAYMENT_FILE_SV }, { status: 409 })
+    case 'EARLIER_PAY_UNKNOWN':
+      return NextResponse.json({ error: EARLIER_PAY_UNKNOWN_SV }, { status: 409 })
+    case 'NEW_VERSION_UNCONFIRMED':
+      return NextResponse.json({ error: ANSWERED_SINCE_FILE_SV }, { status: 400 })
     case 'NOTHING_TO_PAY':
       return NextResponse.json({ error: CORRECTION_NOTHING_TO_PAY_SV }, { status: 400 })
     case 'NO_EMPLOYEES':
       return NextResponse.json({ error: 'Inga anställda i lönekörningen' }, { status: 400 })
     case 'EMPLOYEE_BANK_MISSING':
       return NextResponse.json(
-        { error: `${result.details.employee_count as number} anställd(a) saknar bankkontouppgifter` },
+        { error: `${result.details.employee_count as number} ${result.details.employee_count === 1 ? 'anställd' : 'anställda'} saknar bankkontouppgifter` },
         { status: 400 }
       )
     case 'EMPLOYEE_BANK_INVALID':
@@ -68,7 +72,7 @@ function legacyError(result: SalaryPaymentFileError): NextResponse {
       )
     case 'DB_ERROR':
       // A failed read used to look like a missing row; keep that mapping.
-      if (stage === 'run') return NextResponse.json({ error: 'Lönekörning hittades inte' }, { status: 404 })
+      if (stage === 'run') return NextResponse.json({ error: 'Lönekörningen hittades inte' }, { status: 404 })
       if (stage === 'company') return NextResponse.json({ error: 'Företag hittades inte' }, { status: 404 })
       if (stage === 'settings') return NextResponse.json({ error: BANKGIRO_MISSING_MESSAGE }, { status: 400 })
       return NextResponse.json({ error: 'Inga anställda i lönekörningen' }, { status: 400 })

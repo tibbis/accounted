@@ -59,13 +59,6 @@ export function isCardCashAccount(account: Pick<CashAccount, 'kind'> | null | un
   return account?.kind === 'card'
 }
 
-/** The ledgers of the company's cards, in list order. */
-export function cardLedgersOf(
-  accounts: ReadonlyArray<Pick<CashAccount, 'kind' | 'ledger_account'>>,
-): string[] {
-  return accounts.filter(isCardCashAccount).map((account) => account.ledger_account)
-}
-
 /** What the company has already booked on a candidate ledger. */
 export interface CardLedgerUsage {
   /** Journal lines on the account (any status): other verifikat use it. */
@@ -160,8 +153,8 @@ export function cardRowOfAccount<T extends CardRowCandidate>(rows: readonly T[])
  * for a bound account.
  *
  * The Enable Banking accounts save holds an account to it (a card keeps its
- * liability account there, and nothing becomes a card), and its picker starts
- * the account on it, so the picker never offers a save the server refuses.
+ * liability account there), and its picker starts the account on it, so the
+ * picker never offers a save the server refuses.
  */
 export function cardLedgerOfListedAccount(
   account: { uid: string; iban?: string | null; currency?: string | null },

@@ -8,9 +8,9 @@
  */
 
 import { z } from 'zod'
+import { MIN_SHARE_CAPITAL } from '@/lib/bolaget/types'
 import { roundOre } from '@/lib/money'
 
-export const MIN_SHARE_CAPITAL = 25_000
 /** verksamt.se's own default for a simple filing: 500 shares at 50 kr. */
 export const DEFAULT_SHARE_COUNT = 500
 export const MAX_FOUNDERS = 3
@@ -122,10 +122,6 @@ export function persons(a: FormationAnswers): FormationPerson[] {
 
 export function founders(a: FormationAnswers): FormationParty[] {
   return a.parties.filter((p) => p.shares > 0)
-}
-
-export function hasRole(p: FormationParty, role: RoleKey): boolean {
-  return p.type === 'person' && p.roles.includes(role)
 }
 
 export function boardMembers(a: FormationAnswers): FormationPerson[] {

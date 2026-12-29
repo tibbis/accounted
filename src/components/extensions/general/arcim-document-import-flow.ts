@@ -3,10 +3,13 @@ import { noteActiveCompanyChanged } from '@/lib/company/active-company-changed'
 import { supportsUnderlagImport, underlagRunAwaitsReconnect, type UnderlagImportProvider } from '@/lib/providers/underlag-import'
 import {
   documentImportRunStartedAfter,
-  MAX_FAILED_SAMPLES,
+  keptFailedSamples,
+  refusedCopyAnswers,
   type DocumentImportRunStatus,
   type FailedUnderlagSample,
+  type RefusedCopyAnswer,
 } from '@/extensions/general/arcim-migration/lib/document-import-run'
+import { unmatchedUnderlagFiles, type UnmatchedUnderlagFile } from '@/lib/providers/underlag-unmatched'
 import type { CustomerInvoiceCopyCounts } from '@/extensions/general/arcim-migration/lib/import-documents'
 
 export const ARCIM_DOCUMENT_IMPORT_ENDPOINT =
@@ -119,9 +122,14 @@ export interface ArcimDocumentImportResult {
   /** The fiscal years behind `locked` ("2024", "2022/2023"), oldest first. */
   lockedPeriods: string[]
   dryRun: boolean
-  unmatchedSamples: { uploadId: string; voucher: string; date: string }[]
-  /** The files behind `failed`, up to MAX_FAILED_SAMPLES. Absent from older servers. */
+  /** The first unmatched files, as the run stores them; shown through unmatchedUnderlagFiles. */
+  unmatchedSamples: { uploadId: string; voucher: string; date: string; reason?: string; fileName?: string }[]
+  /** The files behind `failed`, as keptFailedSamples caps them. Absent from older servers. */
   failedSamples?: FailedUnderlagSample[]
+  /** Among `failed`: customer invoices the provider will not hand out as PDF (failedApart). */
+  refused?: number
+  /** What the provider answered about them. */
+  refusedAnswers?: RefusedCopyAnswer[]
   /** Attachments in the provider's whole list (not just this call). */
   total: number
   /** The server stopped at its time budget; continue after nextCursor. */
@@ -130,6 +138,16 @@ export interface ArcimDocumentImportResult {
   nextCursor: string | null
   /** Customer invoice copies among the counts (Fortnox); absent from other providers and older servers. */
   customerInvoicePdfs?: CustomerInvoiceCopyCounts
+  /**
+   * The totals hold slices the server counted in no answer this tab got
+   * (keptRunTotals), so `customerInvoicePdfs` does not cover them all.
+   */
+  countedByServer?: true
+  /**
+   * Of the server's finished run: the customer invoice copies on their invoice
+   * only, among linked and skipped (DocumentImportRunStatus.invoiceOnly).
+   */
+  invoiceOnly?: number
   /**
    * Attachment sources the provider refused, with the scope the refused call
    * needs, so the panel can name it.
@@ -198,10 +216,9 @@ export function mergeArcimDocumentImportResults(
       0,
       MAX_UNMATCHED_SAMPLES,
     ),
-    failedSamples: [...(accumulated.failedSamples ?? []), ...(next.failedSamples ?? [])].slice(
-      0,
-      MAX_FAILED_SAMPLES,
-    ),
+    failedSamples: keptFailedSamples([...(accumulated.failedSamples ?? []), ...(next.failedSamples ?? [])]),
+    refused: (accumulated.refused ?? 0) + (next.refused ?? 0),
+    refusedAnswers: refusedCopyAnswers([...(accumulated.refusedAnswers ?? []), ...(next.refusedAnswers ?? [])]),
     total: next.total,
     partial: next.partial,
     nextCursor: next.nextCursor,
@@ -217,6 +234,7 @@ export function mergeArcimDocumentImportResults(
           refused: (previousPdfs?.refused ?? 0) + (nextPdfs?.refused ?? 0),
         }
       : undefined,
+    ...(accumulated.countedByServer || next.countedByServer ? { countedByServer: true as const } : {}),
     unreachableSources: mergeUnreachableSources(accumulated.unreachableSources, next.unreachableSources),
     run: next.run ?? accumulated.run ?? undefined,
   }
@@ -339,7 +357,7 @@ export type ArcimDocumentImportAction =
   | { type: 'reconnect-cancelled'; phase: ArcimDocumentImportPhase }
 
 /**
- * What "Koppla om Fortnox" leads to, by where it was pressed. A failed import
+ * What "Koppla Fortnox igen" leads to, by where it was pressed. A failed import
  * picks the import up again. Anywhere else (a failed discovery, or the note
  * about supplier-invoice files under an offer, an empty result or a finished
  * import) looks again once Fortnox answers, so the files the permission held
@@ -519,13 +537,40 @@ function keptRunTotals(run: DocumentImportRunStatus): ArcimDocumentImportResult 
     dryRun: false,
     unmatchedSamples: run.unmatchedSamples,
     failedSamples: run.failedSamples ?? [],
+    refused: run.refused ?? 0,
+    refusedAnswers: run.refusedAnswers ?? [],
     total: run.total,
     partial: !run.complete,
     nextCursor: run.complete ? null : run.nextCursor,
     unreachableSources: run.unreachableSources,
+    countedByServer: true,
+    ...(run.complete && run.invoiceOnly !== undefined ? { invoiceOnly: run.invoiceOnly } : {}),
     // Its run id: the next slice continues that run where the server got to.
     run: run.startedAt,
   }
+}
+
+/** A finished run's files in place, apart: on their verifikat, and copies on their invoice only. */
+function splitInPlace(run: { linked: number; skipped: number; invoiceOnly?: number }) {
+  const inPlace = run.linked + run.skipped
+  const invoiceOnly = Math.min(run.invoiceOnly ?? 0, inPlace)
+  return { onVerifikat: inPlace - invoiceOnly, invoiceOnly }
+}
+
+/**
+ * Where the files of a finished import are, as the panel says it: on their
+ * verifikat, already there before it, and customer invoice copies on their
+ * invoice only. The server's run counts those copies over the whole run, not
+ * apart for the new and the skipped, so with any the two are said as one.
+ */
+export function placedUnderlag(result: ArcimDocumentImportResult): {
+  onVerifikat: number
+  alreadyThere: number
+  invoiceOnly: number
+} {
+  if (result.invoiceOnly) return { ...splitInPlace(result), alreadyThere: 0 }
+  const invoiceOnly = result.customerInvoicePdfs?.invoiceOnly ?? 0
+  return { onVerifikat: result.linked - invoiceOnly, alreadyThere: result.skipped, invoiceOnly }
 }
 
 /** The parts of the migration status route the resume reads. */
@@ -659,6 +704,39 @@ export function documentImportAfterLostAnswer(
   const resumable = resumableDocumentImportRun(run, kept.provider, kept.notBefore)
   if (!resumable?.nextCursor) return null
   return at.cursor === undefined || resumable.nextCursor > at.cursor ? resumable : null
+}
+
+/**
+ * The import's totals after a slice that answered on a retry. A retry can go
+ * on behind the try whose answer was lost: the server lets that one finish
+ * first and starts the retry where it ended, so its files are in no answer
+ * this tab got. The kept run counts every slice; it is taken when it stands
+ * exactly where this answer left the import and counts more than the tab.
+ */
+function countLostSlices(
+  merged: ArcimDocumentImportResult,
+  slice: ArcimDocumentImportResult,
+  kept: KeptDocumentImport | null,
+): ArcimDocumentImportResult {
+  const run = kept?.run
+  if (!run || run.startedAt !== slice.run || run.scanned <= merged.scanned) return merged
+  const standsAtAnswer = slice.partial
+    ? !run.complete && run.nextCursor === slice.nextCursor
+    : run.complete
+  return standsAtAnswer ? keptRunTotals(run) : merged
+}
+
+/**
+ * A finished import's totals as the server's run has them, when the tab went
+ * on from slices it never saw: only the run can say where their customer
+ * invoice copies went. The tab's own totals when the run cannot be read.
+ */
+function finishedRunTotals(
+  merged: ArcimDocumentImportResult,
+  run: string | undefined,
+  kept: KeptDocumentImport | null,
+): ArcimDocumentImportResult {
+  return kept?.run?.complete && kept.run.startedAt === run ? keptRunTotals(kept.run) : merged
 }
 
 export class ArcimDocumentImportRequestError extends Error {
@@ -804,6 +882,29 @@ function normalizeDocumentImportResult(
         : null,
     run: typeof result.run === 'string' && result.run.length > 0 ? result.run : undefined,
     failedSamples: Array.isArray(result.failedSamples) ? result.failedSamples.filter(isFailedSample) : [],
+    refused: result.customerInvoicePdfs?.refused ?? 0,
+    refusedAnswers: result.customerInvoicePdfs?.refusedAnswers ?? [],
+  }
+}
+
+/**
+ * What `failed` counts, told apart: files a new run can bring, and customer
+ * invoices the provider will not hand out as PDF, which no new run brings.
+ * They used to be one number under "Försök igen", so a person was sent to
+ * fetch the same invoices again, every one refused again.
+ */
+export function failedApart({ failed, failedSamples = [], refused = 0, refusedAnswers = [] }: {
+  failed: number
+  failedSamples?: FailedUnderlagSample[]
+  refused?: number
+  refusedAnswers?: RefusedCopyAnswer[]
+}) {
+  return {
+    failed: failed - refused,
+    failedSamples: failedSamples.filter((sample) => !sample.refused),
+    refused,
+    refusedSamples: failedSamples.filter((sample) => sample.refused),
+    refusedAnswers,
   }
 }
 
@@ -911,7 +1012,8 @@ export const DOCUMENT_IMPORT_RETRY_DELAYS_MS: readonly number[] = [2_000, 10_000
  * With `keptRun`, a slice whose answer never came reads the run the server
  * kept before it is tried again, and goes on from there or ends with it
  * (documentImportAfterLostAnswer). A slice the server got further than is a
- * new slice, so its tries start over.
+ * new slice, so its tries start over. A retry that answers is counted with
+ * the slices whose answers were lost before it (countLostSlices).
  */
 export async function runArcimDocumentImportToCompletion(
   consentId: string,
@@ -942,13 +1044,17 @@ export async function runArcimDocumentImportToCompletion(
     : undefined
 
   /** The next slice's answer, or the server's finished run when its answer never came. */
-  const requestSlice = async (): Promise<{ slice: ArcimDocumentImportResult } | { finished: ArcimDocumentImportResult }> => {
+  const requestSlice = async (): Promise<
+    { slice: ArcimDocumentImportResult; retried: boolean } | { finished: ArcimDocumentImportResult }
+  > => {
     let failures = 0
+    let retried = false
     for (;;) {
       try {
-        return { slice: await requestArcimDocumentImport(consentId, false, fetcher, cursor, run) }
+        return { slice: await requestArcimDocumentImport(consentId, false, fetcher, cursor, run), retried }
       } catch (error) {
         if (failures >= retryDelaysMs.length || !isTransientImportFailure(error)) throw error
+        retried = true
         await wait(retryDelaysMs[failures])
         failures++
         const kept = keptRun ? documentImportAfterLostAnswer(await keptRun(), { cursor, run }, keptBefore) : null
@@ -969,7 +1075,11 @@ export async function runArcimDocumentImportToCompletion(
     const slice = answer.slice
     run = slice.run ?? run
     accumulated = mergeArcimDocumentImportResults(accumulated, slice)
+    if (answer.retried && keptRun) accumulated = countLostSlices(accumulated, slice, await keptRun())
     if (!slice.partial) {
+      if (accumulated.countedByServer && accumulated.invoiceOnly === undefined && keptRun) {
+        accumulated = finishedRunTotals(accumulated, run, await keptRun())
+      }
       return { ...accumulated, partial: false, nextCursor: null }
     }
     if (slice.nextCursor === null || (cursor !== undefined && slice.nextCursor <= cursor)) {
@@ -1030,22 +1140,24 @@ export type DocumentImportRunNote =
       date: string
       /** On their verifikat: linked by this run or already there. */
       present: number
+      /** Customer invoice copies on their invoice only, so not in `present`. */
+      invoiceOnly: number
       total: number
       unmatched: number
+      /** The first files behind `unmatched`. */
+      unmatchedFiles: UnmatchedUnderlagFile[]
       locked: number
       lockedYears: string
-      failed: number
-      /** The files behind `failed`, up to MAX_FAILED_SAMPLES. */
-      failedSamples: FailedUnderlagSample[]
       /** The sources the provider held back, each named once. */
       unreachable: ArcimUnreachableDocumentSource['source'][]
-    }
+    } & ReturnType<typeof failedApart>
   /**
    * running: a slice answered moments ago. resuming: silent, and the server
    * picks it up again on its own (crm#1581). stopped: silent, and only
-   * "Hämta underlag" moves it.
+   * "Hämta underlag" moves it. license: stopped because the provider refuses
+   * it for want of a licence, which comes before another try.
    */
-  | { kind: 'running' | 'resuming' | 'stopped'; date: string; scanned: number; total: number }
+  | { kind: 'running' | 'resuming' | 'stopped' | 'license'; date: string; scanned: number; total: number }
   /**
    * A run the server started on its own after a register job, moving or
    * about to, before its first slice counted anything: there is no "x of y"
@@ -1068,20 +1180,23 @@ export function documentImportRunNote(
   if (!run.complete) {
     // An older server sends no continuesOnServer: such a run only moves again
     // when someone starts it.
-    const kind = !run.stalled ? 'running' : run.continuesOnServer === true ? 'resuming' : 'stopped'
-    if (kind !== 'stopped' && run.scanned === 0 && run.total === 0) return { kind: 'queued', date: run.updatedAt }
-    return { kind, date: run.updatedAt, scanned: run.scanned, total: run.total }
+    const at = { date: run.updatedAt, scanned: run.scanned, total: run.total }
+    if (run.stalled && run.continuesOnServer !== true) return { kind: run.licenseMissing ? 'license' : 'stopped', ...at }
+    if (run.scanned === 0 && run.total === 0) return { kind: 'queued', date: run.updatedAt }
+    return { kind: run.stalled ? 'resuming' : 'running', ...at }
   }
+  const { onVerifikat, invoiceOnly } = splitInPlace(run)
   return {
     kind: 'complete',
     date: run.updatedAt,
-    present: run.linked + run.skipped,
+    present: onVerifikat,
+    invoiceOnly,
     total: run.total,
     unmatched: run.unmatched,
+    unmatchedFiles: unmatchedUnderlagFiles(run.provider, run.unmatchedSamples),
     locked: run.locked,
     lockedYears: run.lockedPeriods.join(', '),
-    failed: run.failed,
-    failedSamples: run.failedSamples ?? [],
+    ...failedApart(run),
     unreachable: [...new Set(run.unreachableSources.map((entry) => entry.source))],
   }
 }

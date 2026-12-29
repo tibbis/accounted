@@ -516,10 +516,10 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
       expect(body.error.code).toBe('INVOICE_BOOK_NO_FISCAL_PERIOD')
       expect(body.error.details).toEqual({ invoiceDate: '2027-01-07' })
       expect(body.error.message).toBe(
-        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
       )
       expect(body.error.message_en).toBe(
-        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
+        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
       )
       expect(body.error.recovery_hint).toContain('gnubok_create_fiscal_period')
       expect(writes(calls)).toEqual([])
@@ -704,6 +704,69 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
     expect(original).toMatchObject({ status: 'sent', remaining_amount: 7500 })
   })
 
+  describe('of an invoice with öresavrundning', () => {
+    // 10 h at 79,98 kr + 199,95 moms = 999,75, asked for and booked as 1 000.
+    const rounded = () => {
+      const books = partialCreditSupabase({
+        subtotal: 799.8,
+        subtotal_sek: 799.8,
+        vat_amount: 199.95,
+        vat_amount_sek: 199.95,
+        total: 999.75,
+        total_sek: 999.75,
+        remaining_amount: 999.75,
+        items: [{ ...ITEM, id: ITEM_UUID, quantity: 10, unit: 'tim', unit_price: 79.98, line_total: 799.8, vat_amount: 199.95 }],
+      })
+      books.setTable('rpc:invoice_issue_receivable_sek', {
+        data: [{ invoice_id: INVOICE_ID, sek: 1000, currency: 'SEK', total: 999.75, deduction_total: 0 }],
+      })
+      return books
+    }
+    const credit = (quantity: number, query = '') =>
+      creditInvoice(makeRequest(url(query), { lines: [{ line_id: ITEM_UUID, quantity }] }), detailParams(COMPANY_ID, INVOICE_ID))
+
+    it('a part is answered at its exact amount, the rounding left with the invoice', async () => {
+      const { supabase, original } = rounded()
+      mockServiceClient.mockReturnValue(supabase)
+
+      const res = await credit(3)
+
+      expect(res.status).toBe(201)
+      expect((await res.json()).data).toMatchObject({
+        subtotal: -239.94,
+        vat_amount: -59.99,
+        total: -299.93,
+        amount_to_pay: -299.93,
+        ore_rounding_amount: 0,
+      })
+      expect(original).toMatchObject({ status: 'sent', remaining_amount: 699.82 })
+    })
+
+    it('the last of it is answered with the rounding it takes back, in the dry run too', async () => {
+      const { supabase, calls, original } = rounded()
+      mockServiceClient.mockReturnValue(supabase)
+
+      const preview = await credit(10, '?dry_run=true')
+      expect((await preview.json()).data.preview).toMatchObject({
+        total: -999.75,
+        credited_ore_rounding: -0.25,
+        amount_to_pay: -1000,
+        ore_rounding_amount: -0.25,
+      })
+      expect(writes(calls)).toEqual([])
+
+      const res = await credit(10)
+      expect(res.status).toBe(201)
+      expect((await res.json()).data).toMatchObject({
+        total: -999.75,
+        credited_ore_rounding: -0.25,
+        amount_to_pay: -1000,
+        ore_rounding_amount: -0.25,
+      })
+      expect(original).toMatchObject({ status: 'credited', remaining_amount: 0 })
+    })
+  })
+
   it('returns 400 INVOICE_CREDIT_QUANTITY_EXCEEDS_REMAINING above what is left of the row, writing nothing', async () => {
     const { supabase, calls } = partialCreditSupabase()
     mockServiceClient.mockReturnValue(supabase)
@@ -738,7 +801,7 @@ describe('POST /api/v1/companies/:companyId/invoices/:id/credit', () => {
 
   describe('a partial credit on a day no fiscal year covers', () => {
     const noYearSv =
-      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
+      'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.'
 
     beforeEach(() => {
       vi.useFakeTimers({ toFake: ['Date'] })

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import type { VatDeclaration, VatPeriodType } from '@/types'
 import { calculateVatDeclaration, resolvePeriodDates } from '@/lib/reports/vat-declaration'
+import { redovisningsperiodOf } from '@/lib/reports/vat-skatteverket-decisions'
 import { generateAgiDeclaration } from '@/lib/salary/agi/generate-declaration'
 import { AGIIncompleteDataError } from '@/lib/salary/agi/xml-generator'
 import { AGI_COMPANY_DATA_MISSING, agiCompanyDataMessages } from '@/lib/salary/agi/missing-company-data'
@@ -11,6 +12,7 @@ import { dbError } from '@/lib/errors/db-error'
 import { getErrorEntry } from '@/lib/errors/structured-errors'
 import { createLogger } from '@/lib/logger'
 import { companyRedovisare } from '@/lib/company/org-number'
+import { vatFilingOnRecord } from '@/lib/vat/filing-record-store'
 import { rutorToMomsuppgift, formatRedovisningsperiod } from './mappers'
 import type { SkatteverketMomsuppgift } from '../types'
 
@@ -137,6 +139,31 @@ export async function resolveRedovisningsperiod(
     )
   }
   return redovisningsperiod
+}
+
+/**
+ * The redovisningsperiod a period's status is read under. A company that
+ * declared helårsmoms from another program before it came here has that year
+ * on record as filed and no räkenskapsår for it, so the record says when the
+ * year ends. `notInBooks` is then the refusal the books gave: the record goes
+ * by the räkenskapsår the company has today, and the year may have ended in
+ * another month, so nothing on file under this one is no answer about it.
+ * Only for reading what is filed: a declaration made here comes from the
+ * books, and there resolveRedovisningsperiod refuses such a year.
+ */
+export async function resolveRedovisningsperiodForStatus(
+  supabase: SupabaseClient,
+  companyId: string,
+  input: { periodType: VatPeriodType; year: number; period: number },
+): Promise<{ redovisningsperiod: string; notInBooks: unknown }> {
+  try {
+    return { redovisningsperiod: await resolveRedovisningsperiod(supabase, companyId, input), notInBooks: null }
+  } catch (err) {
+    if ((err as { code?: unknown } | null)?.code !== 'VAT_REPORT_FISCAL_YEAR_NOT_FOUND') throw err
+    const filed = await vatFilingOnRecord(supabase, companyId, input)
+    if (!filed) throw err
+    return { redovisningsperiod: redovisningsperiodOf(filed.period_end), notInBooks: err }
+  }
 }
 
 /**
@@ -268,7 +295,7 @@ export async function refreshAgiUnderlag(
     const message =
       typeof details?.message === 'string'
         ? details.message
-        : entry?.message_sv ?? `AGI kunde inte genereras (${result.code}).`
+        : entry?.message_sv ?? `AGI:n kunde inte skapas (${result.code}).`
     return {
       ok: false,
       code: result.code,
@@ -318,10 +345,10 @@ export async function buildAgiUnderlag(
     .eq('company_id', companyId)
     .maybeSingle()
 
-  // A failed read is the read's error, never "Lönekörning hittades inte".
+  // A failed read is the read's error, never "Lönekörningen hittades inte".
   if (runError && runError.code !== '22P02') throw dbError(runError, 'salary_runs read failed')
   if (!run) {
-    throw new Error('Lönekörning hittades inte')
+    throw new Error('Lönekörningen hittades inte')
   }
 
   if (!AGI_SUBMITTABLE_RUN_STATUSES.includes(run.status)) {
@@ -344,7 +371,7 @@ export async function buildAgiUnderlag(
 
   if (declarationError || !declaration?.xml_content) {
     throw new Error(
-      'AGI-XML saknas. Generera AGI-filen först: knappen "Lämna in till Skatteverket" på lönekörningen gör det automatiskt, eller klicka "Ladda ner AGI-fil".',
+      'AGI-filen saknas. Skapa den först: knappen "Lämna in till Skatteverket" på lönekörningen gör det automatiskt, eller klicka "Ladda ner AGI-fil".',
     )
   }
 
