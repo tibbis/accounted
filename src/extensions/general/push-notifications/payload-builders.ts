@@ -7,19 +7,8 @@
 
 import { isLedgerCurrency } from '@/lib/bookkeeping/currency-utils'
 import { companyDeepLink } from '@/lib/pwa/deep-link'
+import { formatDate } from '@/lib/utils'
 import type { NotificationPayload } from './notification-sender'
-
-// ============================================================
-// Helpers
-// ============================================================
-
-function formatDate(dateStr: string): string {
-  const date = new Date(dateStr)
-  return date.toLocaleDateString('sv-SE', {
-    day: 'numeric',
-    month: 'short',
-  })
-}
 
 /**
  * Route the tap through /open?company=…&next=… and label the body with the

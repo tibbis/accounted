@@ -18,7 +18,6 @@ import {
   parseInvoiceRecipientText,
 } from '@/lib/invoices/email-recipients'
 import { useCompany } from '@/contexts/CompanyContext'
-import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import type { CompanySettings } from '@/types'
 
 interface InvoiceEmailRecipientsSettingsProps {
@@ -80,7 +79,6 @@ export function InvoiceEmailRecipientsSettings({
   if (role !== 'owner' && role !== 'admin') return null
 
   async function save() {
-    try {
     const from = fromAddress.trim()
     const name = fromName.trim()
     const replyToAddress = replyTo.trim()
@@ -89,16 +87,12 @@ export function InvoiceEmailRecipientsSettings({
     const invalid = [from, replyToAddress, ...cc, ...bcc].find(
       (address) => address !== '' && !EMAIL_PATTERN.test(address),
     )
-    if (name.length > 120 || /[\r\n<>]/.test(name)) {
-      toast({
-        title: t('invalid_name_title'),
-        description: t('invalid_name_description'),
-        variant: 'destructive',
-      })
-      return
-    }
 
     setFailure(null)
+    if (name.length > 120 || /[\r\n<>]/.test(name)) {
+      setFailure(`${t('invalid_name_title')}: ${t('invalid_name_description')}`)
+      return
+    }
     if (invalid) {
       setFailure(`${t('invalid_title')}: ${t('invalid_description', { address: invalid })}`)
       return
@@ -121,22 +115,13 @@ export function InvoiceEmailRecipientsSettings({
     setIsSaving(false)
     if (!saved) return
 
-      onUpdate(updates)
-      setFromAddress(from)
-      setFromName(name)
-      setReplyTo(replyToAddress)
-      setCcText(listText(cc))
-      setBccText(listText(bcc))
-      toast({ title: t('saved_title'), description: t('saved_description') })
-    } catch (error) {
-      toast({
-        title: t('save_failed_title'),
-        description: error instanceof Error ? getUserErrorMessage(error) : t('save_failed'),
-        variant: 'destructive',
-      })
-    } finally {
-      setIsSaving(false)
-    }
+    onUpdate(updates)
+    setFromAddress(from)
+    setFromName(name)
+    setReplyTo(replyToAddress)
+    setCcText(listText(cc))
+    setBccText(listText(bcc))
+    toast({ title: t('saved_title'), description: t('saved_description') })
   }
 
   return (

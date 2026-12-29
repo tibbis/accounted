@@ -4,6 +4,7 @@ import { useEffect, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { Switch } from '@/components/ui/switch'
 import { useToast } from '@/components/ui/use-toast'
+import { RowFailure } from '@/components/ui/row-failure'
 import {
   SettingsGroup,
   SettingsRow,
@@ -28,6 +29,7 @@ export function EmailDigestToggle() {
   const [frequency, setFrequency] = useState<EmailDigestFrequency>('weekly')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -59,6 +61,7 @@ export function EmailDigestToggle() {
 
   async function persist(nextEnabled: boolean, nextFrequency: EmailDigestFrequency) {
     setSaving(true)
+    setFailure(null)
     try {
       const user = await fetchSessionUser()
       if (!user) throw new Error('Not signed in')
@@ -78,7 +81,7 @@ export function EmailDigestToggle() {
       return true
     } catch (err) {
       console.error('Could not save email digest setting:', err)
-      toast({ title: t('digest_save_failed'), variant: 'destructive' })
+      setFailure(t('digest_save_failed'))
       return false
     } finally {
       setSaving(false)
@@ -148,6 +151,7 @@ export function EmailDigestToggle() {
           </SettingsSelect>
         </SettingsRow>
       ) : null}
+      <RowFailure className="px-1">{failure}</RowFailure>
     </SettingsGroup>
   )
 }

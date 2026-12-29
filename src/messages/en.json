@@ -1673,7 +1673,7 @@
     "pwa_push_test_label": "Test notification",
     "pwa_push_test_help": "Sends a test notification to this device. Turn notifications on first.",
     "pwa_push_test": "Send test",
-    "pwa_push_test_sending": "Sending...",
+    "pwa_push_test_sending": "Sending…",
     "pwa_push_test_sent": "Test notification sent",
     "pwa_push_test_failed": "Could not send the test notification",
     "pwa_push_test_no_subscription": "No active subscription. Turn notifications on and try again.",

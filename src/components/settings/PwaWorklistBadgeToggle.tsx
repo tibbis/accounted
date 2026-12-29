@@ -4,7 +4,7 @@ import { useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { Switch } from '@/components/ui/switch'
 import { SettingsRow } from '@/components/settings/SettingsRows'
-import { useToast } from '@/components/ui/use-toast'
+import { RowFailure } from '@/components/ui/row-failure'
 import { useUiState } from '@/lib/hooks/use-ui-state'
 import { syncAppBadge } from '@/lib/pwa/app-badge'
 import { mutate } from 'swr'
@@ -22,15 +22,16 @@ import type { UserUiState } from '@/types'
  */
 export function PwaWorklistBadgeToggle() {
   const t = useTranslations('settings')
-  const { toast } = useToast()
   const { uiState, loaded } = useUiState()
   const storedOn = isPwaWorklistBadgeEnabled(uiState)
   const [optimistic, setOptimistic] = useState<boolean | null>(null)
   const [saving, setSaving] = useState(false)
+  const [failure, setFailure] = useState<string | null>(null)
   const enabled = optimistic ?? storedOn
 
   async function handleChange(next: boolean) {
     const previous = enabled
+    setFailure(null)
     setOptimistic(next)
     setSaving(true)
     if (!next) void syncAppBadge(0)
@@ -50,23 +51,26 @@ export function PwaWorklistBadgeToggle() {
         }),
         { revalidate: false },
       )
-      toast({ title: t('pwa_badge_save_failed'), variant: 'destructive' })
+      setFailure(t('pwa_badge_save_failed'))
     } finally {
       setSaving(false)
     }
   }
 
   return (
-    <SettingsRow label={t('pwa_badge_label')} help={t('pwa_badge_description')}>
-      <Switch
-        id="pwa-worklist-badge"
-        checked={enabled}
-        onCheckedChange={(value) => void handleChange(value)}
-        disabled={!loaded || saving}
-      />
-      <label htmlFor="pwa-worklist-badge" className="cursor-pointer text-sm">
-        {t('pwa_badge_switch')}
-      </label>
-    </SettingsRow>
+    <>
+      <SettingsRow label={t('pwa_badge_label')} help={t('pwa_badge_description')}>
+        <Switch
+          id="pwa-worklist-badge"
+          checked={enabled}
+          onCheckedChange={(value) => void handleChange(value)}
+          disabled={!loaded || saving}
+        />
+        <label htmlFor="pwa-worklist-badge" className="cursor-pointer text-sm">
+          {t('pwa_badge_switch')}
+        </label>
+      </SettingsRow>
+      <RowFailure className="px-1">{failure}</RowFailure>
+    </>
   )
 }
