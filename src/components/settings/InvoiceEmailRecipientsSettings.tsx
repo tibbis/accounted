@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
+import { RowFailure } from '@/components/ui/row-failure'
 import { useToast } from '@/components/ui/use-toast'
 import { useSaveSettings } from '@/components/settings/use-save-settings'
 import {
@@ -17,7 +18,6 @@ import {
   parseInvoiceRecipientText,
 } from '@/lib/invoices/email-recipients'
 import { useCompany } from '@/contexts/CompanyContext'
-import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import type { CompanySettings } from '@/types'
 
 interface InvoiceEmailRecipientsSettingsProps {
@@ -49,6 +49,8 @@ export function InvoiceEmailRecipientsSettings({
   const [ccText, setCcText] = useState(serverCcText)
   const [bccText, setBccText] = useState(serverBccText)
   const [isSaving, setIsSaving] = useState(false)
+  // A failed save or an address to fix says so under Spara (RowFailure), never in a toast.
+  const [failure, setFailure] = useState<string | null>(null)
   const previousServerText = useRef({
     from: serverFrom,
     fromName: serverFromName,
@@ -56,6 +58,7 @@ export function InvoiceEmailRecipientsSettings({
     cc: serverCcText,
     bcc: serverBccText,
   })
+
 
   useEffect(() => {
     const previous = previousServerText.current
@@ -76,7 +79,6 @@ export function InvoiceEmailRecipientsSettings({
   if (role !== 'owner' && role !== 'admin') return null
 
   async function save() {
-    try {
     const from = fromAddress.trim()
     const name = fromName.trim()
     const replyToAddress = replyTo.trim()
@@ -85,29 +87,18 @@ export function InvoiceEmailRecipientsSettings({
     const invalid = [from, replyToAddress, ...cc, ...bcc].find(
       (address) => address !== '' && !EMAIL_PATTERN.test(address),
     )
+
+    setFailure(null)
     if (name.length > 120 || /[\r\n<>]/.test(name)) {
-      toast({
-        title: t('invalid_name_title'),
-        description: t('invalid_name_description'),
-        variant: 'destructive',
-      })
+      setFailure(`${t('invalid_name_title')}: ${t('invalid_name_description')}`)
       return
     }
-
     if (invalid) {
-      toast({
-        title: t('invalid_title'),
-        description: t('invalid_description', { address: invalid }),
-        variant: 'destructive',
-      })
+      setFailure(`${t('invalid_title')}: ${t('invalid_description', { address: invalid })}`)
       return
     }
     if (cc.length + bcc.length > MAX_INVOICE_EMAIL_COPY_RECIPIENTS) {
-      toast({
-        title: t('too_many_title'),
-        description: t('too_many_description', { count: MAX_INVOICE_EMAIL_COPY_RECIPIENTS }),
-        variant: 'destructive',
-      })
+      setFailure(`${t('too_many_title')}: ${t('too_many_description', { count: MAX_INVOICE_EMAIL_COPY_RECIPIENTS })}`)
       return
     }
 
@@ -120,26 +111,17 @@ export function InvoiceEmailRecipientsSettings({
     }
 
     setIsSaving(true)
-    const saved = await saveSettings(updates, { failedTitle: t('save_failed_title') })
+    const saved = await saveSettings(updates, { failedTitle: t('save_failed_title'), onFailure: setFailure })
     setIsSaving(false)
     if (!saved) return
 
-      onUpdate(updates)
-      setFromAddress(from)
-      setFromName(name)
-      setReplyTo(replyToAddress)
-      setCcText(listText(cc))
-      setBccText(listText(bcc))
-      toast({ title: t('saved_title'), description: t('saved_description') })
-    } catch (error) {
-      toast({
-        title: t('save_failed_title'),
-        description: error instanceof Error ? getUserErrorMessage(error) : t('save_failed'),
-        variant: 'destructive',
-      })
-    } finally {
-      setIsSaving(false)
-    }
+    onUpdate(updates)
+    setFromAddress(from)
+    setFromName(name)
+    setReplyTo(replyToAddress)
+    setCcText(listText(cc))
+    setBccText(listText(bcc))
+    toast({ title: t('saved_title'), description: t('saved_description') })
   }
 
   return (
@@ -216,10 +198,11 @@ export function InvoiceEmailRecipientsSettings({
         />
       </SettingsRow>
 
-      <div className="flex justify-end px-1 pt-4">
-        <Button type="button" onClick={save} disabled={isSaving}>
+      <div className="flex flex-wrap justify-end gap-y-1 px-1 pt-4">
+        <Button loading={isSaving} type="button" onClick={save} disabled={isSaving}>
           {isSaving ? t('saving') : t('save')}
         </Button>
+        <RowFailure className="basis-full text-right">{failure}</RowFailure>
       </div>
     </SettingsGroup>
   )

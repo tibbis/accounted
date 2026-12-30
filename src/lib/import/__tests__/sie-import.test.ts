@@ -538,7 +538,7 @@ describe('ensureFiscalPeriod validation', () => {
         '2025-03-01', // a broken FY March-Feb
         '2026-02-28',
       ),
-    ).rejects.toThrow(/Inställningar → Bokföring → Räkenskapsår/)
+    ).rejects.toThrow(/Inställningar → Bokföring och skatt → Räkenskapsår/)
   })
 
   it('replaces an overlapping period when it is empty (onboarding-seeded)', async () => {
@@ -612,7 +612,7 @@ describe('ensureFiscalPeriod validation', () => {
         '2025-10-20',
         '2026-12-31',
       ),
-    ).rejects.toThrow(/Inställningar → Bokföring → Räkenskapsår/)
+    ).rejects.toThrow(/Inställningar → Bokföring och skatt → Räkenskapsår/)
   })
 
   it('refuses to replace an overlapping period that is locked', async () => {
@@ -842,7 +842,7 @@ describe('ensureFiscalPeriod validation', () => {
           '2025-01-01',
           '2026-12-31',
         ),
-      ).rejects.toThrow(/exportera om från källsystemet med ett räkenskapsår per fil/)
+      ).rejects.toThrow(/exportera om från det gamla programmet med ett räkenskapsår per fil/)
     })
 
     it('refuses before deleting an empty seeded period, leaving the company untouched', async () => {
@@ -1335,7 +1335,7 @@ describe('IB derivation from #UB -1 (issue #675)', () => {
       const preview = generateImportPreview(parsed, [makeMapping('1930', '1930')])
 
       const infoMessages = preview.issues.filter((i) => i.severity === 'info')
-      expect(infoMessages.map((i) => i.message).join(' ')).toMatch(/härleds från föregående års utgående balans/i)
+      expect(infoMessages.map((i) => i.message).join(' ')).toMatch(/hämtas från föregående års utgående balans/i)
       expect(parsed.issues).toHaveLength(0)
     })
 
@@ -1459,7 +1459,7 @@ describe('precheckFiscalPeriod', () => {
     })
     expect(verdict.message).toMatch(/avslutat i ett tidigare program/)
     expect(verdict.message).toMatch(/Öppna igen/)
-    expect(verdict.message).toMatch(/Inställningar > Bokföring > Räkenskapsår/)
+    expect(verdict.message).toMatch(/Inställningar > Bokföring och skatt > Räkenskapsår/)
   })
 
   it('refuses a period closed by a year-end run without offering Öppna igen', async () => {
@@ -1643,7 +1643,7 @@ describe('precheckFiscalPeriod', () => {
       periodEnd: '2026-12-31',
     })
     expect(verdict.message).toMatch(/2025-03-01 till 2026-02-28/)
-    expect(verdict.message).toMatch(/Inställningar → Bokföring → Räkenskapsår/)
+    expect(verdict.message).toMatch(/Inställningar → Bokföring och skatt → Räkenskapsår/)
   })
 
   it('reports conflict without reading entries when opening balances are set', async () => {

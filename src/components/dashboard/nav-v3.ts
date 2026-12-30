@@ -56,6 +56,7 @@ import {
   MapIcon,
 } from '@/components/icons'
 import type { NavGateFlags } from './nav-v2'
+import { CAME_FROM, CAME_FROM_PARAM, cameFromOf } from '@/lib/navigation/came-from'
 
 /**
  * The application shell's navigation (the V7/V8 prototype, 2026-11-14): an
@@ -271,7 +272,7 @@ export const NAV_V3_AREAS: NavV3Area[] = [
           // Kortköp: card and spend platform expenses (Pleo and the like via
           // Accounted Connect), shown once a platform is connected.
           { href: '/kortkop', module: 'spend', labelKey: 'spend_items', icon: CreditCardIcon, requiresSpend: true, betaBadge: true },
-          { href: '/expenses', module: 'expenses', labelKey: 'expenses', icon: ReceiptRefundIcon, requiresExpenses: true },
+          { href: '/expenses', module: 'expenses', labelKey: 'expenses', icon: ReceiptRefundIcon },
           { href: '/mileage', module: 'expenses', labelKey: 'mileage', icon: MapIcon, requiresMileage: true },
         ],
       },
@@ -532,6 +533,7 @@ export const NAV_V3_AREAS: NavV3Area[] = [
           { href: '/byra/activity', module: 'byra', labelKey: 'byra_activity', icon: QueueListIcon },
           { href: '/byra/access', module: 'byra', labelKey: 'byra_access', icon: ShieldCheckIcon, byraManagersOnly: true },
           { href: '/byra/tasks', module: 'byra', labelKey: 'tasks', icon: ClipboardDocumentCheckIcon },
+          { href: '/byra/time', module: 'byra', labelKey: 'byra_time', icon: ClockIcon },
           // No menu shows it until the first automation works; the page keeps its address.
           { href: '/byra/automations', module: 'byra', labelKey: 'automations', icon: BoltIcon, hidden: true },
           { href: '/byra/kpi', module: 'byra', labelKey: 'kpi', icon: ArrowTrendingUpIcon },
@@ -643,6 +645,14 @@ export function resolveNavPlace(
   if (claimedHref) {
     const claimed = areas.find((area) => areaItems(area).some((item) => item.href === claimedHref))
     if (claimed) return { area: claimed.id, href: claimedHref }
+  }
+  // A page opened from another (?fran=kallor, lib/navigation/came-from.ts) keeps that page's menu
+  // shown: a source's settings opened from Källor leave the person in Att göra, not in Inställningar.
+  const from = cameFromOf(params.get(CAME_FROM_PARAM))
+  const origin = from ? CAME_FROM[from] : null
+  if (origin?.area) {
+    const home = areas.find((area) => area.id === origin.area)
+    if (home) return { area: home.id, href: areaItems(home).some((item) => item.href === origin.href) ? origin.href : null }
   }
   let best: (NavPlace & { score: number }) | null = null
   const offer = (area: NavAreaId, href: string | null, score: number) => {

@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest'
-import { describeEmptySync, describeOtherCurrency, emptySyncKind } from '../empty-sync-text'
+import { describeEmptySync as describeEmptySyncIn, describeOtherCurrency as describeOtherCurrencyIn, emptySyncKind, type SyncCounts } from '../empty-sync-text'
+import { svSyncText } from './sync-text-sv'
+
+const describeEmptySync = (counts: SyncCounts) => describeEmptySyncIn(counts, svSyncText)
+const describeOtherCurrency = (n: number | undefined) => describeOtherCurrencyIn(n, svSyncText)
 
 describe('emptySyncKind (PH 221)', () => {
   it('names entries the bank sent but has not booked', () => {
@@ -27,7 +31,7 @@ describe('emptySyncKind (PH 221)', () => {
 describe('describeEmptySync', () => {
   it('counts the unbooked entries and says when they come in', () => {
     expect(describeEmptySync({ imported: 0, duplicates: 0, notBooked: 2 })).toBe(
-      'Banken skickade 2 transaktioner som den inte har bokfört än. De kommer in här när banken har bokfört dem.',
+      'Banken skickade 2 transaktioner som den inte har bokfört ännu. De kommer in här när banken har bokfört dem.',
     )
     expect(describeEmptySync({ imported: 0, duplicates: 0, notBooked: 1 })).toMatch(/^Banken skickade 1 transaktion som/)
   })

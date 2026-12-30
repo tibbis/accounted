@@ -2,15 +2,16 @@
 
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { Badge } from '@/components/ui/badge'
+import { DialogFailure, useDialogFailure } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { Label } from '@/components/ui/label'
 import { useToast } from '@/components/ui/use-toast'
-import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { parseVoucherNumber, voucherNumberMatches } from '@/lib/invoices/voucher-label'
 import { formatAmountInput, roundOre } from '@/lib/money'
 import { formatCurrency, formatDate } from '@/lib/utils'
@@ -104,6 +105,7 @@ export default function LinkVoucherPicker({
 }: LinkVoucherPickerProps) {
   const { toast } = useToast()
   const t = useTranslations('invoice_link_voucher')
+  const locale = useLocale() as ErrorLocale
 
   // Supplier mode links against an AP debit (2440) or, for a kontantmetod
   // invoice that was never booked at registration, a bank/cash credit (19xx);
@@ -155,6 +157,8 @@ export default function LinkVoucherPicker({
   const [loadFailed, setLoadFailed] = useState(false)
   const [retryKey, setRetryKey] = useState(0)
   const [submitting, setSubmitting] = useState(false)
+  // A link that failed says so beside its buttons, in the consequence's place (DialogFailure).
+  const [linkFailure, setLinkFailure] = useDialogFailure()
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [amountText, setAmountText] = useState('')
   const [search, setSearch] = useState(preselect?.label ?? '')
@@ -270,6 +274,7 @@ export default function LinkVoucherPicker({
 
   const handleConfirm = async () => {
     if (!selected || !amountCheck?.ok) return
+    setLinkFailure(null)
     setSubmitting(true)
     try {
       const response = await fetch(`${apiBase}/link-to-voucher`, {
@@ -282,14 +287,7 @@ export default function LinkVoucherPicker({
       })
       if (!response.ok) {
         const body = await response.json().catch(() => null)
-        toast({
-          title: t('link_failed_title'),
-          description: getErrorMessage(body, {
-            context: errorContext,
-            statusCode: response.status,
-          }),
-          variant: 'destructive',
-        })
+        setLinkFailure(`${t('link_failed_title')}: ${getErrorMessage(body, { context: errorContext, statusCode: response.status, locale })}`)
         return
       }
       const body = await response.json().catch(() => null)
@@ -301,11 +299,7 @@ export default function LinkVoucherPicker({
       })
       onLinked()
     } catch (err) {
-      toast({
-        title: t('link_failed_title'),
-        description: getErrorMessage(err, { context: errorContext }),
-        variant: 'destructive',
-      })
+      setLinkFailure(`${t('link_failed_title')}: ${getErrorMessage(err, { context: errorContext, locale })}`)
     } finally {
       setSubmitting(false)
     }
@@ -440,7 +434,8 @@ export default function LinkVoucherPicker({
       )}
 
       <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-end">
-        <Button variant="outline" onClick={onCancel} disabled={submitting}>
+        {linkFailure && <DialogFailure>{linkFailure}</DialogFailure>}
+        <Button variant="ghost" onClick={onCancel} disabled={submitting}>
           {t('cancel')}
         </Button>
         <Button

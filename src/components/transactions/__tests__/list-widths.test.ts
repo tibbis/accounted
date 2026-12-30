@@ -210,6 +210,12 @@ describe("the row's button", () => {
     const booksOnClick = bankRow({}, { proposal: { label: 'Kontor', hue: 'slate', confidence: 0.9, why: '', direct: true } as never, onBookProposal: noop })
     expect(cells(booksOnClick).at(-1)).toMatch(/>book</)
     expect(buttonSays(booksOnClick).words).toEqual([])
+
+    // A skattekonto row no rule matches opens a verifikat to fill in.
+    expect(buttonSays(skattekontoRow({ bookingSuggestion: null })).words).toEqual([['review', normal.short], ['review_and_book', normal.whole]])
+    const withRule = skattekontoRow({ bookingSuggestion: { account: '2510' } })
+    expect(cells(withRule).at(-1)).toMatch(/>book</)
+    expect(buttonSays(withRule).words).toEqual([])
   })
 
   it("keeps a viewer's reason for the locked button over the label", () => {
@@ -241,7 +247,7 @@ describe('what stands beside the description', () => {
     expect(beside.replace(/<span data-icon[^>]*>/g, '')).not.toContain('shrink-0')
     for (const classes of [ROW_NOTE_CLASS, ROW_BADGE_CLASS]) expect(classes).toMatch(/ min-w-\S+ shrink-\[9999\] /)
     // A badge cut to its icon still says itself on hover.
-    expect(beside).toMatch(new RegExp(`class="[^"]*${ROW_BADGE_CLASS.split(' ')[1]}[^"]*" title="Möjlig bank↔skattekonto"`))
+    expect(beside).toMatch(new RegExp(`class="[^"]*${ROW_BADGE_CLASS.split(' ')[1]}[^"]*" title="skv_counterpart"`))
   })
 
   it('shows from the width where the line under the description ends, whatever the screen', () => {
@@ -273,6 +279,28 @@ describe('what stands beside the description', () => {
 })
 
 describe('Alla', () => {
+  it('says a bare Bokför on a skattekonto row only when a rule says what to book', () => {
+    const actions = (booking_suggestion: { account: string } | null) =>
+      renderToStaticMarkup(
+        createElement(TransactionHistoryList, {
+          transactions: [],
+          skvRows: [{ id: 'skv-1', transaktionsdatum: '2026-11-12', transaktionstext: 'Omprövad avgift', belopp_skatteverket: -400, booking_suggestion } as never],
+          sourceFilter: 'all',
+          sort: { column: 'date', direction: 'desc' },
+          onSort: noop,
+          filter: 'all',
+          onFilterChange: noop,
+          onOpenMatchDialog: noop,
+          onOpenCategoryDialog: noop,
+          onSkvBokfor: noop,
+        }),
+      )
+    expect(actions({ account: '2510' })).toMatch(/>book</)
+    const noRule = actions(null)
+    expect(noRule).not.toMatch(/>book</)
+    expect(noRule).toMatch(/>review<.*>review_and_book</)
+  })
+
   it('keeps the invoice a hover names out of the session replays, which record attributes unmasked', () => {
     const html = renderToStaticMarkup(
       createElement(TransactionHistoryList, {

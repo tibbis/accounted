@@ -75,6 +75,8 @@ export interface MailReaderState {
   lastErrorCode: string | null
   /** No read before this; null when free to read. */
   nextReadAt: string | null
+  /** The first day a catch-up still under way reads from; null when none runs. */
+  catchUpFrom: string | null
 }
 
 export interface MailConnectionsView {
@@ -111,6 +113,7 @@ function readerStateOf(value: unknown): MailReaderState | null {
     lastReadAt: text(raw.lastReadAt),
     lastErrorCode: text(raw.lastErrorCode),
     nextReadAt: text(raw.nextReadAt),
+    catchUpFrom: text(raw.catchUpFrom),
   }
 }
 
@@ -148,7 +151,7 @@ export function parseMailConnections(body: unknown): MailConnectionsView | null 
 }
 
 /** A mailbox the reader has no state for: not consented, never read. */
-const NO_READING: MailReaderState = { consented: false, lastReadAt: null, lastErrorCode: null, nextReadAt: null }
+const NO_READING: MailReaderState = { consented: false, lastReadAt: null, lastErrorCode: null, nextReadAt: null, catchUpFrom: null }
 
 /**
  * What the reader line of a mailbox says, from its state: nothing while the
@@ -164,11 +167,15 @@ export type MailReaderLine =
   | { kind: 'reconnect' }
   | { kind: 'no_mailbox' }
   | { kind: 'retrying' }
+  | { kind: 'catching_up'; since: string }
 
 export function mailReaderLine(reader: MailReaderState | null): MailReaderLine {
   if (!reader?.consented) return { kind: 'off' }
   if (reader.lastErrorCode === 'CONNECTOR_MAIL_RECONNECT_REQUIRED') return { kind: 'reconnect' }
   if (reader.lastErrorCode === 'CONNECTOR_MAIL_MAILBOX_NOT_FOUND') return { kind: 'no_mailbox' }
+  // A first read of the year's mail goes a page at a time, paced by the mailbox's own limit: the pause between
+  // pages is the plan, not a fault, so the line says what is happening rather than that it waits to try again.
+  if (reader.catchUpFrom) return { kind: 'catching_up', since: reader.catchUpFrom }
   if (reader.lastErrorCode) return { kind: 'retrying' }
   return reader.lastReadAt ? { kind: 'read', at: reader.lastReadAt } : { kind: 'not_yet' }
 }
@@ -278,16 +285,6 @@ export function offersGmailConnect(view: MailConnectionsView | null): boolean {
   return summarizeMailboxes(view).canConnect && (view?.connections.length ?? 0) === 0
 }
 
-/**
- * The letters on a mailbox owner's avatar: the first letters of the first two
- * words of their name, else the first letter of the address.
- */
-export function mailboxOwnerInitials(connection: Pick<MailConnection, 'ownerName' | 'emailAddress'>): string {
-  const words = (connection.ownerName ?? '').trim().split(/\s+/).filter(Boolean)
-  const letters = words.length > 1 ? `${words[0]![0]}${words[1]![0]}` : (words[0]?.[0] ?? connection.emailAddress.trim()[0] ?? '')
-  return letters.toUpperCase() || '?'
-}
-
 export function summarizeMailboxes(view: MailConnectionsView | null): MailboxSummary {
   const connections = view?.connections ?? []
   const canConnect = !!view && view.configured && view.connectEnabled
@@ -313,6 +310,7 @@ export const MAIL_CALLBACK_CODES = [
   'mismatch',
   'no_refresh_token',
   'no_address',
+  'no_gmail',
   'failed',
   'scope_missing',
 ] as const

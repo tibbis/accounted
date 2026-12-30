@@ -8,6 +8,7 @@ import {
   DialogHeader,
   DialogTitle,
   DialogDescription,
+  DialogFailure,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -24,6 +25,13 @@ interface ConfirmationDialogProps {
   help?: ReactNode
   /** The one attention sentence above the buttons; a node when it carries a link. */
   warningText?: ReactNode
+  /**
+   * Why the confirm (or an extra action) failed, said above the buttons while
+   * the dialog stays open on its review (DialogFailure, design.md convention
+   * 17: a failed action says so where the action is, never a toast). The
+   * caller sets it where the action fails and clears it on the next press.
+   */
+  failure?: string | null
   confirmLabel?: string
   /** The confirm button's label while submitting, e.g. a progress count. */
   submittingLabel?: string
@@ -49,6 +57,7 @@ export function ConfirmationDialog({
   // in here, which put it into dialogs whose authors never asked for one.
   // Callers that commit a voucher directly pass their own warningText.
   warningText,
+  failure,
   confirmLabel,
   submittingLabel,
   extraActions,
@@ -93,11 +102,14 @@ export function ConfirmationDialog({
         <div className="shrink-0 space-y-3 border-t-hairline px-5 py-3">
           {/* Attention is one ochre sentence, not a banner (convention 6). */}
           {warningText && <AttnLine>{warningText}</AttnLine>}
+          {failure && <DialogFailure className="block">{failure}</DialogFailure>}
 
           {/* A plain row, not DialogFooter: that one draws a hairline of its
               own, and this block already has the one above it. On a phone the
-              buttons stack full width at 44px, as in every dialog footer. */}
-          <div className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end max-sm:[&>button]:h-11 max-sm:[&>button]:w-full">
+              buttons stack full width at 44px, as in every dialog footer.
+              Marked as one, so the X waits for the answer as Tillbaka does
+              (waitsForAnswer). */}
+          <div data-dialog-footer="" className="flex flex-col-reverse gap-2 sm:flex-row sm:items-center sm:justify-end max-sm:[&>button]:h-11 max-sm:[&>button]:w-full">
             <Button
               variant="ghost"
               onClick={() => onOpenChange(false)}

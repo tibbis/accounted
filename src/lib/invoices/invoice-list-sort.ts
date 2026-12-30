@@ -6,7 +6,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import { effectiveInvoiceStatus } from './overdue'
 
 /** The columns the list sorts on, as ?sort= names them. */
-export const INVOICE_LIST_SORT_COLUMNS = ['number', 'customer', 'due', 'amount', 'status'] as const
+export const INVOICE_LIST_SORT_COLUMNS = ['number', 'customer', 'invoice_date', 'due', 'amount', 'status'] as const
 export type InvoiceListSortColumn = (typeof INVOICE_LIST_SORT_COLUMNS)[number]
 export type InvoiceListSortDirection = 'asc' | 'desc'
 
@@ -24,6 +24,7 @@ type SortableInvoice = Pick<
   | 'total'
   | 'currency'
   | 'ore_rounding'
+  | 'credited_ore_rounding'
   | 'credited_invoice_id'
   | 'remaining_amount'
 > & { customer?: { name?: string | null } | null }
@@ -108,6 +109,10 @@ function comparePrimary(
         sort.direction,
         swedishCollator.compare,
       )
+    case 'invoice_date': {
+      const result = left.invoice_date.localeCompare(right.invoice_date)
+      return sort.direction === 'asc' ? result : -result
+    }
     case 'due':
       return compareNullable(
         displayedDueDate(left),

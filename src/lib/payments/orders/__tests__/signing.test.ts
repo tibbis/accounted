@@ -6,14 +6,14 @@ vi.mock('@/lib/entitlements/has-capability', async (importOriginal) => ({
 import { createTableMockSupabase } from '@/tests/helpers'
 import { encryptPersonalNumberForStorage } from '@/lib/auth/bankid'
 import { PaymentProviderError, registerPaymentInitiationProvider, resetPaymentInitiationProviders, type ProviderPaymentState } from '@/lib/payments/initiation/provider'
-import { toPaymentProviderError } from '@/lib/payments/initiation/connect'
+import { PAYMENTS_CONNECT_TIMEOUT_MS, toPaymentProviderError } from '@/lib/payments/initiation/connect'
 import { ConnectorCallError } from '@/lib/connect/instance/connector-fetch'
 import type { OperationContext } from '@/lib/operations/types'
 import { isKeptInStoppedSigning, isSignableAgain } from '../status'
 import { sanitizedProviderMessage } from '../types'
 import { batch, claimedOrder, COMPANY, fakeProvider, holdSigning, invoiceFor, order, rowsTable, SIGNER, USER, waitingOrder } from './fixtures'
 
-const mock = vi.hoisted(() => ({ supabase: null as unknown, storedBatchPsu: vi.fn(), rememberBatchPsu: vi.fn(), readMonth: vi.fn() }))
+const mock = vi.hoisted(() => ({ supabase: null as unknown, storedBatchPsu: vi.fn(), rememberBatchPsu: vi.fn(), readMonth: vi.fn(), sleep: vi.fn() }))
 vi.mock('@/lib/supabase/server', () => ({ createServiceClient: () => mock.supabase }))
 // The month's sent payments and cap (usage.ts), answered here so the queued
 // payment_orders answers below stay the signing's own; the cap's decision
@@ -22,15 +22,19 @@ vi.mock('@/lib/payments/usage', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/payments/usage')>()),
   readBankPaymentsMonth: (...a: unknown[]) => mock.readMonth(...a),
 }))
+// No real pause while a refused start looks for another press's answer.
+vi.mock('@/lib/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/utils')>()),
+  sleep: (...a: unknown[]) => mock.sleep(...a),
+}))
 vi.mock('@/lib/auth/resource-psu', () => ({
   storedBatchPsu: (...a: unknown[]) => mock.storedBatchPsu(...a),
   rememberBatchPsu: (...a: unknown[]) => mock.rememberBatchPsu(...a),
 }))
 
-import { FOLLOW_BANK_CONFIRMATION_MS, PERMANENT_SIGNING_FAILURES, pollPaymentSigning, restartPaymentSigning, startPaymentSigning, startSecondSignature } from '../signing'
+import { FOLLOW_BANK_CONFIRMATION_MS, pollPaymentSigning, restartPaymentSigning, startPaymentSigning, startSecondSignature } from '../signing'
 import { cancelPaymentOrder, isReleasableUnsigned } from '../lifecycle'
 import { applyProviderState } from '../apply-state'
-import { PERMANENT_SIGNING_FAILURES as CLIENT_PERMANENT_SIGNING_FAILURES } from '@/components/payments/payment-order-status'
 
 let db: ReturnType<typeof createTableMockSupabase>
 let ctx: OperationContext
@@ -52,6 +56,7 @@ beforeEach(() => {
   ctx = { supabase: db.supabase as never, companyId: COMPANY, userId: USER, log: log as never }
   mock.storedBatchPsu.mockReset().mockResolvedValue(null)
   mock.rememberBatchPsu.mockReset().mockResolvedValue(undefined)
+  mock.sleep.mockReset().mockResolvedValue(undefined)
   mock.readMonth.mockReset().mockResolvedValue({ period: '2026-10', sent: [], included_payments: 10, cap_payments: 10, extra_offered: false, billed_above_included: false })
 })
 
@@ -75,6 +80,28 @@ function events(): Array<Record<string, unknown>> {
 function releases(): Array<Record<string, unknown>> {
   return db.findCalls('rpc:release_payment_order', 'rpc').map(([args]) => args as Record<string, unknown>)
 }
+
+type HistoryEvent = { event_type: string; payment_order_id?: string; batch_id?: string | null; detail?: Record<string, unknown> }
+
+/** The history as the database keeps it: these events of o1 in the order they happened, then what the code writes. Read newest first. */
+function happened(...before: HistoryEvent[]) {
+  const history: object[] = before.map((event) => ({ company_id: COMPANY, payment_order_id: 'o1', batch_id: 'batch-1', detail: {}, ...event }))
+  db.setTable('payment_order_events', (chain) => {
+    const written = chain.find(({ method }) => method === 'insert')
+    if (!written) return rowsTable([...history].reverse())(chain)
+    history.push(...(written.args[0] as object[]))
+    return { data: null }
+  })
+}
+
+const SENT: HistoryEvent = { event_type: 'submitted' }
+/** What a restart of the same signing writes of o1 before it asks the bank anything more. */
+const SIGNED_AGAIN = expect.objectContaining({ payment_order_id: 'o1', event_type: 'rebatched' })
+/** A person's Avbryt that the bank did not confirm. */
+const CANCEL_ASKED: HistoryEvent[] = [
+  { event_type: 'cancel_requested', batch_id: null },
+  { event_type: 'error', batch_id: null, detail: { code: 'BANK_CANCEL_NOT_CONFIRMED', answer: 'not_cancelled', provider_payment_id: 'pay-1' } },
+]
 
 describe('startPaymentSigning', () => {
   it('writes the marker before each create, stores each id at once, bundles them in a basket and starts BankID', async () => {
@@ -261,6 +288,30 @@ describe('startPaymentSigning', () => {
     expect(unverified.createPayment).not.toHaveBeenCalled()
     // The provider's answer is stored, so the pages and the worklist know it without asking again.
     expect(db.findCall('company_payment_verifications', 'upsert')?.[0]).toMatchObject({ company_id: ctx.companyId, status: 'invalid', valid_until: null })
+  })
+
+  it('a refused read of the verification says so, and never that the bank refused the payment', async () => {
+    const start = async (error: PaymentProviderError) => {
+      const provider = fakeProvider({ getCompanyVerification: vi.fn().mockRejectedValue(error) })
+      registerPaymentInitiationProvider(provider)
+      db.setTable('payment_orders', { data: [order('o1')] })
+      const outcome = await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER })
+      expect(db.supabase.rpc).not.toHaveBeenCalled()
+      expect(provider.createPayment).not.toHaveBeenCalled()
+      resetPaymentInitiationProviders()
+      return outcome
+    }
+
+    expect(await start(new PaymentProviderError('no', 'NOT_FOUND', false, 404))).toEqual({
+      ok: false,
+      code: 'PAYMENT_PROVIDER_REFUSED',
+      details: { provider_code: 'NOT_FOUND' },
+      messageSv: expect.stringMatching(/företagets verifiering/),
+      messageEn: expect.stringMatching(/company's verification/),
+    })
+    // One that did not answer keeps the registry's text: try again in a moment.
+    expect(await start(new PaymentProviderError('down', 'TIMEOUT', true, 504))).toEqual({ ok: false, code: 'PAYMENT_PROVIDER_UNAVAILABLE', details: { provider_code: 'TIMEOUT' } })
+    expect(await start(new PaymentProviderError('lost', 'LOST', false, null, true))).toEqual({ ok: false, code: 'PAYMENT_PROVIDER_UNAVAILABLE', details: { provider_code: 'LOST' } })
   })
 
   it('signs on when storing the verification answer fails', async () => {
@@ -463,6 +514,7 @@ describe('startPaymentSigning', () => {
 
   it.each([
     ['answers that the cancel needs signing', vi.fn().mockResolvedValue({ outcome: 'needs_authorisation', providerStatus: 'RCVD' }), 'needs_authorisation'],
+    ['has refused that payment too, for a reason of its own', vi.fn().mockResolvedValue({ outcome: 'needs_authorisation', providerStatus: 'RJCT' }), 'needs_authorisation'],
     ['cannot be reached for the cancel', vi.fn().mockRejectedValue(new PaymentProviderError('down', 'SERVICE_UNAVAILABLE', true, 503)), 'no_answer'],
   ])('keeps an order with its payment when the bank %s', async (_name, cancelPayment, answer) => {
     const provider = fakeProvider({
@@ -520,6 +572,23 @@ describe('startPaymentSigning', () => {
     expect(provider.createPayment).not.toHaveBeenCalled()
     expect(orderPatches()).toContainEqual(expect.objectContaining({ status: 'failed', provider_error_code: 'SWEDBANK_CLEARING_FIVE_DIGITS' }))
     expect(events()).toContainEqual(expect.objectContaining({ payment_order_id: 'o1', to_status: 'failed', detail: { code: 'SWEDBANK_CLEARING_FIVE_DIGITS' } }))
+  })
+
+  it('fails, before anything reaches the bank, a payment to an account with more digits than its bank uses, a supplier\'s too', async () => {
+    const provider = fakeProvider()
+    registerPaymentInitiationProvider(provider)
+    const single = batch({ signing_target: 'payment', order_count: 1 })
+    const payee = { payee_type: 'bank_account' as const, payee_bankgiro: null, payee_clearing: '6000', payee_account: '0123456789', reference_type: 'message' as const, reference: 'Faktura 1' }
+    const refused = claimedOrder('o1', { ...payee, status: 'failed' })
+    db.setTable('payment_orders', [{ data: [order('o1', payee)] }, { data: [{ id: 'o1' }] }, { data: [refused] }, { data: [refused] }])
+    db.setTable('rpc:claim_payment_orders_for_signing', { data: { ok: true, batch: single, orders: [claimedOrder('o1', payee)] } })
+    db.setTable('payment_order_batches', { data: single })
+
+    const result = await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER })
+
+    expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'PAYEE_ACCOUNT_TOO_LONG', payment_order_id: 'o1' } })
+    expect(provider.createPayment).not.toHaveBeenCalled()
+    expect(orderPatches()).toContainEqual(expect.objectContaining({ status: 'failed', provider_error_code: 'PAYEE_ACCOUNT_TOO_LONG' }))
   })
 
   it('releases, rather than strands, a refused order its failure could not be written for', async () => {
@@ -600,6 +669,36 @@ describe('startPaymentSigning', () => {
     expect(instruction.payee).toMatchObject(fields.payee_type === 'iban' ? { iban: 'SE4550000000058398257466' } : fields.payee_type === 'bank_account' ? { clearing: '6000', account: '123456789' } : { bankgiro: '50501055' })
     expect(claimed.payee_name).toBe('Anna Maria Elisabeth Exempelsson Provnamn')
     expect(orderPatches().some((patch) => 'payee_name' in patch)).toBe(false)
+  })
+
+  // Länsförsäkringar refused a payment to an account whose message had 13 characters: it takes 12.
+  it.each([
+    ['cuts it to 12 for a payment to an account', 'ELLFSESS', { payee_type: 'bank_account' as const, payee_bankgiro: null, payee_clearing: '6000', payee_account: '123456789' }, 'Privat utläg'],
+    ['cuts it to 12 for a payment to a Swedish IBAN', 'ELLFSESS', { payee_type: 'iban' as const, payee_bankgiro: null, payee_iban: 'SE4550000000058398257466' }, 'Privat utläg'],
+    ['leaves it whole for a bankgiro payment', 'ELLFSESS', { payee_type: 'bankgiro' as const }, 'Privat utlägg'],
+    ['leaves it whole from another bank', 'ESSESESS', { payee_type: 'bank_account' as const, payee_bankgiro: null, payee_clearing: '6000', payee_account: '123456789' }, 'Privat utlägg'],
+  ])('a message longer than Länsförsäkringar takes: %s', async (_name, bic, payee, sent) => {
+    const provider = fakeProvider({ createPayment: vi.fn().mockRejectedValue(new PaymentProviderError('busy', 'RATE_LIMITED', true, 429)) })
+    registerPaymentInitiationProvider(provider)
+    const fields = {
+      ...payee,
+      purpose: 'manual' as const,
+      reference_type: 'message' as const,
+      reference: 'Privat utlägg',
+      debtor_snapshot: { ...order('o1').debtor_snapshot, bic },
+    }
+    const claimed = claimedOrder('o1', fields)
+    db.setTable('payment_orders', [{ data: [order('o1', fields)] }, { data: [{ id: 'o1' }] }, { data: [] }])
+    const single = batch({ signing_target: 'payment', order_count: 1 })
+    db.setTable('rpc:claim_payment_orders_for_signing', { data: { ok: true, batch: single, orders: [claimed] } })
+    db.setTable('payment_order_batches', { data: single })
+
+    await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER })
+
+    const instruction = (provider.createPayment as ReturnType<typeof vi.fn>).mock.calls[0]![1] as { reference: unknown }
+    expect(instruction.reference).toEqual({ type: 'message', value: sent })
+    // The order keeps the whole message.
+    expect(orderPatches().some((patch) => 'reference' in patch)).toBe(false)
   })
 
   it.each([
@@ -821,6 +920,122 @@ describe('startPaymentSigning', () => {
     expect(db.findCalls('payment_order_batches', 'update')).toContainEqual([{ status: 'failed' }])
   })
 
+  // The limit is raised in the online bank and the same payment signed again: a payment that ends
+  // here is made a second time by hand, and one left for "try again in a while" never gets through.
+  describe("a payment over the day's limit at the bank", () => {
+    /** Swedbank's two answers as Connect relayed them in 2026-12: under HTTP 429 for a single payment, without a code of its own for a basket. */
+    const LIMIT = { error: 'The payment limit per day is exceeded' }
+    const refusals = [
+      ['one payment', ['o1'], { code: 'CONNECTOR_PAYMENTS_PROVIDER_FAILED', retryable: true, status: 429, providerCode: 'DAILY_PAYMENT_LIMIT_EXCEEDED' }],
+      ['a basket', ['o1', 'o2'], { code: 'CONNECTOR_PAYMENTS_REFUSED', retryable: false, status: 422, providerCode: 'UNEXPECTED_ERROR' }],
+    ] as const
+
+    it.each(refusals)('is told as that limit, goes back to be signed, and is signed as the same payment once the limit is raised (%s)', async (_name, ids, answer) => {
+      const refused = toPaymentProviderError(new ConnectorCallError(LIMIT.error, { ...answer, detail: `${answer.providerCode}: ${LIMIT.error}` }), 'startSigning')
+      const started = await fakeProvider().startSigning({} as never, {} as never, 'qr')
+      const provider = fakeProvider({
+        startSigning: vi.fn().mockRejectedValueOnce(refused).mockResolvedValue(started),
+        // The bank ended the payment with the refusal (RJCT): there is nothing left to cancel, and nothing it would pay.
+        cancelPayment: vi.fn().mockResolvedValue({ outcome: 'needs_authorisation', providerStatus: 'RJCT' }),
+      })
+      registerPaymentInitiationProvider(provider)
+      const orders = ids.map((id) => order(id))
+      const signing = batch({ signing_target: ids.length > 1 ? 'basket' : 'payment', order_count: ids.length })
+      const fresh = { ...signing }
+      holdSigning(db, signing, orders)
+      db.setTable('rpc:claim_payment_orders_for_signing', () => {
+        Object.assign(signing, fresh)
+        for (const row of orders) Object.assign(row, { status: 'submitted', batch_id: signing.id, provider: 'open_payments' })
+        return { data: { ok: true, batch: { ...signing }, orders: orders.map((row) => ({ ...row })) } }
+      })
+
+      const result = await startPaymentSigning(ctx, { orderIds: [...ids], method: 'qr', signer: SIGNER })
+
+      expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'DAILY_PAYMENT_LIMIT_EXCEEDED' } })
+      if (result.ok) throw new Error('unexpected')
+      expect(result.details).not.toHaveProperty('signing')
+      expect(releases()).toEqual(ids.map((id, i) => expect.objectContaining({ p_order_id: id, p_provider_payment_id: `pay-${i + 1}`, p_provider_status: 'RJCT', p_reason: 'DAILY_PAYMENT_LIMIT_EXCEEDED' })))
+      expect(orders.map((o) => o.status)).toEqual(ids.map(() => 'approved'))
+      expect(signing.status).toBe('failed')
+
+      const again = await startPaymentSigning(ctx, { orderIds: [...ids], method: 'qr', signer: SIGNER })
+
+      expect(again).toMatchObject({ ok: true, data: { status: 'awaiting_signature' } })
+      expect(orders.map((o) => [o.status, o.provider_payment_id])).toEqual(ids.map((_, i) => ['awaiting_signature', `pay-${ids.length + i + 1}`]))
+    })
+
+    const ENDED = { outcome: 'needs_authorisation', providerStatus: 'RJCT' }
+    it.each([
+      { when: 'the bank says neither that it cancelled it nor that it ended it', answer: { outcome: 'not_cancelled', providerStatus: null }, history: { data: [] } },
+      { when: 'someone has asked to cancel it, which its end at the bank then does', answer: ENDED, history: { data: [{ event_type: 'cancel_requested', batch_id: 'batch-1', detail: {} }] } },
+      { when: 'nobody can tell whether someone has', answer: ENDED, history: { data: null, error: { message: 'connection lost' } } },
+    ])('keeps the order with its payment when $when', async ({ answer, history }) => {
+      const provider = fakeProvider({
+        startSigning: vi.fn().mockRejectedValue(new PaymentProviderError('limit', 'DAILY_PAYMENT_LIMIT_EXCEEDED', false, 429)),
+        cancelPayment: vi.fn().mockResolvedValue(answer),
+      })
+      registerPaymentInitiationProvider(provider)
+      const orders = [order('o1')]
+      const signing = batch({ signing_target: 'payment', order_count: 1 })
+      holdSigning(db, signing, orders)
+      db.setTable('payment_order_events', (chain) => (chain.some(({ method, args }) => method === 'in' && args[0] === 'event_type') ? history : { data: [] }))
+      db.setTable('rpc:claim_payment_orders_for_signing', () => {
+        Object.assign(orders[0]!, { status: 'submitted', batch_id: signing.id, provider: 'open_payments' })
+        return { data: { ok: true, batch: { ...signing }, orders: orders.map((row) => ({ ...row })) } }
+      })
+
+      const result = await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER })
+
+      expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'DAILY_PAYMENT_LIMIT_EXCEEDED', signing: { status: 'failed', orders: [{ id: 'o1', status: 'submitted' }] } } })
+      expect(releases()).toEqual([])
+      expect(orders[0]).toMatchObject({ status: 'submitted', provider_payment_id: 'pay-1' })
+    })
+  })
+
+  it('lets every order of the signing go when the bank refuses to create one for good: nothing in the payments is wrong', async () => {
+    const provider = fakeProvider({
+      createPayment: vi
+        .fn()
+        .mockResolvedValueOnce({ providerPaymentId: 'pay-1', product: 'swedish-giro', providerStatus: 'RCVD', status: 'submitted', messages: [] })
+        .mockRejectedValueOnce(new PaymentProviderError('limit', 'DAILY_PAYMENT_LIMIT_EXCEEDED', false, 429)),
+    })
+    registerPaymentInitiationProvider(provider)
+    const orders = ['o1', 'o2', 'o3'].map((id) => order(id))
+    const signing = batch({ order_count: 3 })
+    holdSigning(db, signing, orders)
+    db.setTable('rpc:claim_payment_orders_for_signing', () => {
+      for (const row of orders) Object.assign(row, { status: 'submitted', batch_id: signing.id, provider: 'open_payments' })
+      return { data: { ok: true, batch: { ...signing }, orders: orders.map((row) => ({ ...row })) } }
+    })
+
+    const result = await startPaymentSigning(ctx, { orderIds: ['o1', 'o2', 'o3'], method: 'qr', signer: SIGNER })
+
+    expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'DAILY_PAYMENT_LIMIT_EXCEEDED', payment_order_id: 'o2' } })
+    const reason = 'DAILY_PAYMENT_LIMIT_EXCEEDED'
+    expect(releases()).toEqual([
+      expect.objectContaining({ p_order_id: 'o2', p_provider_payment_id: null, p_reason: reason, p_error_code: reason }),
+      expect.objectContaining({ p_order_id: 'o1', p_provider_payment_id: 'pay-1', p_provider_status: 'CANC', p_reason: reason }),
+      expect.objectContaining({ p_order_id: 'o3', p_provider_payment_id: null, p_reason: reason }),
+    ])
+    expect(orders.map((o) => o.status)).toEqual(['approved', 'approved', 'approved'])
+  })
+
+  it('lets the orders of a basket go for the code the bank refused it with for good', async () => {
+    registerPaymentInitiationProvider(fakeProvider({ createSigningBasket: vi.fn().mockRejectedValue(new PaymentProviderError('rights', 'PSU_RIGHTS_MISSING', false, 403)) }))
+    const orders = ['o1', 'o2'].map((id) => order(id))
+    const signing = batch()
+    holdSigning(db, signing, orders)
+    db.setTable('rpc:claim_payment_orders_for_signing', () => {
+      for (const row of orders) Object.assign(row, { status: 'submitted', batch_id: signing.id, provider: 'open_payments' })
+      return { data: { ok: true, batch: { ...signing }, orders: orders.map((row) => ({ ...row })) } }
+    })
+
+    const result = await startPaymentSigning(ctx, { orderIds: ['o1', 'o2'], method: 'qr', signer: SIGNER })
+
+    expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'PSU_RIGHTS_MISSING' } })
+    expect(releases().map((r) => [r.p_order_id, r.p_reason])).toEqual([['o1', 'PSU_RIGHTS_MISSING'], ['o2', 'PSU_RIGHTS_MISSING']])
+  })
+
   it('undoes nothing when the start of BankID has an unknown outcome', async () => {
     const provider = fakeProvider({
       startSigning: vi.fn().mockRejectedValue(new PaymentProviderError('timeout', 'TIMEOUT', false, null, true)),
@@ -917,6 +1132,105 @@ describe('startPaymentSigning', () => {
 
   it('is unavailable without a registered provider', async () => {
     expect(await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER })).toMatchObject({ ok: false, code: 'PAYMENTS_UNAVAILABLE' })
+  })
+
+  it('tells its caller the signing the payments went into before the bank is asked for them, and goes on when the caller cannot take note of it', async () => {
+    const provider = fakeProvider()
+    registerPaymentInitiationProvider(provider)
+    const single = batch({ signing_target: 'payment', order_count: 1 })
+    db.setTable('payment_orders', [
+      { data: [order('o1')] },
+      { data: [{ id: 'o1' }] },
+      { data: [{ id: 'o1' }] },
+      { data: [waitingOrder('o1', 1)] },
+      { data: [{ id: 'o1' }] },
+      { data: [waitingOrder('o1', 1, { status: 'awaiting_signature' })] },
+    ])
+    db.setTable('rpc:claim_payment_orders_for_signing', { data: { ok: true, batch: single, orders: [claimedOrder('o1')] } })
+    db.setTable('payment_order_batches', [{ data: single }, { data: { ...single, status: 'awaiting_signature', provider_authorisation_id: 'auth-1' } }])
+    const onClaimed = vi.fn().mockRejectedValue(new Error('connection reset'))
+
+    const result = await startPaymentSigning(ctx, { orderIds: ['o1'], method: 'qr', signer: SIGNER, onClaimed })
+
+    expect(result).toMatchObject({ ok: true, data: { batch_id: 'batch-1', challenge: { qrData: 'bankid.qr.1' } } })
+    expect(onClaimed.mock.calls).toEqual([['batch-1']])
+    expect(onClaimed.mock.invocationCallOrder[0]).toBeLessThan((provider.createPayment as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!)
+    expect(log.warn).toHaveBeenCalledWith('a claimed signing could not be noted by its caller', { batchId: 'batch-1', error: 'connection reset' })
+  })
+
+  describe('pressed again over payments that are being signed', () => {
+    const open = batch({ status: 'awaiting_signature', provider_batch_id: 'basket-at-bank', provider_authorisation_id: 'auth-1', signing_method: 'qr', signer_user_id: USER })
+    const inSigning = [waitingOrder('o1', 1, { status: 'awaiting_signature' }), waitingOrder('o2', 2, { status: 'awaiting_signature' })]
+    /** SIGNER's number, as the payments keep it (payment_batch_psus). */
+    const OWN_NUMBER = SIGNER.personalNumber.replace(/\D/g, '')
+    const pending = () =>
+      fakeProvider({
+        pollSigning: vi.fn().mockResolvedValue({ state: 'pending', challenge: { approach: 'decoupled', autostartToken: null, qrData: 'bankid.qr.2', qrImage: null, redirectUrl: null }, failureCode: null }),
+      })
+    const nothingStarted = (provider: ReturnType<typeof fakeProvider>) => {
+      expect(db.findCalls('rpc:claim_payment_orders_for_signing', 'rpc')).toEqual([])
+      expect(provider.createPayment).not.toHaveBeenCalled()
+      expect(provider.startSigning).not.toHaveBeenCalled()
+    }
+
+    it("continues the person's own BankID, whose first answer may never have reached their screen, and starts nothing", async () => {
+      const provider = pending()
+      registerPaymentInitiationProvider(provider)
+      db.setTable('payment_orders', { data: inSigning })
+      db.setTable('payment_order_batches', { data: open })
+      mock.storedBatchPsu.mockResolvedValue(OWN_NUMBER)
+
+      const result = await startPaymentSigning(ctx, { orderIds: ['o1', 'o2'], method: 'qr', signer: SIGNER })
+
+      expect(result).toMatchObject({ ok: true, data: { batch_id: 'batch-1', status: 'awaiting_signature', challenge: { qrData: 'bankid.qr.2' } } })
+      expect((result as { data: object }).data).not.toHaveProperty('account_holder_signs')
+      expect(provider.pollSigning).toHaveBeenCalledWith(expect.anything(), { kind: 'basket', providerBasketId: 'basket-at-bank' }, 'auth-1', 'qr')
+      expect(mock.storedBatchPsu).toHaveBeenCalledWith('batch-1')
+      nothingStarted(provider)
+    })
+
+    it("waits for the bank's page when it is signed there: the way to that page went with the first answer, and no BankID app has anything to approve", async () => {
+      const atTheBank = { approach: 'redirect', autostartToken: null, qrData: null, qrImage: null, redirectUrl: null }
+      registerPaymentInitiationProvider(fakeProvider({ pollSigning: vi.fn().mockResolvedValue({ state: 'pending', challenge: atTheBank, failureCode: null }) }))
+      db.setTable('payment_orders', { data: inSigning })
+      db.setTable('payment_order_batches', { data: { ...open, signing_method: 'redirect' } })
+      mock.storedBatchPsu.mockResolvedValue(OWN_NUMBER)
+
+      expect(await startPaymentSigning(ctx, { orderIds: ['o1', 'o2'], method: 'qr', signer: SIGNER })).toMatchObject({ ok: true, data: { status: 'awaiting_signature', challenge: atTheBank } })
+    })
+
+    it('shows no BankID when an invoice was paid another way since, as a start would not have', async () => {
+      const provider = pending()
+      registerPaymentInitiationProvider(provider)
+      db.setTable('payment_orders', { data: inSigning })
+      db.setTable('payment_order_batches', { data: open })
+      db.setTable('supplier_invoices', { data: [{ ...invoiceFor('o1'), status: 'paid', remaining_amount: 0 }, invoiceFor('o2')] })
+      mock.storedBatchPsu.mockResolvedValue(OWN_NUMBER)
+
+      expect(await startPaymentSigning(ctx, { orderIds: ['o1', 'o2'], method: 'qr', signer: SIGNER })).toEqual({ ok: false, code: 'PAYMENT_ORDERS_INELIGIBLE', details: { orders: ['o1'] } })
+      nothingStarted(provider)
+    })
+
+    it.each([
+      ["somebody else's signing", { ...open, signer_user_id: 'someone-else' }, inSigning, inSigning, SIGNER, OWN_NUMBER],
+      ['a signing that holds more than what was asked for', open, inSigning, [...inSigning, waitingOrder('o3', 3, { status: 'awaiting_signature' })], SIGNER, OWN_NUMBER],
+      ['payments that are in two signings', open, [inSigning[0]!, { ...inSigning[1]!, batch_id: 'batch-2' }], inSigning, SIGNER, OWN_NUMBER],
+      ['a signing whose BankID has ended', { ...open, status: 'failed' as const }, inSigning, inSigning, SIGNER, OWN_NUMBER],
+      ["the sender's own signing, from a payment signing link", open, inSigning, inSigning, { ...SIGNER, lookupOnFile: false }, OWN_NUMBER],
+      // Its signing stands on this person, who sent the link. The BankID is the firmatecknare's.
+      ["the firmatecknare's BankID, started on a payment signing link this person sent", open, inSigning, inSigning, SIGNER, '199001012385'],
+      ['a BankID nobody knows whose it is, since its number was not kept', open, inSigning, inSigning, SIGNER, null],
+    ])('refuses as changed for %s, and starts nothing', async (_, signing, asked, inIt, signer, kept) => {
+      const provider = pending()
+      registerPaymentInitiationProvider(provider)
+      db.setTable('payment_orders', [{ data: asked }, { data: inIt }])
+      db.setTable('payment_order_batches', { data: signing })
+      mock.storedBatchPsu.mockResolvedValue(kept)
+
+      expect(await startPaymentSigning(ctx, { orderIds: ['o1', 'o2'], method: 'qr', signer })).toEqual({ ok: false, code: 'PAYMENT_ORDERS_WRONG_STATUS' })
+      expect(provider.pollSigning).not.toHaveBeenCalled()
+      nothingStarted(provider)
+    })
   })
 })
 
@@ -1017,6 +1331,27 @@ describe('a refused start says where it left the payments (crm#1357)', () => {
   })
 })
 
+describe('an invoice whose payment the books already hold', () => {
+  it('is refused before anything moves or reaches the bank, naming the invoice, and stays approved', async () => {
+    const provider = fakeProvider()
+    registerPaymentInitiationProvider(provider)
+    db.setTable('payment_orders', { data: [order('o1'), order('o2')] })
+    db.setTable('journal_entries', { data: [{ id: 'je-1', source_id: 'inv-o2', source_type: 'supplier_invoice_paid', voucher_series: 'A', voucher_number: 7 }] })
+    db.setTable('supplier_invoice_payments', { data: [] })
+
+    const result = await startPaymentSigning(ctx, { orderIds: ['o1', 'o2'], method: 'qr', signer: SIGNER })
+
+    expect(result).toEqual({
+      ok: false,
+      code: 'PAYMENT_ORDERS_INELIGIBLE',
+      details: { skipped: [{ supplier_invoice_id: 'inv-o2', reason: 'payment_already_booked' }] },
+    })
+    expect(db.supabase.rpc).not.toHaveBeenCalled()
+    expect(provider.createPayment).not.toHaveBeenCalled()
+    expect(orderPatches()).toEqual([])
+  })
+})
+
 describe('a payment day further ahead than the bank takes', () => {
   it('is refused before anything moves or reaches the bank, naming the orders, and stays approved', async () => {
     const provider = fakeProvider()
@@ -1071,7 +1406,7 @@ describe('the monthly cap on bank payments', () => {
       ok: false,
       code: 'BANK_PAYMENTS_ALLOWANCE_EXCEEDED',
       details: { period: '2026-10', used: 9, included: 10, cap: 10, extra_offered: false, billed: false, unit_price_ore: 200, remaining: 1, requested: 2 },
-      messageSv: 'Ni har använt 9 av 10 betalningar som ingår i oktober. Välj högst 1 betalning, eller begär fler under Inställningar, Kopplingar, Betalningar via banken.',
+      messageSv: 'Ni har använt 9 av 10 betalningar som ingår i oktober. Välj högst 1 betalning, eller begär fler under Inställningar, Källor, Betalningar via banken.',
     })
     expect(db.supabase.rpc).not.toHaveBeenCalled()
     expect(provider.getBankCapabilities).not.toHaveBeenCalled()
@@ -1128,7 +1463,9 @@ describe('the monthly cap on bank payments', () => {
 })
 
 describe('restartPaymentSigning', () => {
-  const restart = () => restartPaymentSigning(ctx, { batchId: 'batch-1', method: 'qr', signer: SIGNER })
+  const onClaimed = vi.fn().mockResolvedValue(undefined)
+  const restart = () => restartPaymentSigning(ctx, { batchId: 'batch-1', method: 'qr', signer: SIGNER, onClaimed })
+  beforeEach(() => onClaimed.mockClear())
 
   it('starts the same signing again through the database, which re-checks every invoice under lock', async () => {
     const provider = fakeProvider()
@@ -1187,6 +1524,9 @@ describe('restartPaymentSigning', () => {
     expect(provider.startSigning).toHaveBeenCalledWith(expect.anything(), { kind: 'payment', providerPaymentId: 'pay-1', product: 'swedish-giro' }, 'qr', null)
     expect(provider.createPayment).not.toHaveBeenCalled()
     expect(provider.createSigningBasket).not.toHaveBeenCalled()
+    // The caller hears of the new signing before its BankID starts.
+    expect(onClaimed.mock.calls).toEqual([['batch-2']])
+    expect(onClaimed.mock.invocationCallOrder[0]).toBeLessThan((provider.startSigning as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!)
   })
 
   it('sends the kept PSU-ID on the restart\'s reads and BankID, and keeps it for a new signing over the same payments', async () => {
@@ -1265,6 +1605,40 @@ describe('restartPaymentSigning', () => {
     expect(provider.startSigning).not.toHaveBeenCalled()
   })
 
+  it('signs nothing while the start that made the payments may still be making their basket, and signs them once it no longer can', async () => {
+    const provider = fakeProvider()
+    registerPaymentInitiationProvider(provider)
+    const both = [waitingOrder('o1', 1), waitingOrder('o2', 2)]
+    const claimedAgo = (ms: number) => batch({ created_at: new Date(Date.now() - ms).toISOString() })
+    db.setTable('payment_orders', { data: both })
+    db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: false, code: 'nothing_to_sign' } })
+
+    db.setTable('payment_order_batches', { data: claimedAgo(20_000) })
+    expect(await restart()).toEqual({ ok: false, code: 'PAYMENT_ORDER_CREATE_IN_PROGRESS' })
+    expect(db.supabase.rpc).not.toHaveBeenCalled()
+    expect(provider.getPaymentState).not.toHaveBeenCalled()
+
+    // That start died at the basket: the payments are signed in a signing of their own.
+    db.setTable('payment_order_batches', { data: claimedAgo(6 * 60_000) })
+    await restart()
+    expect(db.supabase.rpc).toHaveBeenCalledWith('rebatch_payment_orders_for_signing', expect.objectContaining({ p_batch_id: 'batch-1' }))
+  })
+
+  it.each([
+    ['one payment, which is signed without a basket', { signing_target: 'payment' as const, order_count: 1 }, [waitingOrder('o1', 1)]],
+    ['a signing that has ended', { status: 'failed' as const }, [waitingOrder('o1', 1), waitingOrder('o2', 2)]],
+    ['payments whose basket is made', { provider_batch_id: 'basket-old' }, [waitingOrder('o1', 1), waitingOrder('o2', 2)]],
+  ])('waits for no basket before %s is signed again', async (_, signing, orders) => {
+    registerPaymentInitiationProvider(fakeProvider())
+    db.setTable('payment_orders', { data: orders })
+    db.setTable('payment_order_batches', { data: batch({ ...signing, created_at: new Date(Date.now() - 20_000).toISOString() }) })
+    db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: false, code: 'nothing_to_sign' } })
+
+    await restart()
+
+    expect(db.supabase.rpc).toHaveBeenCalledWith('rebatch_payment_orders_for_signing', expect.objectContaining({ p_batch_id: 'batch-1' }))
+  })
+
   it('reads each payment first: the bank cancelled one (it lets go), executed another (it moves on)', async () => {
     const provider = fakeProvider({
       getPaymentState: vi
@@ -1288,6 +1662,183 @@ describe('restartPaymentSigning', () => {
     ])
     expect(orderPatches()).toContainEqual(expect.objectContaining({ status: 'executed', provider_status: 'ACSC' }))
     expect(db.findCalls('rpc:rebatch_payment_orders_for_signing', 'rpc')).toEqual([])
+  })
+
+  it.each([
+    { closed: 'on the cancel a person had asked for', before: [SENT, ...CANCEL_ASKED], state: { messages: [] }, reason: null },
+    { closed: 'for what is in it', before: [SENT], state: { messages: ['RAW', 'CREDITOR_ACCOUNT_INVALID'], refusalCode: 'CREDITOR_ACCOUNT_INVALID' }, reason: 'CREDITOR_ACCOUNT_INVALID' },
+  ])('ends a payment the bank closed $closed, as the status sync does: it does not come back to be signed', async ({ before, state, reason }) => {
+    registerPaymentInitiationProvider(fakeProvider({ getPaymentState: vi.fn().mockResolvedValue({ providerStatus: 'CANC', status: 'cancelled', ...state }) }))
+    const o1 = waitingOrder('o1', 1)
+    holdSigning(db, batch({ signing_target: 'payment', order_count: 1 }), [o1])
+    happened(...before)
+
+    expect(await restart()).toMatchObject({ ok: false, code: 'PAYMENT_SIGNING_NOTHING_TO_SIGN' })
+
+    expect(releases()).toEqual([])
+    expect(o1).toMatchObject({ status: 'cancelled', provider_status: 'CANC', provider_error_code: reason })
+  })
+
+  describe('of the same signing', () => {
+    const same = () => batch({ signing_target: 'payment', order_count: 1 })
+
+    it('puts in the history of each payment that it is signed again, before its BankID is started', async () => {
+      const atStart: unknown[] = []
+      const { startSigning } = fakeProvider()
+      registerPaymentInitiationProvider(
+        fakeProvider({
+          startSigning: vi.fn().mockImplementation((...args: Parameters<typeof startSigning>) => {
+            atStart.push(...events())
+            return startSigning(...args)
+          }),
+        }),
+      )
+      const orders = [waitingOrder('o1', 1), waitingOrder('o2', 2)]
+      const signing = batch({ provider_batch_id: 'basket-old' })
+      holdSigning(db, signing, orders)
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: { ...signing }, orders: orders.map((o) => ({ ...o })) } })
+
+      expect(await restart()).toMatchObject({ ok: true })
+
+      expect(atStart).toEqual(['o1', 'o2'].map((id) => expect.objectContaining({ payment_order_id: id, batch_id: 'batch-1', event_type: 'rebatched', actor_user_id: USER })))
+    })
+
+    it('goes back to be signed when the bank refuses it for the day\'s limit, though its cancel had been asked for before that', async () => {
+      registerPaymentInitiationProvider(
+        fakeProvider({
+          startSigning: vi.fn().mockRejectedValue(new PaymentProviderError('limit', 'DAILY_PAYMENT_LIMIT_EXCEEDED', false, 429)),
+          cancelPayment: vi.fn().mockResolvedValue({ outcome: 'needs_authorisation', providerStatus: 'RJCT' }),
+        }),
+      )
+      const o1 = waitingOrder('o1', 1)
+      holdSigning(db, same(), [o1])
+      happened(SENT, ...CANCEL_ASKED)
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: same(), orders: [{ ...o1 }] } })
+
+      expect(await restart()).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'DAILY_PAYMENT_LIMIT_EXCEEDED' } })
+
+      expect(releases()).toEqual([expect.objectContaining({ p_order_id: 'o1', p_reason: 'DAILY_PAYMENT_LIMIT_EXCEEDED' })])
+      expect(o1.status).toBe('approved')
+    })
+
+    it('makes a payment abroad anew under a new quote, though its cancel had been asked for before that', async () => {
+      const provider = fakeProvider()
+      registerPaymentInitiationProvider(provider)
+      const o1 = waitingOrder('o1', 1, { currency: 'EUR', payee_type: 'iban', payee_bankgiro: null, payee_iban: 'DE89370400440532013000', fx_quoted_at: new Date(Date.now() - 2 * 3_600_000).toISOString() })
+      holdSigning(db, same(), [o1])
+      happened(SENT, ...CANCEL_ASKED)
+      db.setTable('rpc:claim_payment_orders_for_signing', { data: { ok: false, code: 'wrong_status' } })
+
+      await restart()
+
+      expect(releases()).toEqual([expect.objectContaining({ p_order_id: 'o1', p_reason: 'SIGNING_EXPIRED' })])
+    })
+  })
+
+  describe('refused for good by the bank', () => {
+    const limit = new PaymentProviderError('limit', 'DAILY_PAYMENT_LIMIT_EXCEEDED', false, 429)
+    const ENDED = { outcome: 'needs_authorisation', providerStatus: 'RJCT' }
+    const NOT_CONFIRMED = { outcome: 'not_cancelled', providerStatus: null }
+
+    // The screen says that the payments wait to be signed again unless the answer carries a signing that still holds some.
+    it.each([
+      { refused: 'the start', same: true, cancel: ENDED },
+      { refused: 'the start', same: true, cancel: NOT_CONFIRMED },
+      { refused: 'the basket of a new signing', same: false, cancel: ENDED },
+      { refused: 'the basket of a new signing', same: false, cancel: NOT_CONFIRMED },
+    ])('$refused: says which payments the bank still holds (its cancel: $cancel.outcome)', async ({ same, cancel }) => {
+      registerPaymentInitiationProvider(
+        fakeProvider({ ...(same ? { startSigning: vi.fn().mockRejectedValue(limit) } : { createSigningBasket: vi.fn().mockRejectedValue(limit) }), cancelPayment: vi.fn().mockResolvedValue(cancel) }),
+      )
+      const old = batch({ provider_batch_id: 'basket-old' })
+      const next = same ? old : batch({ id: 'batch-2' })
+      const orders = [waitingOrder('o1', 1), waitingOrder('o2', 2)]
+      holdSigning(db, next, orders)
+      db.setTable('payment_order_batches', rowsTable(same ? [old] : [old, next]))
+      db.setTable('rpc:rebatch_payment_orders_for_signing', () => {
+        for (const row of orders) row.batch_id = next.id
+        return { data: { ok: true, same, batch: { ...next }, orders: orders.map((row) => ({ ...row })) } }
+      })
+
+      const result = await restart()
+
+      expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'DAILY_PAYMENT_LIMIT_EXCEEDED' } })
+      if (result.ok) throw new Error('unexpected')
+      if (cancel === ENDED) {
+        expect(orders.map((o) => o.status)).toEqual(['approved', 'approved'])
+        expect(result.details).not.toHaveProperty('signing')
+      } else {
+        expect(result.details).toMatchObject({ signing: { batch_id: next.id, status: 'failed', orders: [{ id: 'o1', status: 'submitted' }, { id: 'o2', status: 'submitted' }] } })
+      }
+    })
+
+    it('says so of a payment made anew after an expired BankID too', async () => {
+      registerPaymentInitiationProvider(
+        fakeProvider({
+          startSigning: vi.fn().mockRejectedValueOnce(new PaymentProviderError('format', 'FORMAT_ERROR', false, 400)).mockRejectedValue(limit),
+          cancelPayment: vi.fn().mockResolvedValueOnce({ outcome: 'cancelled', providerStatus: 'CANC' }).mockResolvedValue(NOT_CONFIRMED),
+          createPayment: vi.fn().mockResolvedValue({ providerPaymentId: 'pay-2', product: 'swedish-giro', providerStatus: 'RCVD', status: 'submitted', messages: [] }),
+        }),
+      )
+      const expired = batch({ signing_target: 'payment', order_count: 1, provider_authorisation_id: 'auth-old' })
+      const next = batch({ id: 'batch-2', signing_target: 'payment', order_count: 1 })
+      const orders = [waitingOrder('o1', 1)]
+      holdSigning(db, expired, orders)
+      db.setTable('payment_order_batches', rowsTable([expired, next]))
+      db.setTable('payment_order_events', { data: [{ payment_order_id: 'o1' }] }) // the cancel just confirmed
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: { ...expired }, orders: [{ ...orders[0]! }] } })
+      db.setTable('rpc:claim_payment_orders_for_signing', () => {
+        Object.assign(orders[0]!, { status: 'submitted', batch_id: next.id, provider: 'open_payments' })
+        return { data: { ok: true, batch: { ...next }, orders: [{ ...orders[0]! }] } }
+      })
+
+      expect(await restart()).toMatchObject({
+        ok: false,
+        code: 'PAYMENT_PROVIDER_REFUSED',
+        details: { provider_code: 'DAILY_PAYMENT_LIMIT_EXCEEDED', signing: { batch_id: 'batch-2', status: 'failed', orders: [{ id: 'o1', status: 'submitted' }] } },
+      })
+      expect(orders[0]).toMatchObject({ status: 'submitted', provider_payment_id: 'pay-2' })
+    })
+
+    it.each(['getBankCapabilities', 'getPaymentState'] as const)('says that the payments are still in the signing when the bank refuses what is asked before it is started (%s)', async (read) => {
+      registerPaymentInitiationProvider(fakeProvider({ [read]: vi.fn().mockRejectedValue(new PaymentProviderError('kyc', 'KYC_INVALID', false, 403)) }))
+      holdSigning(db, batch({ signing_target: 'payment', order_count: 1 }), [waitingOrder('o1', 1)])
+
+      expect(await restart()).toMatchObject({
+        ok: false,
+        code: 'PAYMENT_PROVIDER_REFUSED',
+        details: { provider_code: 'KYC_INVALID', signing: { batch_id: 'batch-1', status: 'created', orders: [{ id: 'o1', status: 'submitted' }] } },
+      })
+      expect(releases()).toEqual([])
+    })
+
+    describe('with a payment it kept, which the bank then reports that it ended', () => {
+      const orders = [waitingOrder('o1', 1)]
+      beforeEach(() => {
+        orders[0] = waitingOrder('o1', 1)
+        registerPaymentInitiationProvider(fakeProvider({ getPaymentState: vi.fn().mockResolvedValue({ providerStatus: 'RJCT', status: 'rejected', messages: [] }) }))
+        holdSigning(db, batch({ signing_target: 'payment', order_count: 1, status: 'failed' }), orders)
+        db.setTable('payment_order_events', {
+          data: [{ event_type: 'error', batch_id: 'batch-1', detail: { code: 'BANK_CANCEL_NOT_CONFIRMED', provider_payment_id: 'pay-1', reason: 'DAILY_PAYMENT_LIMIT_EXCEEDED' } }],
+        })
+      })
+
+      it('lets the order go, to be signed again', async () => {
+        expect(await restart()).toMatchObject({ ok: false, code: 'PAYMENT_SIGNING_NOTHING_TO_SIGN' })
+        expect(releases()).toEqual([
+          expect.objectContaining({ p_order_id: 'o1', p_provider_payment_id: 'pay-1', p_provider_status: 'RJCT', p_reason: 'DAILY_PAYMENT_LIMIT_EXCEEDED' }),
+        ])
+        expect(orders[0]!.status).toBe('approved')
+      })
+
+      it('signs nothing when that cannot be written', async () => {
+        db.setTable('rpc:release_payment_order', { data: null, error: { message: 'connection lost' } })
+
+        await expect(restart()).rejects.toThrow()
+        expect(db.findCalls('rpc:rebatch_payment_orders_for_signing', 'rpc')).toEqual([])
+        expect(orders[0]!.status).toBe('submitted')
+      })
+    })
   })
 
   it('holds the signing when a payment status cannot be read', async () => {
@@ -1349,6 +1900,80 @@ describe('restartPaymentSigning', () => {
     expect(provider.startSigning).toHaveBeenCalledWith(expect.anything(), { kind: 'payment', providerPaymentId: 'pay-1', product: 'swedish-giro' }, 'qr', null)
   })
 
+  describe('from a payment signing link, whose page shows all of its payments and their total', () => {
+    const fromLink = () => restartPaymentSigning(ctx, { batchId: 'batch-1', method: 'qr', signer: SIGNER, onClaimed, linkOrderIds: ['o2', 'o1'] })
+    const both = [waitingOrder('o1', 1), waitingOrder('o2', 2)]
+    const basket = (overrides: Parameters<typeof batch>[0] = {}) => batch({ provider_batch_id: 'basket-old', ...overrides })
+    const changed = { ok: false, code: 'PAYMENT_SIGNING_LINK_ORDERS_CHANGED' }
+
+    it('signs them all while the bank holds them all', async () => {
+      const provider = fakeProvider()
+      registerPaymentInitiationProvider(provider)
+      db.setTable('payment_order_batches', [{ data: basket() }, { data: basket() }, { data: basket() }, { data: basket({ status: 'awaiting_signature', provider_authorisation_id: 'auth-1' }) }])
+      db.setTable('payment_orders', [{ data: both }, { data: both }, { data: both }, { data: [{ id: 'o1' }, { id: 'o2' }] }, { data: both }])
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: basket(), orders: both } })
+
+      expect(await fromLink()).toMatchObject({ ok: true, data: { batch_id: 'batch-1', status: 'awaiting_signature' } })
+      expect(provider.startSigning).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      [
+        'the bank has let one of them go',
+        fakeProvider({ getPaymentState: vi.fn().mockResolvedValueOnce({ providerStatus: 'RCVD', status: 'submitted', messages: [] }).mockResolvedValueOnce({ providerStatus: 'CANC', status: 'cancelled', messages: [] }) }),
+        invoiceFor('o2'),
+        [{ data: both }, { data: [both[0]] }],
+      ],
+      ['the invoice of one was paid another way', fakeProvider(), invoiceFor('o2', { status: 'paid', remaining_amount: 0 }), [{ data: both }, { data: { id: 'o2' } }, { data: [both[0]] }]],
+    ])('signs none of them when %s', async (_, provider, invoice, orders) => {
+      registerPaymentInitiationProvider(provider)
+      db.setTable('supplier_invoices', { data: [invoiceFor('o1'), invoice] })
+      db.setTable('payment_order_batches', { data: basket() })
+      db.setTable('payment_orders', orders)
+
+      expect(await fromLink()).toEqual(changed)
+      expect(releases()).toEqual([expect.objectContaining({ p_order_id: 'o2' })])
+      expect(db.findCalls('rpc:rebatch_payment_orders_for_signing', 'rpc')).toEqual([])
+      expect(provider.startSigning).not.toHaveBeenCalled()
+      expect(onClaimed).not.toHaveBeenCalled()
+    })
+
+    it('signs none of them when one had left before the press, or leaves between the reads and the move', async () => {
+      const provider = fakeProvider()
+      registerPaymentInitiationProvider(provider)
+      db.setTable('payment_order_batches', { data: basket() })
+      db.setTable('payment_orders', { data: [both[0]] })
+      expect(await fromLink()).toEqual(changed)
+      expect(db.findCalls('rpc:rebatch_payment_orders_for_signing', 'rpc')).toEqual([])
+
+      mock.storedBatchPsu.mockResolvedValue(KEPT_PSU)
+      db.setTable('payment_orders', { data: both })
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: false, batch: batch({ id: 'batch-2', signing_target: 'payment', order_count: 1 }), orders: [both[0]] } })
+      expect(await fromLink()).toEqual(changed)
+      // The one that moved is signed, cancelled or read at the bank with the number it was created with.
+      expect(mock.rememberBatchPsu).toHaveBeenCalledWith(expect.objectContaining({ batchId: 'batch-2', personalNumber: KEPT_PSU }))
+
+      expect(provider.createSigningBasket).not.toHaveBeenCalled()
+      expect(provider.startSigning).not.toHaveBeenCalled()
+      expect(onClaimed).not.toHaveBeenCalled()
+    })
+
+    it('makes none of them anew when the bank takes no second BankID on them and one is let go for good', async () => {
+      const provider = fakeProvider({ startSigning: vi.fn().mockRejectedValue(new PaymentProviderError('format', 'FORMAT_ERROR', false, 400)) })
+      registerPaymentInitiationProvider(provider)
+      const signedOnce = basket({ provider_authorisation_id: 'auth-old' })
+      db.setTable('payment_order_batches', { data: signedOnce })
+      db.setTable('payment_orders', [{ data: both }, { data: both }, { data: both }, { data: both }, { data: { id: 'o1', status: 'submitted', outcome_unknown_at: null } }, { data: { id: 'o2', status: 'submitted', outcome_unknown_at: null } }])
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: signedOnce, orders: both } })
+      db.setTable('rpc:release_payment_order', [{ data: { ok: true, status: 'approved' } }, { data: { ok: true, status: 'cancelled' } }])
+
+      expect(await fromLink()).toEqual(changed)
+      expect(provider.cancelPayment).toHaveBeenCalledTimes(2)
+      expect(db.findCalls('rpc:claim_payment_orders_for_signing', 'rpc')).toEqual([])
+      expect(provider.createPayment).not.toHaveBeenCalled()
+    })
+  })
+
   describe('after the bank let the BankID expire', () => {
     const signedOnce = batch({ signing_target: 'payment', order_count: 1, provider_authorisation_id: 'auth-old' })
     const fresh = batch({ id: 'batch-2', signing_target: 'payment', order_count: 1 })
@@ -1391,6 +2016,9 @@ describe('restartPaymentSigning', () => {
       const result = await restart()
 
       expect(result).toMatchObject({ ok: true, data: { batch_id: 'batch-2', status: 'awaiting_signature', challenge: { qrData: 'bankid.qr.new' } } })
+      // The caller hears of each signing the payments were in: the last one is where they are.
+      expect(onClaimed.mock.calls).toEqual([['batch-1'], ['batch-2']])
+      expect(onClaimed.mock.invocationCallOrder[1]).toBeLessThan((provider.createPayment as ReturnType<typeof vi.fn>).mock.invocationCallOrder[0]!)
       // The expired payment is cancelled at the bank, confirmed, and its order released before anything new.
       expect(provider.cancelPayment).toHaveBeenCalledWith(expect.anything(), 'pay-1', 'swedish-giro')
       expect(releases()).toEqual([expect.objectContaining({ p_order_id: 'o1', p_provider_payment_id: 'pay-1', p_reason: 'SIGNING_EXPIRED' })])
@@ -1617,12 +2245,40 @@ describe('restartPaymentSigning', () => {
         expect(letGo()).toBe(false)
       })
 
-      it('ends the signing at once when the bank refused that start: nothing is under way', async () => {
+      it('ends the signing when the bank refused that start: nothing is under way', async () => {
         const signing = refusedSigning({ created_at: ago(20_000) })
         db.setTable('payment_order_events', { data: [{ occurred_at: ago(18_000), detail: { code: 'DEBTOR_ACCOUNT_INVALID', stage: 'start' } }] })
 
         expect(await restart()).toMatchObject({ ok: false, code: 'PAYMENT_SIGNING_NOT_REPEATABLE' })
         expect(signing.status).toBe('failed')
+        // Not before a start that another press made a moment ago has been answered, or its answer is lost.
+        expect(mock.sleep.mock.calls.reduce((waited, [ms]) => waited + ms, 0)).toBeGreaterThan(PAYMENTS_CONNECT_TIMEOUT_MS)
+      })
+
+      it('waits out a start that another press made on an older signing, when its answer is lost meanwhile', async () => {
+        const signing = refusedSigning({})
+        mock.sleep.mockImplementationOnce(async () => {
+          signing.signing_started_at = ago(0)
+        })
+
+        expect(await restart()).toMatchObject({ ok: false, code: 'PAYMENT_ORDER_CREATE_IN_PROGRESS' })
+        expect(signing.status).toBe('created')
+      })
+
+      it('ends the signing the payments were just moved to: it is new, the start they had is not', async () => {
+        const old = batch({ signing_target: 'payment', order_count: 1, status: 'failed' })
+        const moved = { ...old, id: 'batch-2', status: 'created' as const, created_at: ago(0) }
+        const held = [waitingOrder('o1', 1)]
+        registerPaymentInitiationProvider(fakeProvider({ startSigning: vi.fn().mockRejectedValue(refusedStart('FORMAT_ERROR', EXISTS)) }))
+        holdSigning(db, old, held)
+        db.setTable('payment_order_batches', rowsTable([old, moved]))
+        db.setTable('rpc:rebatch_payment_orders_for_signing', () => {
+          held[0]!.batch_id = 'batch-2'
+          return { data: { ok: true, same: false, batch: { ...moved }, orders: [{ ...held[0] }] } }
+        })
+
+        expect(await restart()).toMatchObject({ ok: false, code: 'PAYMENT_SIGNING_NOT_REPEATABLE' })
+        expect(moved.status).toBe('failed')
       })
 
       it('does not take an earlier refusal for the end of a start whose answer was lost after it', async () => {
@@ -1644,7 +2300,7 @@ describe('restartPaymentSigning', () => {
 
       expect(await restart()).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED', details: { provider_code: 'DEBTOR_ACCOUNT_INVALID' } })
 
-      expect(events()).toEqual([expect.objectContaining({ batch_id: 'batch-1', event_type: 'error', detail: { code: 'DEBTOR_ACCOUNT_INVALID', stage: 'start' } })])
+      expect(events()).toEqual([SIGNED_AGAIN, expect.objectContaining({ batch_id: 'batch-1', event_type: 'error', detail: { code: 'DEBTOR_ACCOUNT_INVALID', stage: 'start' } })])
       expect(isSignableAgain(held[0]!, signing.status)).toBe(true)
     })
 
@@ -1683,13 +2339,22 @@ describe('restartPaymentSigning', () => {
       expect(isSignableAgain(held[0]!, signing.status)).toBe(true)
     })
 
-    it('never ends a signing another request started meanwhile', async () => {
+    const theirBankId = () => ({ status: 'awaiting_signature' as const, provider_authorisation_id: 'auth-other', signing_started_at: new Date().toISOString() })
+    it.each([
+      ['is a BankID, stored already', 0, theirBankId()],
+      ['is a BankID, two seconds later', 2, theirBankId()],
+      ['is a refusal for good, two seconds later', 2, { status: 'failed' as const }],
+    ])('never ends a signing another request started meanwhile, whose answer from the bank %s', async (_, seconds, answer) => {
       const signing = batch({ signing_target: 'payment', order_count: 1 })
       const held = [waitingOrder('o1', 1)]
+      const arrives = () => Object.assign(signing, answer)
+      mock.sleep.mockImplementation(async () => {
+        if (mock.sleep.mock.calls.length === seconds) arrives()
+      })
       const provider = fakeProvider({
         // Another restart of the same signing got its BankID while the bank refused this one.
         startSigning: vi.fn().mockImplementation(async () => {
-          Object.assign(signing, { status: 'awaiting_signature', provider_authorisation_id: 'auth-other' })
+          if (seconds === 0) arrives()
           throw refusedStart('FORMAT_ERROR', 'FORMAT_ERROR: A Payment Authorisation already exist for payment 0d1d0000-0000-4000-8000-000000000001.')
         }),
       })
@@ -1697,10 +2362,47 @@ describe('restartPaymentSigning', () => {
       holdSigning(db, signing, held)
       db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: { ...signing }, orders: [{ ...held[0] }] } })
 
-      const result = await restart()
+      // The link goes on with that BankID, and Betalningar says to load the page again.
+      expect(await restart()).toEqual({ ok: false, code: 'PAYMENT_SIGNING_NOT_ACTIVE' })
+      expect(signing.status).toBe(answer.status)
+      expect(events()).toEqual([SIGNED_AGAIN])
+      expect(mock.sleep).toHaveBeenCalledTimes(seconds)
+    })
 
-      expect(result).toMatchObject({ ok: false, code: 'PAYMENT_PROVIDER_REFUSED' })
+    it('never ends one whose BankID opens after the last look either', async () => {
+      const signing = batch({ signing_target: 'payment', order_count: 1 })
+      const held = [waitingOrder('o1', 1)]
+      registerPaymentInitiationProvider(
+        fakeProvider({
+          startSigning: vi.fn().mockRejectedValue(refusedStart('FORMAT_ERROR', 'FORMAT_ERROR: A Payment Authorisation already exist for payment 0d1d0000-0000-4000-8000-000000000001.')),
+        }),
+      )
+      holdSigning(db, signing, held)
+      const rows = rowsTable([signing])
+      db.setTable('payment_order_batches', (chain) => {
+        if (chain.some((c) => c.method === 'update')) Object.assign(signing, theirBankId())
+        return rows(chain)
+      })
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: { ...signing }, orders: [{ ...held[0] }] } })
+
+      expect(await restart()).toEqual({ ok: false, code: 'PAYMENT_SIGNING_NOT_ACTIVE' })
       expect(signing.status).toBe('awaiting_signature')
+      expect(events()).toEqual([SIGNED_AGAIN])
+    })
+
+    it('ends nothing when the signing cannot be read while that answer is awaited', async () => {
+      const provider = fakeProvider({
+        startSigning: vi.fn().mockRejectedValue(refusedStart('FORMAT_ERROR', 'FORMAT_ERROR: A Payment Authorisation already exist for payment 0d1d0000-0000-4000-8000-000000000001.')),
+      })
+      registerPaymentInitiationProvider(provider)
+      const signing = batch({ signing_target: 'payment', order_count: 1 })
+      const held = [waitingOrder('o1', 1)]
+      holdSigning(db, signing, held)
+      db.setTable('rpc:rebatch_payment_orders_for_signing', { data: { ok: true, same: true, batch: { ...signing }, orders: [{ ...held[0] }] } })
+      mock.sleep.mockImplementation(async () => db.setTable('payment_order_batches', { error: { message: 'connection reset' } }))
+
+      await expect(restart()).rejects.toMatchObject({ message: 'connection reset' })
+      expect(db.payloads('payment_order_batches', 'update')).toEqual([])
     })
   })
 
@@ -1853,6 +2555,24 @@ describe('pollPaymentSigning', () => {
     expect(provider.pollSigning).toHaveBeenLastCalledWith(expect.objectContaining({ signerPersonalNumber: KEPT_PSU, psuIpAddress: '203.0.113.10', psuUserAgent: 'UA' }), expect.anything(), 'auth-1', 'qr')
   })
 
+  it.each([
+    ['the start has stored it, and its payments follow in a moment', [inSigning[0]!, { ...inSigning[1]!, status: 'submitted' as const }]],
+    ['one left while the bank started it, and the start is about to end it', [inSigning[0]!]],
+    ['one was cancelled since', [inSigning[0]!, { ...inSigning[1]!, status: 'cancelled' as const }]],
+  ])('shows no BankID while not every payment of the signing waits for it: %s', async (_, orders) => {
+    const challenge = { approach: 'decoupled', autostartToken: null, qrData: 'bankid.qr.2', qrImage: null, redirectUrl: null }
+    const pollSigning = vi.fn().mockResolvedValue({ state: 'pending', challenge, failureCode: null })
+    registerPaymentInitiationProvider(fakeProvider({ pollSigning }))
+    db.setTable('payment_order_batches', { data: signing })
+    db.setTable('payment_orders', { data: orders })
+    expect(await pollPaymentSigning(ctx, { batchId: 'batch-1', signer: SIGNER })).toMatchObject({ ok: true, data: { status: 'awaiting_signature', challenge: null } })
+
+    // A press that picks up a signing on the bank's own page learns that it is there: nothing is signed with that.
+    const atTheBank = { ...challenge, approach: 'redirect', qrData: null }
+    pollSigning.mockResolvedValue({ state: 'pending', challenge: atTheBank, failureCode: null })
+    expect(await pollPaymentSigning(ctx, { batchId: 'batch-1', signer: SIGNER, pickedUp: true })).toMatchObject({ ok: true, data: { challenge: atTheBank } })
+  })
+
   it("never answers a signing on the bank's own page with a link-less challenge, so the start's link stays on screen (crm#1282)", async () => {
     // The provider repeats the approach on every poll of a redirect signing, without the link the start minted.
     const provider = fakeProvider({
@@ -1969,6 +2689,74 @@ describe('pollPaymentSigning', () => {
       expect(result).toMatchObject({ ok: true, data: { status: 'failed', orders: [expect.objectContaining({ id: 'o1', status: 'submitted' })], sign_anew: [] } })
     })
 
+    describe('with a payment that a person had asked to cancel while it was open, which the bank had not confirmed', () => {
+      async function bankIdEnds(...before: HistoryEvent[]) {
+        registerPaymentInitiationProvider(fakeProvider({ pollSigning: failedWith('SIGNING_SESSION_EXPIRED') }))
+        const o1 = waitingOrder('o1', 1, { status: 'awaiting_signature' })
+        holdSigning(db, single(), [o1])
+        happened(...before)
+        return { o1, result: await pollPaymentSigning(ctx, { batchId: 'batch-1', signer: SIGNER }) }
+      }
+
+      it('ends it when the bank confirms the cancel now: it does not come back to be signed', async () => {
+        const { o1, result } = await bankIdEnds(SENT, ...CANCEL_ASKED)
+
+        expect(releases()).toEqual([])
+        expect(o1).toMatchObject({ status: 'cancelled', provider_status: 'CANC' })
+        expect(events()).toContainEqual(expect.objectContaining({ payment_order_id: 'o1', event_type: 'status_changed', from_status: 'submitted', to_status: 'cancelled', provider_status: 'CANC' }))
+        expect(result).toMatchObject({ ok: true, data: { status: 'failed', orders: [{ id: 'o1', status: 'cancelled' }], sign_anew: [] } })
+      })
+
+      it.each([
+        { when: 'they signed it again since', before: [SENT, ...CANCEL_ASKED, { event_type: 'rebatched' }] },
+        { when: 'that was of an earlier payment of it', before: [SENT, ...CANCEL_ASKED, SENT] },
+        { when: 'it was Accounted that asked, for an invoice that had closed: the database reads the invoice again', before: [SENT, { event_type: 'cancel_requested', detail: { source: 'invoice_closed' } }] },
+      ])('lets it go as before when $when', async ({ before }) => {
+        const { o1, result } = await bankIdEnds(...before)
+
+        expect(releases()).toEqual([expect.objectContaining({ p_order_id: 'o1', p_provider_payment_id: 'pay-1', p_reason: 'SIGNING_SESSION_EXPIRED' })])
+        expect(o1.status).toBe('approved')
+        expect(result).toMatchObject({ ok: true, data: { orders: [], sign_anew: ['o1'] } })
+      })
+
+      it('lets it go as before when its history cannot be read, and keeps it for the status sync when its end cannot be written', async () => {
+        db.setTable('payment_order_events', (chain) => (chain.some(({ method }) => method === 'insert') ? { data: null } : { data: null, error: { message: 'connection lost' } }))
+        registerPaymentInitiationProvider(fakeProvider({ pollSigning: failedWith('SIGNING_SESSION_EXPIRED') }))
+        const o1 = waitingOrder('o1', 1, { status: 'awaiting_signature' })
+        holdSigning(db, single(), [o1])
+        expect(await pollPaymentSigning(ctx, { batchId: 'batch-1', signer: SIGNER })).toMatchObject({ ok: true, data: { orders: [], sign_anew: ['o1'] } })
+        expect(releases()).toHaveLength(1)
+
+        happened(SENT, ...CANCEL_ASKED)
+        const o2 = waitingOrder('o1', 1, { status: 'awaiting_signature' })
+        holdSigning(db, single(), [o2])
+        const held = rowsTable([o2])
+        db.setTable('payment_orders', (chain) =>
+          chain.some(({ method, args }) => method === 'update' && (args[0] as { status?: string }).status === 'cancelled') ? { data: null, error: { message: 'connection lost' } } : held(chain),
+        )
+        expect(await pollPaymentSigning(ctx, { batchId: 'batch-1', signer: SIGNER })).toMatchObject({ ok: true, data: { orders: [{ id: 'o1', status: 'submitted' }], sign_anew: [] } })
+        expect(releases()).toHaveLength(1)
+      })
+    })
+
+    it('answers that a payment was cancelled when its invoice was paid meanwhile, and that the other one waits to be signed again', async () => {
+      registerPaymentInitiationProvider(fakeProvider({ pollSigning: failedWith('DAILY_PAYMENT_LIMIT_EXCEEDED') }))
+      const orders = inSigning.map((o) => ({ ...o }))
+      holdSigning(db, { ...signing }, orders)
+      const letGo = (id: string, to: 'approved' | 'cancelled') => {
+        Object.assign(orders.find((o) => o.id === id)!, { status: to, batch_id: null, provider_payment_id: null })
+        return { data: { ok: true, status: to } }
+      }
+      db.setTable('rpc:release_payment_order', () => {
+        const { p_order_id } = releases().at(-1) as { p_order_id: string }
+        return letGo(p_order_id, p_order_id === 'o1' ? 'cancelled' : 'approved')
+      })
+
+      const result = await pollPaymentSigning(ctx, { batchId: 'batch-1', signer: SIGNER })
+
+      expect(result).toMatchObject({ ok: true, data: { status: 'failed', failure_code: 'DAILY_PAYMENT_LIMIT_EXCEEDED', orders: [{ id: 'o1', status: 'cancelled' }, { id: 'o2', status: 'approved' }], sign_anew: [] } })
+    })
+
     it("keeps the bank's reason on an order it holds, so a later rejection without one still names the cause", async () => {
       // The bank refused the BankID for missing rights, would not cancel the
       // payment, and later rejected it without saying why.
@@ -2054,6 +2842,24 @@ describe('pollPaymentSigning', () => {
         expect(result).toMatchObject({ ok: true, data: { status: 'failed', sign_anew: ['o1', 'o2'], refused_payments: [] } })
       })
 
+      it('answers where the other payment stands when the bank took it all the same, and offers nothing to sign anew', async () => {
+        const provider = fakeProvider({
+          pollSigning: failedWith('BASKET_PAYMENTS_PARTIALLY_REJECTED'),
+          cancelPayment: vi.fn().mockImplementation(async (_party: unknown, id: string) => (id === 'pay-1' ? { outcome: 'too_late', providerStatus: 'ACSP' } : { outcome: 'cancelled', providerStatus: 'CANC' })),
+          getPaymentState: vi.fn().mockImplementation(async (_party: unknown, id: string) => (id === 'pay-1' ? { providerStatus: 'ACSP', status: 'accepted', messages: [] } : REFUSED)),
+        })
+        registerPaymentInitiationProvider(provider)
+        const orders = basket()
+        holdSigning(db, { ...signing }, orders)
+
+        const result = await pollPaymentSigning(ctx, { batchId: 'batch-1', signer: SIGNER })
+
+        expect(result).toMatchObject({
+          ok: true,
+          data: { status: 'failed', orders: [{ id: 'o1', status: 'accepted' }], sign_anew: [], refused_payments: [{ id: 'o2', code: 'FORMAT_ERROR' }] },
+        })
+      })
+
       it('leaves an order whose cancel the bank did not confirm for a person, while its payment still waits there', async () => {
         const getPaymentState = vi.fn().mockResolvedValue({ providerStatus: 'RCVD', status: 'submitted', messages: [] })
         registerPaymentInitiationProvider(fakeProvider({ pollSigning: failedWith('PAYMENT_FAILED'), cancelPayment: vi.fn().mockResolvedValue({ outcome: 'not_cancelled', providerStatus: null }), getPaymentState }))
@@ -2128,7 +2934,7 @@ describe('pollPaymentSigning', () => {
     })
   })
 
-  it.each(['PSU_RIGHTS_MISSING', 'BANK_AGREEMENT_MISSING', 'PSU_OPEN_BANKING_RIGHTS_MISSING', 'PAYMENT_PRODUCT_AGREEMENT_MISSING', 'KYC_INVALID', 'BANKID_EXTENDED_USE_REQUIRED', 'AMOUNT_LIMITATION_CONTROL_FAILED', 'PSU_CREDENTIALS_INVALID'])(
+  it.each(['PSU_RIGHTS_MISSING', 'BANK_AGREEMENT_MISSING', 'PSU_OPEN_BANKING_RIGHTS_MISSING', 'PAYMENT_PRODUCT_AGREEMENT_MISSING', 'KYC_INVALID', 'BANKID_EXTENDED_USE_REQUIRED', 'AMOUNT_LIMITATION_CONTROL_FAILED', 'DAILY_PAYMENT_LIMIT_EXCEEDED', 'PSU_ACCOUNT_LIMIT_EXCEEDED', 'PSU_CREDENTIALS_INVALID'])(
     'ends the signing for good on %s: the fix is in the online bank, so the payments are cancelled, the orders released, and nothing is offered to sign anew',
     async (code) => {
       const provider = fakeProvider({ pollSigning: vi.fn().mockResolvedValue({ state: 'failed', challenge: null, failureCode: code }) })
@@ -2146,10 +2952,6 @@ describe('pollPaymentSigning', () => {
       expect(signingRow.status).toBe('failed')
     },
   )
-
-  it('agrees with the browser on which failures are permanent', () => {
-    expect([...PERMANENT_SIGNING_FAILURES].sort()).toEqual([...CLIENT_PERMANENT_SIGNING_FAILURES].sort())
-  })
 
   it('applies each payment status after a finalised signing, a second signer included', async () => {
     const provider = fakeProvider({
@@ -2384,6 +3186,20 @@ describe('the second signature at a bank that takes it through the API', () => {
     expect(result).toMatchObject({ ok: false, code: 'PAYMENT_SECOND_SIGNER_SAME_PERSON' })
     expect(provider.getPaymentState).not.toHaveBeenCalled()
     expect(provider.startSigning).not.toHaveBeenCalled()
+  })
+
+  it('asks for no BankID once an invoice in it is paid or credited: signed, the bank would pay it again', async () => {
+    const provider = fakeProvider({ getPaymentState: vi.fn().mockResolvedValue(PATC_API) })
+    registerPaymentInitiationProvider(provider)
+    db.setTable('payment_order_batches', [{ data: waiting }, { data: waiting }])
+    db.setTable('payment_orders', [{ data: patc }, { data: [{ id: 'o1' }] }, { data: [{ id: 'o2' }] }, { data: patc }])
+    db.setTable('supplier_invoices', { data: [invoiceFor('o1'), invoiceFor('o2', { status: 'paid', remaining_amount: 0 })] })
+
+    expect(await second()).toMatchObject({ ok: false, code: 'PAYMENT_SECOND_SIGNATURE_INVOICE_CLOSED', details: { orders: ['o2'] } })
+    expect(provider.startSigning).not.toHaveBeenCalled()
+    // The first signature stands, and what becomes of the payment is the person's to say.
+    expect(provider.cancelPayment).not.toHaveBeenCalled()
+    expect(batchPatches()).toEqual([])
   })
 
   it('refuses where the bank takes the second signature in its online bank, before asking the bank anything', async () => {
@@ -2734,6 +3550,22 @@ describe('a signing start on a sole trader\'s private bank agreement', () => {
       // The fact for the screen, and no number of anybody's.
       expect(result.data.account_holder_signs).toBe(true)
       expect(JSON.stringify(result.data)).not.toContain(OWNER.slice(2))
+    })
+
+    it('tells it on a second press too, whose first answer may never have reached the screen', async () => {
+      registerPaymentInitiationProvider(
+        fakeProvider({ pollSigning: vi.fn().mockResolvedValue({ state: 'pending', challenge: { approach: 'decoupled', autostartToken: null, qrData: 'bankid.qr.2', qrImage: null, redirectUrl: null }, failureCode: null }) }),
+      )
+      onFile()
+      db.setTable('company_settings', { data: { org_number: '19900101-2385' } })
+      db.setTable('companies', { data: { entity_type: 'enskild_firma' } })
+      db.setTable('payment_orders', { data: [privateWaiting('o1', 1, { status: 'awaiting_signature' }), privateWaiting('o2', 2, { status: 'awaiting_signature' })] })
+      db.setTable('payment_order_batches', { data: batch({ status: 'awaiting_signature', provider_batch_id: 'basket-at-bank', provider_authorisation_id: 'auth-1', signing_method: 'qr', signer_user_id: USER }) })
+      mock.storedBatchPsu.mockResolvedValue(OWNER)
+
+      const result = await startPaymentSigning(ctx, { orderIds: ['o1', 'o2'], method: 'qr', signer: nothingTyped })
+
+      expect(result).toMatchObject({ ok: true, data: { batch_id: 'batch-1', challenge: { qrData: 'bankid.qr.2' }, account_holder_signs: true } })
     })
 
     it('refuses a typed number that is not the owner\'s before anything is claimed or reaches the bank', async () => {

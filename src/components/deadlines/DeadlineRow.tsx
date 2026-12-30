@@ -8,6 +8,7 @@ import { isDeadlineOverdue, parseDate, startOfDay } from '@/lib/calendar/utils'
 import { HOVER_REVEAL_CLASS, QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import { Button } from '@/components/ui/button'
+import { RowFailure } from '@/components/ui/row-failure'
 import {
   BuildingLibraryIcon,
   CalendarDaysIcon,
@@ -27,6 +28,8 @@ interface DeadlineRowProps {
   onRequestToggle: (deadline: Deadline) => void
   /** "Markera som inlämnad", offered when Skatteverket has booked the declaration. */
   onMarkFiled?: (deadline: Deadline, bookedOn: string) => Promise<void>
+  /** Why the row's last action failed, said under its text (RowFailure). */
+  failure?: string | null
 }
 
 function daysFromToday(dateStr: string): number {
@@ -108,6 +111,15 @@ export function deadlineDateLabel(dateStr: string): string {
   return `${date.getDate()} ${SWEDISH_MONTHS_SHORT[date.getMonth()]}`
 }
 
+/** How far off the date is, said for a passed date and the coming two weeks; null further out. */
+export function deadlineRelativeLabel(dateStr: string, t: ReturnType<typeof useTranslations<'deadlines'>>): string | null {
+  const diff = daysFromToday(dateStr)
+  if (diff === 0) return t('rel_today')
+  if (diff === 1) return t('rel_tomorrow')
+  if (diff < 0) return t('rel_days_ago', { count: Math.abs(diff) })
+  return diff <= 14 ? t('rel_in_days', { count: diff }) : null
+}
+
 /**
  * One deadline as a concept thread row (scene 17): icon circle, "12 aug ·
  * Title" line with the relative date, time and customer as a muted suffix on
@@ -115,27 +127,18 @@ export function deadlineDateLabel(dateStr: string): string {
  * section headers carry the structure. A declaration Skatteverket has booked
  * says so in place of how late it is, and its one press is always in view.
  */
-export function DeadlineRow({ deadline, bookedOn, onEdit, onRequestToggle, onMarkFiled }: DeadlineRowProps) {
+export function DeadlineRow({ deadline, bookedOn, onEdit, onRequestToggle, onMarkFiled, failure = null }: DeadlineRowProps) {
   const t = useTranslations('deadlines')
   const { canWrite, lockedTitle } = useViewerLock()
   const [marking, setMarking] = useState(false)
   const overdue = isDeadlineOverdue(deadline) && !bookedOn
   const completed = deadline.is_completed
-  const diff = daysFromToday(deadline.due_date)
 
   const relative = completed
     ? null
     : bookedOn
       ? t(deadline.tax_deadline_type === 'arbetsgivardeklaration' ? 'booked_agi' : 'booked_vat', { date: formatDate(bookedOn) })
-      : diff === 0
-        ? t('rel_today')
-        : diff === 1
-          ? t('rel_tomorrow')
-          : diff < 0
-            ? t('rel_days_ago', { count: Math.abs(diff) })
-            : diff <= 14
-              ? t('rel_in_days', { count: diff })
-              : null
+      : deadlineRelativeLabel(deadline.due_date, t)
 
   const subParts = [
     relative,
@@ -184,6 +187,7 @@ export function DeadlineRow({ deadline, bookedOn, onEdit, onRequestToggle, onMar
             {t('source_document', { name: deadline.source_document.file_name })}
           </a>
         )}
+        <RowFailure className="mt-1">{failure}</RowFailure>
       </div>
 
       <div className="flex shrink-0 items-center gap-3 pt-1">
@@ -245,7 +249,7 @@ export function DeadlineRow({ deadline, bookedOn, onEdit, onRequestToggle, onMar
               onEdit(deadline)
             }}
           >
-            <PencilIcon className="h-3.5 w-3.5" aria-hidden="true" />
+            <PencilIcon className="h-4 w-4" aria-hidden="true" />
           </Button>
         )}
       </div>

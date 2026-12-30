@@ -5,7 +5,9 @@ import Link from 'next/link'
 import { useTranslations } from 'next-intl'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { PageHeaderActions } from '@/components/ui/page-header-actions'
+import { PageMoreItem, PageMoreMenu } from '@/components/ui/page-more-menu'
 import { BulkSelectionBar } from '@/components/ui/bulk-selection-bar'
 import { useBulkSelection } from '@/lib/hooks/use-bulk-selection'
 import { SegmentedControl } from '@/components/ui/segmented-control'
@@ -179,6 +181,8 @@ export default function ChartOfAccountsManager() {
 
   // Action states
   const [togglingAccount, setTogglingAccount] = useState<string | null>(null)
+  // An account action that failed says so under its row (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   const [deletingAccount, setDeletingAccount] = useState<string | null>(null)
   const [activatingAccounts, setActivatingAccounts] = useState<Set<string>>(new Set())
 
@@ -364,6 +368,7 @@ export default function ChartOfAccountsManager() {
       if (!confirmed) return
     }
 
+    clearRowFailure()
     setTogglingAccount(account.account_number)
     try {
       const res = await fetch(`/api/bookkeeping/accounts/${account.account_number}`, {
@@ -374,7 +379,7 @@ export default function ChartOfAccountsManager() {
       if (!res.ok) throw new Error(t('toast_update_failed'))
       await refreshAll()
     } catch {
-      toast({ title: t('toast_update_failed'), variant: 'destructive' })
+      failRow(account.account_number, t('toast_update_failed'))
     } finally {
       setTogglingAccount(null)
     }
@@ -413,33 +418,42 @@ export default function ChartOfAccountsManager() {
     ]
       .filter(Boolean)
       .join(' ')
-    const confirmed = await confirm({
-      title: t('bulk_deactivate_confirm_title', { count: unused.length }),
-      description: [t('bulk_deactivate_confirm', { count: unused.length }), skippedNote]
-        .filter(Boolean)
-        .join(' '),
-      confirmLabel: t('deactivate_confirm_action'),
-      variant: 'warning',
-    })
-    if (!confirmed) return
-
-    setBulkDeactivating(true)
-    try {
-      const res = await fetch('/api/bookkeeping/accounts/deactivate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ account_numbers: unused }),
-      })
-      if (!res.ok) throw new Error(t('toast_update_failed'))
-      const body = (await res.json().catch(() => ({}))) as { deactivated?: number }
-      toast({ title: t('bulk_deactivate_done', { count: Number(body.deactivated ?? 0) }) })
-      selection.clear()
-      await refreshAll()
-    } catch {
-      toast({ title: t('toast_update_failed'), variant: 'destructive' })
-    } finally {
-      setBulkDeactivating(false)
-    }
+    // The action runs inside the confirm: a refusal stays there, said in its footer.
+    await confirm(
+      {
+        title: t('bulk_deactivate_confirm_title', { count: unused.length }),
+        description: [t('bulk_deactivate_confirm', { count: unused.length }), skippedNote]
+          .filter(Boolean)
+          .join(' '),
+        confirmLabel: t('deactivate_confirm_action'),
+        variant: 'warning',
+      },
+      async () => {
+        setBulkDeactivating(true)
+        try {
+          const res = await fetch('/api/bookkeeping/accounts/deactivate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ account_numbers: unused }),
+          })
+          if (!res.ok) throw new Error(t('toast_update_failed'))
+          const body = (await res.json().catch(() => ({}))) as { deactivated?: number; skipped_used?: string[] }
+          // The list knows which accounts have verifikat, not which a VAT registration abroad books on.
+          const kept = body.skipped_used?.length ?? 0
+          toast({
+            title: t('bulk_deactivate_done', { count: Number(body.deactivated ?? 0) }),
+            ...(kept > 0 ? { description: t('bulk_deactivate_kept_used', { count: kept }) } : {}),
+          })
+          selection.clear()
+          await refreshAll()
+        } catch {
+          // Not swallowed: the confirm stays open and says it in its footer.
+          return t('toast_update_failed')
+        } finally {
+          setBulkDeactivating(false)
+        }
+      },
+    )
   }
 
   async function deleteAccount(account: BASAccount) {
@@ -450,6 +464,7 @@ export default function ChartOfAccountsManager() {
       cancelLabel: tCommon('cancel'),
     })
     if (!confirmed) return
+    clearRowFailure()
     setDeletingAccount(account.account_number)
     try {
       const res = await fetch(`/api/bookkeeping/accounts/${account.account_number}`, {
@@ -461,25 +476,20 @@ export default function ChartOfAccountsManager() {
         // stringify that object to "[object Object]" and the reason would be
         // lost; hand getErrorMessage the parsed body plus the status instead.
         const body = await res.json().catch(() => null)
-        toast({
-          title: getUserErrorMessage(body, { statusCode: res.status }),
-          variant: 'destructive',
-        })
+        failRow(account.account_number, getUserErrorMessage(body, { statusCode: res.status }))
         return
       }
       toast({ title: t('toast_account_deleted'), description: `${account.account_number} ${account.account_name}` })
       await refreshAll()
     } catch (err) {
-      toast({
-        title: err instanceof Error ? getUserErrorMessage(err) : t('toast_delete_failed'),
-        variant: 'destructive',
-      })
+      failRow(account.account_number, err instanceof Error ? getUserErrorMessage(err) : t('toast_delete_failed'))
     } finally {
       setDeletingAccount(null)
     }
   }
 
   async function activateBASAccount(accountNumber: string) {
+    clearRowFailure()
     setActivatingAccounts((prev) => new Set(prev).add(accountNumber))
     try {
       const res = await fetch('/api/bookkeeping/accounts/activate', {
@@ -498,7 +508,7 @@ export default function ChartOfAccountsManager() {
       }
       await refreshAll()
     } catch {
-      toast({ title: t('toast_activate_failed'), variant: 'destructive' })
+      failRow(accountNumber, t('toast_activate_failed'))
     } finally {
       setActivatingAccounts((prev) => {
         const next = new Set(prev)
@@ -613,21 +623,24 @@ export default function ChartOfAccountsManager() {
         {/* Which BAS edition the chart follows: a fact, not a choice, so
             muted text rather than a chip that reads as a picker (conv 8). */}
         <span className="mr-2 text-xs text-muted-foreground">{t('bas_version_chip')}</span>
-        {/* Every account with its momskod, momsruta and SRU code as CSV, so a
-            migrated chart is checked in one sheet. Read-only: viewers too. */}
-        <Button
-          variant="outline"
-          size="toolbar"
-          loading={exportPending}
-          onClick={() => void downloadExport('/api/bookkeeping/accounts/export', 'kontoplan.csv')}
-        >
-          {!exportPending && <ArrowDownTrayIcon className="h-4 w-4" />}
-          {t('export_button')}
-        </Button>
-        <Button variant="outline" size="toolbar" onClick={() => setPruneDialogOpen(true)} disabled={!canWrite} title={lockedTitle}>
-          <TrashIcon className="h-4 w-4" />
-          {t('prune_button')}
-        </Button>
+        <PageMoreMenu loading={exportPending}>
+          {/* Every account with its momskod, momsruta and SRU code as CSV, so a
+              migrated chart is checked in one sheet. Read-only: viewers too. */}
+          <PageMoreItem
+            canWrite
+            icon={<ArrowDownTrayIcon className="h-4 w-4" />}
+            onSelect={() => void downloadExport('/api/bookkeeping/accounts/export', 'kontoplan.csv')}
+          >
+            {t('export_button')}
+          </PageMoreItem>
+          <PageMoreItem
+            canWrite={canWrite}
+            icon={<TrashIcon className="h-4 w-4" />}
+            onSelect={() => setPruneDialogOpen(true)}
+          >
+            {t('prune_button')}
+          </PageMoreItem>
+        </PageMoreMenu>
         <Button size="toolbar" onClick={() => setAddDialogOpen(true)} disabled={!canWrite} title={lockedTitle}>
           <PlusIcon className="h-4 w-4" />
           {t('add_own')}
@@ -660,7 +673,7 @@ export default function ChartOfAccountsManager() {
           type="button"
           onClick={onToggle}
           aria-expanded={open}
-          className="flex w-full items-center gap-1.5 bg-muted/40 px-3 py-[7px] text-left text-xs font-semibold text-muted-foreground transition-colors duration-150 hover:bg-secondary/35"
+          className="flex w-full items-center gap-1.5 bg-muted/40 px-3 py-[7px] text-left text-xs font-medium text-muted-foreground transition-colors duration-150 hover:bg-secondary/35"
         >
           <ChevronRightIcon className={cn('h-3 w-3 shrink-0 transition-transform duration-150', open && 'rotate-90')} />
           {t('class_heading', { cls, label: classLabel(cls) })}
@@ -837,8 +850,8 @@ export default function ChartOfAccountsManager() {
                         {bandRow(classNum, open, () => toggleMyClass(classNum), 7)}
                         {open &&
                           classAccounts.map((account) => (
+                            <Fragment key={account.id}>
                             <tr
-                              key={account.id}
                               className={cn(
                                 'group transition-colors duration-150 hover:bg-secondary/35',
                                 // Dim the text rather than the whole row: a
@@ -919,7 +932,7 @@ export default function ChartOfAccountsManager() {
                                     disabled={!canWrite}
                                     title={lockedTitle}
                                   >
-                                    <PencilIcon className="h-3.5 w-3.5" />
+                                    <PencilIcon className="h-4 w-4" />
                                   </Button>
                                   {!account.is_system_account && (
                                     <Button
@@ -940,6 +953,14 @@ export default function ChartOfAccountsManager() {
                                 </span>
                               </td>
                             </tr>
+                            {failureFor(account.account_number) && (
+                              <tr>
+                                <td colSpan={7} className="px-2 pb-2">
+                                  <RowFailure>{failureFor(account.account_number)}</RowFailure>
+                                </td>
+                              </tr>
+                            )}
+                            </Fragment>
                           ))}
                       </Fragment>
                     )
@@ -1000,8 +1021,8 @@ export default function ChartOfAccountsManager() {
                           {bandRow(classNum, open, () => toggleCatalogClass(classNum), 5)}
                           {open &&
                             classAccounts.map((account) => (
+                              <Fragment key={account.account_number}>
                               <tr
-                                key={account.account_number}
                                 className="group transition-colors duration-150 hover:bg-secondary/35"
                               >
                                 <td className={cn(TD_CLASS, 'whitespace-nowrap tabular-nums')}>
@@ -1051,6 +1072,14 @@ export default function ChartOfAccountsManager() {
                                   )}
                                 </td>
                               </tr>
+                              {failureFor(account.account_number) && (
+                                <tr>
+                                  <td colSpan={5} className="px-2 pb-2">
+                                    <RowFailure>{failureFor(account.account_number)}</RowFailure>
+                                  </td>
+                                </tr>
+                              )}
+                              </Fragment>
                             ))}
                         </Fragment>
                       )

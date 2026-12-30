@@ -34,6 +34,8 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { BankHeldPaymentNotes, useBankHeldPaymentWarnings } from '@/components/payments/BankHeldPaymentNotes'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { OtherPaymentQuestion } from './OtherPaymentQuestion'
+import { readOtherPayment, type OtherPayment } from './other-payment'
 import { formatAmount, formatCurrency, formatDate, cn, isValidExchangeRate, chunk } from '@/lib/utils'
 import { useComboboxNavigation } from '@/lib/hooks/use-combobox-navigation'
 import { useAnchoredDropdown } from '@/components/bookkeeping/use-anchored-dropdown'
@@ -62,9 +64,11 @@ import {
   type PasteSkipReason,
 } from '@/lib/invoices/invoice-number-paste'
 import { beslutFileIsForCompany, readBeslutFile } from '@/lib/invoices/rot-rut-beslut-file'
+import { openAmountAsked } from '@/lib/invoices/amount-due'
 import { loadOpenRotRutPayoutRequests, type OpenRotRutPayoutRequest } from '@/lib/invoices/open-rot-rut-payout-requests'
 import { expectedRotRutPayoutAmount } from '@/lib/invoices/rot-rut-payout-matching'
-import { invoiceNumberOf } from '@/lib/invoices/display'
+import { isFilledInAmount, paysAskedAmounts } from '@/lib/transactions/split-match'
+import { invoiceNumberOf } from '@/lib/bookkeeping/invoice-number'
 import { effectiveOrgNumber } from '@/lib/company/org-number'
 import { useAccounts, useCompanySettings } from '@/lib/reference-data/hooks'
 import { ID_READ_CHUNK, MAX_BANK_ROW_SPLIT, MAX_BATCH_ROT_RUT_PAYOUTS } from '@/lib/reconciliation/limits'
@@ -146,7 +150,9 @@ interface MatchAllocationDialogProps {
  * a single code path. The `kind` discriminator drives the underlying API
  * payload at submit time.
  *
- * `remaining` is in the invoice's own `currency` (USD, EUR, etc.).
+ * `remaining` is in the invoice's own `currency` (USD, EUR, etc.). `asked` is
+ * what the invoice asks to be paid of it (openAmountAsked): whole kronor under
+ * öresavrundning, else the same figure.
  * `exchangeRate` is the invoice's SEK-per-foreign-unit at invoicing time:
  * used to compute the default SEK amount for cross-currency rows so the
  * user doesn't have to mental-math the FX (PR #607).
@@ -157,6 +163,7 @@ interface AllocationCandidate {
   label: string
   counterpartyName: string
   remaining: number
+  asked: number
   total: number
   currency: string
   exchangeRate: number | null
@@ -270,6 +277,11 @@ function owedInRowCurrency(candidate: AllocationCandidate, rowCurrency: string):
   return isValidExchangeRate(candidate.exchangeRate) ? sekOfForeign(candidate.remaining, candidate.exchangeRate) : null
 }
 
+/** Whether the bank row is what the picked invoices ask for together (paysAskedAmounts), all in its currency. */
+function rowPaysWhatIsAsked(candidates: AllocationCandidate[], rowAmount: number, rowCurrency: string): boolean {
+  return candidates.every((c) => c.currency === rowCurrency) && paysAskedAmounts(rowAmount, candidates)
+}
+
 /** A pasted invoice as a dialog row: the same shape a click adds. */
 function pasteCandidate(kind: AllocationCandidate['kind'], invoice: PasteLookupInvoice, unknownName: string): AllocationCandidate {
   return {
@@ -278,6 +290,7 @@ function pasteCandidate(kind: AllocationCandidate['kind'], invoice: PasteLookupI
     label: invoice.label,
     counterpartyName: invoice.counterpartyName ?? unknownName,
     remaining: invoice.remaining,
+    asked: invoice.remaining,
     total: invoice.total,
     currency: invoice.currency ?? 'SEK',
     exchangeRate: invoice.exchangeRate,
@@ -325,6 +338,9 @@ export default function MatchAllocationDialog({
   // set, which is what lets the confirm through with force=true.
   const [explaining, setExplaining] = useState<ExplainingSet | null>(null)
   const [explainingAcknowledged, setExplainingAcknowledged] = useState(false)
+  // The bank names another payment on the row than one of the invoices picked:
+  // asked after the refusal, and "Matcha ändå" puts the answer in the request.
+  const [otherPayment, setOtherPayment] = useState<(OtherPayment & { answered: boolean }) | null>(null)
   const [linking, setLinking] = useState(false)
   // Paste a list of invoice numbers (#75): hundreds picked in one go.
   const [pasteOpen, setPasteOpen] = useState(false)
@@ -385,6 +401,7 @@ export default function MatchAllocationDialog({
       label: invoiceNumberOf(r) ?? r.id.slice(0, 8),
       counterpartyName: r.customer?.name ?? t('unknown_customer'),
       remaining: Number(r.remaining_amount ?? r.total ?? 0),
+      asked: openAmountAsked(r),
       total: Number(r.total ?? 0),
       currency: r.currency,
       exchangeRate: r.exchange_rate != null ? Number(r.exchange_rate) : null,
@@ -400,6 +417,7 @@ export default function MatchAllocationDialog({
       label: r.supplier_invoice_number ?? `LF-${r.arrival_number}`,
       counterpartyName: r.supplier?.name ?? t('unknown_supplier'),
       remaining: Number(r.remaining_amount ?? r.total ?? 0),
+      asked: Number(r.remaining_amount ?? r.total ?? 0),
       total: Number(r.total ?? 0),
       currency: r.currency,
       exchangeRate: r.exchange_rate != null ? Number(r.exchange_rate) : null,
@@ -563,6 +581,10 @@ export default function MatchAllocationDialog({
   useEffect(() => {
     setSubmitError(null)
   }, [drafts, fees, debts, payouts, explainingAcknowledged])
+  // So does the question, and the answer to it: they are about the invoices picked.
+  useEffect(() => {
+    setOtherPayment(null)
+  }, [drafts, open])
 
   const txAmountAbs = transaction ? Math.abs(transaction.amount) : 0
   const txCurrency = transaction?.currency ?? 'SEK'
@@ -571,6 +593,7 @@ export default function MatchAllocationDialog({
   // a foreign row is pointed to the reconciliation view instead.
   const explainingLinkable = !!explaining && txCurrency === 'SEK'
   const explainingBlocks = !!explaining && !explainingAcknowledged
+  const otherPaymentBlocks = !!otherPayment && !otherPayment.answered
   const explainingLabels = explaining ? explaining.vouchers.map((v) => v.voucher_label).join(' + ') : ''
 
   // Each draft's `amount` is the allocation in TRANSACTION currency (SEK
@@ -606,13 +629,12 @@ export default function MatchAllocationDialog({
   // that it is öresavrundning). Customer: every picked invoice paid in full,
   // less the row and the fees already there. Supplier: the row less the
   // invoices, the fees and the debt rows.
-  const owedTotal = useMemo(
-    () =>
-      sumOre(
-        Object.values(drafts).map((d) => owedInRowCurrency(d.candidate, txCurrency) ?? parseAmount(d.amount)),
-      ),
-    [drafts, txCurrency],
-  )
+  const owedTotal = useMemo(() => {
+    const picked = Object.values(drafts)
+    // Paid as asked, the row leaves no gap: the öre are not a fee or a receivable.
+    if (rowPaysWhatIsAsked(picked.map((d) => d.candidate), txAmountAbs, txCurrency)) return txAmountAbs
+    return sumOre(picked.map((d) => owedInRowCurrency(d.candidate, txCurrency) ?? parseAmount(d.amount)))
+  }, [drafts, txAmountAbs, txCurrency])
   const feeGap =
     kind === 'customer_invoice'
       ? roundOre(owedTotal - feeTotal - txAmountAbs)
@@ -831,13 +853,21 @@ export default function MatchAllocationDialog({
         defaultAmount = 0
       }
 
-      return {
+      const next: Record<string, AllocationDraft> = {
         ...prev,
         [candidate.id]: {
           candidate,
           amount: defaultAmount > 0 ? formatAmountInput(defaultAmount) : '',
         },
       }
+      // The row is what the invoices ask for together: each gets that. An
+      // amount someone typed is theirs, so then every row stays as it is.
+      const untouched = Object.values(prev).every((d) => isFilledInAmount(parseAmount(d.amount), d.candidate))
+      const picked = Object.values(next)
+      if (!hasExtraRows && untouched && rowPaysWhatIsAsked(picked.map((d) => d.candidate), txAmountAbs, txCurrency)) {
+        for (const draft of picked) next[draft.candidate.id] = { ...draft, amount: formatAmountInput(draft.candidate.asked) }
+      }
+      return next
     })
   }
 
@@ -979,8 +1009,9 @@ export default function MatchAllocationDialog({
             expected_journal_entry_ids: explaining.vouchers.map((v) => v.journal_entry_id),
           }
         : {}),
+      ...(otherPayment?.answered ? { expected_payment_order_id: otherPayment.paymentOrderId } : {}),
     }
-  }, [drafts, fees, debts, payouts, incoming, explaining, explainingAcknowledged])
+  }, [drafts, fees, debts, payouts, incoming, explaining, explainingAcknowledged, otherPayment])
 
   // Fee or debt rows: the verifikat the confirm would post, from the route's
   // dry run (the bank leg on the row's own account), once the row balances.
@@ -1060,12 +1091,14 @@ export default function MatchAllocationDialog({
             return
           }
         }
-        setSubmitError(
-          getErrorMessage(body, {
-            context: kind === 'customer_invoice' ? 'invoice' : 'supplier_invoice',
-            statusCode: response.status,
-          }),
-        )
+        const context = kind === 'customer_invoice' ? 'invoice' : 'supplier_invoice'
+        const describe = (answer: unknown) => getErrorMessage(answer, { context, statusCode: response.status })
+        const asked = readOtherPayment(body, describe)
+        if (asked) {
+          setOtherPayment({ ...asked, answered: false })
+          return
+        }
+        setSubmitError(describe(body))
         return
       }
 
@@ -1149,13 +1182,13 @@ export default function MatchAllocationDialog({
   // What the confirm does, on the footer's left (Stil v3): the
   // samlingsverifikation and what becomes of the invoices; until the split
   // balances, why the confirm waits. A refused confirm says so in this spot.
-  const canConfirm = balanced && !overshoot && !overLimit && extraRowsValid && !explainingBlocks
+  const canConfirm = balanced && !overshoot && !overLimit && extraRowsValid && !explainingBlocks && !otherPaymentBlocks
   const partialLabels = canConfirm
     ? pickedRows
         .filter(
           (c) =>
             c.currency === txCurrency &&
-            parseAmount(drafts[c.id]?.amount ?? '') < roundOre(c.remaining) - TOLERANCE,
+            parseAmount(drafts[c.id]?.amount ?? '') < roundOre(Math.min(c.remaining, c.asked)) - TOLERANCE,
         )
         .map((c) => c.label)
     : []
@@ -1165,7 +1198,7 @@ export default function MatchAllocationDialog({
           ? t('consequence_partial', { count: partialLabels.length, labels: partialLabels.join(', ') })
           : t('consequence_paid', { count: pickedCount })
       }${payouts.length > 0 ? ` ${t('consequence_payouts', { count: payouts.length })}` : ''}`
-    : pickedCount > 0 && !explainingBlocks
+    : pickedCount > 0 && !explainingBlocks && !otherPaymentBlocks
       ? t('consequence_unbalanced')
       : null
 
@@ -1481,7 +1514,7 @@ export default function MatchAllocationDialog({
                     aria-label={t('paste_close')}
                     className="shrink-0 text-muted-foreground"
                   >
-                    <XMarkIcon className="h-3.5 w-3.5" />
+                    <XMarkIcon className="h-4 w-4" />
                   </Button>
                 </div>
                 {pasteResult.skipped.length > 0 && (
@@ -1629,7 +1662,7 @@ export default function MatchAllocationDialog({
                           aria-label={t('remove_aria', { label: c.label })}
                           className="text-muted-foreground"
                         >
-                          <XMarkIcon className="h-3.5 w-3.5" />
+                          <XMarkIcon className="h-4 w-4" />
                         </Button>
                       </li>
                     )
@@ -1686,7 +1719,7 @@ export default function MatchAllocationDialog({
                             aria-label={t('fee_remove_aria', { n })}
                             className="text-muted-foreground"
                           >
-                            <XMarkIcon className="h-3.5 w-3.5" />
+                            <XMarkIcon className="h-4 w-4" />
                           </Button>
                         </div>
                         {accountInvalid && (
@@ -1752,7 +1785,7 @@ export default function MatchAllocationDialog({
                             aria-label={incoming ? t('receivable_remove_aria', { n }) : t('debt_remove_aria', { n })}
                             className="text-muted-foreground"
                           >
-                            <XMarkIcon className="h-3.5 w-3.5" />
+                            <XMarkIcon className="h-4 w-4" />
                           </Button>
                         </div>
                         {accountInvalid && (
@@ -1804,7 +1837,7 @@ export default function MatchAllocationDialog({
                             aria-label={t('payout_remove_aria', { name: payout.request.name })}
                             className="text-muted-foreground"
                           >
-                            <XMarkIcon className="h-3.5 w-3.5" />
+                            <XMarkIcon className="h-4 w-4" />
                           </Button>
                         </div>
                       </li>
@@ -1967,6 +2000,13 @@ export default function MatchAllocationDialog({
               )}
             </div>
           )}
+          {otherPayment && !otherPayment.answered && (
+            <OtherPaymentQuestion
+              payment={otherPayment}
+              onMatchAnyway={() => setOtherPayment({ ...otherPayment, answered: true })}
+              disabled={submitting}
+            />
+          )}
         </div>
 
         <DialogFooter>
@@ -1990,7 +2030,7 @@ export default function MatchAllocationDialog({
             // Confirm requires sum == tx_abs exactly (within rounding).
             // Anything else lets the JE diverge from the bank line and
             // breaks reconciliation. PR #607 round-1 review fix.
-            disabled={linking || bankPayments.pending || !balanced || overshoot || overLimit || explainingBlocks || !extraRowsValid}
+            disabled={linking || bankPayments.pending || !balanced || overshoot || overLimit || explainingBlocks || otherPaymentBlocks || !extraRowsValid}
             loading={submitting}
           >
             {t('confirm')}

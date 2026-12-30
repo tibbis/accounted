@@ -85,6 +85,7 @@ export const POSTING_SURFACE = {
     'commitExpensePayoutBatch', // create_expense_payout_batch
     'commitInvoiceVoucherLink', // link_invoice_to_voucher
     'commitSupplierInvoiceVoucherLink', // link_supplier_invoice_to_voucher
+    'commitSupplierCreditSetoff', // commit_supplier_credit_setoff
     'commitCounterpartySetoff', // book_counterparty_setoff
     // The SIE import job's writers (import_sie_chunk, undo_sie_*_chunk). The
     // job records one event through recordEvent; see PERMANENT_ALLOWLIST.
@@ -113,6 +114,7 @@ export const ENGINE_HELPERS = {
     validateBalance: 'a pure check of debit against credit, no I/O',
     assertLinesWellFormed: 'a pure check of line sides and amounts, no I/O',
     assertEntryLinesPostable: 'reads the dimension rules and registry to refuse lines the engine would refuse; writes nothing',
+    prepareReversal: 'reads what a storno would be refused for, and where it would land; writes nothing',
     peekNextVoucherNumber: 'reads voucher_sequences without advancing it',
     findFiscalPeriod: 'reads the fiscal period of a date',
     updateDraftEntry:
@@ -130,7 +132,9 @@ export const ENGINE_HELPERS = {
       'releases the bank rows a reversed verifikat still anchors back to Att bokföra: writes ' +
       'transactions and transaction_voucher_links only, nothing is posted or numbered',
   },
-  'lib/core/bookkeeping/storno-service': {},
+  'lib/core/bookkeeping/storno-service': {
+    prepareCorrection: 'reads what a rättelse would be refused for, and where it would land; writes nothing',
+  },
   'lib/bookkeeping/journal-entry-batch': {},
 }
 

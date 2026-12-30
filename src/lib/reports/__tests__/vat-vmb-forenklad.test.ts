@@ -153,7 +153,9 @@ function makeClient() {
       if (table === 'invoice_write_offs') return builder(() => writeOffs)
       return builder(() => [])
     }),
-    rpc: vi.fn(async (_name: string, params: { p_start: string }) => {
+    rpc: vi.fn(async (name: string, params: { p_start: string }) => {
+      // No verifikat has a line on 242x.
+      if (name === 'get_entries_with_account_lines') return { data: [], error: null }
       rpcStarts.push(params.p_start)
       const byAccount = new Map<string, { debit: number; credit: number }>()
       for (const [account, debit, credit] of BOOKS[params.p_start] ?? []) {
@@ -287,9 +289,9 @@ describe('VMB_NEGATIVE_MARGIN and the answer', () => {
   it('not answered: says where to answer, with ML 20 kap. 15 §', () => {
     for (const answered of [null, undefined]) {
       const f = finding(answered)
-      expect(f?.message).toContain('Använder företaget förenklad vinstmarginalbeskattning, ange det under Inställningar → Bokföring → Moms och skatt')
+      expect(f?.message).toContain('Använder företaget förenklad vinstmarginalbeskattning, ange det under Inställningar → Bokföring och skatt → Moms och skatt')
       expect(f?.detail).toContain('ML 20 kap. 15 §: "Om värdet av inköp av varor som avses i 14 §')
-      expect(f?.detail).toContain('svara ja under Inställningar → Bokföring → Moms och skatt')
+      expect(f?.detail).toContain('svara ja under Inställningar → Bokföring och skatt → Moms och skatt')
     }
   })
 

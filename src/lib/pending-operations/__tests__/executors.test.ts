@@ -110,7 +110,8 @@ vi.mock('@/lib/bokslut/assets/component-service', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/bokslut/assets/component-service')>()),
   replaceAssetComponent: vi.fn(),
 }))
-vi.mock('@/lib/bokslut/assets/depreciation-engine', () => ({
+vi.mock('@/lib/bokslut/assets/depreciation-engine', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/bokslut/assets/depreciation-engine')>()),
   commitAnnualPostings: vi.fn(),
 }))
 
@@ -172,6 +173,7 @@ const mockRecordManualInvoiceDelivery = vi.fn().mockResolvedValue({ id: 'deliver
 const mockReserveInvoiceDelivery = vi.fn().mockResolvedValue('delivery-1')
 vi.mock('@/lib/invoices/invoice-deliveries', () => ({
   recordManualInvoiceDelivery: (...args: unknown[]) => mockRecordManualInvoiceDelivery(...args),
+  releaseInvoiceDelivery: vi.fn(),
   reserveInvoiceDelivery: (...args: unknown[]) => mockReserveInvoiceDelivery(...args),
   sendTrackedInvoiceEmail: vi.fn(),
 }))
@@ -181,9 +183,10 @@ import { unlockPeriod } from '@/lib/core/bookkeeping/period-service'
 import { codedRefusal } from '@/lib/errors/refusal'
 import { parseSIEFile } from '@/lib/import/sie-parser'
 import { jobDatabaseError, requestSIEJobAction, submitSIEJob } from '@/lib/import/sie-jobs'
-import { commitAnnualPostings } from '@/lib/bokslut/assets/depreciation-engine'
+import { commitAnnualPostings, DepreciationPartlyPostedError } from '@/lib/bokslut/assets/depreciation-engine'
 import { postValueAdjustment } from '@/lib/bokslut/assets/value-adjustment-service'
 import { replaceAssetComponent } from '@/lib/bokslut/assets/component-service'
+import { AccountsNotInChartError, BookkeepingDatabaseError } from '@/lib/bookkeeping/errors'
 import { fiscalPeriodNotFound } from '@/lib/bookkeeping/fiscal-period-row'
 import { createSupplierCreditNoteEntry } from '@/lib/bookkeeping/supplier-invoice-entries'
 import { categorizeMatchedTransaction } from '@/lib/transactions/categorize-core'
@@ -734,6 +737,10 @@ describe('commitPendingOperation: invoice send payment account guard', () => {
       }),
       error: null,
     })
+    if (currency === 'EUR') {
+      enqueue({ data: [], error: null }) // no verifikat stands for it
+      enqueue({ data: [{ id: 'invoice-1' }], error: null }) // the rate, on the draft
+    }
     enqueue({
       data: {
         company_name: 'Test AB',
@@ -908,7 +915,7 @@ describe('commitPendingOperation: the fiscal year is gone', () => {
       status: 'rejected',
       http_status: 404,
       code: 'PERIOD_NOT_FOUND',
-      error: 'Räkenskapsperioden kunde inte hittas.',
+      error: 'Räkenskapsåret hittades inte.',
     })
   })
 })
@@ -959,8 +966,59 @@ describe('commitPendingOperation: post_annual_depreciation', () => {
     expect(commitAnnualPostings).not.toHaveBeenCalled()
   })
 
+  it('ends as half done, and names the verifikat posted before an asset failed', async () => {
+    vi.mocked(commitAnnualPostings).mockRejectedValueOnce(
+      new DepreciationPartlyPostedError(
+        [{ assetId: 'asset-1', entry: { id: 'je-1', voucher_series: 'A', voucher_number: 7 } as never, scheduleId: 'sch-1' }],
+        { id: 'asset-2', name: 'Truck' },
+        new BookkeepingDatabaseError('commit_asset_depreciation', 'canceling statement due to statement timeout', '57014'),
+      ),
+    )
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({ data: null, error: null }) // failed_partial update
+    const op = makePendingOp({ operation_type: 'post_annual_depreciation', params: { fiscal_period_id: 'fp-1' } })
+
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result).toMatchObject({
+      code: 'partial_commit',
+      operation_status: 'failed_partial',
+      data: { posted_ids: { 'depreciation_asset-1': 'je-1' } },
+    })
+    expect(result.error).toMatch(/^Redan bokfört: A7\. Det ska inte bokföras igen\. .*Truck/)
+    expect(result.data?.message_en).toMatch(/^Already posted: A7\. Do not book them again\. .*Truck/)
+    expect(JSON.stringify(result)).not.toContain('canceling statement')
+    expect(findCalls('pending_operations', 'update').at(-1)?.[0]).toMatchObject({
+      status: 'failed_partial',
+      result_data: { error: result.error, posted_ids: { 'depreciation_asset-1': 'je-1' } },
+    })
+  })
+
+  // Approved again it skips every asset that is posted, so nothing is booked twice.
+  it('waits for the accounts to be activated also when some assets are posted', async () => {
+    vi.mocked(commitAnnualPostings).mockRejectedValueOnce(
+      new DepreciationPartlyPostedError(
+        [{ assetId: 'asset-1', entry: { id: 'je-1', voucher_series: 'A', voucher_number: 7 } as never, scheduleId: 'sch-1' }],
+        { id: 'asset-2', name: 'Truck' },
+        new AccountsNotInChartError(['7834']),
+      ),
+    )
+    const { supabase, enqueue } = createQueuedMockSupabase()
+    enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
+    enqueue({ data: null, error: null }) // back to pending
+    const op = makePendingOp({ operation_type: 'post_annual_depreciation', params: { fiscal_period_id: 'fp-1' } })
+
+    const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
+
+    expect(result).toMatchObject({ code: 'ACCOUNTS_NOT_IN_CHART', account_numbers: ['7834'], operation_status: 'pending' })
+    expect(result.error).toMatch(/^Redan bokfört: A7\. .*Truck: .*7834/)
+  })
+
   it('surfaces engine errors (e.g. locked period) as a failed commit', async () => {
-    vi.mocked(commitAnnualPostings).mockRejectedValueOnce(new Error('Period is locked or closed'))
+    vi.mocked(commitAnnualPostings).mockRejectedValueOnce(
+      new BookkeepingDatabaseError('commit_asset_depreciation', 'Cannot write to locked/closed fiscal period "2026" (is_closed=f, locked_at=<NULL>)', 'P0001'),
+    )
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
     enqueue({ data: null, error: null }) // reject update
@@ -972,7 +1030,9 @@ describe('commitPendingOperation: post_annual_depreciation', () => {
     const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
 
     expect(result.status).toBe('failed')
-    expect(result.error).toMatch(/locked or closed/)
+    expect(result.code).toBe('PERIOD_LOCKED')
+    expect(result.error).toMatch(/^Perioden är låst/)
+    expect(JSON.stringify(result)).not.toContain('is_closed')
   })
 })
 
@@ -1222,7 +1282,8 @@ describe('commitPendingOperation: import_sie', () => {
     const result = await commitPendingOperation(supabase as never, 'user-1', 'company-1', op)
 
     expect(result.status).toBe('failed')
-    expect(result.error).toMatch(/duplicate import/)
+    expect(result.error).toMatch(/^Ett oväntat fel uppstod/)
+    expect(result.data?.message_en).toBe('duplicate import')
   })
 
   // crm#1272: the approval answered the database's English ("Existing SIE
@@ -1296,7 +1357,7 @@ describe('commitPendingOperation: import_sie', () => {
         operation_status: 'pending',
         data: { remediation: { tool: 'gnubok_sie_import_status' } },
       })
-      expect(result.error).toMatch(/^En SIE-import för företaget är inte klar än\./)
+      expect(result.error).toMatch(/^En SIE-import för företaget är inte klar ännu\./)
     })
 
     it('closes it at any other door, still with the code instead of a server error', async () => {
@@ -1449,7 +1510,7 @@ describe('commitPendingOperation: credit_supplier_invoice', () => {
     ]
     const original = {
       // The header its rows add up to: the credit is refused otherwise.
-      ...makeSupplierInvoice({ id: 'supplier-invoice-1', status: 'registered', subtotal: 1000, vat_amount: 250, total: 1250 }),
+      ...makeSupplierInvoice({ id: 'supplier-invoice-1', status: 'registered', registration_journal_entry_id: 'je-registration', subtotal: 1000, vat_amount: 250, total: 1250 }),
       supplier: { name: 'Office Depot AB', supplier_type: 'swedish_business' },
       items: originalItems,
     }
@@ -1508,7 +1569,7 @@ describe('commitPendingOperation: credit_supplier_invoice', () => {
 
   it('books the credit on the staged credit_date (crm#1733)', async () => {
     const original = {
-      ...makeSupplierInvoice({ id: 'supplier-invoice-1', status: 'registered', subtotal: 1000, vat_amount: 250, total: 1250 }),
+      ...makeSupplierInvoice({ id: 'supplier-invoice-1', status: 'registered', registration_journal_entry_id: 'je-registration', subtotal: 1000, vat_amount: 250, total: 1250 }),
       supplier: { name: 'Office Depot AB', supplier_type: 'swedish_business' },
       items: [
         {
@@ -1762,7 +1823,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: { id: TX, document_id: null, journal_entry_id: null }, error: null })
     enqueue({ data: { id: DOC }, error: null }) // doc fetch
     enqueueNoOtherHolder(enqueue)
-    enqueue({ data: { journal_entry_id: null }, error: null }) // UPDATE returning
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: null }, error: null }) // the pin
     enqueue({ data: null, error: null }) // invoice_inbox_items best-effort link
     enqueue({ data: [], error: null }) // voucher-link resolution: not bulk-booked either
     enqueue({ data: null, error: null }) // dispatcher commit update
@@ -1787,9 +1848,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: [{ id: OTHER }], error: null }) // pinned on another row
     enqueue({ data: [{ matched_transaction_id: OTHER }], error: null }) // its inbox item matched there
     enqueue({ data: [], error: null }) // bank_row_anchors: that row is unbooked
-    enqueue({ data: null, error: null }) // the other row's pin is cleared
-    enqueue({ data: null, error: null }) // its inbox item is released
-    enqueue({ data: { journal_entry_id: null }, error: null }) // UPDATE returning
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: null }, error: null }) // the pin
     enqueue({ data: null, error: null }) // invoice_inbox_items link
     enqueue({ data: [], error: null }) // voucher-link resolution
     enqueue({ data: null, error: null }) // dispatcher commit update
@@ -1802,16 +1861,18 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     )
     expect(result.status).toBe('committed')
     expect(result.data).toMatchObject({ moved_from_transaction_ids: [OTHER] })
-    expect(findCalls('transactions', 'update')).toEqual([[{ document_id: null }], [{ document_id: DOC }]])
-    expect(findCalls('invoice_inbox_items', 'update')).toEqual([
-      [{ matched_transaction_id: null }],
-      [{ matched_transaction_id: TX }],
-    ])
+    // That row lets go in the same step as this one is pinned.
+    expect(supabase.rpc).toHaveBeenCalledWith('pin_document_on_transaction', expect.objectContaining({
+      p_transaction_id: TX,
+      p_document_id: DOC,
+      p_leaves_transaction_ids: [OTHER],
+    }))
+    expect(findCalls('invoice_inbox_items', 'update')).toEqual([[{ matched_transaction_id: TX }]])
   })
 
   it('auto-rejects 409 when a booked row holds the document: nothing is taken off a posted verifikat', async () => {
     const OTHER = '9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d'
-    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
     enqueue({ data: { id: TX, document_id: null, journal_entry_id: null }, error: null })
     enqueue({ data: { id: DOC }, error: null }) // doc fetch
@@ -1830,7 +1891,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     expect(result.status).toBe('rejected')
     expect(result.http_status).toBe(409)
     expect(result.code).toBe('DOC_ATTACH_OTHER_VERIFIKAT')
-    expect(findCalls('transactions', 'update')).toEqual([])
+    expect(supabase.rpc).not.toHaveBeenCalledWith('pin_document_on_transaction', expect.anything())
   })
 
   it('propagates to journal entry when tx was categorized between staging and commit', async () => {
@@ -1839,7 +1900,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: { id: TX, document_id: null, journal_entry_id: null }, error: null })
     enqueue({ data: { id: DOC }, error: null }) // doc fetch
     enqueueNoOtherHolder(enqueue)
-    enqueue({ data: { journal_entry_id: 'je-7' }, error: null }) // UPDATE returning post-state
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: 'je-7' }, error: null }) // the pin post-state
     enqueue({ data: null, error: null }) // invoice_inbox_items best-effort link
     enqueue({ data: null, error: null }) // doc propagation update
     enqueue({ data: { document_id: null }, error: null }) // completion: tx pin lookup
@@ -1865,7 +1926,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: { id: TX, document_id: null, journal_entry_id: null }, error: null })
     enqueue({ data: { id: DOC }, error: null }) // doc fetch
     enqueueNoOtherHolder(enqueue)
-    enqueue({ data: { journal_entry_id: null }, error: null }) // UPDATE returning (still null)
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: null }, error: null }) // the pin (still null)
     enqueue({ data: null, error: null }) // invoice_inbox_items best-effort link
     enqueue({ data: [{ transaction_id: TX, journal_entry_id: 'je-9' }], error: null }) // voucher links
     enqueue({ data: { document_id: null }, error: null }) // propagation: tx pin lookup
@@ -1896,7 +1957,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: { id: TX, document_id: null, journal_entry_id: null }, error: null })
     enqueue({ data: { id: DOC }, error: null }) // doc fetch
     enqueueNoOtherHolder(enqueue)
-    enqueue({ data: { journal_entry_id: null }, error: null }) // tx UPDATE returning
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: null }, error: null }) // the pin
     enqueue({ data: null, error: { message: 'inbox row missing or RLS-blocked' } }) // inbox link: errors
     enqueue({ data: [], error: null }) // voucher-link resolution: not bulk-booked either
     enqueue({ data: null, error: null }) // dispatcher commit update
@@ -1922,7 +1983,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: { id: TX, document_id: null, journal_entry_id: null }, error: null })
     enqueue({ data: { id: DOC }, error: null }) // doc fetch
     enqueueNoOtherHolder(enqueue)
-    enqueue({ data: { journal_entry_id: null }, error: null }) // tx UPDATE returning
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: null }, error: null }) // the pin
     enqueue({ data: null, error: null }) // invoice_inbox_items link
     enqueue({ data: null, error: null }) // dispatcher commit update
 
@@ -1965,7 +2026,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: { id: 'op-1' }, error: null }) // CAS claim
     enqueue({ data: { id: TX, document_id: DOC, journal_entry_id: 'je-1' }, error: null })
     enqueue({ data: { id: DOC, journal_entry_id: 'je-1' }, error: null }) // doc fetch: same JE
-    enqueue({ data: { journal_entry_id: 'je-1' }, error: null }) // tx UPDATE returning
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: 'je-1' }, error: null }) // the pin
     enqueue({ data: null, error: null }) // invoice_inbox_items link
     enqueue({ data: null, error: null }) // dispatcher commit update
 
@@ -1990,7 +2051,7 @@ describe('commitPendingOperation: attach_document_to_transaction', () => {
     enqueue({ data: { id: TX, document_id: null, journal_entry_id: null }, error: null })
     enqueue({ data: { id: DOC, journal_entry_id: null }, error: null }) // doc fetch
     enqueueNoOtherHolder(enqueue)
-    enqueue({ data: { journal_entry_id: 'je-7' }, error: null }) // tx UPDATE returning: booked meanwhile
+    enqueue({ data: { outcome: 'pinned', journal_entry_id: 'je-7' }, error: null }) // the pin: booked meanwhile
     enqueue({ data: null, error: null }) // invoice_inbox_items link
     enqueue({
       data: null,

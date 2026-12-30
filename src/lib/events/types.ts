@@ -319,6 +319,7 @@ export type CoreEvent =
   | { type: 'salary_run.created'; payload: { salaryRunId: string; periodYear: number; periodMonth: number; userId: string; companyId: string } }
   | { type: 'salary_run.approved'; payload: { salaryRunId: string; approvedBy: string; userId: string; companyId: string } }
   | { type: 'salary_run.approval_reverted'; payload: { salaryRunId: string; revertedBy: string; deletedAgiDeclarationId: string | null; userId: string; companyId: string } }
+  | { type: 'salary_run.paid_mark_reverted'; payload: { salaryRunId: string; revertedBy: string; markedPaidAt: string | null; userId: string; companyId: string } }
   | { type: 'salary_run.booked'; payload: { salaryRunId: string; entryIds: string[]; userId: string; companyId: string } }
   | { type: 'agi.generated'; payload: { agiId: string; periodYear: number; periodMonth: number; userId: string; companyId: string } }
   // Bolagsverket: digital inlämning av årsredovisning. Status values follow
@@ -435,6 +436,7 @@ export type CoreEvent =
   // to measure how often a workflow is started.
   | { type: 'mcp.workflow_started'; payload: {
       slug: string                                  // load_skill: 'month-end-close'; get_task: 'task/vat', 'skill/<slug>', 'agent/<slug>', 'agent/own'
+      unattended?: true                             // get_task on a schedule, nobody present (lib/agent-skills/unattended-run.ts reads it)
       sessionId: string | null
       actorType: 'user' | 'api_key' | 'mcp_oauth' | 'cron' | 'anonymous'
       actorId: string | null

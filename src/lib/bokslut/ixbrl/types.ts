@@ -22,8 +22,9 @@ export type ConceptAmounts = Record<string, ConceptAmount>
 export interface FlerarsRow {
   /** Label for the column, e.g. "2025". */
   year: string
-  nettoomsattning: number
-  resultatEfterFinansiellaPoster: number
+  /** Null when the year's books could not be read: its cell is left empty. */
+  nettoomsattning: number | null
+  resultatEfterFinansiellaPoster: number | null
   /** Percent with one decimal, e.g. 35.5: null when not computable. */
   soliditetPct: number | null
   /** K3 only: balansomslutning (Tillgangar), whole SEK. Absent for K2. */
@@ -86,6 +87,12 @@ export interface IxbrlNote {
   conceptTexts?: import('@/lib/bokslut/arsredovisning/types').NoteConceptText[]
   /** K3: a note of figures, each row and the comment tagged with its concept (NoteEntry.figures). */
   figures?: import('@/lib/bokslut/arsredovisning/note-figures').NoteFigures
+  /**
+   * The note on finansiella anläggningstillgångar: its balance sheet posts
+   * (NoteEntry.posts), whose redovisat värde the document tags in the text.
+   * Absent on every other note and on versions locked before it existed.
+   */
+  financialPosts?: string[]
 }
 
 export interface IxbrlSigner {
@@ -183,8 +190,8 @@ export interface IxbrlArsredovisningInput {
      *  optional for versions locked before it existed. */
     aktiekapitalNot?: { aktiekapital: number; antalAktier: number } | null
   }
-  /** Medelantal anställda (FTE) for current + previous year. */
-  medelantalAnstallda: { current: number; previous: number | null }
+  /** Medelantal anställda (FTE) for current + previous year, null for a year Accounted does not know it for. */
+  medelantalAnstallda: { current: number | null; previous: number | null }
 
   underskrifter: {
     ort: string
@@ -301,10 +308,13 @@ export interface K3CashFlowRow {
   label: string
   /** fcf concept, or null for a row the taxonomy has none for (untagged). */
   concept: string | null
-  kind: 'line' | 'subtotal' | 'total'
+  /** detail: a part of the line that follows it, not added to the section's sum again. */
+  kind: 'line' | 'detail' | 'subtotal' | 'total'
   current: number
   previous: number | null
   alwaysShow: boolean
+  /** On a line with its parts above it: how many there are. One takes the line's place in print. */
+  detailRows?: number
   /** LikvidaMedel is an instant concept: the balance at the year's start or end. */
   instant?: 'start' | 'end'
 }

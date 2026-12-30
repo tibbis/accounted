@@ -10,6 +10,7 @@ import {
   verifiedTotpFactor,
 } from '@/lib/auth/session-client'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { useToast } from '@/components/ui/use-toast'
 import { ShieldCheckIcon, ShieldExclamationIcon, SpinnerIcon } from '@/components/icons'
 import { isMfaRequired } from '@/lib/auth/mfa'
@@ -19,6 +20,7 @@ import { AutoLogoutToggle } from '@/components/settings/AutoLogoutToggle'
 import { BankIdSettings } from '@/components/settings/BankIdSettings'
 import { SecurityKeySettings } from '@/components/settings/SecurityKeySettings'
 import { userHasPassword } from '@/lib/auth/has-password'
+import { newPasswordProblem, PASSWORD_MIN_LENGTH } from '@/lib/auth/new-password'
 import { passwordSavedDespiteFailure } from '@/lib/auth/password-change-result'
 import { needsSecondStep, secondStepUrl } from '@/lib/auth/second-step'
 import { getErrorMessage as getUserErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
@@ -34,6 +36,13 @@ const isSelfHosted = readSelfHostedFlag()
 const mfaRequired = isMfaRequired()
 const bankIdEnabled = isBankIdEnabled()
 
+/** Two-step verification is turned on on a page of its own, which comes back to this one. */
+const ENROLL_HREF = `/mfa/enroll?returnTo=${encodeURIComponent('/settings/security')}`
+
+/** RowFailure keys of the two rows with an action. */
+const PASSWORD_ROW = 'password'
+const MFA_ROW = 'mfa'
+
 export function SecuritySettings() {
   const t = useTranslations('settings_security')
   const errorLocale = useLocale() as ErrorLocale
@@ -43,6 +52,8 @@ export function SecuritySettings() {
   const [hasMfa, setHasMfa] = useState(false)
   const [isLoadingMfa, setIsLoadingMfa] = useState(true)
   const [isUnenrolling, setIsUnenrolling] = useState(false)
+  // A failed password change or two-factor removal says so under its row (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   const [mfaFactorId, setMfaFactorId] = useState<string | null>(null)
   const [hasPassword, setHasPassword] = useState<boolean | null>(null)
   const { toast } = useToast()
@@ -62,30 +73,18 @@ export function SecuritySettings() {
 
   const handleChangePassword = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault()
+    clearRowFailure()
     setIsChangingPassword(true)
 
-    const strong = newPassword.length >= 8
-      && /[a-z]/.test(newPassword)
-      && /[A-Z]/.test(newPassword)
-      && /[0-9]/.test(newPassword)
-      && /[^a-zA-Z0-9]/.test(newPassword)
-
-    if (!strong) {
-      toast({
-        title: t('toast_weak_password_title'),
-        description: t('toast_weak_password_description'),
-        variant: 'destructive',
-      })
+    const problem = newPasswordProblem(newPassword, confirmPassword)
+    if (problem === 'weak') {
+      failRow(PASSWORD_ROW, `${t('toast_weak_password_title')}: ${t('toast_weak_password_description')}`)
       setIsChangingPassword(false)
       return
     }
 
-    if (newPassword !== confirmPassword) {
-      toast({
-        title: t('toast_mismatch_title'),
-        description: t('toast_mismatch_description'),
-        variant: 'destructive',
-      })
+    if (problem === 'mismatch') {
+      failRow(PASSWORD_ROW, `${t('toast_mismatch_title')}: ${t('toast_mismatch_description')}`)
       setIsChangingPassword(false)
       return
     }
@@ -112,21 +111,16 @@ export function SecuritySettings() {
         // unchanged. "Logga ut från alla enheter", which the message names,
         // is on this page under Session.
         if (passwordSavedDespiteFailure(body)) {
-          toast({
-            title: t('toast_password_saved_unconfirmed_title'),
-            description: getUserErrorMessage(body, { locale: errorLocale }),
-            variant: 'destructive',
-          })
+          failRow(PASSWORD_ROW, `${t('toast_password_saved_unconfirmed_title')}: ${getUserErrorMessage(body, { locale: errorLocale })}`)
           setNewPassword('')
           setConfirmPassword('')
           setHasPassword(true)
           return
         }
-        toast({
-          title: t('toast_update_failed_title'),
-          description: getUserErrorMessage(body, { locale: errorLocale, fallback: t('toast_update_failed_description') }),
-          variant: 'destructive',
-        })
+        failRow(
+          PASSWORD_ROW,
+          `${t('toast_update_failed_title')}: ${getUserErrorMessage(body, { locale: errorLocale, fallback: t('toast_update_failed_description') })}`,
+        )
         return
       }
 
@@ -138,11 +132,7 @@ export function SecuritySettings() {
       setConfirmPassword('')
       setHasPassword(true)
     } catch {
-      toast({
-        title: t('toast_generic_error_title'),
-        description: t('toast_try_again'),
-        variant: 'destructive',
-      })
+      failRow(PASSWORD_ROW, `${t('toast_generic_error_title')}: ${t('toast_try_again')}`)
     } finally {
       setIsChangingPassword(false)
     }
@@ -150,6 +140,7 @@ export function SecuritySettings() {
 
   const handleUnenrollMfa = async () => {
     if (!mfaFactorId) return
+    clearRowFailure()
     setIsUnenrolling(true)
 
     try {
@@ -162,11 +153,7 @@ export function SecuritySettings() {
           router.push(secondStepUrl())
           return
         }
-        toast({
-          title: t('toast_unenroll_failed_title'),
-          description: getUserErrorMessage(error),
-          variant: 'destructive',
-        })
+        failRow(MFA_ROW, `${t('toast_unenroll_failed_title')}: ${getUserErrorMessage(error)}`)
         return
       }
 
@@ -177,11 +164,7 @@ export function SecuritySettings() {
       setHasMfa(false)
       setMfaFactorId(null)
     } catch {
-      toast({
-        title: t('toast_generic_error_title'),
-        description: t('toast_try_again'),
-        variant: 'destructive',
-      })
+      failRow(MFA_ROW, `${t('toast_generic_error_title')}: ${t('toast_try_again')}`)
     } finally {
       setIsUnenrolling(false)
     }
@@ -200,7 +183,7 @@ export function SecuritySettings() {
           <SettingsRowEnd>
             <Button
               onClick={() =>
-                router.push('/account/set-password?returnTo=/settings/account')
+                router.push('/account/set-password?returnTo=/settings/security')
               }
             >
               {t('set_password_button')}
@@ -227,7 +210,7 @@ export function SecuritySettings() {
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
               required
-              minLength={8}
+              minLength={PASSWORD_MIN_LENGTH}
               disabled={isChangingPassword}
             />
           </SettingsRow>
@@ -244,7 +227,7 @@ export function SecuritySettings() {
               value={confirmPassword}
               onChange={(e) => setConfirmPassword(e.target.value)}
               required
-              minLength={8}
+              minLength={PASSWORD_MIN_LENGTH}
               disabled={isChangingPassword}
             />
             <SettingsRowEnd>
@@ -252,6 +235,7 @@ export function SecuritySettings() {
                 {isChangingPassword ? t('saving') : t('update_password_button')}
               </Button>
             </SettingsRowEnd>
+            <RowFailure className="basis-full">{failureFor(PASSWORD_ROW)}</RowFailure>
           </SettingsRow>
         </form>
       )}
@@ -295,6 +279,7 @@ export function SecuritySettings() {
                   </Button>
                 )}
               </SettingsRowEnd>
+              <RowFailure className="basis-full">{failureFor(MFA_ROW)}</RowFailure>
             </>
           ) : (
             <>
@@ -304,7 +289,7 @@ export function SecuritySettings() {
                   <Button
                     variant="outline"
                     onClick={() =>
-                      router.push('/account/set-password?returnTo=/mfa/enroll')
+                      router.push(`/account/set-password?returnTo=${encodeURIComponent(ENROLL_HREF)}`)
                     }
                   >
                     {t('set_password_first')}
@@ -313,10 +298,10 @@ export function SecuritySettings() {
                   <Button
                     variant="outline"
                     onClick={() =>
-                      router.push(`/mfa/enroll?returnTo=${encodeURIComponent('/settings/account')}`)
+                      router.push(ENROLL_HREF)
                     }
                   >
-                    <ShieldCheckIcon className="h-3.5 w-3.5" />
+                    <ShieldCheckIcon className="h-4 w-4" />
                     {t('enable_mfa')}
                   </Button>
                 )}

@@ -4,7 +4,13 @@ import { eventBus } from '@/lib/events/bus'
 import { MCP_TOOL_CAPABILITY_MAP } from '@/lib/entitlements/keys'
 import { setBankFeedConnectForTests, type BankFeedConnect } from '@/lib/bank-feed/connect'
 import { companyMembersChain, createTableMockSupabase } from '@/tests/helpers'
+import { countImportedCopiesOnInvoiceOnly } from '@/lib/invoices/invoice-deliveries'
 import { tools } from '../server'
+
+vi.mock('@/lib/invoices/invoice-deliveries', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/invoices/invoice-deliveries')>()),
+  countImportedCopiesOnInvoiceOnly: vi.fn(async () => 0),
+}))
 
 // The filing readiness reads on the service role whichever client the tool
 // gets (skv-connection-health.ts), as on MCP: it reads the same rows here.
@@ -385,6 +391,62 @@ describe('gnubok_connect_migration', () => {
     expect(result.instructions).toContain('gnubok_create_sie_upload')
   })
 
+  it('asks for the SIE file, and promises nothing more, for a system that takes no new connections', async () => {
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', '')
+    const result = (await migrationTool.execute(
+      { provider: 'bjornlunden' }, COMPANY_ID, 'user-1',
+      createTableMockSupabase({ provider_consents: { data: [] } }).supabase as never
+    )) as Record<string, unknown>
+    expect(result.api_connected).toBe(false)
+    expect(result.file_only).toBe(true)
+    expect(result.instructions).toContain('gnubok_create_sie_upload')
+    expect(result.instructions).not.toMatch(/login there|complements with/)
+
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true')
+    const selfHosted = (await migrationTool.execute(
+      { provider: 'bjornlunden' }, COMPANY_ID, 'user-1', {} as never
+    )) as Record<string, unknown>
+    expect(selfHosted.api_connected).toBe(true)
+    expect(selfHosted.file_only).toBeUndefined()
+  })
+
+  it('leads a company that is already connected to the wizard, as before', async () => {
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', '')
+    const asked: Array<[string, unknown]> = []
+    const connected = (rows: unknown[]) => ({
+      from: (table: string) => {
+        if (table !== 'provider_consents') throw new Error('not read here')
+        const chain = {
+          select: () => chain,
+          eq: (column: string, value: unknown) => { asked.push([column, value]); return chain },
+          limit: async () => ({ data: rows, error: null }),
+        }
+        return chain
+      },
+    })
+    const result = (await migrationTool.execute(
+      { provider: 'bjornlunden' }, COMPANY_ID, 'user-1', connected([{ id: 'consent-1' }]) as never
+    )) as Record<string, unknown>
+    expect(asked).toEqual([['company_id', COMPANY_ID], ['provider', 'bjornlunden'], ['status', 1]])
+    expect(result.api_connected).toBe(true)
+    expect(result.file_only).toBeUndefined()
+
+    const none = (await migrationTool.execute(
+      { provider: 'bjornlunden' }, COMPANY_ID, 'user-1', connected([]) as never
+    )) as Record<string, unknown>
+    expect(none.file_only).toBe(true)
+  })
+
+  it('does not call a connection it could not read a missing one', async () => {
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', '')
+    const failed = createTableMockSupabase({
+      provider_consents: { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } },
+    }).supabase
+    await expect(
+      migrationTool.execute({ provider: 'bjornlunden' }, COMPANY_ID, 'user-1', failed as never)
+    ).rejects.toMatchObject({ code: '57014' })
+  })
+
   it('rejects an unknown provider', async () => {
     await expect(
       migrationTool.execute({ provider: 'monopol' }, COMPANY_ID, 'user-1', {} as never)
@@ -426,6 +488,41 @@ describe('gnubok_connect_migration', () => {
       })
     })
 
+    it('counts the customer invoice PDFs on no verifikat apart from those on one', async () => {
+      vi.mocked(countImportedCopiesOnInvoiceOnly).mockResolvedValueOnce(46)
+      const result = (await migrationTool.execute(
+        { provider: 'visma' }, COMPANY_ID, 'user-1',
+        run({
+          provider: 'visma', complete: true, updatedAt: '2026-11-03T13:07:02.863Z', total: 50,
+          linked: 50, skipped: 0, unmatched: 0, failed: 0, locked: 0, unreachableSources: [],
+        }) as never
+      )) as { underlag: Record<string, unknown>; instructions: string }
+
+      expect(countImportedCopiesOnInvoiceOnly).toHaveBeenCalledWith(COMPANY_ID, 'visma')
+      expect(result.underlag).toMatchObject({ on_verifikat: 4, on_invoice_only: 46, total: 50 })
+      expect(result.instructions).toContain('underlag.on_invoice_only')
+    })
+
+    // A slice archives its copies before the run counts them: ten files on
+    // their verifikat read as none once the next slice had archived twenty.
+    it('takes no copies away from a run that is still going', async () => {
+      vi.mocked(countImportedCopiesOnInvoiceOnly).mockClear()
+      const value = {
+        provider: 'visma', complete: false, total: 50, scanned: 10, nextCursor: 'file-10',
+        linked: 10, skipped: 0, unmatched: 0, failed: 0, locked: 0, unreachableSources: [],
+      }
+      const { supabase } = createTableMockSupabase({
+        extension_data: { data: { value, updated_at: new Date().toISOString() } },
+      })
+      const result = (await migrationTool.execute(
+        { provider: 'visma' }, COMPANY_ID, 'user-1', supabase as never
+      )) as { underlag: Record<string, unknown> }
+
+      expect(result.underlag).toMatchObject({ status: 'incomplete', on_verifikat: 10 })
+      expect(result.underlag).not.toHaveProperty('on_invoice_only')
+      expect(countImportedCopiesOnInvoiceOnly).not.toHaveBeenCalled()
+    })
+
     // The page named the failed files ("Visa vilka"); an agent saw only the count.
     it('names the failed files the run saved, with what the provider refused', async () => {
       const result = (await migrationTool.execute(
@@ -450,18 +547,127 @@ describe('gnubok_connect_migration', () => {
       expect(result.instructions).toContain('underlag.failed_files')
     })
 
-    it('tells an unfinished run, and one waiting for a reconnect, apart from a finished one', async () => {
-      const open = (await migrationTool.execute(
-        { provider: 'fortnox' }, COMPANY_ID, 'user-1',
-        run({ provider: 'fortnox', complete: false, total: 50, linked: 10, skipped: 0 }) as never
-      )) as { underlag: { status: string } }
-      const refused = (await migrationTool.execute(
-        { provider: 'fortnox' }, COMPANY_ID, 'user-1',
-        run({ provider: 'fortnox', complete: false, needsReconnect: true, total: 50, linked: 10, skipped: 0 }) as never
-      )) as { underlag: { status: string } }
+    it('says which failed files no new run brings, and what the provider answered', async () => {
+      const moved = 'Din fakturahantering har flyttat. Kontakta oss.'
+      const value = {
+        provider: 'fortnox', complete: true, updatedAt: '2026-11-03T13:07:02.863Z', total: 500,
+        linked: 95, skipped: 0, unmatched: 0, failed: 405, locked: 0, unreachableSources: [],
+        refused: 404,
+        refusedAnswers: [
+          { status: 400, code: '2005057', message: moved, count: 400 },
+          { status: 404, code: null, message: null, count: 4 },
+        ],
+      }
+      const result = (await migrationTool.execute(
+        { provider: 'fortnox' }, COMPANY_ID, 'user-1', run(value) as never
+      )) as { underlag: Record<string, unknown>; instructions: string }
 
-      expect(open.underlag.status).toBe('incomplete')
-      expect(refused.underlag.status).toBe('needs_reconnect')
+      expect(result.underlag).toMatchObject({ failed: 405, refused: 404, refused_answers: [{ message: moved, invoices: 400 }] })
+      expect(result.instructions).toContain('underlag.refused')
+
+      // A run stored before it counted them does not claim there were none.
+      const { refused: _refused, refusedAnswers: _refusedAnswers, ...older } = value
+      const before = (await migrationTool.execute(
+        { provider: 'fortnox' }, COMPANY_ID, 'user-1', run(older) as never
+      )) as { underlag: Record<string, unknown> }
+      expect(before.underlag).not.toHaveProperty('refused')
+      expect(before.underlag).not.toHaveProperty('refused_answers')
+    })
+
+    // The run saved which files had no verifikat here; an agent saw only the
+    // count, and each one had to be looked up in the previous program.
+    it('names the files no verifikat was found for, with the reason', async () => {
+      const result = (await migrationTool.execute(
+        { provider: 'fortnox' }, COMPANY_ID, 'user-1',
+        run({
+          provider: 'fortnox', complete: true, updatedAt: '2026-11-03T13:07:02.863Z', total: 50,
+          linked: 48, skipped: 0, unmatched: 2, failed: 0, locked: 0, unreachableSources: [],
+          unmatchedSamples: [
+            { uploadId: 'u-1', voucher: 'C31', date: '2022-09-01', reason: 'no_verifikat', fileName: 'kvitto.pdf' },
+            { uploadId: 'si:88:u-2', voucher: '(supplier invoice 88)', date: '', reason: 'no_voucher_ref' },
+          ],
+        }) as never
+      )) as { underlag: { unmatched: number; unmatched_files: unknown[] }; instructions: string }
+
+      expect(result.underlag.unmatched).toBe(2)
+      expect(result.underlag.unmatched_files).toEqual([
+        { kind: 'voucher', label: 'C31', file_name: 'kvitto.pdf', fiscal_year_start: '2022-09-01', reason: 'no_verifikat' },
+        { kind: 'supplier_invoice', label: '88', file_name: null, reason: 'no_voucher_ref' },
+      ])
+      expect(result.instructions).toContain('underlag.unmatched_files')
+    })
+
+    it('gives the file name only to a key that may read documents', async () => {
+      const fileName = async (keyScopes: string[]) => {
+        const result = (await migrationTool.execute(
+          { provider: 'fortnox', __keyScopes: keyScopes }, COMPANY_ID, 'user-1',
+          run({
+            provider: 'fortnox', complete: true, total: 50, linked: 49, skipped: 0, unmatched: 1, failed: 0, locked: 0,
+            unmatchedSamples: [{ uploadId: 'u-1', voucher: 'C31', date: '2022-09-01', reason: 'no_verifikat', fileName: 'kvitto.pdf' }],
+          }) as never
+        )) as { underlag: { unmatched_files: { label: string; file_name: string | null }[] } }
+        expect(result.underlag.unmatched_files[0].label).toBe('C31')
+        return result.underlag.unmatched_files[0].file_name
+      }
+
+      expect(await fileName(['companies:read'])).toBeNull()
+      expect(await fileName(['companies:read', 'documents:read'])).toBe('kvitto.pdf')
+    })
+
+    // "incomplete" of a run nobody carries on had the agent wait for it.
+    it('tells a run that is going, one that stopped and one waiting for a reconnect apart', async () => {
+      const underlag = async (overrides: Record<string, unknown>, hoursSilent = 0) => {
+        const kept = { provider: 'fortnox', complete: false, scanned: 10, total: 50, linked: 10, skipped: 0, nextCursor: 'file-10', ...overrides }
+        const updated_at = new Date(Date.now() - hoursSilent * 60 * 60_000).toISOString()
+        const { supabase } = createTableMockSupabase({
+          extension_data: (calls) =>
+            calls.some((call) => call.args[1] === 'document_import_run') ? { data: { value: kept, updated_at } } : { data: null },
+        })
+        return ((await migrationTool.execute({ provider: 'fortnox' }, COMPANY_ID, 'user-1', supabase as never)) as {
+          underlag: { status: string; license_missing?: true }
+        }).underlag
+      }
+
+      expect((await underlag({})).status).toBe('incomplete')
+      expect((await underlag({}, 3)).status).toBe('stopped')
+      expect(await underlag({ serverFailures: 5 })).not.toHaveProperty('license_missing')
+      expect(await underlag({ serverFailures: 5, licenseMissing: true })).toMatchObject({ status: 'stopped', license_missing: true })
+      expect((await underlag({ needsReconnect: true })).status).toBe('needs_reconnect')
+    })
+
+    // Lock, bokslut and klarmarkera wait for a run that has not begun or not
+    // answered yet, and their refusal sends the agent here: "complete" of the
+    // run before it, or "not_fetched", would send it back to be refused again.
+    it('says a run is on its way after the register import, and while its first slice has not answered', async () => {
+      const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString()
+      const registersIn = {
+        provider: 'fortnox', phase: 'completed', state: 'completed', consent_id: 'consent-1',
+        created_at: minutesAgo(5), updated_at: minutesAgo(1),
+      }
+      const status = async (provider: string, kept: Record<string, unknown> | null, begun = false) => {
+        const { supabase } = createTableMockSupabase({
+          extension_data: (calls) =>
+            calls.some((call) => call.args[1] === 'document_import_slice_started')
+              ? { data: begun ? { value: { provider: 'fortnox' }, updated_at: minutesAgo(1) } : null }
+              : { data: kept ? { value: kept, updated_at: minutesAgo(60) } : null },
+          migration_jobs: { data: begun ? [] : [registersIn] },
+          provider_consents: { data: [{ id: 'consent-1' }] },
+        })
+        const result = (await migrationTool.execute({ provider }, COMPANY_ID, 'user-1', supabase as never)) as {
+          underlag: unknown
+          instructions: string
+        }
+        expect(result.instructions).toContain('expected')
+        return result.underlag
+      }
+
+      expect(await status('fortnox', null)).toEqual({ status: 'expected' })
+      const earlier = { provider: 'fortnox', complete: true, startedAt: minutesAgo(90), total: 50, linked: 50, skipped: 0 }
+      expect(await status('fortnox', earlier)).toEqual({ status: 'expected' })
+      expect(await status('fortnox', earlier, true)).toEqual({ status: 'expected' })
+      expect(await status('fortnox', { ...earlier, complete: false, needsReconnect: true }, true)).toEqual({ status: 'expected' })
+      expect(await status('bokio', null)).toEqual({ status: 'not_fetched' })
+      expect(await status('bokio', null, true)).toEqual({ status: 'not_fetched' })
     })
 
     it('does not count another provider run as this one', async () => {

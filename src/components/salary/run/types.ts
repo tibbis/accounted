@@ -1,5 +1,6 @@
 import { formatCurrency } from '@/lib/utils'
 import type { SalaryRun } from '@/types'
+import type { AgiFilingMark } from '@/lib/deadlines/agi-period-filed'
 
 /** Latest-attempt payslip delivery counts, from GET /api/salary/runs/[id]. */
 export interface PayslipDeliveriesSummary {
@@ -8,6 +9,8 @@ export interface PayslipDeliveriesSummary {
   /** Of failed, the emails that may have arrived: the mail provider gave no clear answer. */
   unconfirmed?: number
   skipped: number
+  /** The names of those the payslip did not reach: refused at the send, or bounced after it. */
+  not_reached?: string[]
   last_sent_at: string | null
 }
 
@@ -23,8 +26,11 @@ export interface PreviousRunDiff {
 export type RunDetail = SalaryRun & {
   arbetsgivare?: string | null
   previous_run?: PreviousRunDiff | null
+  /** The run that corrects this one: null when none does, left out when it could not be read. */
   corrected_by_run_id?: string | null
   payslip_deliveries_summary?: PayslipDeliveriesSummary
+  /** The month's mark as filed outside Accounted; null when there is none to show or set. */
+  agi_filing_mark?: AgiFilingMark | null
 }
 
 export function periodLabelOf(run: Pick<SalaryRun, 'period_year' | 'period_month'>): string {

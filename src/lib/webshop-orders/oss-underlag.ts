@@ -2,17 +2,20 @@ import { sekOfForeign } from '@/lib/bookkeeping/currency-utils'
 import { chunk as chunks } from '@/lib/utils'
 import type { SupabaseClient } from '@supabase/supabase-js'
 import { fetchEntriesWithAccountLines, fetchLinesByEntryIds } from '@/lib/bookkeeping/entry-lines'
-import { netVat } from '@/lib/bookkeeping/gross-split'
+import { netVat, VAT_CHECK_SEK_PER_LINE } from '@/lib/bookkeeping/gross-split'
+import { MAX_CHAIN_WALK } from '@/lib/core/bookkeeping/correction-chain'
 import { fetchEcbEuroRate, type EcbRateLookup } from '@/lib/currency/ecb'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import { multiplyDivideOre, roundOre, sumOre } from '@/lib/money'
 import type { OperationContext, OperationOutcome, OperationWarning } from '@/lib/operations/types'
-import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { fetchAllRows, PAGE_SIZE } from '@/lib/supabase/fetch-all'
 import { isVatBoxAccount } from '@/lib/vat/account-vat-box'
 import { EU_COUNTRIES, isOtherEuCountry } from '@/lib/vat/eu-countries'
 import { OSS_ALL_EU_COUNTRIES, suggestOssAccount, type OssAccountKind } from '@/lib/vat/oss-accounts'
+import { fetchRegisteredVatAccounts } from '@/lib/vat/vat-registrations'
 import type { WebshopCountryAccountRule, WebshopOrder } from '@/types'
 import { bookingBreakdown } from './booking-lines'
+import { WEBSHOP_ORDER_HELD_STATUS } from './booking-status'
 import {
   COUNTRY_RULE_PLATFORMS,
   COUNTRY_SWEDEN,
@@ -289,6 +292,7 @@ export type OssOrder = Pick<
   | 'invoice_id'
   | 'legacy_transaction_id'
   | 'hidden_at'
+  | 'status'
   | 'is_paid'
   | 'paid_date'
   | 'order_date'
@@ -333,6 +337,16 @@ export interface OssClassifyInput {
    * verifikat still books it in this quarter.
    */
   releasedEntryIds?: ReadonlySet<string>
+  /**
+   * The countries whose VAT registration accounts each verifikat books on
+   * (loadRegistrationCountries). A verifikat that books on none is absent.
+   */
+  registrationCountries?: ReadonlyMap<string, ReadonlySet<string>>
+  /**
+   * The verifikat that books an order of `quarterOrders` now, by the one it is
+   * linked to, where a rättelse has replaced that one (loadReplacements).
+   */
+  replacedBy?: ReadonlyMap<string, string>
 }
 
 /** Sums in one currency, before the conversion to euro. */
@@ -381,8 +395,8 @@ export interface OssClassification {
 
 const WARNING_TEXT: Record<string, { sv: string; en: string }> = {
   unbooked_orders: {
-    sv: 'Ordrar till andra EU-länder som betalades under kvartalet är inte bokförda än och finns inte med i underlaget. Bokför dem på Ordrar först.',
-    en: 'Orders to other EU countries paid during the quarter are not booked yet and are not in the report. Book them on Orders first.',
+    sv: 'Ordrar till andra EU-länder som betalades under kvartalet är inte bokförda än och finns inte med i underlaget. Bokför dem på Ordrar först. En order vars betalsätt säger bokför manuellt bokför du som ett eget verifikat. Markera den sedan som bokförd på Ordrar och välj verifikatet där, annars saknas ordern här.',
+    en: 'Orders to other EU countries paid during the quarter are not booked yet and are not in the report. Book them on Orders first. An order whose payment method says to book it by hand (bokför manuellt) you book as a voucher of its own. Then mark it as booked on Orders and choose the voucher there, or the order is missing here.',
   },
   // Hidden (Dölj, or the store's Bokförs inte här for the payment method): the
   // row may be booked some other way, so nothing here says to book it.
@@ -415,11 +429,11 @@ const WARNING_TEXT: Record<string, { sv: string; en: string }> = {
     en: 'The VAT does not match the VAT rate on the marked rows. Check the vouchers on that country\'s accounts: a wrong VAT rate on the account, a wrong VAT amount, or VAT booked on an account that is not set as an OSS VAT account.',
   },
   supply_not_stated: {
-    sv: 'Raderna markerade Ej angivet kan vara varor, tjänster eller båda: deras ordrar och verifikat säger inte vilket. Deklarationen redovisar distansförsäljning av varor och tillhandahållande av tjänster var för sig (ML 22 kap. 37 §), så dela upp de raderna efter ditt eget försäljningsunderlag. Är beloppet negativt drar du av det från landets rad för varor eller tjänster med samma momssats, beroende på vad det gäller. En Shopify-order där allt skickas kan stå här för att den hämtades innan uppgiften började sparas. Hämta då äldre ordrar igen under Inställningar > Kopplingar > Shopify, så kan den räknas som varor.',
-    en: 'The rows marked Not stated can be goods, services or both: their orders and vouchers do not say which. The return declares distance sales of goods and supplies of services separately (ML 22 kap. 37 §), so split those rows using your own sales records. If the amount is negative, take it off the country\'s row for goods or services at the same VAT rate, depending on what it is for. A Shopify order where everything ships can be here because it was fetched before that was stored. Fetch older orders again under Settings > Connections > Shopify, and it can count as goods.',
+    sv: 'Raderna markerade Ej angivet kan vara varor, tjänster eller båda: deras ordrar och verifikat säger inte vilket. Deklarationen redovisar distansförsäljning av varor och tillhandahållande av tjänster var för sig (ML 22 kap. 37 §), så dela upp de raderna efter ditt eget försäljningsunderlag. Är beloppet negativt drar du av det från landets rad för varor eller tjänster med samma momssats, beroende på vad det gäller. En Shopify-order där allt skickas kan stå här för att den hämtades innan uppgiften började sparas. Hämta då äldre ordrar igen under Inställningar > Källor > Shopify, så kan den räknas som varor.',
+    en: 'The rows marked Not stated can be goods, services or both: their orders and vouchers do not say which. The return declares distance sales of goods and supplies of services separately (ML 22 kap. 37 §), so split those rows using your own sales records. If the amount is negative, take it off the country\'s row for goods or services at the same VAT rate, depending on what it is for. A Shopify order where everything ships can be here because it was fetched before that was stored. Fetch older orders again under Settings > Sources > Shopify, and it can count as goods.',
   },
   rate_unavailable: {
-    sv: 'ECB:s eurokurs för sista dagen i kvartalet finns inte än eller kunde inte hämtas, så eurobeloppen saknas. Beloppen i kronor stämmer.',
+    sv: 'ECB:s eurokurs för sista dagen i kvartalet finns inte ännu eller kunde inte hämtas, så eurobeloppen saknas. Beloppen i kronor stämmer.',
     en: 'The ECB euro rate for the last day of the quarter is not published yet or could not be fetched, so the euro amounts are missing. The krona amounts are right.',
   },
 }
@@ -610,18 +624,11 @@ function placeByAccounts(
   return { ok: true, placements }
 }
 
-/**
- * Half a krona per sales line. A VAT amount rounded to whole kronor passes;
- * a wrong rate does not, on any sale above some 50 kronor (one percentage
- * point of 50 kr is the half krona).
- */
-const RATE_CHECK_SEK_PER_LINE = 0.5
-
 /** Whether the VAT the placed verifikat book in a row is the row's rate of their sales. */
 function ledgerRateMismatch(vatRate: number, ledger: LedgerSums): boolean {
   if (ledger.lines === 0) return false
   const expected = Math.sign(ledger.net_sek) * netVat(Math.abs(ledger.net_sek), vatRate / 100)
-  return Math.abs(ledger.vat_sek - expected) > RATE_CHECK_SEK_PER_LINE * ledger.lines
+  return Math.abs(ledger.vat_sek - expected) > VAT_CHECK_SEK_PER_LINE * ledger.lines
 }
 
 function byVoucher(a: OssUnaccountedVoucher, b: OssUnaccountedVoucher): number {
@@ -642,6 +649,9 @@ function byVoucher(a: OssUnaccountedVoucher, b: OssUnaccountedVoucher): number {
  *   all counts as no order: its verifikat is handled like one that books none.
  * - A verifikat reversed in a LATER quarter still counts here: in this
  *   quarter the books held it, and the storno is that later quarter's matter.
+ * - An order its verifikat books on the accounts of a VAT registration in the
+ *   country it is sent to is declared there: it is neither placed nor named,
+ *   also on a day's verifikat that books OSS orders too.
  * - A verifikat that books no order counts through its accounts when they
  *   name a country (placeByAccounts): in this quarter, or as a correction of
  *   the quarter of the verifikat it is the storno or rättelse of.
@@ -678,10 +688,15 @@ export function classifyOssBookings(input: OssClassifyInput): OssClassification 
     return current && !cancelled.has(current.id) ? current : null
   }
 
+  const declaredAbroad = (order: OssOrder, entryId: string): boolean => {
+    const country = destinationOf(order)
+    return country !== null && !!input.registrationCountries?.get(entryId)?.has(country)
+  }
+
   const booked = new Map<string, { order: OssOrder; entry: OssEntry }>()
   for (const order of orders) {
     const entry = bookingEntryOf(order)
-    if (entry) booked.set(order.id, { order, entry })
+    if (entry && !declaredAbroad(order, entry.id)) booked.set(order.id, { order, entry })
   }
 
   const rows: OssClassification['rows'] = new Map()
@@ -878,10 +893,16 @@ export function classifyOssBookings(input: OssClassifyInput): OssClassification 
     const released = !!linked && !!input.releasedEntryIds?.has(linked) && !booked.has(order.id)
     if (!linked || released) {
       const handledElsewhere = !!order.manually_booked_at || !!order.invoice_id || !!order.legacy_transaction_id
-      if (order.is_paid && !handledElsewhere && carriesVat) {
+      // One held for booking by hand is stored as not paid, though it is.
+      const paid = order.is_paid || order.status === WEBSHOP_ORDER_HELD_STATUS
+      if (paid && !handledElsewhere && carriesVat) {
         ;(order.hidden_at ? hidden : unbooked).push(order.order_number)
       }
-    } else if (!byId.has(linked) && vatBuckets.some((bucket) => !isSwedishRate(bucket.rate))) {
+    } else if (
+      !byId.has(linked)
+      && !declaredAbroad(order, input.replacedBy?.get(linked) ?? linked)
+      && vatBuckets.some((bucket) => !isSwedishRate(bucket.rate))
+    ) {
       foreignNotOss.push(order.order_number)
     }
   }
@@ -1185,7 +1206,9 @@ export function ruleVatAccountCountries(ruleCountries: ReadonlyMap<string, Reado
  * OSS, or named by an OSS country rule. VAT: the OSS output VAT account,
  * those OSS country rules name, and every 26xx account that names a country.
  * A VAT account takes its country from its own row, else from the country
- * rules when they name it for one country; with neither it is shared.
+ * rules when they name it for one country; with neither it is shared. An
+ * account of a VAT registration in another country is never one of them, also
+ * when a country rule books orders on it: its sales are declared there.
  */
 async function loadOssAccounts(supabase: SupabaseClient, companyId: string) {
   const revenueAccounts = new Set<string>()
@@ -1214,8 +1237,9 @@ async function loadOssAccounts(supabase: SupabaseClient, companyId: string) {
     .eq('company_id', companyId)
     .like('account_number', '26%')
   if (vatChartError) throw new Error(`chart_of_accounts read failed: ${vatChartError.message}`)
+  const registeredAbroad = await fetchRegisteredVatAccounts(supabase, companyId)
   const vatChart = ((class26 ?? []) as OssChartRow[])
-    .filter((row) => isVatBoxAccount(row.account_number))
+    .filter((row) => isVatBoxAccount(row.account_number) && !registeredAbroad.has(row.account_number))
     .map(chartAccount)
   for (const account of vatChart) {
     if (account.country === null) continue
@@ -1244,7 +1268,65 @@ async function loadOssAccounts(supabase: SupabaseClient, companyId: string) {
     // What the account itself names wins over what the rules say about it.
     if (!accountCountries.has(account)) accountCountries.set(account, { country, vat_rate: null })
   }
-  return { revenueAccounts, vatAccounts, accountCountries, salesChart, vatChart }
+  for (const account of registeredAbroad.keys()) {
+    revenueAccounts.delete(account)
+    vatAccounts.delete(account)
+  }
+  return { revenueAccounts, vatAccounts, accountCountries, salesChart, vatChart, registeredAbroad }
+}
+
+/** The countries whose VAT registration accounts each of the verifikat books on. */
+async function loadRegistrationCountries(
+  supabase: SupabaseClient,
+  registeredAbroad: ReadonlyMap<string, string>,
+  entryIds: string[],
+): Promise<Map<string, Set<string>>> {
+  const countries = new Map<string, Set<string>>()
+  if (registeredAbroad.size === 0) return countries
+  const lines = await fetchLinesByEntryIds<{ id: string; journal_entry_id: string; account_number: string }>(
+    supabase,
+    entryIds,
+    'id, journal_entry_id, account_number',
+    (query) => query.in('account_number', Array.from(registeredAbroad.keys())),
+  )
+  for (const line of lines) {
+    const booked = countries.get(line.journal_entry_id) ?? new Set<string>()
+    booked.add(registeredAbroad.get(line.account_number)!)
+    countries.set(line.journal_entry_id, booked)
+  }
+  return countries
+}
+
+/**
+ * For each of the verifikat a rättelse has replaced: the one that stands now,
+ * through rättelser of rättelser. An order keeps its link to the first one.
+ */
+async function loadReplacements(
+  supabase: SupabaseClient,
+  companyId: string,
+  entryIds: string[],
+): Promise<Map<string, string>> {
+  const replacedBy = new Map<string, string>()
+  let originals = new Map(entryIds.map((id) => [id, id]))
+  for (let hop = 0; hop < MAX_CHAIN_WALK && originals.size > 0; hop++) {
+    const next = new Map<string, string>()
+    for (const chunk of chunks(Array.from(originals.keys()), ID_CHUNK)) {
+      const { data, error } = await supabase
+        .from('journal_entries')
+        .select('id, correction_of_id')
+        .eq('company_id', companyId)
+        .in('status', ['posted', 'reversed'])
+        .in('correction_of_id', chunk)
+      if (error) throw new Error(`journal_entries read failed: ${error.message}`)
+      for (const entry of (data ?? []) as Array<{ id: string; correction_of_id: string }>) {
+        const original = originals.get(entry.correction_of_id)!
+        replacedBy.set(original, entry.id)
+        next.set(entry.id, original)
+      }
+    }
+    originals = next
+  }
+  return replacedBy
 }
 
 /** The date of each of the verifikat, for the ones that exist. */
@@ -1298,31 +1380,51 @@ async function loadOssEntries(
         error: { message: string } | null
       }>,
   )
-  return paged.map(({ journal_entry_lines, ...entry }) => ({ ...entry, lines: journal_entry_lines }))
+  const entries = paged.map(({ journal_entry_lines, ...entry }) => ({ ...entry, lines: journal_entry_lines }))
+  // The embed holds at most PAGE_SIZE lines per verifikat and says nothing of the rest.
+  const cut = entries.filter((entry) => entry.lines.length >= PAGE_SIZE).map((entry) => entry.id)
+  if (cut.length === 0) return entries
+  const lines = await fetchLinesByEntryIds<OssEntry['lines'][number] & { id: string; journal_entry_id: string }>(
+    supabase,
+    cut,
+    'account_number, debit_amount, credit_amount',
+    (query) => query.in('account_number', accounts),
+  )
+  const linesOf = new Map<string, OssEntry['lines']>(cut.map((id) => [id, []]))
+  for (const line of lines) linesOf.get(line.journal_entry_id)!.push(line)
+  return entries.map((entry) => ({ ...entry, lines: linesOf.get(entry.id) ?? entry.lines }))
 }
 
-/** The orders linked (booked or marked as booked) to any of the verifikat. */
+/**
+ * The orders linked (booked or marked as booked) to any of the verifikat.
+ * Paged: a day's verifikat books hundreds of orders, so a chunk of verifikat
+ * can hold more than the 1000 rows one read answers.
+ */
 async function loadLinkedOrders(supabase: SupabaseClient, companyId: string, entryIds: string[]): Promise<OssOrder[]> {
+  type Page = PromiseLike<{ data: OssOrder[] | null; error: { message: string } | null }>
   const byId = new Map<string, OssOrder>()
-  const keep = (data: unknown, error: { message: string } | null) => {
-    if (error) throw new Error(`webshop_orders read failed: ${error.message}`)
-    for (const order of (data ?? []) as OssOrder[]) byId.set(order.id, order)
-  }
   // Literal selects and columns, one query per link: the phantom-column
   // guard (tests/schema/no-phantom-columns.test.ts) checks only what it can read.
   for (const chunk of chunks(entryIds, ID_CHUNK)) {
-    const booked = await supabase
-      .from('webshop_orders')
-      .select('id, platform, row_type, parent_order_id, order_number, customer_country, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, is_paid, paid_date, order_date, ships_nothing, ships_everything')
-      .eq('company_id', companyId)
-      .in('journal_entry_id', chunk)
-    keep(booked.data, booked.error)
-    const marked = await supabase
-      .from('webshop_orders')
-      .select('id, platform, row_type, parent_order_id, order_number, customer_country, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, is_paid, paid_date, order_date, ships_nothing, ships_everything')
-      .eq('company_id', companyId)
-      .in('manually_booked_journal_entry_id', chunk)
-    keep(marked.data, marked.error)
+    const booked = await fetchAllRows<OssOrder>(({ from, to }) =>
+      supabase
+        .from('webshop_orders')
+        .select('id, platform, row_type, parent_order_id, order_number, customer_country, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, status, is_paid, paid_date, order_date, ships_nothing, ships_everything')
+        .eq('company_id', companyId)
+        .in('journal_entry_id', chunk)
+        .order('id', { ascending: true })
+        .range(from, to) as unknown as Page,
+    )
+    const marked = await fetchAllRows<OssOrder>(({ from, to }) =>
+      supabase
+        .from('webshop_orders')
+        .select('id, platform, row_type, parent_order_id, order_number, customer_country, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, status, is_paid, paid_date, order_date, ships_nothing, ships_everything')
+        .eq('company_id', companyId)
+        .in('manually_booked_journal_entry_id', chunk)
+        .order('id', { ascending: true })
+        .range(from, to) as unknown as Page,
+    )
+    for (const order of [...booked, ...marked]) byId.set(order.id, order)
   }
   return Array.from(byId.values())
 }
@@ -1393,7 +1495,7 @@ async function loadQuarterOrders(supabase: SupabaseClient, companyId: string, st
     fetchAllRows<QuarterOrder>(({ from, to }) =>
       supabase
         .from('webshop_orders')
-        .select('id, platform, row_type, parent_order_id, order_number, customer_country, customer_country_taxed, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, is_paid, paid_date, order_date, ships_nothing, ships_everything')
+        .select('id, platform, row_type, parent_order_id, order_number, customer_country, customer_country_taxed, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, status, is_paid, paid_date, order_date, ships_nothing, ships_everything')
         .eq('company_id', companyId)
         .in('platform', [...COUNTRY_RULE_PLATFORMS])
         .in('customer_country', EU_DESTINATIONS)
@@ -1405,7 +1507,7 @@ async function loadQuarterOrders(supabase: SupabaseClient, companyId: string, st
     fetchAllRows<QuarterOrder>(({ from, to }) =>
       supabase
         .from('webshop_orders')
-        .select('id, platform, row_type, parent_order_id, order_number, customer_country, customer_country_taxed, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, is_paid, paid_date, order_date, ships_nothing, ships_everything')
+        .select('id, platform, row_type, parent_order_id, order_number, customer_country, customer_country_taxed, currency, exchange_rate, vat_breakdown, total, total_tax, line_items, journal_entry_id, manually_booked_journal_entry_id, manually_booked_at, invoice_id, legacy_transaction_id, hidden_at, status, is_paid, paid_date, order_date, ships_nothing, ships_everything')
         .eq('company_id', companyId)
         .in('platform', [...COUNTRY_RULE_PLATFORMS])
         .in('customer_country', EU_DESTINATIONS)
@@ -1428,7 +1530,8 @@ export async function generateOssUnderlag(
 ): Promise<OssUnderlag> {
   const ref = { year, quarter }
   const { start, end } = ossQuarterBounds(year, quarter)
-  const { revenueAccounts, vatAccounts, accountCountries, salesChart, vatChart } = await loadOssAccounts(supabase, companyId)
+  const { revenueAccounts, vatAccounts, accountCountries, salesChart, vatChart, registeredAbroad } =
+    await loadOssAccounts(supabase, companyId)
   const accounts = Array.from(new Set([...revenueAccounts, ...vatAccounts])).sort()
 
   const [entries, quarterOrders] = await Promise.all([
@@ -1463,6 +1566,15 @@ export async function generateOssUnderlag(
   )
   const linkedEntryDates = await loadEntryDates(supabase, companyId, linkedIds)
 
+  const orderEntryIds = quarterOrders.map(linkedEntryId).filter((id): id is string => !!id)
+  const replacedBy =
+    registeredAbroad.size > 0 ? await loadReplacements(supabase, companyId, orderEntryIds) : new Map<string, string>()
+  const registrationCountries = await loadRegistrationCountries(
+    supabase,
+    registeredAbroad,
+    Array.from(new Set([...entryIds, ...orderEntryIds, ...replacedBy.values()])),
+  )
+
   const classification = classifyOssBookings({
     quarter: ref,
     revenueAccounts,
@@ -1474,6 +1586,8 @@ export async function generateOssUnderlag(
     linkedEntryDates,
     quarterOrders,
     releasedEntryIds: new Set(released.keys()),
+    registrationCountries,
+    replacedBy,
   })
 
   const needs = ossRateNeeds(classification, ref)

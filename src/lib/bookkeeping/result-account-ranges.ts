@@ -54,6 +54,21 @@ export function isBasResultAccount(account: string): boolean {
   return RESULT_ACCOUNT.test(account)
 }
 
+const INTERNAL_ACCOUNT = /^9\d{3}$/
+
+/**
+ * An account in BAS class 9, internredovisning: "utanför den formella
+ * kontoplanen" (bas.se, Kontoplanens uppbyggnad och användning). It is on
+ * neither the balansräkning nor the resultaträkning, so the books tie only
+ * while the class nets to zero.
+ */
+export function isBasInternalAccount(account: string): boolean {
+  return INTERNAL_ACCOUNT.test(account)
+}
+
+/** BAS 2999 OBS-konto: where an import puts class 9 amounts that are not kept in class 9. */
+export const OBS_ACCOUNT = '2999'
+
 const REVENUE_ACCOUNT = /^3\d{3}$/
 
 /** A resultatkonto for rörelsens intäkter, class 3, read on the first four digits. */
@@ -73,6 +88,22 @@ const PERSONNEL_COST_ACCOUNT = /^7[0-6]\d{2}$/
 /** A personalkostnad, 70xx löner to 76xx övriga personalkostnader: what a net salary payout is booked against. */
 export function isBasPersonnelCostAccount(account: string): boolean {
   return PERSONNEL_COST_ACCOUNT.test(account)
+}
+
+/** Outtagen vinstutdelning: the liability from a dividend's decision to its payout. */
+export const DIVIDEND_LIABILITY_ACCOUNT = '2898'
+
+/** Where a limited company and an owner settle up: what the owner owes it, and what it owes the owner for an utlägg. */
+export const OWNER_SETTLEMENT_ACCOUNT = '2893'
+const CLAIM_ACCOUNT = new RegExp(`^(?:15|16(?!30)|${OWNER_SETTLEMENT_ACCOUNT})`)
+
+/**
+ * Money to get back from somebody: a receivable (groups 15 and 16), or the
+ * account an owner settles up on. Not the skattekonto (1630), which a payment
+ * to it is booked on.
+ */
+export function isBasClaimAccount(account: string): boolean {
+  return CLAIM_ACCOUNT.test(account)
 }
 
 /**

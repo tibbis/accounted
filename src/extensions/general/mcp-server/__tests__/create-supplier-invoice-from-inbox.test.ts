@@ -301,6 +301,27 @@ describe('gnubok_create_supplier_invoice_from_inbox: execute', () => {
     expect(result.preview.total).toBe(1250)
   })
 
+  it('says what is due when the document deducts what was settled before, and registers the whole total', async () => {
+    const preview = async (totals: Record<string, unknown>) => {
+      const supabase = makeMock({
+        inbox: {
+          id: 'inbox-1',
+          status: 'received',
+          extracted_data: { ...baseExtracted, totals },
+          matched_supplier_id: 'supplier-1',
+          created_supplier_invoice_id: null,
+          document_id: 'doc-1',
+        },
+      })
+      const tool = tools.find((t) => t.name === 'gnubok_create_supplier_invoice_from_inbox')!
+      return ((await tool.execute({ inbox_item_id: 'inbox-1', dry_run: true }, 'company-1', 'user-1', supabase)) as { preview: Record<string, unknown> }).preview
+    }
+    const deducted = await preview({ ...baseExtracted.totals, prepaidAmount: 250 })
+    expect(deducted.total).toBe(1250)
+    expect(deducted.settled_before).toMatchObject({ amount: 250, amount_due: 1000 })
+    expect(await preview(baseExtracted.totals)).not.toHaveProperty('settled_before')
+  })
+
   it('derives vat_amount from summed line items, not the OCR totals block (regression: per-line VAT customization silently dropped VAT)', async () => {
     // Reported bug: totals.vat is an independent OCR-extracted field that was
     // never reconciled with lineItems. A stale/mis-extracted document total
@@ -1400,6 +1421,7 @@ describe('gnubok_create_supplier_invoice_from_inbox: exchange rate resolution', 
       currency: 'USD',
       invoiceDate: '2026-04-24',
       suppliedRate: null,
+      staged: true,
     })
     expect(result.preview.exchange_rate).toBe(9.51731)
     expect(result.preview.exchange_rate_source).toBe('riksbanken')
@@ -1424,6 +1446,7 @@ describe('gnubok_create_supplier_invoice_from_inbox: exchange rate resolution', 
       currency: 'USD',
       invoiceDate: '2026-04-24',
       suppliedRate: 9.6,
+      staged: true,
     })
     expect(result.preview.exchange_rate).toBe(9.6)
     expect(result.preview.exchange_rate_source).toBe('supplied')
@@ -2292,6 +2315,27 @@ describe('gnubok_create_supplier_invoice_from_inbox: a line is never given a gue
     }
     expect(result.staged).toBe(false)
     expect(result.preview.unaccounted_lines.map((l) => l.line_number)).toEqual([2])
+  })
+
+  it('tells lines of one name apart by what the supplier wrote about each', async () => {
+    const line = { description: 'Månadsavgift', quantity: 1, unitPrice: 500, lineTotal: 500, vatRate: 25, accountSuggestion: null }
+    const supabase = makeMock({
+      inbox: inbox({
+        ...aiExtracted,
+        lineItems: [
+          { ...line, itemDescription: 'Anknytning: 070-000 00 01' },
+          { ...line, itemDescription: 'Anknytning: 070-000 00 02' },
+        ],
+      }),
+      supplierRecord: { id: 'supplier-nodefault', default_expense_account: null },
+    })
+    const result = (await tool().execute({ inbox_item_id: 'inbox-noacc' }, 'company-1', 'user-1', supabase)) as {
+      preview: { unaccounted_lines: Array<Record<string, unknown>> }
+    }
+    expect(result.preview.unaccounted_lines).toEqual([
+      { line_number: 1, description: 'Månadsavgift', item_description: 'Anknytning: 070-000 00 01', line_total: 500 },
+      { line_number: 2, description: 'Månadsavgift', item_description: 'Anknytning: 070-000 00 02', line_total: 500 },
+    ])
   })
 
   it('refuses an override that is not a four-digit account instead of staging it', async () => {

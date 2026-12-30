@@ -20,7 +20,7 @@ vi.mock('@/lib/supabase/server', () => ({
   }),
 }))
 
-import { GET, HEAD, OPTIONS, PUT } from '../[...path]/route'
+import { GET, HEAD, maxDuration, OPTIONS, PUT } from '../[...path]/route'
 import { registerObservabilitySink, resetObservabilitySink } from '@/lib/observability/sink'
 
 beforeEach(() => {
@@ -171,6 +171,27 @@ describe('/api/storage/[...path] same-origin Storage proxy', () => {
       `${SUPABASE}/storage/v1/object/sign/documents/co-1/user-1/kvitto.pdf?token=${TOKEN}&download=`,
       `${SUPABASE}/storage/v1/object/sign/documents/co-1/user-1/kvitto.pdf?token=${TOKEN}&download=mars.pdf`,
     ])
+  })
+
+  // The assistant's links and the annual report's all go through here.
+  it.each([
+    ['kvitto.pdf', 'image/jpeg', 'inline', 'kvitto.jpg'],
+    ['kvitto.pdf', 'Image/JPEG; name="kvitto.pdf"', 'inline', 'kvitto.jpg'],
+    ['faktura.jpg', 'application/pdf', 'inline', 'faktura.pdf'],
+    ['avtal', 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'attachment', 'avtal.docx'],
+    // Stored as a type no extension is known for: the sender's own name.
+    ['avtal.docx', 'application/zip', 'attachment', 'avtal.docx'],
+    ['kvitto.pdf', null, 'attachment', 'kvitto.pdf'],
+  ])('hands out %s stored as %s: %s, named %s', async (storedName, mimeType, disposition, savedName) => {
+    fetchMock.mockImplementation(async () => upstreamResponse('bytes'))
+    documentLookup.mockResolvedValue(pdfRow(storedName, mimeType))
+    const nameOf = async (query: string) =>
+      (await GET(signedRequest(`sign/documents/co-1/user-1/1767_file${query}`))).headers.get('content-disposition')
+
+    expect(await nameOf('')).toBe(`${disposition}; filename="${savedName}"; filename*=UTF-8''${savedName}`)
+    expect(await nameOf('?download=')).toBe(`attachment; filename="${savedName}"; filename*=UTF-8''${savedName}`)
+    // A name the caller asks for is the caller's.
+    expect(await nameOf('?download=mars.pdf')).toContain('filename="mars.pdf"')
   })
 
   it('serves a document whose stored type is active content as an opaque attachment', async () => {
@@ -460,6 +481,24 @@ describe('/api/storage/[...path] same-origin Storage proxy', () => {
     expect(response.status).toBe(502)
     const body = (await response.json()) as { error: { code: string } }
     expect(body.error.code).toBe('STORAGE_PROXY_UPSTREAM_UNAVAILABLE')
+  })
+
+  it('says that Storage does not answer, before its own time is up', async () => {
+    vi.useFakeTimers()
+    try {
+      fetchMock.mockImplementation((_url: string, init: RequestInit) => new Promise((_resolve, reject) => {
+        init.signal?.addEventListener('abort', () => reject(init.signal!.reason))
+      }))
+      const answer = GET(signedRequest('sign/documents/co-1/a.pdf'))
+
+      await vi.advanceTimersByTimeAsync((maxDuration - 1) * 1000)
+
+      const response = await answer
+      expect(response.status).toBe(502)
+      expect(((await response.json()) as { error: { code: string } }).error.code).toBe('STORAGE_PROXY_UPSTREAM_UNAVAILABLE')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('answers CORS preflight: any origin, the Authorization header allowed, never credentials', async () => {

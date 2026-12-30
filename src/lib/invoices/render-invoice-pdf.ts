@@ -15,7 +15,10 @@
  *      path for the bank-app code, each with a quiet zone of 4 modules;
  *   4. the invoice's project row (lib/invoices/pdf-project.ts), when the
  *      company prints it;
- *   5. renderToBuffer(InvoicePDF(...)), and once more when a long fine
+ *   5. the buyers who share the skattereduktion, each with their kronor;
+ *   6. what the customer paid, for an invoice that says so
+ *      (lib/invoices/paid-by-customer.ts);
+ *   7. renderToBuffer(InvoicePDF(...)), and once more when a long fine
  *      print pushed the payment area off the page the summary ends on (see
  *      renderInvoiceDocument).
  */
@@ -28,7 +31,9 @@ import {
 } from '@/lib/invoices/payment-qr'
 import { BANK_PAYMENT_QR_QUIET_ZONE, bankPaymentQrSymbol } from '@/lib/invoices/bank-payment-qr'
 import { invoiceRequiresPaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
+import { withPaymentOre } from '@/lib/invoices/paid-by-customer'
 import { resolveInvoicePdfProject } from '@/lib/invoices/pdf-project'
+import { shownDeductionBuyers, withDeductionBuyers } from '@/lib/invoices/deduction-buyers-stored'
 import { createLogger } from '@/lib/logger'
 import type { CompanySettings, Customer, InvoiceItem, InvoicePaymentAccount } from '@/types'
 
@@ -40,7 +45,9 @@ const PAYMENT_QR_PNG_WIDTH_PX = 300
 export interface RenderInvoicePdfInput {
   /**
    * The caller's client, for the reads the page needs beyond the rows it
-   * passes: the project's name from the dimension register.
+   * passes: the project's name from the dimension register, the buyers who
+   * share the skattereduktion, which no caller's column list names, and the
+   * öre the customer paid beside `paid_amount`, from the payments' verifikat.
    */
   supabase: SupabaseClient
   /**
@@ -154,8 +161,17 @@ export async function renderInvoicePdfBuffer(input: RenderInvoicePdfInput): Prom
   const lang = input.language ?? customer?.language ?? 'sv'
   const paymentQr = resolveInvoicePaymentQr({ invoice, company, customer, lang })
   const project = await resolveInvoicePdfProject(input.supabase, input.companyId, invoice, company)
+  // A caller that passes the rows itself (the preview of a draft that is not
+  // stored) decides them, null included.
+  const deductionBuyerRows =
+    invoice.deduction_buyer_rows !== undefined
+      ? invoice.deduction_buyer_rows
+      : shownDeductionBuyers(await withDeductionBuyers(input.supabase, input.companyId, invoice), input.items)
   const { buffer } = await renderInvoiceDocument({
-    invoice,
+    invoice: {
+      ...(await withPaymentOre(input.supabase, input.companyId, invoice)),
+      deduction_buyer_rows: deductionBuyerRows,
+    },
     customer,
     items: input.items,
     company,

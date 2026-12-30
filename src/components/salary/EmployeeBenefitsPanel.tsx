@@ -10,18 +10,23 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
+  DialogFailure,
   DialogFooter,
   DialogHeader,
   DialogTitle,
+  useDialogFailure,
 } from '@/components/ui/dialog'
+import { AttnLine } from '@/components/ui/attn-line'
 import { DetailSection } from '@/components/ui/detail-section'
 import { HelpPopover } from '@/components/ui/help-popover'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { LoadError } from '@/components/ui/empty-state'
 import { useToast } from '@/components/ui/use-toast'
 import { formatCurrency, formatDate } from '@/lib/utils'
+import { answerOf } from '@/lib/browser/answer'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { todayIsoStockholm } from '@/lib/dates/iso'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 
 type BenefitType = 'bike' | 'car' | 'meals' | 'housing' | 'wellness' | 'other'
 
@@ -51,10 +56,11 @@ const BENEFIT_LABELS: Record<BenefitType, string> = {
 // values, the hairline underline darkening on hover (same idiom as the
 // invoice detail rows).
 const ROW_ACTION_CLASS =
-  'text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground hover:decoration-foreground disabled:opacity-50'
+  'text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-[3px] transition-colors duration-150 hover:text-foreground hover:decoration-foreground disabled:opacity-50'
 
 export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: string; canWrite: boolean }) {
   const t = useTranslations('salary_employee')
+  const tCommon = useTranslations('common')
   const { toast } = useToast()
   const [benefits, setBenefits] = useState<EmployeeBenefit[]>([])
   const [loading, setLoading] = useState(true)
@@ -63,6 +69,9 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
   const [loadFailed, setLoadFailed] = useState(false)
   const [adding, setAdding] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  // A row action that failed says so under its row (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
+  const [addFailure, setAddFailure] = useDialogFailure(adding)
 
   const [type, setType] = useState<BenefitType>('bike')
   const [description, setDescription] = useState('')
@@ -73,12 +82,9 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
 
   async function load() {
     setLoading(true)
-    const res = await fetch(`/api/salary/employees/${employeeId}/benefits`).catch(() => null) // unreachable: loadFailed
-    if (res?.ok) {
-      const { data } = await res.json()
-      setBenefits(data || [])
-    }
-    setLoadFailed(!res?.ok)
+    const { ok, result } = await answerOf<{ data: EmployeeBenefit[] }>(fetch(`/api/salary/employees/${employeeId}/benefits`))
+    if (ok) setBenefits(result.data ?? [])
+    setLoadFailed(!ok)
     setLoading(false)
   }
 
@@ -99,6 +105,7 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
 
   async function handleAdd() {
     setSubmitting(true)
+    setAddFailure(null)
     const body: Record<string, unknown> = {
       benefit_type: type,
       description: description || BENEFIT_LABELS[type],
@@ -111,28 +118,30 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
       body.monthly_value = parseFloat(monthlyValue) || 0
     }
 
-    const res = await fetch(`/api/salary/employees/${employeeId}/benefits`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    })
+    const { ok, status, result, lost } = await answerOf(
+      fetch(`/api/salary/employees/${employeeId}/benefits`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      }),
+    )
 
-    if (res.ok) {
+    if (ok) {
       toast({ title: t('benefits_added') })
       reset()
       await load()
+    } else if (lost) {
+      // It may be saved, and a second one is taxed twice: the list, read again, says which.
+      setAddFailure(tCommon('save_no_answer'))
+      void load()
     } else {
-      const result = await res.json()
-      toast({
-        title: t('benefits_save_failed'),
-        description: getErrorMessage(result, { statusCode: res.status }),
-        variant: 'destructive',
-      })
+      setAddFailure(`${t('benefits_save_failed')}: ${getErrorMessage(result, { statusCode: status })}`)
     }
     setSubmitting(false)
   }
 
   async function handleDelete(id: string) {
+    clearRowFailure()
     const res = await fetch(`/api/salary/employees/${employeeId}/benefits/${id}`, { method: 'DELETE' })
     if (res.ok) {
       // A benefit that a payslip line already derives from is kept and
@@ -147,7 +156,7 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
       }
       await load()
     } else {
-      toast({ title: t('benefits_remove_failed'), variant: 'destructive' })
+      failRow(id, t('benefits_remove_failed'))
     }
   }
 
@@ -168,6 +177,9 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
         ) : undefined
       }
     >
+      {loadFailed && !loading && benefits.length > 0 && (
+        <AttnLine action={{ label: tCommon('retry'), onClick: () => void load() }}>{tCommon('refresh_failed')}</AttnLine>
+      )}
       {loading ? (
         <LateReveal className="space-y-3">
           <Skeleton className="h-4 w-full" />
@@ -178,7 +190,7 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
       ) : benefits.length === 0 ? (
         <p className="text-sm text-muted-foreground">{t('benefits_empty')}</p>
       ) : (
-        <ul className="divide-y divide-border text-sm">
+        <ul className="divide-y-hairline text-sm">
           {benefits.map((b) => {
             const typeLabel = t(`benefits_type_${b.benefit_type}`)
             // The description defaults to the Swedish type label when left
@@ -207,6 +219,7 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
                     {t('benefits_remove')}
                   </button>
                 )}
+                <RowFailure className="basis-full">{failureFor(b.id)}</RowFailure>
               </li>
             )
           })}
@@ -304,7 +317,8 @@ export function EmployeeBenefitsPanel({ employeeId, canWrite }: { employeeId: st
           </div>
 
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={reset} disabled={submitting}>{t('form_cancel')}</Button>
+            {addFailure && <DialogFailure>{addFailure}</DialogFailure>}
+            <Button type="button" variant="ghost" onClick={reset} disabled={submitting}>{t('form_cancel')}</Button>
             <Button type="button" onClick={handleAdd} loading={submitting}>
               {t('form_save')}
             </Button>

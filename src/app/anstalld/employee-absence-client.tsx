@@ -13,6 +13,7 @@ import { SourceCodeFooter } from '@/components/branding/SourceCodeFooter'
 import { useAbsenceTypeLabel } from '@/components/salary/absence-type-label'
 import type { NamedPayInputReportRow, ReportablePayType } from '@/lib/salary/pay-input-reports'
 import type { OwnPayslip } from '@/lib/salary/payslips/own-payslips'
+import type { PremiumRule } from '@/lib/salary/shift-premium-engine'
 import { signOutAndNavigate } from '@/lib/auth/session-client'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { INBOX_UPLOAD_ACCEPT } from '@/lib/documents/upload-types'
@@ -137,6 +138,8 @@ export function EmployeeAbsenceClient() {
   const [backFrom, setBackFrom] = useState<string[]>([])
   const [busy, setBusy] = useState(false)
   const [worked, setWorked] = useState<WorkedReport[]>([])
+  /** The OB and overtime rules that pay the person: the week of worked time asks when a break was on the days they depend on it. */
+  const [premiumRules, setPremiumRules] = useState<PremiumRule[]>([])
   const [payInputs, setPayInputs] = useState<PayInputReportsState | null>(null)
   /** Null when they could not be read: the screen then says so. */
   const [payslips, setPayslips] = useState<OwnPayslip[] | null>([])
@@ -203,7 +206,7 @@ export function EmployeeAbsenceClient() {
     }
     const [absenceBody, workedBody, payBody, payslipBody, receiptRows] = await Promise.all([
       read<{ data: AbsenceReport[] }>('absence-requests'),
-      read<{ data: WorkedReport[] }>('worked-hours'),
+      read<{ data: WorkedReport[]; premium_rules: PremiumRule[] }>('worked-hours'),
       read<{ data: NamedPayInputReportRow[]; pay_types: ReportablePayType[] }>('pay-input-reports'),
       read<{ data: OwnPayslip[] }>('payslips'),
       // No answer: the receipts already on the page stay as they are.
@@ -213,6 +216,7 @@ export function EmployeeAbsenceClient() {
     setAbsence(absenceBody?.data ?? [])
     setAbsenceFailed(employed && absenceBody === null)
     setWorked(workedBody?.data ?? [])
+    setPremiumRules(workedBody?.premium_rules ?? [])
     setPayInputs(payBody ? { reports: payBody.data, payTypes: payBody.pay_types, failed: false } : { reports: [], payTypes: [], failed: true })
     setPayslips(payslipBody?.data ?? null)
     // The receipts as they were read, unless the page changed one meanwhile: the next read has those.
@@ -696,7 +700,7 @@ export function EmployeeAbsenceClient() {
           )}
           {!employed && !offersReceipts && <PhoneNotice>{t('expenses_closed', { company })}</PhoneNotice>}
 
-          <h2 className="mt-7 border-b-hairline pb-2 text-sm text-muted-foreground">{t('list_title')}</h2>
+          <h2 className="mt-7 border-b-hairline pb-2 text-xs text-muted-foreground font-medium">{t('list_title')}</h2>
           {sent.length === 0 ? (
             <div className={cn('py-3', PHONE_LEAD)}>{t('list_empty')}</div>
           ) : (
@@ -733,7 +737,7 @@ export function EmployeeAbsenceClient() {
               </Button>
               <button
                 type="button"
-                className="min-h-11 text-sm text-muted-foreground underline decoration-foreground/25 underline-offset-4"
+                className="min-h-11 text-sm text-muted-foreground underline decoration-foreground/25 underline-offset-[3px]"
                 onClick={() => files.current?.click()}
               >
                 {t('action_receipt_file')}
@@ -853,6 +857,7 @@ export function EmployeeAbsenceClient() {
             company={company}
             today={today}
             reports={worked}
+            premiumRules={premiumRules}
             away={awayDays}
             prefill={!absenceFailed}
             monday={screen.monday}

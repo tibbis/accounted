@@ -190,7 +190,7 @@ beforeEach(() => {
 
 describe('creditNoteRefusal', () => {
   it('refuses a credit note: crediting it would reverse the same sale twice', () => {
-    expect(creditNoteRefusal({ status: 'sent', total: -1250, document_type: 'invoice', credited_invoice_id: 'x', invoice_number: 'KR-1' }))
+    expect(creditNoteRefusal({ status: 'sent', vat_treatment: 'standard_25', total: -1250, document_type: 'invoice', credited_invoice_id: 'x', invoice_number: 'KR-1' }))
       .toEqual({ code: 'INVOICE_CREDIT_NOT_INVOICE', details: { reason: 'credit_note' } })
   })
 
@@ -200,7 +200,7 @@ describe('creditNoteRefusal', () => {
       // What an import at a system change wrote: the credit sign on the
       // header, no credited_invoice_id, and before the importer's fix an
       // open-looking status such as 'paid'.
-      expect(creditNoteRefusal({ status: status as never, total: -9556, document_type: 'invoice', credited_invoice_id: null, invoice_number: '344' }))
+      expect(creditNoteRefusal({ status: status as never, vat_treatment: 'standard_25', total: -9556, document_type: 'invoice', credited_invoice_id: null, invoice_number: '344' }))
         .toEqual({ code: 'INVOICE_CREDIT_NOT_INVOICE', details: { reason: 'credit_note' } })
     },
   )
@@ -218,15 +218,16 @@ describe('creditNoteRefusal', () => {
 
   it('takes a sent, paid or overdue invoice', () => {
     for (const status of ['sent', 'paid', 'overdue']) {
-      expect(creditNoteRefusal({ status: status as never, total: 1250, invoice_number: 'F-1' })).toBeNull()
+      expect(creditNoteRefusal({ status: status as never, vat_treatment: 'standard_25', total: 1250, invoice_number: 'F-1' })).toBeNull()
     }
     // A zero total is not a credit note.
-    expect(creditNoteRefusal({ status: 'sent', total: 0, invoice_number: 'F-1' })).toBeNull()
+    expect(creditNoteRefusal({ status: 'sent', vat_treatment: 'standard_25', total: 0, invoice_number: 'F-1' })).toBeNull()
   })
 
   it('refuses an imported invoice with a row at a foreign VAT rate: its credit note cannot be booked', () => {
     const oss = {
       status: 'paid' as const,
+      vat_treatment: 'standard_25' as const,
       total: 119,
       invoice_number: 'F-1',
       items: [
@@ -235,6 +236,8 @@ describe('creditNoteRefusal', () => {
       ],
     }
     expect(creditNoteRefusal(oss)).toEqual({ code: 'INVOICE_BOOKING_FOREIGN_VAT_RATE', details: { vat_rate: 19 } })
+    // Under a VAT registration in that country the rate is its own, and the credit note books it back.
+    expect(creditNoteRefusal({ ...oss, vat_treatment: 'foreign_registration' })).toBeNull()
     // Swedish rates, 0 % included, are credited as before.
     expect(creditNoteRefusal({ ...oss, items: [{ line_type: 'product', vat_rate: 25 }, { line_type: 'product', vat_rate: 0 }] })).toBeNull()
   })
@@ -431,9 +434,9 @@ describe('creditInvoice', () => {
         code: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
         details: { invoiceDate: '2027-01-07' },
         messageSv:
-          'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+          'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
         messageEn:
-          'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
+          'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
       })
       expect(mocks.checkPeriodLock).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, '2027-01-07')
       expect(calls.filter((c) => c.method === 'insert' || c.method === 'update')).toEqual([])
@@ -565,7 +568,7 @@ describe('creditInvoice', () => {
   })
 
   it('dry run: the would-be credit note, nothing written, no personnummer ciphertext', async () => {
-    const withPn = { ...ORIGINAL, deduction_personnummer_encrypted: 'cipher', deduction_personnummer_last4: '1234' }
+    const withPn = { ...ORIGINAL, deduction_personnummer_encrypted: 'cipher', deduction_personnummer_last4: '1234', deduction_buyers: [{ personnummer_encrypted: 'cipher' }] }
     const { supabase, calls } = setup(withPn)
 
     const result = await creditInvoice(ctx(supabase), ORIGINAL_ID, {}, { dryRun: true })
@@ -579,7 +582,7 @@ describe('creditInvoice', () => {
       would_create_journal_entry: true,
       items: [expect.objectContaining({ deduction_type: 'rot', revenue_account: '3041' })],
     })
-    expect(result.preview).not.toHaveProperty('deduction_personnummer_encrypted')
+    expect(JSON.stringify(result.preview)).not.toContain('cipher')
     expect(calls.filter((c) => c.method === 'insert' || c.method === 'update')).toEqual([])
   })
 })
@@ -873,9 +876,9 @@ describe('issueCreditNoteDraft on a date no open fiscal year covers', () => {
       code: 'INVOICE_BOOK_NO_FISCAL_PERIOD',
       details: { invoiceDate: '2027-01-07' },
       messageSv:
-        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+        'Det finns inget räkenskapsår som täcker fakturadatumet 2027-01-07. Skapa räkenskapsåret under Inställningar → Bokföring och skatt → Räkenskapsår och försök igen. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
       messageEn:
-        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
+        'No fiscal year covers the invoice date 2027-01-07. Create the fiscal year under Settings → Bookkeeping and tax → Fiscal years and try again. If the company\'s first fiscal year is shorter than twelve months, you can extend it there instead, to at most 18 months.',
       journalEntryId: null,
     })
     expect(mocks.checkPeriodLock).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, '2027-01-07')

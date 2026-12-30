@@ -7,6 +7,7 @@ import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
 import { useSearchParams } from 'next/navigation'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Skeleton, LateReveal } from '@/components/ui/skeleton'
@@ -31,7 +32,7 @@ import type { SignoffBankBalance, SignoffWarning } from '@/lib/reconciliation/si
 import { ReconciliationUnderlag } from './ReconciliationUnderlag'
 import { MatcherPreview, type MatcherMatch } from './MatcherPreview'
 import { ReconciliationSummary } from './ReconciliationSummary'
-import { lacksSkatteverketSaldo, sidesAgree, skatteverketNotConnected } from './verdict'
+import { bankBalanceUnread, lacksSkatteverketSaldo, sidesAgree, skatteverketNotConnected, takesStatementBalance } from './verdict'
 import { PairRow, PairsHead } from './ReconciliationPairs'
 import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { todayIsoStockholm } from '@/lib/dates/iso'
@@ -115,6 +116,9 @@ interface AccountOverviewProps {
   primarySlot?: HTMLElement | null
 }
 
+/** The failure key of the account-wide actions, said under the actions row. */
+const ACTIONS_ROW = '__actions__'
+
 export function AccountOverview({ account, otherBankAccounts = [], window, onChanged, onMatchManually, headerSlot = null, primarySlot = null }: AccountOverviewProps) {
   const t = useTranslations('reconciliation')
   const tCommon = useTranslations('common')
@@ -128,6 +132,8 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   const [items, setItems] = useState<ItemsPayload | null>(null)
   const [loadError, setLoadError] = useState(false)
   const [busy, setBusy] = useState<string | null>(null)
+  // A row's own action that failed says so under that row (RowFailure); account-wide ones under the actions row.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   // Every action here writes (match, book, sign off, reopen): locked while one runs, and for a read-only member.
   const { canWrite } = useViewerLock()
   const locked = busy !== null || !canWrite
@@ -145,6 +151,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   // only when asked for. Null until read; a refresh reads them again.
   const [beforeOpen, setBeforeOpen] = useState(false)
   const [beforeItems, setBeforeItems] = useState<ReconciliationItem[] | null>(null)
+  const [beforeUnread, setBeforeUnread] = useState(false)
   const searchParams = useSearchParams()
   const autorunRequested = searchParams.get('autorun') === '1'
   const autorunDone = useRef(false)
@@ -157,24 +164,35 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   const transactionsHref = accountTransactionsHref(account)
   const base =`/api/reconciliation/accounts/${encodeURIComponent(account.account_key)}`
 
+  // Only the newest read may land, and a failed one keeps the figures of its
+  // own period only: another period's would stand, verdict and all, under the
+  // dates now chosen.
+  const loadGen = useRef(0)
+  const shownPeriod = useRef<string | null>(null)
   const load = useCallback(async () => {
+    const gen = ++loadGen.current
+    const qs = new URLSearchParams({ date_from: window.from, date_to: window.to })
+    const period = qs.toString()
     try {
-      const qs = new URLSearchParams({ date_from: window.from, date_to: window.to })
       const [statusRes, itemsRes] = await Promise.all([
-        fetch(`${base}?${qs.toString()}`),
-        fetch(`${base}/items?limit=${ITEMS_LIMIT}&${qs.toString()}`),
+        fetch(`${base}?${period}`),
+        fetch(`${base}/items?limit=${ITEMS_LIMIT}&${period}`),
       ])
+      if (!statusRes.ok || !itemsRes.ok) throw new Error(`account ${statusRes.status}, items ${itemsRes.status}`)
+      const [statusJson, itemsJson] = await Promise.all([statusRes.json(), itemsRes.json()])
+      if (gen !== loadGen.current) return
+      shownPeriod.current = period
       setLoadError(false)
-      if (!statusRes.ok || !itemsRes.ok) {
-        setLoadError(true)
-        return
-      }
-      const statusJson = await statusRes.json()
-      const itemsJson = await itemsRes.json()
       setStatus(statusJson.data as ReconciliationStatus)
       setItems(itemsJson.data as ItemsPayload)
       setBeforeItems(null)
+      setBeforeUnread(false)
     } catch {
+      if (gen !== loadGen.current) return
+      if (shownPeriod.current !== period) {
+        setStatus(null)
+        setItems(null)
+      }
       setLoadError(true)
     }
   }, [base, window.from, window.to])
@@ -202,10 +220,16 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
       })
       try {
         const res = await fetch(`${base}/items?${qs.toString()}`)
-        const json = res.ok ? await res.json() : null
-        if (!cancelled) setBeforeItems(((json?.data?.items ?? []) as ReconciliationItem[]))
+        if (!res.ok) throw new Error(`before_history ${res.status}`)
+        const json = await res.json()
+        if (cancelled) return
+        setBeforeItems((json.data?.items ?? []) as ReconciliationItem[])
+        setBeforeUnread(false)
       } catch {
-        if (!cancelled) setBeforeItems([])
+        if (cancelled) return
+        // Closed again under the notice: an open, empty list would say there are none.
+        setBeforeOpen(false)
+        setBeforeUnread(true)
       }
     })()
     return () => {
@@ -235,7 +259,11 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
 
   // ---- writes -------------------------------------------------------------
 
-  async function postJson(url: string, body: unknown, method: 'POST' | 'DELETE' = 'POST') {
+  // A row's own action passes its row key: a failure is said under that row
+  // (RowFailure); the account-wide actions (the actions row, Öppna igen in
+  // the top bar, the matcher's apply) say theirs under the actions row.
+  async function postJson(url: string, body: unknown, method: 'POST' | 'DELETE' = 'POST', rowKey?: string) {
+    if (!rowKey) clearRowFailure()
     const res = await fetch(url, {
       method,
       headers: body === undefined ? undefined : { 'Content-Type': 'application/json' },
@@ -243,11 +271,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
     })
     const json = await res.json().catch(() => ({}))
     if (!res.ok) {
-      toast({
-        title: t('toast_failed'),
-        description: getUserErrorMessage(json, { statusCode: res.status }),
-        variant: 'destructive',
-      })
+      failRow(rowKey ?? ACTIONS_ROW, `${t('toast_failed')}: ${getUserErrorMessage(json, { statusCode: res.status })}`)
       return null
     }
     return json.data as Record<string, unknown>
@@ -274,6 +298,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
 
   async function matchOne(item: ReconciliationItem) {
     if (!item.proposal) return
+    clearRowFailure()
     setBusy(item.item_id)
     try {
       // A set proposal (#2293) links the row to every verifikat in it (1:N,
@@ -284,11 +309,11 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
       const data = await postJson(`${base}/links`, {
         // A combined skattekonto proposal links every row of its group at once.
         pairs: [{ external_ids: item.proposal.external_ids ?? [item.item_id], journal_entry_ids: journalEntryIds }],
-      })
+      }, 'POST', item.item_id)
       if (data) {
         const skipped = data.skipped as Array<{ message: string }>
         if (skipped.length > 0) {
-          toast({ title: t('toast_failed'), description: skipped[0].message, variant: 'destructive' })
+          failRow(item.item_id, `${t('toast_failed')}: ${skipped[0].message}`)
         } else {
           toast({ title: t('toast_matched', { applied: (data.applied as unknown[] | undefined)?.length ?? 1 }) })
         }
@@ -300,12 +325,13 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   }
 
   async function unmatchOne(item: ReconciliationItem) {
+    clearRowFailure()
     setBusy(item.item_id)
     try {
       // A verifikat linked to other verifikat is undone by its settlement id;
       // a bank or skattekonto row by its own id.
       const linkId = item.settlement?.settlement_id ?? item.item_id
-      const data = await postJson(`${base}/links/${linkId}`, undefined, 'DELETE')
+      const data = await postJson(`${base}/links/${linkId}`, undefined, 'DELETE', item.item_id)
       if (data) {
         toast({ title: t('toast_unmatched') })
         await refresh()
@@ -316,9 +342,10 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   }
 
   async function setIgnored(item: ReconciliationItem, ignored: boolean) {
+    clearRowFailure()
     setBusy(item.item_id)
     try {
-      const data = await postJson(`${base}/items/${item.item_id}/ignore`, { ignored })
+      const data = await postJson(`${base}/items/${item.item_id}/ignore`, { ignored }, 'POST', item.item_id)
       if (data) {
         toast({ title: ignored ? t('toast_ignored') : t('toast_unignored') })
         await refresh()
@@ -477,9 +504,10 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   }
 
   async function markOpeningBalance(item: ReconciliationItem) {
+    clearRowFailure()
     setBusy(item.item_id)
     try {
-      const data = await postJson('/api/reconciliation/bank/mark-opening-balance', { journal_entry_id: item.item_id })
+      const data = await postJson('/api/reconciliation/bank/mark-opening-balance', { journal_entry_id: item.item_id }, 'POST', item.item_id)
       if (data !== null) {
         toast({ title: t('toast_marked_ib') })
         await refresh()
@@ -490,6 +518,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   }
 
   async function moveToAccount(item: ReconciliationItem, target: ReconciliationAccount) {
+    clearRowFailure()
     setBusy(item.item_id)
     try {
       const res = await fetch(`/api/transactions/${item.item_id}/cash-account`, {
@@ -499,7 +528,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
       })
       const json = await res.json().catch(() => ({}))
       if (!res.ok) {
-        toast({ title: t('toast_failed'), description: getUserErrorMessage(json, { statusCode: res.status }), variant: 'destructive' })
+        failRow(item.item_id, `${t('toast_failed')}: ${getUserErrorMessage(json, { statusCode: res.status })}`)
         return
       }
       toast({ title: t('toast_moved', { account: `${target.name} (${target.account_number})` }) })
@@ -690,6 +719,9 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
   const balanceCheck =
     !isSkv && !isManual ? ((status.bank as { balance_check?: BankBalanceCheck | null } | null)?.balance_check ?? null) : null
   const balanceDiffers = balanceCheck !== null && Math.abs(balanceCheck.difference) >= 0.005
+  // The comparison could not be read: nothing is known about the balance, so
+  // the page neither says it agrees nor stays silent about it.
+  const balanceUnread = bankBalanceUnread(status)
   const balanceParts =
     balanceCheck && balanceDiffers
       ? [
@@ -766,7 +798,9 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
             ? t('v2_verdict_ok_manual')
             : balanceDiffers
               ? t('v2_verdict_ok_bank_balance_differs')
-              : t('v2_verdict_ok_bank')
+              : balanceUnread
+                ? t('v2_verdict_ok_bank_movements')
+                : t('v2_verdict_ok_bank')
         : explained.length > 0
           ? t('v2_verdict_diff', { explanations: explained.join(', ') })
           : null
@@ -811,12 +845,20 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
             </div>
           ))}
         </div>
-        <p className={cn('text-[13px]', status.is_reconciled && !balanceDiffers ? 'text-success' : 'text-muted-foreground')} data-ph-mask>
+        <p className={cn('text-[13px]', status.is_reconciled && !balanceDiffers && !balanceUnread ? 'text-success' : 'text-muted-foreground')} data-ph-mask>
           {verdict}
           <button type="button" onClick={() => setBridgeOpen((v) => !v)} className={cn(QUIET_LINK_CLASS, verdict && 'ml-3', 'text-xs')}>
             {bridgeOpen ? t('v2_hide_bridge') : t('v2_show_bridge')}
           </button>
         </p>
+        {balanceUnread && (
+          <p className="text-xs text-muted-foreground">
+            {t('balance_check_unread')}{' '}
+            <button type="button" onClick={() => void load()} className={QUIET_LINK_CLASS}>
+              {tCommon('retry')}
+            </button>
+          </p>
+        )}
         {balanceCheck && (
           <div className="space-y-1 text-xs text-muted-foreground" data-ph-mask>
             <p>
@@ -889,9 +931,10 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
           verifikat already covers, with the way to link them. One line: the
           why behind the "?". A skattekonto without a saldo has nothing to be
           stale: the verdict already says why there is none (crm#1701). */}
-      {loadError ? (
-        // A failed refresh keeps the rows and takes the one notice slot.
-        <AttnLine action={{ label: tCommon('retry'), onClick: () => void load() }}>{tCommon('refresh_failed')}</AttnLine>
+      {loadError || beforeUnread ? (
+        // A failed refresh keeps the rows and takes the one notice slot. Trying
+        // again asks for what failed: the account, else the earlier verifikat.
+        <AttnLine action={{ label: tCommon('retry'), onClick: () => (loadError ? void load() : setBeforeOpen(true)) }}>{tCommon('refresh_failed')}</AttnLine>
       ) : status.stale && !lacksSkatteverketSaldo(status) ? (
         <AttnLine>{t('stale_line', { source: sourceLabel })}</AttnLine>
       ) : isSkv && status.skattekonto?.covered ? (
@@ -1010,6 +1053,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
           </span>
         )}
       </div>
+      <RowFailure className="-mt-4">{failureFor(ACTIONS_ROW)}</RowFailure>
 
         </div>
       </div>
@@ -1051,10 +1095,10 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
                   })
                 return (
                   <Fragment key={bucket}>
-                    <tr className="bg-muted/30">
+                    <tr>
                       <td
                         colSpan={7}
-                        className="px-0 py-2 text-xs font-semibold text-muted-foreground"
+                        className="border-b-hairline px-0 pt-4 pb-1 text-xs font-medium text-muted-foreground"
                       >
                         <span className="flex items-center gap-3">
                           <span>
@@ -1067,7 +1111,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
                             <button
                               type="button"
                               onClick={toggle}
-                              className="normal-case tracking-normal text-xs font-normal text-muted-foreground underline decoration-foreground/25 underline-offset-4 hover:text-foreground"
+                              className="normal-case tracking-normal text-xs font-normal text-muted-foreground underline decoration-foreground/25 underline-offset-[3px] hover:text-foreground"
                             >
                               {folded ? t('show_all', { count: rows.length }) : t('hide')}
                             </button>
@@ -1080,7 +1124,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
                               type="button"
                               onClick={() => onMatchManually()}
                               disabled={locked}
-                              className="normal-case tracking-normal text-xs font-normal text-muted-foreground underline decoration-foreground/25 underline-offset-4 hover:text-foreground"
+                              className="normal-case tracking-normal text-xs font-normal text-muted-foreground underline decoration-foreground/25 underline-offset-[3px] hover:text-foreground"
                             >
                               {t('action_settle_ledger')}
                             </button>
@@ -1107,6 +1151,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
                           onMarkIb={!isSkv && item.side === 'ledger' && (item.bucket === 'unmatched_ledger' || item.bucket === 'before_history') && item.ib_eligible ? () => void markOpeningBalance(item) : undefined}
                           moveTargets={!isSkv && item.item_type === 'transaction' && item.bucket === 'unmatched_external' ? otherBankAccounts : []}
                           onMove={(target) => void moveToAccount(item, target)}
+                          failure={failureFor(item.item_id)}
                         />
                       ))}
                   </Fragment>
@@ -1198,7 +1243,7 @@ export function AccountOverview({ account, otherBankAccounts = [], window, onCha
         unexplained={status.unexplained_difference}
         currency={currency}
         askExternalBalance={isManual && !specification}
-        askStatementBalance={!isSkv && !isManual && account.source.type !== 'psd2'}
+        askStatementBalance={takesStatementBalance(status, account.source.type)}
         ledgerBalance={status.ledger_balance}
         onPreview={previewSignoff}
         onSubmit={submitSignoff}

@@ -24,19 +24,24 @@ vi.mock('react', async (importOriginal) => ({
 }))
 
 const SERVICE_CLIENT = vi.hoisted(() => ({ role: 'service' }))
-const request = vi.hoisted(() => ({ supabase: null as unknown, role: 'owner', settings: {} as Record<string, unknown> }))
+const request = vi.hoisted(() => ({ supabase: null as unknown, role: 'owner', settings: {} as Record<string, unknown> | null }))
 const reads = vi.hoisted(() => ({
   readAiConnection: vi.fn(),
   readFirstTaskClient: vi.fn(),
   hasSkatteverketOmbudReadAccess: vi.fn(),
   listSupplierInvoiceAttestsDue: vi.fn(async () => []),
   listDocumentsToSign: vi.fn(async () => []),
+  listReturnsToSign: vi.fn(async (): Promise<unknown[]> => []),
   questionsEnabled: vi.fn(() => false),
   nextStepEnabled: vi.fn(() => false),
   decisionInboxEnabled: vi.fn(() => false),
+  overviewEnabled: vi.fn(() => false),
+  hemBlockNodes: vi.fn((ids: readonly string[]) => Object.fromEntries(ids.map((id) => [id, `block ${id}`]))),
+  startHemBlockReads: vi.fn(),
   loadAiClientsBoundTo: vi.fn(),
   readAgentPreparation: vi.fn(),
   countPreparedBankRows: vi.fn(),
+  readMoveReceipt: vi.fn(),
 }))
 
 vi.mock('../request-context', () => ({
@@ -52,6 +57,8 @@ vi.mock('@/lib/onboarding/ai-clients.server', () => ({
 }))
 vi.mock('@/lib/env/hem-next-step-switch', () => ({ isHemNextStepEnabled: reads.nextStepEnabled }))
 vi.mock('@/lib/env/att-gora-list-switch', () => ({ isDecisionInboxEnabled: reads.decisionInboxEnabled }))
+vi.mock('@/lib/env/hem-overview-switch', () => ({ isHemOverviewEnabled: reads.overviewEnabled }))
+vi.mock('../hem-blocks', () => ({ hemBlockNodes: reads.hemBlockNodes, startHemBlockReads: reads.startHemBlockReads }))
 vi.mock('@/lib/worklist/agent-preparation', () => ({
   readAgentPreparation: reads.readAgentPreparation,
   countPreparedBankRows: reads.countPreparedBankRows,
@@ -71,8 +78,10 @@ vi.mock('@/lib/worklist', () => {
     listDocumentsToSign: reads.listDocumentsToSign,
     listExpensePayoutsDue: none,
     listPaymentsFailedDue: none,
+    listPaymentsPaidTwiceDue: none,
     listPaymentsToSignDue: none,
     listPaymentsVerificationDue: none,
+    listReturnsToSign: reads.listReturnsToSign,
     listSkattekontoPaymentDue: vi.fn(async () => null),
     listSuggestedMatches: none,
     listSupplierInvoiceAttestsDue: reads.listSupplierInvoiceAttestsDue,
@@ -88,10 +97,12 @@ vi.mock('@/lib/grants/review', () => ({ loadGrantReview: vi.fn(async () => null)
 vi.mock('@/lib/notices', () => ({}))
 vi.mock('@/lib/notices/categories', () => ({ expiringBankConnectionsFrom: () => [] }))
 vi.mock('@/lib/providers/unfinished-connect', () => ({ findUnfinishedConnect: vi.fn(async () => null) }))
+vi.mock('@/lib/providers/move-receipt', () => ({ readMoveReceipt: reads.readMoveReceipt }))
 vi.mock('next-intl/server', () => ({ getTranslations: async () => (key: string) => key }))
 vi.mock('@/components/onboarding/NewUserChecklist', () => ({ default: () => null }))
 vi.mock('@/components/dashboard/AttGoraSection', () => ({ default: () => null }))
 vi.mock('@/components/dashboard/HemAgentQuestions', () => ({ HemAgentQuestions: () => null }))
+vi.mock('@/components/dashboard/HemMoveReceipt', () => ({ HemMoveReceipt: () => null }))
 vi.mock('@/components/dashboard/HemNotices', () => ({ HemNotices: () => null }))
 vi.mock('@/components/dashboard/LeftAfterKnownLine', () => ({ LeftAfterKnownLine: () => null }))
 vi.mock('@/components/dashboard/ResumePane', () => ({ default: () => null }))
@@ -116,6 +127,8 @@ beforeEach(() => {
   reads.questionsEnabled.mockReturnValue(false)
   reads.nextStepEnabled.mockReturnValue(false)
   reads.decisionInboxEnabled.mockReturnValue(false)
+  reads.overviewEnabled.mockReturnValue(false)
+  reads.readMoveReceipt.mockResolvedValue(null)
 })
 
 describe("Hem's shared reads", () => {
@@ -187,6 +200,140 @@ describe('what Hem reads reaches what shows it', () => {
 
     request.settings = { agent_questions_decided_at: '2026-12-01T08:00:00Z' }
     expect((await panes()).props.afterHeadline).toBe('Kom igång')
+  })
+
+  it('hands Hem as an overview the blocks and pages this person chose in this company, and where their Claude starts', async () => {
+    const page = { title: 'Hela bolaget', url: 'https://claude.ai/artifact/abc' }
+    reads.overviewEnabled.mockReturnValue(true)
+    reads.loadAiClientsBoundTo.mockResolvedValue(['claude'])
+    db.setTable('user_preferences', {
+      data: {
+        ui_state: {
+          hem_blocks: { 'company-1': { order: ['tax_account', 'bank'], on: ['tax_account'] }, 'company-2': { order: ['costs'], on: ['costs'] } },
+          hem_pages: { 'company-1': [page], 'company-2': [{ title: 'Annan', url: 'https://claude.ai/artifact/def' }] },
+        },
+      },
+    })
+
+    expect((await panes()).props.overview).toMatchObject({ pages: [page], claude: 'here', blocks: { tax_account: 'block tax_account' }, hasDrafts: false })
+    expect(reads.loadAiClientsBoundTo).toHaveBeenCalledWith(SERVICE_CLIENT, 'user-1', 'company-1')
+    // Only what is shown is read.
+    expect(reads.startHemBlockReads.mock.calls[0][0]).toEqual(['tax_account'])
+    expect(reads.hemBlockNodes.mock.calls[0][0]).toEqual(['tax_account'])
+  })
+
+  it.each([
+    { bound: [], clients: ['claude'], claude: 'elsewhere' },
+    { bound: ['chatgpt'], clients: ['chatgpt'], claude: 'none' },
+  ])('says a Claude that starts in another company, or none, apart ($claude)', async ({ bound, clients, claude }) => {
+    reads.overviewEnabled.mockReturnValue(true)
+    reads.loadAiClientsBoundTo.mockResolvedValue(bound)
+    reads.readAiConnection.mockResolvedValue({ connected: true, clients })
+
+    expect((await panes()).props.overview).toMatchObject({ claude })
+  })
+
+  it('shows the default when the choices could not be read, and says so, so nothing is stored over them', async () => {
+    reads.overviewEnabled.mockReturnValue(true)
+    db.setTable('user_preferences', { data: null, error: { message: 'timeout', code: '57014' } })
+    expect((await panes()).props.overview).toMatchObject({ unread: true, pages: [], choice: { on: ['bank', 'result', 'deadlines', 'tax_account'] } })
+  })
+
+  describe('what the overview offers a company with nothing connected', () => {
+    const overview = async (setupOpen: boolean) => {
+      reads.overviewEnabled.mockReturnValue(true)
+      reads.loadAiClientsBoundTo.mockResolvedValue([])
+      // Nothing booked, imported or connected.
+      request.supabase = createRowsMockSupabase(withImportedEntries({ journal_entries: [], sie_imports: [], transactions: [], bank_connections: [], skatteverket_tokens: [], user_preferences: [] })).supabase
+      const { sections } = await freshRequest()
+      const { props } = (await sections.HemPanesSection({ companyId: 'company-1', userId: 'user-1', now: new Date('2026-12-11T08:00:00Z'), setupOpen })) as ReactElement<{ overview: Record<string, unknown> }>
+      const [[ids, { offers }]] = reads.hemBlockNodes.mock.calls as unknown as [[string[], { offers: unknown }]]
+      return { overview: props.overview, ids, offers }
+    }
+    const NOTHING = { bank: null, books: null, skatteverket: null }
+
+    it('has each empty block connect what fills it once Kom igång is closed', async () => {
+      request.settings = { initial_setup_path: 'bank', initial_setup_completed_at: '2026-11-01T08:00:00Z' }
+      const { overview: shown, ids, offers } = await overview(false)
+      expect(ids).toEqual(['bank', 'result', 'deadlines', 'tax_account'])
+      expect(offers).toEqual({ bank: { state: { kind: 'none' } }, books: { setupCompleted: true }, skatteverket: { ombudEnabled: false, ombudWaiting: false } })
+      expect(shown).toMatchObject({ waiting: [], connects: { bank: true, tax_account: true } })
+    })
+
+    it('does not ask a new business for old books', async () => {
+      request.settings = { initial_setup_path: 'fresh', initial_setup_dismissed_at: '2026-11-01T08:00:00Z' }
+      expect((await overview(false)).offers).toMatchObject({ books: null, bank: { state: { kind: 'none' } } })
+    })
+
+    it('does not ask for old books when the answer about them could not be read', async () => {
+      request.settings = null
+      expect((await overview(false)).offers).toMatchObject({ books: null })
+    })
+
+    it('holds the empty blocks back while Kom igång is open: its steps connect the same things', async () => {
+      const { overview: shown, ids, offers } = await overview(true)
+      expect(ids).toEqual(['deadlines'])
+      expect(offers).toEqual(NOTHING)
+      expect(shown).toMatchObject({ waiting: ['bank', 'result', 'tax_account'], connects: { bank: false, tax_account: false } })
+    })
+
+    it.each([true, false])('offers a read-only member nothing, and shows the blocks as they are (Kom igång open: %s)', async (setupOpen) => {
+      request.role = 'viewer'
+      const { overview: shown, ids, offers } = await overview(setupOpen)
+      expect(ids).toHaveLength(4)
+      expect(offers).toEqual(NOTHING)
+      expect(shown).toMatchObject({ waiting: [], connects: { bank: false, tax_account: false } })
+    })
+  })
+
+  it('offers no bank or Skatteverket when they are connected, or when the bank could not be read', async () => {
+    reads.overviewEnabled.mockReturnValue(true)
+    db.setTable('skatteverket_tokens', { count: 1 })
+    db.setTable('bank_connections', { data: null, error: { message: 'timeout', code: '57014' } })
+    expect((await panes()).props.overview).toMatchObject({ connects: { bank: false, tax_account: false } })
+  })
+
+  it('does not wait for the next deadline, which it has as a block', async () => {
+    reads.overviewEnabled.mockReturnValue(true)
+    await panes()
+    expect(db.findCalls('deadlines', 'select')).toHaveLength(0)
+  })
+
+  it('is the list as before where the overview is off, and in Börja', async () => {
+    expect((await panes()).props.overview).toBeNull()
+    reads.overviewEnabled.mockReturnValue(true)
+    expect((await panes('borja')).props.overview).toBeNull()
+    expect(reads.startHemBlockReads).not.toHaveBeenCalled()
+  })
+
+  it('shows the receipt of a move after Kom igång, on Hem alone, by when this person closed the last one', async () => {
+    const receipt = { sources: [], notIn: [], left: null, href: '/import?mode=migration' }
+    reads.readMoveReceipt.mockResolvedValue(receipt)
+    db.setTable('user_preferences', { data: { ui_state: { move_receipt_closed: { 'company-1': '2026-12-05T08:00:00Z', 'company-2': '2026-12-09T08:00:00Z' } } } })
+
+    const shown = (await panes()).props.afterHeadline as ReactElement<{ children: [unknown, unknown, ReactElement] }>
+    const [, above, below] = shown.props.children
+    expect(above).toBe('Kom igång')
+    expect(below.props).toEqual({ receipt, companyId: 'company-1' })
+
+    const [client, companyId, now, readClosedAt] = reads.readMoveReceipt.mock.calls[0]
+    expect([client, companyId, now]).toEqual([db.supabase, 'company-1', new Date('2026-12-11T08:00:00Z')])
+    expect(await readClosedAt()).toBe('2026-12-05T08:00:00Z')
+    expect(db.findCalls('user_preferences', 'eq')).toContainEqual(['user_id', 'user-1'])
+
+    reads.readMoveReceipt.mockClear()
+    expect((await panes('borja')).props.afterHeadline).toBeNull()
+    expect(reads.readMoveReceipt).not.toHaveBeenCalled()
+  })
+
+  it('shows Hem without a receipt that cannot be read, and never reads one for a read-only member', async () => {
+    reads.readMoveReceipt.mockRejectedValue(new Error('no answer'))
+    expect((await panes()).props.afterHeadline).toBe('Kom igång')
+
+    reads.readMoveReceipt.mockClear()
+    request.role = 'viewer'
+    expect((await panes()).props.afterHeadline).toBe('Kom igång')
+    expect(reads.readMoveReceipt).not.toHaveBeenCalled()
   })
 
   it('reads nothing for the next step of a company it is not switched on for', async () => {
@@ -315,6 +462,21 @@ describe('an empty list in a company that has booked nothing here', () => {
       })) as ReactElement<Record<string, unknown>>
       expect(props).toMatchObject({ emptyLedger: false, noBankFeed: false })
     }
+  })
+})
+
+describe('the declarations that wait for a signature at Skatteverket', () => {
+  it('are read once, for their rows and for the counts', async () => {
+    const waiting = [{ kind: 'vat', tax_period: '2026-Q3' }]
+    reads.listReturnsToSign.mockResolvedValueOnce(waiting)
+    const { sections } = await freshRequest()
+    const now = new Date('2026-12-11T08:00:00Z')
+    const { props } = (await sections.HemPanesSection({ companyId: 'company-1', userId: 'user-1', now, setupOpen: false })) as ReactElement<Record<string, unknown>>
+    expect(props.returnsToSign).toEqual(waiting)
+    expect(reads.listReturnsToSign.mock.calls).toEqual([[db.supabase, 'company-1', now]])
+    const { getWorklistCounts } = await import('@/lib/worklist')
+    const options = vi.mocked(getWorklistCounts).mock.calls.at(-1)?.[2]
+    await expect(options?.returnsToSign).resolves.toEqual(waiting)
   })
 })
 

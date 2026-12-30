@@ -251,6 +251,14 @@ describe('recordArrival', () => {
     expect((row.message_text as string).length).toBe(100_000)
     expect(row.sender).toEqual({ from: 'x@y.example' })
   })
+
+  it('leaves no half of an emoji where the text is cut: the database refuses it, and the arrival with it', async () => {
+    mock.enqueue({ data: null })
+    mock.enqueue({ data: [arrivalRow()] })
+    await recordArrival(supabase, { ...baseInput, messageText: `${'a'.repeat(99_999)}\uD83D\uDE00` })
+    const [row] = mock.findCall('arrivals', 'upsert') as [Record<string, unknown>]
+    expect(row.message_text).toBe(`${'a'.repeat(99_999)}\uFFFD`)
+  })
 })
 
 describe('storeArrivalOriginal', () => {
@@ -372,6 +380,16 @@ describe('read path', () => {
     expect(createSignedUrl).toHaveBeenCalledWith(`documents/${COMPANY}/arrivals/${ARRIVAL_ID}/em_1.eml`, 300, { download: 'em_1.eml' })
     // The dashboard's read: the raw signed URL, and no headers field at all.
     expect(summary).not.toHaveProperty('original_url_headers')
+  })
+
+  it('signs an original to be saved with the extension of its type, and lists it as it came', async () => {
+    const path = `documents/${COMPANY}/user-1/x_kvitto.pdf`
+    const [photo] = await summariseArrivals(
+      [{ ...arrivalRow({ original_path: path, original_mime: 'image/jpeg' }), outputs: [] }],
+      { storageClient: supabase },
+    )
+    expect(createSignedUrl).toHaveBeenCalledWith(path, 300, { download: 'x_kvitto.jpg' })
+    expect(photo!.original_file_name).toBe('x_kvitto.pdf')
   })
 
   it('leaves the URL out when signing fails, and asks nothing for no outputs', async () => {

@@ -140,6 +140,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   mark_salary_run_paid: 'warning_mark_salary_run_paid',
   correct_salary_run: 'warning_correct_salary_run',
   set_payslip_adjustment: 'warning_set_payslip_adjustment',
+  set_rd_deduction_month: 'warning_set_rd_deduction_month',
   set_worked_days: 'warning_set_worked_days',
   delete_worked_days: 'warning_delete_worked_days',
   set_pay_inputs: 'warning_set_pay_inputs',
@@ -171,6 +172,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   confirm_supplier_payee: 'warning_confirm_supplier_payee',
   bank_feed_invite: 'warning_bank_feed_invite',
   request_payment_signature: 'warning_request_payment_signature',
+  cancel_payment_signing_link: 'warning_cancel_payment_signing_link',
   book_invoice: 'warning_book_invoice',
   bulk_book_invoices: 'warning_bulk_book_invoices',
   book_supplier_invoice: 'warning_book_supplier_invoice',
@@ -178,6 +180,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   delete_expense_claim: 'warning_delete_expense_claim',
   record_expense_payout: 'warning_record_expense_payout',
   match_expense_payout: 'warning_match_expense_payout',
+  link_expense_payout: 'warning_link_expense_payout',
   link_transaction_journal_entry: 'warning_link_transaction_journal_entry',
   match_batch_allocate: 'warning_match_batch_allocate',
   match_ready_supplier_payments: 'warning_match_ready_supplier_payments',
@@ -232,6 +235,7 @@ export const SINGLE_ACTION_WARNING_KEYS: Readonly<Record<string, string>> = {
   change_supplier_invoice_supplier: 'warning_change_supplier_invoice_supplier',
   delete_dimension: 'warning_delete_dimension',
   create_invoice: 'warning_create_invoice',
+  create_byra_time_invoices: 'warning_create_byra_time_invoices',
   create_self_billed_invoice: 'warning_create_self_billed_invoice',
   categorize_transaction: 'warning_categorize_transaction',
   match_transaction_invoice: 'warning_match_transaction_invoice',
@@ -335,6 +339,10 @@ export function singleActionWarning(
   if (operationType === 'import_sie' && params?.on_existing_year) {
     return t('warning_import_sie_append')
   }
+  // A tillskott or repayment that is in the ledger already: nothing is booked.
+  if (operationType === 'create_shareholder_contribution' && params?.already_booked === true) {
+    return t('warning_create_shareholder_contribution_already_booked')
+  }
   const ledger = registerBookedLedgerOf(operationType, params)
   if (ledger) return t(REGISTER_BOOKED_SENTENCE_KEYS[ledger])
   // Payslips to a Kivra or Billo mailbox: the email link only for whoever it does not reach.
@@ -386,12 +394,21 @@ function changesInvoicePayee(params: Record<string, unknown>): boolean {
 }
 
 /**
+ * Below the high tier, but with a sentence the approver has to read before the
+ * click: a cancelled signing link does not stop a BankID already started from
+ * it. The row shows that sentence on hover only, which a finger never opens.
+ */
+const READ_BEFORE_APPROVAL: ReadonlySet<string> = new Set(['cancel_payment_signing_link'])
+
+/**
  * Whether a proposal's approval is made in its review, where its sentence is
  * read first, rather than on its row: one that cannot be taken back, or one
- * that changes a setting (approvalConsequence 'final' or 'changes'). A
- * proposal that books is approved on its row like any booking.
+ * that changes a setting (approvalConsequence 'final' or 'changes'), and a
+ * type in READ_BEFORE_APPROVAL. A proposal that books is approved on its row
+ * like any booking.
  */
 export function approvesInReview(op: { operation_type: string; risk_level?: string | null }): boolean {
+  if (READ_BEFORE_APPROVAL.has(op.operation_type)) return true
   const consequence = approvalConsequence(op.operation_type, op.risk_level)
   return consequence === 'final' || consequence === 'changes'
 }
@@ -421,49 +438,29 @@ export function rowConsentSentence(
     : ''
 }
 
-/**
- * The bulk confirmation's line for registrations of already-booked invoices
- * (crm#1094): with the row's sentence, what tells a bulk approver that the
- * registrations cannot be undone.
- */
-export function registerBookedInvoiceBulkLine(count: number): string {
-  return count === 1
-    ? 'En redan bokförd faktura registreras i kundreskontran (inget bokförs, kan inte ångras).'
-    : `${count} redan bokförda fakturor registreras i kundreskontran (inget bokförs, kan inte ångras).`
-}
-
-/** registerBookedInvoiceBulkLine for the leverantörsreskontra. */
-export function registerBookedSupplierInvoiceBulkLine(count: number): string {
-  return count === 1
-    ? 'En redan bokförd leverantörsfaktura registreras i leverantörsreskontran (inget bokförs, kan inte ångras).'
-    : `${count} redan bokförda leverantörsfakturor registreras i leverantörsreskontran (inget bokförs, kan inte ångras).`
-}
-
 // Structured rejection categories. One canonical list: /pending's reject
-// dialog and the chat approval card's reject form render the same options
-// and store the same values (surfaced back to the agent via
-// gnubok_get_recent_rejections).
-export const REJECTION_CATEGORY_LABELS: Record<PendingOperationRejectionCategory, string> = {
-  wrong_category: 'Fel kategori / konto',
-  wrong_amount: 'Fel belopp',
-  duplicate: 'Dubblett',
-  wrong_period: 'Fel period',
-  other: 'Annat',
-}
+// dialog, the review chips and the chat approval card's reject form offer the
+// same options in this order and store the same values (surfaced back to the
+// agent via gnubok_get_recent_rejections).
+export const REJECTION_CATEGORIES: readonly PendingOperationRejectionCategory[] = [
+  'wrong_category',
+  'wrong_amount',
+  'duplicate',
+  'wrong_period',
+  'other',
+]
 
-// Rejections nobody made: shown on a resolved operation, never offered in a picker.
-const SYSTEM_REJECTION_LABELS: Record<PendingOperationSystemRejectionCategory, string> = {
-  expired: 'Utgick automatiskt',
-  superseded: 'Ersatt',
-  failed: 'Misslyckades vid godkännandet',
-}
-
-export function rejectionCategoryLabel(
+/**
+ * The pending.* message key that names a rejection category: a person's (the
+ * list above) or one nobody made (expired, superseded, failed: shown on a
+ * resolved operation, never offered in a picker). The words live in the
+ * catalogue so they follow the reader's language; this module is also read by
+ * the server, so it hands out the key and the screen translates it.
+ */
+export function rejectionCategoryKey(
   category: PendingOperationRejectionCategory | PendingOperationSystemRejectionCategory,
 ): string {
-  return category in REJECTION_CATEGORY_LABELS
-    ? REJECTION_CATEGORY_LABELS[category as PendingOperationRejectionCategory]
-    : SYSTEM_REJECTION_LABELS[category as PendingOperationSystemRejectionCategory]
+  return `rejection_${category}`
 }
 
 /**
@@ -481,9 +478,9 @@ export function rejectionCategoryLabel(
  *   running a second, looser policy. The UI sentence stays conditional
  *   ("om ... avser en mottagen handling"): accruals and FX entries
  *   legitimately lack a kvitto.
- * - salary_unpaid: prepare_salary_payment_orders notes, for a paid or booked
- *   run or one with a payment file, that the person approving confirms the
- *   pay has not left another way. The server writes it once, in Swedish, for
+ * - salary_unpaid: prepare_salary_payment_orders notes, for a run whose pay may
+ *   have left already, that the person approving confirms that it has
+ *   not left another way. The server writes it once, in Swedish, for
  *   the agent's staging answer too; the UI says it in the viewer's language.
  *   The type posts nothing, so no other advisory joins its note.
  * - vat: create_invoice and update_invoice stage the VAT-treatment

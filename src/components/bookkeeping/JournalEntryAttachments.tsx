@@ -15,10 +15,13 @@ import {
   DialogTitle,
   DialogDescription,
   DialogFooter,
+  DialogFailure,
+  useDialogFailure,
 } from '@/components/ui/dialog'
-import { useToast } from '@/components/ui/use-toast'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { cn, formatDate } from '@/lib/utils'
+import { useFormat } from '@/lib/hooks/use-format'
 import { openDeferredTab } from '@/lib/browser/deferred-tab'
 import { DocumentPreview } from '@/components/bookkeeping/DocumentPreview'
 import { documentPreviewKind } from '@/lib/documents/preview-kind'
@@ -126,25 +129,19 @@ const PANEL_VIEWER_EMPTY_CLASS = 'hidden @min-[960px]:block @min-[960px]:min-h-6
 /** Beside the verifikat a long list scrolls in what the viewer leaves, never past the panel's height. */
 const PANEL_LIST_CLASS = '@min-[960px]:min-h-0 @min-[960px]:overflow-y-auto'
 
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
-}
-
 export default function JournalEntryAttachments({
   journalEntryId,
   onCountChange,
   onRead,
   variant = 'default',
 }: JournalEntryAttachmentsProps) {
+  const { formatFileSize } = useFormat()
   const panel = variant === 'panel'
   const embedded = variant === 'section' || panel
   const t = useTranslations('journal_attachments')
   const tCommon = useTranslations('common')
   const { appName } = useBranding()
   const errorLocale = useLocale() as ErrorLocale
-  const { toast } = useToast()
   const { canWrite, lockedTitle } = useViewerLock()
   const [documents, setDocuments] = useState<DocumentRecord[]>([])
   const [loading, setLoading] = useState(true)
@@ -164,8 +161,12 @@ export default function JournalEntryAttachments({
   // surfaces the educational modal; "Ersätt" goes through createNewVersion()
   // so the original stays in the version chain.
   const [blockedDoc, setBlockedDoc] = useState<DocumentRecord | null>(null)
+  const [dialogFailure, setDialogFailure] = useDialogFailure(blockedDoc !== null)
   const [replacingDocId, setReplacingDocId] = useState<string | null>(null)
   const [detachingDocId, setDetachingDocId] = useState<string | null>(null)
+  // A download or replace from a row says a failure under that row; a detach
+  // or replace started in the "cannot remove" dialog says it in the dialog.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   // "Fel verifikation": the underlag whose link is being struck, and the
   // strikes of the links already struck here, read for who, when and why.
   const [strikeDoc, setStrikeDoc] = useState<DocumentRecord | null>(null)
@@ -263,6 +264,7 @@ export default function JournalEntryAttachments({
   }, [uploadFiles, fetchDocuments])
 
   const handleDownload = async (docId: string) => {
+    clearRowFailure()
     // Pre-open inside the click's user activation: a window.open after the
     // await is popup-blocked when the signed-URL fetch is slow.
     const tab = openDeferredTab(tCommon('loading'))
@@ -271,15 +273,14 @@ export default function JournalEntryAttachments({
       const { data } = await res.json()
       if (!data?.download_url || !tab.navigate(data.download_url)) {
         tab.close()
-        toast({
-          title: t('download_failed'),
-          description: tab.blocked ? tCommon('popup_blocked_description', { appName }) : undefined,
-          variant: 'destructive',
-        })
+        failRow(
+          docId,
+          tab.blocked ? `${t('download_failed')}: ${tCommon('popup_blocked_description', { appName })}` : t('download_failed'),
+        )
       }
     } catch {
       tab.close()
-      toast({ title: t('download_failed'), variant: 'destructive' })
+      failRow(docId, t('download_failed'))
     }
   }
 
@@ -313,23 +314,27 @@ export default function JournalEntryAttachments({
       (d) => !d.referenced && !d.link_struck_at && d.id !== doc.id && d.sha256_hash === doc.sha256_hash,
     )
 
+  /** The dialog says it while it is open for this document; otherwise the row does. */
+  const failDoc = (docId: string, reason: string) => {
+    if (blockedDoc?.id === docId) setDialogFailure(reason)
+    else failRow(docId, reason)
+  }
+
   const handleDetach = async (doc: DocumentRecord) => {
+    clearRowFailure()
+    setDialogFailure(null)
     setDetachingDocId(doc.id)
     try {
       const res = await fetch(`/api/documents/${doc.id}/detach`, { method: 'POST' })
       if (!res.ok) {
         const failure = await res.json().catch(() => null)
-        toast({
-          title: t('detach_failed'),
-          description: getErrorMessage(failure, { statusCode: res.status, locale: errorLocale }),
-          variant: 'destructive',
-        })
+        failDoc(doc.id, `${t('detach_failed')}: ${getErrorMessage(failure, { statusCode: res.status, locale: errorLocale })}`)
       } else {
         await fetchDocuments()
         setBlockedDoc(null)
       }
     } catch {
-      toast({ title: t('detach_failed'), variant: 'destructive' })
+      failDoc(doc.id, t('detach_failed'))
     } finally {
       setDetachingDocId(null)
     }
@@ -348,27 +353,25 @@ export default function JournalEntryAttachments({
     }
     if (!file || !docId) return
 
+    clearRowFailure()
+    setDialogFailure(null)
     setReplacingDocId(docId)
     try {
       const prepared = await prepareDocumentUpload(file)
       if (!prepared.ok) {
-        toast({ title: t('replace_failed'), description: prepared.message, variant: 'destructive' })
+        failDoc(docId, `${t('replace_failed')}: ${prepared.message}`)
         return
       }
       const res = await postDocumentForm(`/api/documents/${docId}/versions`, new FormData(), prepared.file)
       if (!res.ok) {
         const failure = await res.json().catch(() => null)
-        toast({
-          title: t('replace_failed'),
-          description: getErrorMessage(failure, { statusCode: res.status, locale: errorLocale }),
-          variant: 'destructive',
-        })
+        failDoc(docId, `${t('replace_failed')}: ${getErrorMessage(failure, { statusCode: res.status, locale: errorLocale })}`)
       } else {
         await fetchDocuments()
         setBlockedDoc(null)
       }
     } catch {
-      toast({ title: t('replace_failed'), variant: 'destructive' })
+      failDoc(docId, t('replace_failed'))
     } finally {
       setReplacingDocId(null)
     }
@@ -377,7 +380,7 @@ export default function JournalEntryAttachments({
   if (loading) {
     return (
       // The button row and one document row: what most verifikat resolve into.
-      <LateReveal className={embedded ? (panel ? PANEL_BOX_CLASS : undefined) : 'border-t pt-3 mt-3'} aria-label={t('loading')}>
+      <LateReveal className={embedded ? (panel ? PANEL_BOX_CLASS : undefined) : 'border-t-hairline pt-3 mt-3'} aria-label={t('loading')}>
         <div className={cn('mb-2 flex items-center gap-2', embedded ? 'justify-end' : 'justify-between')}>
           {!embedded && <Skeleton className="h-4 w-20" />}
           <div className="flex items-center gap-2">
@@ -398,7 +401,7 @@ export default function JournalEntryAttachments({
   const inViewer = panel ? panelDocument(documents, pickedDoc) : null
 
   return (
-    <div className={embedded ? (panel ? PANEL_BOX_CLASS : undefined) : 'border-t pt-3 mt-3'}>
+    <div className={embedded ? (panel ? PANEL_BOX_CLASS : undefined) : 'border-t-hairline pt-3 mt-3'}>
       <input
         ref={replaceFileInputRef}
         type="file"
@@ -423,7 +426,7 @@ export default function JournalEntryAttachments({
             disabled={!canWrite}
             title={lockedTitle}
           >
-            <InboxIcon className="h-3 w-3" />
+            <InboxIcon className="h-4 w-4" />
             {t('choose_from_inbox')}
           </Button>
           <Button
@@ -432,7 +435,7 @@ export default function JournalEntryAttachments({
             disabled={!canWrite}
             title={lockedTitle}
           >
-            <PlusIcon className="h-3 w-3" />
+            <PlusIcon className="h-4 w-4" />
             {t('add')}
           </Button>
         </div>
@@ -580,7 +583,7 @@ export default function JournalEntryAttachments({
                         title={lockedTitle ?? t('remove')}
                         aria-label={t('remove')}
                       >
-                        <TrashIcon className="h-3 w-3" />
+                        <TrashIcon className="h-4 w-4" />
                       </Button>
                     </>
                   )}
@@ -593,7 +596,7 @@ export default function JournalEntryAttachments({
                     title={t('download')}
                     aria-label={t('download')}
                   >
-                    <ArrowDownTrayIcon className="h-3 w-3" />
+                    <ArrowDownTrayIcon className="h-4 w-4" />
                   </Button>
                 </div>
 
@@ -634,6 +637,7 @@ export default function JournalEntryAttachments({
                     )}
                   </div>
                 )}
+                <RowFailure className="px-2 pt-1">{failureFor(doc.id)}</RowFailure>
               </div>
             )
           })}
@@ -647,13 +651,14 @@ export default function JournalEntryAttachments({
               documentId={inViewer.id}
               mime={inViewer.mime_type}
               fileName={inViewer.file_name}
+              showName={false}
               className="rounded-lg bg-control shadow-raised"
             />
           ) : (
             // Beside the verifikat the viewer keeps its place; the kicker
             // line above says there is no underlag, so this box says nothing.
             <div aria-hidden="true" className="flex h-full items-center justify-center rounded-lg bg-control shadow-raised">
-              <DocumentTextIcon className="h-6 w-6 text-muted-foreground" />
+              <DocumentTextIcon className="h-5 w-5 text-muted-foreground" />
             </div>
           )}
         </div>
@@ -691,6 +696,7 @@ export default function JournalEntryAttachments({
           </div>
 
           <DialogFooter>
+            {dialogFailure && <DialogFailure>{dialogFailure}</DialogFailure>}
             <Button variant="outline" onClick={() => setBlockedDoc(null)}>
               {t('remove_blocked_cancel_cta')}
             </Button>

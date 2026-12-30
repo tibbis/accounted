@@ -71,7 +71,7 @@ function removedItem(n: number, over: Row = {}): Row {
  * The decision row a deletion wrote, with the columns both reads of it
  * select: the kept row, and the JSON paths the list and the lookup name.
  */
-function deletion(n: number, over: { item?: Row; removedAt?: string; company?: string; actor?: string; by?: string | null } = {}): Row {
+function deletion(n: number, over: { item?: Row; removedAt?: string; company?: string; actor?: string; by?: string | null; checks?: unknown } = {}): Row {
   const item = removedItem(n, over.item)
   const reading = (item.extracted_data ?? null) as Record<string, unknown> | null
   return {
@@ -91,6 +91,7 @@ function deletion(n: number, over: { item?: Row; removedAt?: string; company?: s
     supplier: reading?.supplier ?? null,
     invoice: reading?.invoice ?? null,
     totals: reading?.totals ?? null,
+    checks: over.checks ?? [{ id: 'already_booked', result: 'pass', detail: null }],
   }
 }
 
@@ -155,10 +156,30 @@ describe('listRemovedInboxItems', () => {
             email_subject: 'Faktura F-1',
             removed_at: '2026-11-03T12:00:00.000Z',
             removed_by: { actor_type: 'mcp_oauth', user_id: USER },
+            removed_because: null,
           },
         ],
       },
     })
+  })
+
+  it('says why the system took one out: a copy of what is booked, a private purchase, or a mail with no document', async () => {
+    const pass = (id: string, detail: string | null = null) => ({ id, result: 'pass', detail })
+    const { ctx } = company({
+      suggestion_log: [
+        deletion(4, { actor: 'system', checks: [pass('already_booked'), pass('copy_of_booked', 'number')] }),
+        deletion(3, { actor: 'system', checks: [pass('already_booked'), pass('private_purchase')] }),
+        deletion(2, { actor: 'system', checks: [pass('already_booked'), pass('not_a_document')] }),
+      ],
+      document_attachments: [document(2), document(3), document(4)],
+    })
+    const outcome = await listRemovedInboxItems(ctx)
+    const listed = outcome.ok && !outcome.dryRun ? outcome.data.removed_items : []
+    expect(listed.map((item) => [item.inbox_item_id, item.removed_because])).toEqual([
+      [itemId(4), 'copy_of_booked'],
+      [itemId(3), 'private_purchase'],
+      [itemId(2), 'not_a_document'],
+    ])
   })
 
   it('is newest first and capped at the limit', async () => {
@@ -287,6 +308,11 @@ describe('restoreInboxItem', () => {
         raw_email_payload: { messageId: 'm-1', filename: 'faktura.pdf' },
         correlation_id: uuid(1, 'c'),
         error_message: null,
+        // Placed by a person: the inflow sorter does not take it out again (inbox-put-back.test.ts).
+        sorted_as: 'inkommande',
+        sort_reason: 'person_returned',
+        sort_confidence: 'exact',
+        sorted_at: expect.any(String),
         created_at: '2026-10-28T08:15:00.000Z',
       },
     ])
@@ -332,14 +358,14 @@ describe('restoreInboxItem', () => {
   it('keeps the supplier it was matched to while that supplier exists, and an error item stays an error', async () => {
     const supplier = uuid(7, '3')
     const { ctx, writes } = company({
-      suggestion_log: [deletion(1, { item: { status: 'error', error_message: 'Kunde inte läsas', matched_supplier_id: supplier } })],
+      suggestion_log: [deletion(1, { item: { status: 'error', error_message: 'Kunde inte hämtas', matched_supplier_id: supplier } })],
       document_attachments: [document(1)],
       suppliers: [{ id: supplier, company_id: COMPANY }],
     })
 
     await restoreInboxItem(ctx, itemId(1))
 
-    expect(inserted(writes)[0]).toMatchObject({ status: 'error', error_message: 'Kunde inte läsas', matched_supplier_id: supplier })
+    expect(inserted(writes)[0]).toMatchObject({ status: 'error', error_message: 'Kunde inte hämtas', matched_supplier_id: supplier })
   })
 
   it('is refused the second time: the item is in the inbox', async () => {

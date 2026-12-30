@@ -29,6 +29,8 @@ import type { PurchaseCategoryCode } from '@/lib/categories/purchase-categories'
 import { loadCompanyCapabilities } from '@/lib/modules/capabilities'
 import { matchSupplierByIdentity, supplierIdentityFrom } from '@/lib/suppliers/match-supplier'
 import { lookupSupplierInvoiceDuplicates } from '@/lib/supplier-invoices/duplicate-lookup'
+import { buyerNumberAbroad, suggestedPurchaseRegistration } from '@/lib/supplier-invoices/registration-purchase-rules'
+import { fetchVatRegistrations } from '@/lib/vat/vat-registrations'
 import type { SellerRegion } from '@/lib/vat/seller-country'
 import { INBOX_ITEM_DOCUMENT_HOLD, withDocumentHold, type DocumentHoldRow } from '@/lib/documents/inbox-item-state'
 import type { PairableRow } from '@/lib/inkorg/pairs-read'
@@ -36,6 +38,8 @@ import { inkorgCompany } from '@/lib/inkorg/startable'
 import { ISO_DATE_RE } from '@/lib/invariants/iso-date'
 import { readInboxPairings } from './inbox-pairings'
 import { accrualLimitForDate } from '@/lib/bokslut/accruals/materiality'
+import { listFiscalYears } from '@/lib/company/accounting-framework'
+import { CAPITALISABLE_CATEGORIES } from '@/lib/vat/purchase-category-vat-nature'
 import { statedServicePeriod } from '@/lib/bookkeeping/accruals/stated-period'
 import type { OneClickBankRow, OneClickInput, OneClickSupplier } from './inkorg-one-click'
 
@@ -244,6 +248,24 @@ export async function readOneClickInput(
         )
       : false
 
+  // Whether the document is addressed to one of the company's VAT numbers in another country. Asked
+  // only of one with a buyer's number that is not Swedish; a lookup that fails opens the editor.
+  const buyerNumber = buyerNumberAbroad(reading?.buyer?.vatNumber)
+  const boughtUnderNumberAbroad =
+    buyerNumber !== null &&
+    (await hint(
+      log,
+      'the VAT registrations',
+      async () =>
+        suggestedPurchaseRegistration(await fetchVatRegistrations(supabase, companyId), {
+          invoiceDate: isoDate(reading?.invoice?.invoiceDate) ?? bank?.date ?? '',
+          supplierCountry: null,
+          chargesVat: null,
+          buyerVatNumber: buyerNumber,
+        }) !== null,
+      true,
+    ))
+
   // What was bought: the person's answer, else what the item reads as (their choice, the supplier's instruction, the proposal).
   const category =
     answers.purchaseCategory ??
@@ -283,6 +305,13 @@ export async function readOneClickInput(
       ? await accrualLimitForDate(supabase, companyId, isoDate(reading?.invoice?.invoiceDate) ?? bank?.date ?? null, settings?.entity_type)
       : undefined
 
+  // The räkenskapsår say which limit equipment is held against. Unread, the
+  // plan takes the lowest its dates can have, so it asks rather than books.
+  const fiscalYears =
+    category && CAPITALISABLE_CATEGORIES.has(category)
+      ? await hint(log, 'the fiscal years', () => listFiscalYears(supabase, companyId), [])
+      : undefined
+
   return {
     ok: true,
     item: {
@@ -308,6 +337,7 @@ export async function readOneClickInput(
       counterpartyAccount: counterpart?.account ?? null,
       counterpartyAlwaysReview: counterpart?.alwaysReview ?? false,
       referenceToAcknowledge,
+      ...(boughtUnderNumberAbroad ? { boughtUnderNumberAbroad } : {}),
       directBooking,
       bookingReview: {
         rules: bookingReviewRules,
@@ -321,6 +351,7 @@ export async function readOneClickInput(
       sellerRegionAnswer: answers.sellerRegion ?? null,
       invoiceRate: null,
       ...(accrualLimitSek !== undefined ? { accrualLimitSek } : {}),
+      ...(fiscalYears ? { fiscalYears } : {}),
     },
   }
 }

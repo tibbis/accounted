@@ -3,10 +3,12 @@
 import { useEffect, useState, Suspense } from 'react'
 import { useRouter, useSearchParams } from 'next/navigation'
 import { useTranslations, useLocale } from 'next-intl'
-import { fetchSessionUser, signOutEverywhereAndLeave, verifyOtp } from '@/lib/auth/session-client'
+import { authCallUnanswered, fetchSessionUser, signOutEverywhereAndLeave, verifyOtp, type AuthClientError } from '@/lib/auth/session-client'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { NewPasswordFields } from '@/components/auth/NewPasswordFields'
+import { newPasswordProblem } from '@/lib/auth/new-password'
 import { useToast } from '@/components/ui/use-toast'
 import { AuthFormError } from '@/components/auth/AuthFormError'
 import { StandaloneHeading, StandalonePage, StandaloneStack } from '@/components/standalone/StandalonePage'
@@ -80,6 +82,11 @@ function ResetPasswordInner() {
     setFormError(description)
   }
 
+  // Not checked is not refused: the step stays as it is, to be tried again.
+  const verifyUnanswered = (error: AuthClientError) => {
+    setFormError(getErrorMessage(error, { context: 'auth', locale: errorLocale }))
+  }
+
   const handleConfirmLink = async () => {
     if (!tokenHash) return
     setIsLoading(true)
@@ -89,6 +96,10 @@ function ResetPasswordInner() {
       type: 'recovery',
     })
     setIsLoading(false)
+    if (error && authCallUnanswered(error)) {
+      verifyUnanswered(error)
+      return
+    }
     if (error) {
       // Burned or expired link: fall back to typing the code (a fresh
       // request may be needed, the hint says so).
@@ -109,6 +120,10 @@ function ResetPasswordInner() {
       type: 'recovery',
     })
     setIsLoading(false)
+    if (error && authCallUnanswered(error)) {
+      verifyUnanswered(error)
+      return
+    }
     if (error) {
       verifyFailed(t('code_invalid_description'))
       return
@@ -121,20 +136,9 @@ function ResetPasswordInner() {
     setIsLoading(true)
     setFormError(null)
 
-    const strong = password.length >= 8
-      && /[a-z]/.test(password)
-      && /[A-Z]/.test(password)
-      && /[0-9]/.test(password)
-      && /[^a-zA-Z0-9]/.test(password)
-
-    if (!strong) {
-      setFormError(t('weak_description'))
-      setIsLoading(false)
-      return
-    }
-
-    if (password !== confirmPassword) {
-      setFormError(`${t('mismatch_title')}. ${t('mismatch_description')}`)
+    const problem = newPasswordProblem(password, confirmPassword)
+    if (problem) {
+      setFormError(problem === 'weak' ? t('weak_description') : `${t('mismatch_title')}. ${t('mismatch_description')}`)
       setIsLoading(false)
       return
     }
@@ -322,36 +326,14 @@ function ResetPasswordInner() {
 
           {mode === 'set-password' && !savedUnconfirmed && (
             <form onSubmit={handleResetPassword} className="flex flex-col gap-3">
-              <div className="space-y-2">
-                <Label htmlFor="password">{t('new_password_label')}</Label>
-                <Input
-                  id="password"
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={t('new_password_placeholder')}
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  required
-                  minLength={8}
-                  disabled={isLoading}
-                  className="h-11"
-                />
-              </div>
-              <div className="space-y-2">
-                <Label htmlFor="confirm_password">{t('confirm_password_label')}</Label>
-                <Input
-                  id="confirm_password"
-                  type="password"
-                  autoComplete="new-password"
-                  placeholder={t('confirm_password_placeholder')}
-                  value={confirmPassword}
-                  onChange={(e) => setConfirmPassword(e.target.value)}
-                  required
-                  minLength={8}
-                  disabled={isLoading}
-                  className="h-11"
-                />
-              </div>
+              <NewPasswordFields
+                passwordLabel={t('new_password_label')}
+                password={password}
+                confirmPassword={confirmPassword}
+                onPasswordChange={setPassword}
+                onConfirmPasswordChange={setConfirmPassword}
+                disabled={isLoading}
+              />
               <Button type="submit" size="lg" className="w-full" loading={isLoading}>
                 {isLoading ? (
                   t('submitting')

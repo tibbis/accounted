@@ -13,7 +13,8 @@
  *   - an item already registered or booked is refused, and so is one whose
  *     other half of the purchase is booked (the pair guard);
  *   - a bank row named, or the item's matched row, must be unbooked; a
- *     foreign document's total is never booked as kronor;
+ *     foreign document's total is never booked as kronor, and what was bought
+ *     never on the account that paid it alone (./inbox-paying-account.ts);
  *   - the verifikat posts through the posting port, then the bank row and
  *     the item are claimed for it by compare-and-set (a lost race is
  *     reversed with a storno), the document is linked, the decision logged,
@@ -46,7 +47,7 @@ import { bookkeepingErrorResponse } from '@/lib/bookkeeping/errors'
 import { resolveSettlementAccount } from '@/lib/bookkeeping/settlement-account'
 import { resolveCashAccountVoucherSeries } from '@/lib/bookkeeping/cash-account-voucher-series'
 import { firstVoucherSeries, resolveReceiptVoucherSeries } from '@/lib/bookkeeping/receipt-voucher-series'
-import { linkToJournalEntry } from '@/lib/core/documents/document-service'
+import { linkBookedUnderlag } from '@/lib/documents/link-document'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import { renderChannelContextNotes } from '@/lib/documents/channel-context-notes'
 import { bankMatchLinkEvidence, type BankMatchItemRow } from '@/lib/documents/inbox-bank-match'
@@ -66,6 +67,7 @@ import { bankRowRefusalCode, decideBankRowRebooking } from '@/lib/transactions/i
 import type { InboxChannelContext, JournalEntry, Transaction } from '@/types'
 import { followPairedReceipt } from './inbox-companion'
 import { refuseWhenPairBooked } from './inbox-pair-guard'
+import { refuseOnPayingAccount } from './inbox-paying-account'
 import type { OperationContext } from './types'
 
 export type BookInboxItemDirectlyInput = z.infer<typeof BookInboxItemDirectlySchema>
@@ -192,6 +194,11 @@ export async function bookInboxItemDirectly(
       messageSv: `Beloppen är underlagets belopp i ${documentCurrency}, inte kronor. Ange beloppen i kronor, eller välj banktransaktionen som betalade underlaget. Är valutan fel rättar du den på underlaget.`,
       messageEn: `The amounts are the document's amounts in ${documentCurrency}, not SEK. Enter the amounts in SEK, or pick the bank transaction that paid the document. If the currency is wrong, correct it on the document.`,
     }))
+  }
+
+  const onPayingAccount = refuseOnPayingAccount(body.lines)
+  if (onPayingAccount) {
+    return refused(errorResponseFromCode(onPayingAccount.code, ctx.log, { requestId: ctx.requestId, details: onPayingAccount.details }))
   }
 
   // Importmoms with no ruta 50 line, as a company's own mall books it when
@@ -393,7 +400,7 @@ export async function bookInboxItemDirectly(
         ctx.companyId,
         ctx.userId,
         journalEntry.id,
-        'Bokföringsverifikation utan transaktionskoppling; automatisk storno misslyckades. Manuell avstämning krävs.',
+        'Bokföringsverifikation utan transaktionskoppling; den kunde inte återföras automatiskt. Stäm av den för hand.',
         // ledger.storno of the verifikat's own record, system_derived
         // (no one chose it), dated the day, while POSTING_EVENTS is on.
         () => ownRowsStornoBusinessEvent(stornoSubject, todayIsoStockholm(), linkBasisColumns('system_derived')),
@@ -447,7 +454,7 @@ export async function bookInboxItemDirectly(
   // roll it back, but log so support can re-link manually.
   if (item.document_id) {
     try {
-      await linkToJournalEntry(
+      await linkBookedUnderlag(
         ctx.supabase,
         ctx.companyId,
         item.document_id,
@@ -470,13 +477,13 @@ export async function bookInboxItemDirectly(
   // and no foreign total booked as kronor.
   const checks: DecisionCheck[] = [passed('already_booked'), passed('currency')]
   const postedLines = linesOf(journalEntry)
-  await recordInboxDecision(ctx.supabase, extractionSnapshot, {
+  await recordInboxDecision(extractionSnapshot, {
     journal_entry_id: journalEntry.id,
     fields: bookedTotals(postedLines),
     lines: postedLines,
   }, ctx.userId, checks)
   if (bankSnapshot && bookedTransactionId) {
-    await recordDecisions(ctx.supabase, bankSnapshot, [{
+    await recordDecisions(bankSnapshot, [{
       transactionId: bookedTransactionId,
       final: finalFromLines(journalEntry.id, postedLines),
       checks,

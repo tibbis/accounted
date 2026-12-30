@@ -4,13 +4,16 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 import { getAmountToPay } from '@/lib/bookkeeping/invoice-rounding'
 import { companyWithInvoicePaymentAccount } from '@/lib/cash-accounts/invoice-payment-accounts'
 import { customerGreetingName } from '@/lib/invoices/customer-greeting-name'
+import { paidByCustomer } from '@/lib/invoices/paid-by-customer'
 import { sellerOrgNumber } from '@/lib/invoices/seller-org-number'
 import { sellerRegisteredOffice } from '@/lib/invoices/seller-registered-office'
+import { sellerVatNumber } from '@/lib/invoices/seller-vat-number'
 import {
   buildInvoicePaymentRows,
   INVOICE_AUTOGIRO_TEXT,
   invoiceAutogiroPayerNumber,
 } from '@/lib/invoices/payment-rows'
+import type { MailLogo } from '@/lib/signing/logo'
 import { applyPlaceholders, escapeHtml, sanitizeSubjectLine, userTextToHtml } from './user-text'
 
 export type EmailLang = 'sv' | 'en'
@@ -40,12 +43,12 @@ const LABELS = {
     requestedDelivery: 'Önskad leverans:',
     orderSummary: 'Sammanfattning av ordern:',
     greeting: (firstName: string) => `Hej${firstName ? ` ${firstName}` : ''},`,
-    bodyCreditNote: 'Bifogat hittar du en kreditfaktura som korrigerar en tidigare faktura.',
-    bodyInvoice: 'Tack för ditt förtroende! Bifogat hittar du din faktura.',
-    bodyQuote: (validUntil: string) => `Tack för ditt intresse! Bifogat hittar du vår offert. Offerten är giltig till ${validUntil}.`,
-    questionsQuote: 'Har du frågor om offerten? Svara direkt på detta mejl så hjälper vi dig.',
-    bodyOrderConfirmation: 'Tack för din beställning! Bifogat hittar du vår orderbekräftelse.',
-    questionsOrderConfirmation: 'Har du frågor om ordern? Svara direkt på detta mejl så hjälper vi dig.',
+    bodyCreditNote: 'En kreditfaktura som rättar en tidigare faktura är bifogad.',
+    bodyInvoice: 'Tack för ditt förtroende! Fakturan är bifogad.',
+    bodyQuote: (validUntil: string) => `Tack för ditt intresse! Vår offert är bifogad. Offerten är giltig till ${validUntil}.`,
+    questionsQuote: 'Har du frågor om offerten? Svara direkt på det här mejlet så hjälper vi dig.',
+    bodyOrderConfirmation: 'Tack för din beställning! Orderbekräftelsen är bifogad.',
+    questionsOrderConfirmation: 'Har du frågor om ordern? Svara direkt på det här mejlet så hjälper vi dig.',
     toPay: 'Att betala:',
     // A quote or an order confirmation is not a payment request, so its grand
     // total is a neutral sum.
@@ -54,7 +57,7 @@ const LABELS = {
     // The payment rows carry their own labels, shared with the PDF
     // (lib/invoices/payment-rows.ts).
     paymentHeading: 'Betalningsinformation',
-    questions: 'Har du frågor om fakturan? Svara direkt på detta mejl så hjälper vi dig.',
+    questions: 'Har du frågor om fakturan? Svara direkt på det här mejlet så hjälper vi dig.',
     sincerely: 'Med vänliga hälsningar,',
     orgNo: 'Org.nr:',
     registeredOffice: 'Säte:',
@@ -71,10 +74,10 @@ const LABELS = {
     // Payment confirmation (#1693)
     confirmationSubject: (num: string, sender: string) => `Betalningsbekräftelse för faktura ${num} från ${sender}`,
     confirmationHeading: (sender: string) => `Betalningsbekräftelse från ${sender}`,
-    confirmationBody: (num: string) => `Tack för din betalning! Vi bekräftar att faktura ${num} är betald i sin helhet. Bifogat hittar du en betalningsbekräftelse.`,
+    confirmationBody: (num: string) => `Tack för din betalning! Vi bekräftar att faktura ${num} är betald i sin helhet. En betalningsbekräftelse är bifogad.`,
     confirmationPaidOn: 'Betald:',
     confirmationPaidAmount: 'Betalt belopp:',
-    confirmationQuestions: 'Har du frågor om betalningen? Svara direkt på detta mejl så hjälper vi dig.',
+    confirmationQuestions: 'Har du frågor om betalningen? Svara direkt på det här mejlet så hjälper vi dig.',
   },
   en: {
     docInvoice: 'Invoice',
@@ -265,7 +268,7 @@ export interface InvoiceEmailData {
   customer: Customer
   company: CompanySettings
   // The Reply-To the message is sent with (resolveInvoiceReplyTo). Without
-  // one the "Svara direkt på detta mejl" line is left out: a reply would
+  // one the "Svara direkt på det här mejlet" line is left out: a reply would
   // land in the platform noreply sender.
   replyTo?: string | null
   /**
@@ -282,6 +285,12 @@ export interface InvoiceEmailData {
    * `sentAt` is the original delivery's timestamp.
    */
   copyOf?: { sentAt: string | null }
+  /**
+   * The company logo under the sign-off, from resolveInvoiceEmailLogo
+   * (./invoice-email-logo.ts), which the send resolves before rendering.
+   * Drawn only while company.invoice_email_show_logo is on.
+   */
+  logo?: MailLogo | null
 }
 
 // The copy notice of a resend, or null for an ordinary send.
@@ -427,12 +436,39 @@ function payOnlineButtonHtml(url: string, color: string, label: string): string 
       </a>`
 }
 
+/**
+ * Whether the company's own sign-off already names the company (typed, or
+ * through {företag}), as a whole word or phrase in any case: then the name
+ * line the template adds under the sign-off would say it twice, so it is
+ * left out. The name inside an address (info@name.se, www.name.se) does not
+ * count. The stock sign-off never names it.
+ */
+function signoffNamesCompany(signoff: string | undefined, company: CompanySettings): boolean {
+  const name = getCompanyDisplayName(company).replace(/\s+/g, ' ')
+  if (signoff === undefined || !name) return false
+  const phrase = name.normalize('NFC').replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+')
+  return new RegExp(`(?<![\\p{L}\\p{N}@.])${phrase}(?![\\p{L}\\p{N}@]|\\.[\\p{L}\\p{N}])`, 'iu').test(signoff.normalize('NFC'))
+}
+
+// The logo under the sign-off (InvoiceEmailData.logo), at the size it was
+// fitted to, or null when the company has it off or has none to show.
+function signoffLogoHtml(data: InvoiceEmailData): string | null {
+  const logo = data.company.invoice_email_show_logo === true ? data.logo : null
+  if (!logo) return null
+  return `<img src="${escapeHtml(logo.src)}" width="${logo.width}" height="${logo.height}" alt="${escapeHtml(getCompanyDisplayName(data.company))}" style="display: block; width: ${logo.width}px; height: ${logo.height}px; border: 0; outline: none; text-decoration: none;">`
+}
+
+// The VAT number the email's identity line states: the one the PDF prints
+// (sellerVatNumber). None on an order confirmation, whose PDF leaves it out
+// too (pdf-template.tsx).
+function identityVatNumber({ company, invoice }: Pick<InvoiceEmailData, 'company' | 'invoice'>): string | null {
+  return invoice.document_type === 'order_confirmation' ? null : sellerVatNumber(company, invoice)
+}
+
 // The seller's identity line at the foot of the invoice email.
-// showVat is false on an order confirmation, whose PDF leaves the seller's VAT
-// number out too (pdf-template.tsx).
-function sellerIdentityHtml(company: CompanySettings, orgNumber: string, L: (typeof LABELS)[EmailLang], showVat = true): string {
+function sellerIdentityHtml(company: CompanySettings, orgNumber: string, L: (typeof LABELS)[EmailLang], vatNumber: string | null): string {
   return `${L.orgNo} ${orgNumber}${registeredOfficeHtml(company, L)}
-        ${company.vat_number && showVat ? ` | ${L.vat} ${company.vat_number}` : ''}
+        ${vatNumber ? ` | ${L.vat} ${vatNumber}` : ''}
         ${company.f_skatt ? ` | ${L.fSkatt}` : ''}`
 }
 
@@ -450,6 +486,7 @@ function simpleInvoiceEmailHtml(data: InvoiceEmailData): string {
   const custom = resolveCustomTexts(data, lang)
   const copyNotice = copyNoticeFor(data, lang)
   const payLink = autogiroNotice(invoice, lang, false) ? null : invoice.payment_link_url
+  const logo = signoffLogoHtml(data)
   const paragraphs = [
     userTextToHtml(custom.greeting ?? L.greeting(customerGreetingName(customer))),
     ...(copyNotice ? [escapeHtml(copyNotice)] : []),
@@ -457,8 +494,11 @@ function simpleInvoiceEmailHtml(data: InvoiceEmailData): string {
     ...(payLink
       ? [payOnlineButtonHtml(payLink, safeBrandingColor(company.invoice_primary_color, '#111111'), L.payOnline)]
       : []),
-    `${userTextToHtml(custom.signoff ?? L.sincerely)}<br>${escapeHtml(getCompanyDisplayName(company))}`,
-    ...(orgNumber ? [sellerIdentityHtml(company, orgNumber, L)] : []),
+    `${userTextToHtml(custom.signoff ?? L.sincerely)}${
+      signoffNamesCompany(custom.signoff, company) ? '' : `<br>${escapeHtml(getCompanyDisplayName(company))}`
+    }`,
+    ...(logo ? [logo] : []),
+    ...(orgNumber ? [sellerIdentityHtml(company, orgNumber, L, identityVatNumber(data))] : []),
   ]
 
   return `
@@ -505,6 +545,7 @@ export function generateInvoiceEmailHtml(data: InvoiceEmailData): string {
   const copyNotice = copyNoticeFor(data, lang)
   const stockBody = stockBodyFor(invoice, lang)
   const summary = summaryRowsFor(invoice, lang)
+  const logo = signoffLogoHtml(data)
 
   // Primary color drives the heading accent and the highlighted total. The
   // accent is sanitized to a strict hex pattern: anything else falls back
@@ -608,12 +649,13 @@ export function generateInvoiceEmailHtml(data: InvoiceEmailData): string {
       </p>
       ` : ''}
       <p style="margin: 0; color: #666; font-size: 14px;">
-        ${custom.signoff !== undefined ? userTextToHtml(custom.signoff) : L.sincerely}<br>
-        <strong style="color: ${primaryColor};">${getCompanyDisplayName(company)}</strong>
-      </p>
+        ${custom.signoff !== undefined ? userTextToHtml(custom.signoff) : L.sincerely}${signoffNamesCompany(custom.signoff, company) ? '' : `<br>
+        <strong style="color: ${primaryColor};">${escapeHtml(getCompanyDisplayName(company))}</strong>`}
+      </p>${logo ? `
+      <div style="margin: 12px 0 0 0;">${logo}</div>` : ''}
       ${orgNumber ? `
       <p style="margin: 10px 0 0 0; color: #999; font-size: 12px;">
-        ${sellerIdentityHtml(company, orgNumber, L, !isOrderConfirmation)}
+        ${sellerIdentityHtml(company, orgNumber, L, identityVatNumber(data))}
       </p>
       ` : ''}
     </div>
@@ -623,11 +665,11 @@ export function generateInvoiceEmailHtml(data: InvoiceEmailData): string {
 `
 }
 
-function sellerIdentityText(company: CompanySettings, orgNumber: string, L: (typeof LABELS)[EmailLang], showVat = true): string {
+function sellerIdentityText(company: CompanySettings, orgNumber: string, L: (typeof LABELS)[EmailLang], vatNumber: string | null): string {
   let text = `${L.orgNo} ${orgNumber}`
   const office = sellerRegisteredOffice(company)
   if (office) text += ` | ${L.registeredOffice} ${office}`
-  if (company.vat_number && showVat) text += ` | ${L.vat} ${company.vat_number}`
+  if (vatNumber) text += ` | ${L.vat} ${vatNumber}`
   if (company.f_skatt) text += ` | ${L.fSkatt}`
   return text
 }
@@ -647,8 +689,10 @@ function simpleInvoiceEmailText(data: InvoiceEmailData): string {
     ...(copyNotice ? [copyNotice] : []),
     custom.body ?? L.bodyInvoice,
     ...(payLink ? [`${L.payOnline}: ${payLink}`] : []),
-    `${custom.signoff ?? L.sincerely}\n${getCompanyDisplayName(company)}`,
-    ...(orgNumber ? [sellerIdentityText(company, orgNumber, L)] : []),
+    signoffNamesCompany(custom.signoff, company)
+      ? (custom.signoff ?? L.sincerely)
+      : `${custom.signoff ?? L.sincerely}\n${getCompanyDisplayName(company)}`,
+    ...(orgNumber ? [sellerIdentityText(company, orgNumber, L, identityVatNumber(data))] : []),
   ].join('\n\n') + '\n'
 }
 
@@ -709,10 +753,10 @@ export function generateInvoiceEmailText(data: InvoiceEmailData): string {
     text += `${isQuote ? L.questionsQuote : isOrderConfirmation ? L.questionsOrderConfirmation : L.questions}\n\n`
   }
   text += `${custom.signoff ?? L.sincerely}\n`
-  text += `${getCompanyDisplayName(company)}\n`
+  if (!signoffNamesCompany(custom.signoff, company)) text += `${getCompanyDisplayName(company)}\n`
 
   if (orgNumber) {
-    text += `\n${sellerIdentityText(company, orgNumber, L, !isOrderConfirmation)}\n`
+    text += `\n${sellerIdentityText(company, orgNumber, L, identityVatNumber(data))}\n`
   }
 
   return text
@@ -746,10 +790,11 @@ export function generateInvoiceEmailSubject(data: InvoiceEmailData): string {
 // are listed (nothing is due), and nothing here touches delivery history.
 // ---------------------------------------------------------------------------
 
-function paidAmountForCustomer(invoice: PrintedInvoice, company: CompanySettings): number {
-  // What the customer actually paid; the deduction-aware amount to pay is only
-  // the fallback for legacy rows marked paid before paid_amount was recorded.
-  return invoice.paid_amount ?? getAmountToPay(invoice, company).toPay
+/** The confirmation's data: the invoice with its payments' öre read (withPaymentOre), as the attached PDF has it. */
+export type PaymentConfirmationEmailData = InvoiceEmailData & { invoice: { payment_ore: number } }
+
+function paidAmountForCustomer(invoice: PaymentConfirmationEmailData['invoice'], company: CompanySettings): number {
+  return paidByCustomer(invoice, getAmountToPay(invoice, company).toPay)
 }
 
 function paidDateForCustomer(invoice: PrintedInvoice): string | null {
@@ -764,9 +809,10 @@ export function generatePaymentConfirmationEmailSubject(data: InvoiceEmailData):
   )
 }
 
-export function generatePaymentConfirmationEmailHtml(data: InvoiceEmailData): string {
+export function generatePaymentConfirmationEmailHtml(data: PaymentConfirmationEmailData): string {
   const { invoice, customer, company } = data
   const orgNumber = sellerOrgNumber(company, customer, invoice)
+  const vatNumber = identityVatNumber(data)
   const lang = resolveLang(customer)
   const L = LABELS[lang]
   const firstName = customerGreetingName(customer)
@@ -836,7 +882,7 @@ export function generatePaymentConfirmationEmailHtml(data: InvoiceEmailData): st
       ${orgNumber ? `
       <p style="margin: 10px 0 0 0; color: #999; font-size: 12px;">
         ${L.orgNo} ${escapeHtml(orgNumber)}${registeredOfficeHtml(company, L)}
-        ${company.vat_number ? ` | ${L.vat} ${escapeHtml(company.vat_number)}` : ''}
+        ${vatNumber ? ` | ${L.vat} ${escapeHtml(vatNumber)}` : ''}
         ${company.f_skatt ? ` | ${L.fSkatt}` : ''}
       </p>
       ` : ''}
@@ -847,9 +893,10 @@ export function generatePaymentConfirmationEmailHtml(data: InvoiceEmailData): st
 `
 }
 
-export function generatePaymentConfirmationEmailText(data: InvoiceEmailData): string {
+export function generatePaymentConfirmationEmailText(data: PaymentConfirmationEmailData): string {
   const { invoice, customer, company } = data
   const orgNumber = sellerOrgNumber(company, customer, invoice)
+  const vatNumber = identityVatNumber(data)
   const lang = resolveLang(customer)
   const L = LABELS[lang]
   const firstName = customerGreetingName(customer)
@@ -874,7 +921,7 @@ export function generatePaymentConfirmationEmailText(data: InvoiceEmailData): st
     text += `\n${L.orgNo} ${orgNumber}`
     const office = sellerRegisteredOffice(company)
     if (office) text += ` | ${L.registeredOffice} ${office}`
-    if (company.vat_number) text += ` | ${L.vat} ${company.vat_number}`
+    if (vatNumber) text += ` | ${L.vat} ${vatNumber}`
     if (company.f_skatt) text += ` | ${L.fSkatt}`
     text += `\n`
   }

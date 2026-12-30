@@ -69,12 +69,12 @@ describe('deadlines.complete: contract', () => {
     const title = deadlinesComplete.mcp!.stage!.title
     const preview = { title: 'Skicka underlag till revisorn' }
     expect(title({ deadline_id: DEADLINE_ID, is_completed: true }, preview).text).toBe(
-      'Bocka av deadline: Skicka underlag till revisorn',
+      'Klarmarkera deadline: Skicka underlag till revisorn',
     )
     expect(title({ deadline_id: DEADLINE_ID, is_completed: false }, preview).text).toBe(
       'Sätt tillbaka deadline: Skicka underlag till revisorn',
     )
-    expect(title({ deadline_id: DEADLINE_ID, is_completed: true }).text).toBe('Bocka av deadline')
+    expect(title({ deadline_id: DEADLINE_ID, is_completed: true }).text).toBe('Klarmarkera deadline')
   })
 
   it('needs a uuid and an explicit boolean state, and no other field (validation, 400)', () => {
@@ -253,7 +253,9 @@ describe('completeDeadline: a moms deadline, the filing record once ticked off',
     booked.enqueueMany([{ data: q3 }, { data: settings }, { data: [] }, { data: { ...q3, is_completed: true } }])
     const outcome = await completeDeadline(booked.ctx, { deadlineId: DEADLINE_ID, isCompleted: true, doneOn: '2026-11-12' }, { dryRun: false })
     expect(outcome.ok).toBe(true)
-    expect(booked.findCall('deadlines', 'update')).toEqual([{ is_completed: true, completed_at: '2026-11-12T12:00:00.000Z' }])
+    expect(booked.findCall('deadlines', 'update')).toEqual([
+      { is_completed: true, completed_at: '2026-11-12T12:00:00.000Z', status_changed_at: '2026-11-13T10:00:00.000Z' },
+    ])
 
     const inside = setup()
     inside.enqueueMany([{ data: q3 }, { data: settings }, { data: [] }])

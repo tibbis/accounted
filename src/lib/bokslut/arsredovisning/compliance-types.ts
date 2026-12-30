@@ -1,4 +1,6 @@
 import type { ComparisonFiguresState } from './comparison-figures'
+import type { PreviousYearGap } from './eligibility'
+import type { OverviewYearsState } from './flerarsoversikt-years'
 import type { ArsredovisningData } from './types'
 import type { IxbrlArsredovisningInput } from '@/lib/bokslut/ixbrl/types'
 import type { AccountingFramework } from '@/types'
@@ -60,15 +62,29 @@ export interface AnnualReportDisclosureState {
   agm_disposition_decision: string | null
 }
 
+/** What one räkenskapsår says of the size limits (ÅRL 1 kap. 3 §). A figure Accounted does not know is null, never 0. */
 export interface AnnualReportMetricsYear {
+  name: string
+  /** Why the books of the year do not give its figures; null when they do. */
+  gap: PreviousYearGap | null
+  /** Comparison figures are stated only for a year that is closed (comparison-figures.ts). */
+  is_closed: boolean
   employees: number | null
   balance_sheet_total: number | null
+  /** As the resultaträkning prints it. */
   net_revenue: number | null
+  /** For twelve months, when the year is longer or shorter: "12 månader/räkenskapsårets längd i antal månader × nettoomsättning" (BFNAR 2006:11, kommentaren till punkt 5 c). */
+  net_revenue_12_months: number | null
 }
 
+/**
+ * The years the size is judged on: "de två räkenskapsår som närmast föregår
+ * det räkenskapsår som räkenskapshandlingarna avser" (BFNAR 2006:11 punkt 6),
+ * so never the report's own. Null for a year Accounted does not hold.
+ */
 export interface AnnualReportSizeMetrics {
-  current: AnnualReportMetricsYear
   previous: AnnualReportMetricsYear | null
+  earlier: AnnualReportMetricsYear | null
 }
 
 export type AnnualReportIssueSeverity = 'error' | 'warning' | 'info'
@@ -76,7 +92,7 @@ export type AnnualReportIssueSeverity = 'error' | 'warning' | 'info'
 /**
  * Where a finding's remediation starts when it starts outside the
  * årsredovisning: the year-end (bokslut) of the year, the company lock date
- * under Inställningar, Bokföring, or the year under Inställningar,
+ * under Inställningar, Bokföring och skatt, or the year under Inställningar,
  * Räkenskapsår, to unlock it or to open it again.
  */
 export type AnnualReportIssueWayOut = 'bokslut' | 'lock_date' | 'unlock_year' | 'reopen_year'
@@ -151,6 +167,13 @@ export interface CanonicalAnnualReport {
    * the content hash: the report carries only what is stated.
    */
   comparison_figures?: ComparisonFiguresState | null
+  /**
+   * The years the flerårsöversikt has room for whose figures are not in the
+   * books, with what the person stated for each (flerarsoversikt-years.ts),
+   * for the editor and for an agent that states them. Outside the content
+   * hash: the report carries only what is stated.
+   */
+  overview_years?: OverviewYearsState | null
 }
 
 export interface AnnualReportVersionSummary {

@@ -1,6 +1,6 @@
 'use client'
 
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useState, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import Link from 'next/link'
 import useSWR from 'swr'
@@ -13,6 +13,7 @@ import DocumentViewerPane from '@/components/bookkeeping/DocumentViewerPane'
 import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
 import { embeddedVoucherLabel, getLinkedJournalEntryIds } from '@/lib/transactions/is-booked'
+import { listedRowVouchers } from '@/lib/transactions/listed-row-vouchers'
 import { TransactionPartsSection } from '@/components/transactions/TransactionPartsSection'
 import type { TransactionWithInvoice } from '@/components/transactions/transaction-types'
 import type { TransactionUnderlag } from '@/lib/transactions/underlag-read'
@@ -106,6 +107,8 @@ export function TransactionDrawer({
   // journal_entry_id NULL but is booked (crm#48).
   const linkedEntryIds = getLinkedJournalEntryIds(transaction)
   const booked = linkedEntryIds.length > 0
+  const [allVouchers, setAllVouchers] = useState(false)
+  const listed = listedRowVouchers(linkedEntryIds, allVouchers)
   const voucherLinks = (transaction.transaction_voucher_links ?? []).filter(
     (link) => (link.role ?? 'bank_line') === 'bank_line',
   )
@@ -213,7 +216,7 @@ export function TransactionDrawer({
       <div className={cn('min-h-0 flex-1 overflow-y-auto', AGENT_FAB_CLEARANCE_CLASS)}>
         {!booked && (
           <div className="border-b-hairline px-5 py-3">
-            <p className="mb-1.5 text-xs font-semibold text-muted-foreground">{t('drawer_category')}</p>
+            <p className="mb-1.5 text-xs font-medium text-muted-foreground">{t('drawer_category')}</p>
             <button
               type="button"
               className={cn(
@@ -235,7 +238,7 @@ export function TransactionDrawer({
         )}
 
         <div className="border-b-hairline px-5 py-3">
-          <p className="mb-1.5 text-xs font-semibold text-muted-foreground">{t('drawer_actions')}</p>
+          <p className="mb-1.5 text-xs font-medium text-muted-foreground">{t('drawer_actions')}</p>
           <div className="flex flex-col items-start gap-1.5">
             <Button onClick={(e) => onPrimary(e.currentTarget)} disabled={processing}>
               {primaryLabel}
@@ -270,7 +273,7 @@ export function TransactionDrawer({
         </div>
 
         <div className="border-b-hairline px-5 py-3">
-          <p className="mb-1.5 flex items-center justify-between text-xs font-semibold text-muted-foreground">
+          <p className="mb-1.5 flex items-center justify-between text-xs font-medium text-muted-foreground">
             <span>{t('underlag_heading')}</span>
             {underlag?.source && (
               <span className="font-normal normal-case tracking-normal">{t(`underlag_source_${underlag.source}`)}</span>
@@ -348,7 +351,7 @@ export function TransactionDrawer({
             something missing. */}
         {(accountLabel || originalName || transaction.original_description || giroCounterparty || counterpartyIban || methodLabel || booked || skvCounterpartDate || isPreMigration || extra || orgNumber || billingCountry || cardCountry || transaction.stripe_managed_payments || instructed || balanceAfter || (transaction.currency !== 'SEK' && transaction.amount_sek != null)) && (
         <div className="px-5 py-3">
-          <p className="mb-1.5 text-xs font-semibold text-muted-foreground">{t('drawer_details')}</p>
+          <p className="mb-1.5 text-xs font-medium text-muted-foreground">{t('drawer_details')}</p>
           <dl className="grid grid-cols-[110px_1fr] gap-x-3 gap-y-1.5 text-xs">
             {fact(
               t('drawer_account'),
@@ -387,7 +390,7 @@ export function TransactionDrawer({
               ? fact(
                   t('drawer_voucher'),
                   <span className="inline-flex flex-wrap gap-2">
-                    {linkedEntryIds.map((entryId, index) => {
+                    {listed.entryIds.map((entryId, index) => {
                       const link = voucherLinks.find((l) => l.journal_entry_id === entryId)
                       return (
                         <Link key={entryId} href={`/bookkeeping/${entryId}`} className={QUIET_LINK_CLASS}>
@@ -396,6 +399,14 @@ export function TransactionDrawer({
                         </Link>
                       )
                     })}
+                    {listed.more === 'here' && (
+                      <button type="button" className={QUIET_LINK_CLASS} onClick={() => setAllVouchers(true)}>
+                        {t('drawer_show_more_vouchers')}
+                      </button>
+                    )}
+                    {listed.more === 'not_read' && (
+                      <span className="text-muted-foreground">{t('drawer_more_vouchers')}</span>
+                    )}
                   </span>,
                 )
               : null}

@@ -61,6 +61,7 @@ function order(id: string, overrides: Partial<OssOrder> = {}): OssOrder {
     legacy_transaction_id: null,
     hidden_at: null,
     is_paid: true,
+    status: 'paid',
     paid_date: '2026-08-15',
     order_date: '2026-08-15',
     ships_nothing: false,
@@ -543,6 +544,41 @@ describe('classifyOssBookings + finalizeOssUnderlag', () => {
     expect(result.totals.vat_sek).toBe(result.ledger_vat_sek)
   })
 
+  it('leaves the orders a verifikat books under a VAT registration in their own country out, without a warning', () => {
+    // The company is registered in the Netherlands: a country rule books the
+    // Dutch orders on its accounts (3110/2680), beside the day's German OSS order.
+    const day = { journal_entry_id: 'e1' }
+    const dutch = { customer_country: 'NL', vat_breakdown: [{ rate: 21, net: 840, tax: 176.4 }], total: 1016.4, total_tax: 176.4 }
+    const books = (registrationCountries?: ReadonlyMap<string, ReadonlySet<string>>) =>
+      underlag(input({
+        entries: [entry('e1')],
+        orders: [order('de', day), order('nl', { ...day, ...dutch })],
+        quarterOrders: [order('own', { ...dutch, journal_entry_id: 'dutch-day' })],
+        ...(registrationCountries ? { registrationCountries } : {}),
+      }))
+
+    const result = books(new Map([['e1', new Set(['NL'])], ['dutch-day', new Set(['NL'])]]))
+    expect(result.rows.map((row) => [row.country, row.vat_sek])).toEqual([['DE', 190]])
+    expect(result.warnings).toEqual([])
+    expect(result.totals.vat_sek).toBe(result.ledger_vat_sek)
+
+    // Corrected onto a registration in another country: the rättelse says where it is declared.
+    const corrected = underlag(input({
+      entries: [entry('e1')],
+      orders: [order('de', day)],
+      quarterOrders: [order('own', { ...dutch, journal_entry_id: 'dutch-day' })],
+      registrationCountries: new Map([['dutch-day', new Set(['NL'])], ['redone', new Set(['FR'])]]),
+      replacedBy: new Map([['dutch-day', 'redone']]),
+    }))
+    expect(corrected.warnings.map((w) => [w.code, w.order_numbers])).toEqual([['foreign_vat_not_oss', ['#own']]])
+
+    // Booked under a registration in another country than the order's, it is an OSS matter still.
+    const elsewhere = books(new Map([['e1', new Set(['FR'])], ['dutch-day', new Set(['FR'])]]))
+    expect(elsewhere.rows.map((row) => row.country)).toEqual(['DE', 'NL'])
+    expect(elsewhere.warnings.map((w) => [w.code, w.order_numbers])).toEqual([['foreign_vat_not_oss', ['#own']]])
+    expect(books().rows).toEqual(elsewhere.rows)
+  })
+
   it('leaves a day verifikat whose OSS order has no VAT split to its accounts, not to its Swedish order', () => {
     // The Swedish order does not explain the OSS lines, so the verifikat is
     // listed rather than taken as accounted for by it.
@@ -621,6 +657,26 @@ describe('classifyOssBookings + finalizeOssUnderlag', () => {
     expect(result.warnings[0].message_en).toContain('not booked')
     // Orders known to be missing: an empty underlag is not a nil return yet.
     expect(result.rows).toEqual([])
+    expect(result.nil_return).toBe(false)
+  })
+
+  it('names an order the store holds for booking by hand, which the store connection stores as not paid', () => {
+    // Split between two payment methods, or paid with a gift card alone (no payment day).
+    const held = { is_paid: false, status: 'needs_review' }
+    const result = underlag(input({
+      quarterOrders: [
+        order('s1', held),
+        order('n1', { ...held, platform: 'nyehandel', paid_date: null }),
+        order('h1', { ...held, hidden_at: '2026-08-20T08:00:00Z' }),
+        order('m1', { ...held, manually_booked_at: '2026-08-20T08:00:00Z' }),
+        order('u1', { is_paid: false, status: 'pending' }),
+        order('c1', { is_paid: false, status: 'cancelled' }),
+      ],
+    }))
+    expect(result.warnings.map((w) => [w.code, w.order_numbers])).toEqual([
+      ['unbooked_orders', ['#n1', '#s1']],
+      ['hidden_orders', ['#h1']],
+    ])
     expect(result.nil_return).toBe(false)
   })
 

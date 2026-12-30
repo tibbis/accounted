@@ -8,6 +8,7 @@
  */
 
 import { INTAKE_SOURCE_IDS, type IntakeSourceId } from '@/lib/intake/sources'
+import { LIST_SEARCH_KEY, listSortKeys, listViewHref, listViewQuery, type ListSort } from '@/lib/navigation/list-view-query'
 
 /** The inbox's page. */
 export const DECISION_INBOX_PATH = '/att-gora'
@@ -50,9 +51,10 @@ export function parsePlace(raw: string | readonly string[] | null | undefined): 
 /** The address parameter that names the way in the list shows rows from (a door: Gmail, Kivra, an upload). */
 export const DECISION_INBOX_SOURCE_PARAM = 'kalla'
 
-/** A way in from an address, or null for anything that is not one. */
-export function parseSource(raw: string | readonly string[] | null | undefined): IntakeSourceId | null {
+/** A way in from an address (a door, or one mailbox as "mailbox:<address>"), or null for anything that is not one. */
+export function parseSource(raw: string | readonly string[] | null | undefined): IntakeSourceId | `mailbox:${string}` | null {
   const value = (typeof raw === 'string' ? raw : raw?.[0])?.trim()
+  if (value && /^mailbox:[^\s@:]+@[^\s@:]+\.[^\s@:]+$/.test(value)) return value.toLowerCase() as `mailbox:${string}`
   return (INTAKE_SOURCE_IDS as readonly string[]).includes(value ?? '') ? (value as IntakeSourceId) : null
 }
 
@@ -121,14 +123,14 @@ export function decisionInboxHrefFromInkorg(query: Readonly<Record<string, strin
  */
 export const DECISION_INBOX_NEXT_PARAM = 'nasta'
 
-/** The inbox's address, with a row open when one is named, and the row after it for when it has left. */
-export function decisionInboxHref(rowKey?: string | null, nextKey?: string | null): string {
+/** The inbox's address, with a row open when one is named, the row after it for when it has left, and the search and the sort it was listed by. */
+export function decisionInboxHref(rowKey?: string | null, nextKey?: string | null, search = '', sort: ListSort<string> | null = null): string {
   const key = parseRowKey(rowKey)
   if (!key) return DECISION_INBOX_PATH
   const params = new URLSearchParams({ [DECISION_INBOX_ROW_PARAM]: key })
   const next = parseRowKey(nextKey)
   if (next && next !== key) params.set(DECISION_INBOX_NEXT_PARAM, next)
-  return `${DECISION_INBOX_PATH}?${params}`
+  return listViewHref(DECISION_INBOX_PATH, listViewQuery(params.toString(), { [LIST_SEARCH_KEY]: search, ...listSortKeys(sort) }))
 }
 
 /**

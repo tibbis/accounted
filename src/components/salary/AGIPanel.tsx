@@ -293,7 +293,7 @@ export function AGIPanel(props: AGIPanelProps) {
           next.connected && !next.expired && next.canRefresh !== false && !next.needsReconsent
         if (isHealthy) {
           setError(prev =>
-            prev && /sessionen har gått ut|logga in med bankid igen/i.test(prev)
+            prev && /(sessionen|anslutningen till skatteverket) har gått ut|logga in med bankid igen/i.test(prev)
               ? null
               : prev,
           )
@@ -363,7 +363,7 @@ export function AGIPanel(props: AGIPanelProps) {
     }
   }, isSkvPopupOrigin)
 
-  // Drop a stale "AGI-XML saknas" error once the run's AGI is (re)generated.
+  // Drop a stale "AGI-filen saknas" error once the run's AGI is (re)generated.
   // That error is set when "Skicka in underlag" runs before the XML exists; if
   // the file is then generated out-of-band (MCP, the download button, another
   // tab) the parent refreshes `agiGeneratedAt` and this clears the now-wrong
@@ -372,7 +372,7 @@ export function AGIPanel(props: AGIPanelProps) {
   useEffect(() => {
     if (!agiGeneratedAt) return
     setError(prev =>
-      prev && /agi-xml saknas|inte genererats/i.test(prev) ? null : prev,
+      prev && /agi-filen saknas|inte skapats/i.test(prev) ? null : prev,
     )
   }, [agiGeneratedAt])
 
@@ -938,6 +938,33 @@ export function AGIPanel(props: AGIPanelProps) {
     <AgiCompanyDataFix fields={shownCompanyFix.fields} onSaved={retryAfterCompanyData} />
   )
 
+  // Signing link: only shown for the happy path. The link in `signeringslank`
+  // is also reused by the INCORRECT_DATA branch below to surface a felrapport
+  // URL, which deserves a distinct treatment so the user understands they must
+  // fix errors before BankID signing is even possible. Signing needs no
+  // connection here (it happens at Skatteverket), so the branch without one
+  // shows the link too: Att göra leads to it days after the session ended.
+  const signingLink = submission?.signeringslank && awaitingSigning && !draftIsStale && (
+    <div className="text-sm">
+      <p className="font-medium">
+        {kvittensUnavailable ? t('kvittens_unavailable_title') : t('draft_locked_title')}
+      </p>
+      <p className="mt-1 text-xs text-muted-foreground">
+        {kvittensUnavailable
+          ? t('kvittens_unavailable_description')
+          : t('draft_locked_description')}
+      </p>
+      <a
+        href={submission.signeringslank}
+        target="_blank"
+        rel="noreferrer"
+        className="mt-2 inline-flex items-center gap-1 font-medium underline underline-offset-[3px] hover:opacity-80"
+      >
+        {t('open_signing_link')} <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
+      </a>
+    </div>
+  )
+
   // ── Render branches ─────────────────────────────────────────────
 
   if (extensionDisabled) {
@@ -970,6 +997,12 @@ export function AGIPanel(props: AGIPanelProps) {
     return (
       <DetailSection kicker={t('title')}>
         <p className="text-sm text-muted-foreground">{t('connect_description')}</p>
+        {signingLink && (
+          <div className="mt-3 space-y-2">
+            <p className="text-sm text-muted-foreground">{t('pending_signature_unverifiable')}</p>
+            {signingLink}
+          </div>
+        )}
         {downloadError}
         {companyDataFix}
         {!readOnly && (
@@ -1071,7 +1104,7 @@ export function AGIPanel(props: AGIPanelProps) {
               type="button"
               onClick={handleDisconnect}
               disabled={actionLoading === 'disconnect' || connecting}
-              className="inline-flex items-center gap-1 underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
+              className="inline-flex items-center gap-1 underline decoration-foreground/25 underline-offset-[3px] transition-colors duration-150 hover:text-destructive disabled:cursor-not-allowed disabled:opacity-50"
               title={t('disconnect_title')}
             >
               {actionLoading === 'disconnect' && <SpinnerIcon className="h-3 w-3 animate-spin" />}
@@ -1148,7 +1181,7 @@ export function AGIPanel(props: AGIPanelProps) {
         {missingAgdScope && !readOnly && attn !== 'scope' && (
           <p className="text-xs text-muted-foreground">
             {t('missing_scope_title')}. {t('missing_scope_description')}{' '}
-            <a href="/settings/skatteverket" className="underline underline-offset-2 hover:text-foreground">
+            <a href="/settings/skatteverket" className="underline underline-offset-[3px] hover:text-foreground">
               {t('open_settings')}
             </a>
           </p>
@@ -1161,13 +1194,13 @@ export function AGIPanel(props: AGIPanelProps) {
           <p className="text-xs text-muted-foreground">
             <span className="text-foreground">{t('kvittens_scope_title')}.</span>{' '}
             {t('kvittens_scope_description')}{' '}
-            <a href="/settings/skatteverket" className="underline underline-offset-2 hover:text-foreground">
+            <a href="/settings/skatteverket" className="underline underline-offset-[3px] hover:text-foreground">
               {t('open_settings')}
             </a>{' '}
             <button
               type="button"
               onClick={dismissKvittensNotice}
-              className="underline underline-offset-2 hover:text-foreground"
+              className="underline underline-offset-[3px] hover:text-foreground"
             >
               {t('kvittens_scope_dismiss')}
             </button>
@@ -1175,7 +1208,7 @@ export function AGIPanel(props: AGIPanelProps) {
         )}
 
         {/* Status summary: one line per step, hairlines between. */}
-        <div className="divide-y divide-border text-sm">
+        <div className="divide-y-hairline text-sm">
           <StatusRow
             ok={!!agiGeneratedAt}
             okText={agiGeneratedAt ? t('file_generated', { date: formatDateTime(agiGeneratedAt) }) : ''}
@@ -1206,31 +1239,7 @@ export function AGIPanel(props: AGIPanelProps) {
           />
         </div>
 
-        {/* Signing link: only shown for the happy path. The link in
-            `signeringslank` is also reused by the INCORRECT_DATA branch
-            below to surface a felrapport URL, which deserves a distinct
-            treatment so the user understands they must fix errors before
-            BankID signing is even possible. */}
-        {submission?.signeringslank && awaitingSigning && !draftIsStale && (
-          <div className="text-sm">
-            <p className="font-medium">
-              {kvittensUnavailable ? t('kvittens_unavailable_title') : t('draft_locked_title')}
-            </p>
-            <p className="mt-1 text-xs text-muted-foreground">
-              {kvittensUnavailable
-                ? t('kvittens_unavailable_description')
-                : t('draft_locked_description')}
-            </p>
-            <a
-              href={submission.signeringslank}
-              target="_blank"
-              rel="noreferrer"
-              className="mt-2 inline-flex items-center gap-1 font-medium underline underline-offset-2 hover:opacity-80"
-            >
-              {t('open_signing_link')} <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
-            </a>
-          </div>
-        )}
+        {signingLink}
 
         {/* Stale-draft guard: the signing draft at Skatteverket predates the
             current run's AGI generation, so it carries superseded figures.
@@ -1271,7 +1280,7 @@ export function AGIPanel(props: AGIPanelProps) {
               href={submission.signeringslank}
               target="_blank"
               rel="noreferrer"
-              className="mt-2 inline-flex items-center gap-1 font-medium text-destructive underline underline-offset-2 hover:opacity-80"
+              className="mt-2 inline-flex items-center gap-1 font-medium text-destructive underline underline-offset-[3px] hover:opacity-80"
             >
               {t('open_error_report')} <ArrowTopRightOnSquareIcon className="h-3.5 w-3.5" />
             </a>
@@ -1295,7 +1304,7 @@ export function AGIPanel(props: AGIPanelProps) {
             severity carried by the text tone (terracotta for STOPP, ochre
             for ärende/warning), no box. */}
         {kontroller.length > 0 && (
-          <div className="divide-y divide-border text-xs">
+          <div className="divide-y-hairline text-xs">
             {kontroller.map((k, i) => (
               <div
                 key={i}
@@ -1321,7 +1330,7 @@ export function AGIPanel(props: AGIPanelProps) {
           // flow. Surface a reconnect button right next to the error so they
           // don't have to hunt for it in settings.
           const sessionExpired =
-            /sessionen har gått ut|logga in med bankid igen/i.test(error) ||
+            /(sessionen|anslutningen till skatteverket) har gått ut|logga in med bankid igen/i.test(error) ||
             sessionExpiredStatus
           return (
             <div className="text-sm text-destructive">
@@ -1332,7 +1341,7 @@ export function AGIPanel(props: AGIPanelProps) {
               {sessionExpired && !readOnly && (
                 <div className="mt-2">
                   <Button variant="outline" onClick={handleConnect} disabled={connecting}>
-                    <LinkIcon className="h-3.5 w-3.5" />
+                    <LinkIcon className="h-4 w-4" />
                     {reconnectLabel}
                   </Button>
                 </div>

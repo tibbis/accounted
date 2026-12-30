@@ -1,10 +1,11 @@
 'use client'
 
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslations, useLocale } from 'next-intl'
 import Link from 'next/link'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { Badge } from '@/components/ui/badge'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -21,6 +22,10 @@ import {
   DialogContent,
   DialogHeader,
   DialogTitle,
+  DialogFailure,
+  DialogFooter,
+  useDialogFailure,
+  DialogConsequence,
 } from '@/components/ui/dialog'
 import {
   Select,
@@ -31,7 +36,7 @@ import {
 } from '@/components/ui/select'
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { TableSkeleton } from '@/components/ui/table-skeleton'
-import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
+import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS, QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { useToast } from '@/components/ui/use-toast'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -43,7 +48,7 @@ import { isEntityType } from '@/lib/company/entity-type'
 import { mileageCounterAccounts, type MileageCounterAccount } from '@/lib/mileage/counter-accounts'
 import { applyRoutePrefill, locationSuggestions } from '@/lib/mileage/route-memory'
 import type { RoutePrefill } from '@/lib/mileage/route-memory'
-import { formatCurrency, formatDate } from '@/lib/utils'
+import { cn, formatCurrency, formatDate } from '@/lib/utils'
 import {
   ArrowDownTrayIcon,
   ChevronDownIcon,
@@ -154,8 +159,11 @@ export default function MileagePage() {
   const [form, setForm] = useState<TripFormState>(emptyForm())
   const [showMore, setShowMore] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [formFailure, setFormFailure] = useDialogFailure(formOpen)
   // The trip whose delete is running; its row button waits until it answers.
   const [deletingId, setDeletingId] = useState<string | null>(null)
+  // A row action that failed says so under its row (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   const [prefill, setPrefill] = useState<RoutePrefill | null>(null)
   const [suggestStatus, setSuggestStatus] = useState<
     | { kind: 'idle' }
@@ -171,6 +179,7 @@ export default function MileagePage() {
   const [counterChoice, setCounterChoice] = useState<MileageCounterAccount | null>(null)
   const entityType = useCompanyOptional()?.company?.entity_type ?? null
   const [booking, setBooking] = useState(false)
+  const [bookFailure, setBookFailure] = useDialogFailure(bookOpen)
 
   // Push to salary: the unbooked trips become a tax-free milersättning line on
   // one employee's row in a draft or review payroll run (POST
@@ -189,6 +198,7 @@ export default function MileagePage() {
   const [pushTo, setPushTo] = useState('')
   const [pushIncludeUnassigned, setPushIncludeUnassigned] = useState(true)
   const [pushing, setPushing] = useState(false)
+  const [pushFailure, setPushFailure] = useDialogFailure(pushOpen)
   // Only the latest run's employee lookup may land: switching runs while one
   // is in flight must not show the previous run's employees.
   const pushEmployeesRequest = useRef(0)
@@ -248,35 +258,25 @@ export default function MileagePage() {
   const counterAccount =
     counterChoice && counterOptions.includes(counterChoice) ? counterChoice : (counterOptions[0] ?? null)
 
-  const openCreate = () => {
-    setEditingId(null)
-    setForm(emptyForm())
-    setShowMore(false)
+  const openForm = (next: TripFormState, options: { editing?: string; more?: boolean } = {}) => {
+    setEditingId(options.editing ?? null)
+    setForm(next)
+    setShowMore(options.more ?? false)
     setPrefill(null)
     invalidateSuggestLookup()
     setSuggestStatus({ kind: 'idle' })
     setFormOpen(true)
   }
 
-  const openEdit = (trip: MileageTrip) => {
-    setEditingId(trip.id)
-    setForm(formFromTrip(trip, true))
-    setShowMore(Boolean(trip.vehicle_registration || trip.odometer_start || trip.visited || trip.notes))
-    setPrefill(null)
-    invalidateSuggestLookup()
-    setSuggestStatus({ kind: 'idle' })
-    setFormOpen(true)
-  }
+  const openCreate = () => openForm(emptyForm())
 
-  const openCopy = (trip: MileageTrip) => {
-    setEditingId(null)
-    setForm(formFromTrip(trip, false))
-    setShowMore(false)
-    setPrefill(null)
-    invalidateSuggestLookup()
-    setSuggestStatus({ kind: 'idle' })
-    setFormOpen(true)
-  }
+  const openEdit = (trip: MileageTrip) =>
+    openForm(formFromTrip(trip, true), {
+      editing: trip.id,
+      more: Boolean(trip.vehicle_registration || trip.odometer_start || trip.visited || trip.notes),
+    })
+
+  const openCopy = (trip: MileageTrip) => openForm(formFromTrip(trip, false))
 
   // Route memory: when the from/to pair matches an earlier trip, empty km and
   // purpose fields prefill from the latest match. Prefilled values are cleared
@@ -353,9 +353,10 @@ export default function MileagePage() {
   }
 
   const submitForm = async () => {
+    setFormFailure(null)
     const km = parseDecimalInput(form.distance_km) ?? 0
     if (!(km > 0) || !form.from_location.trim() || !form.to_location.trim() || !form.purpose.trim()) {
-      toast({ title: t('form_incomplete'), variant: 'destructive' })
+      setFormFailure(t('form_incomplete'))
       return
     }
     setSaving(true)
@@ -383,14 +384,14 @@ export default function MileagePage() {
       })
       if (!res.ok) {
         const body = await res.json().catch(() => null)
-          toast({ title: getErrorMessage(body, { locale: errorLocale, fallback: t('save_error') }), variant: 'destructive' })
+        setFormFailure(getErrorMessage(body, { locale: errorLocale, fallback: t('save_error') }))
         return
       }
       setFormOpen(false)
       toast({ title: editingId ? t('trip_updated') : t('trip_saved') })
       await loadTrips()
     } catch {
-      toast({ title: t('save_error'), variant: 'destructive' })
+      setFormFailure(t('save_error'))
     } finally {
       setSaving(false)
     }
@@ -400,6 +401,7 @@ export default function MileagePage() {
     // One delete at a time: a second press while the first runs would find
     // the trip gone and answer with a bare 404.
     if (deletingId) return
+    clearRowFailure()
     setDeletingId(trip.id)
     try {
       const res = await fetch(`/api/mileage/trips/${trip.id}`, { method: 'DELETE' })
@@ -407,7 +409,7 @@ export default function MileagePage() {
         // The server says why (a trip booked meanwhile is kept as underlag),
         // as the save does.
         const body = await res.json().catch(() => null)
-        toast({ title: getErrorMessage(body, { locale: errorLocale, fallback: t('delete_error') }), variant: 'destructive' })
+        failRow(trip.id, getErrorMessage(body, { locale: errorLocale, fallback: t('delete_error') }))
         // A booked or already removed trip means the row on screen is out of
         // date: read the list again so it shows what the server holds.
         if (res.status === 404 || res.status === 409) await loadTrips()
@@ -416,15 +418,28 @@ export default function MileagePage() {
       toast({ title: t('trip_deleted') })
       await loadTrips()
     } catch {
-      toast({ title: t('delete_error'), variant: 'destructive' })
+      failRow(trip.id, t('delete_error'))
     } finally {
       setDeletingId(null)
     }
   }
 
+  /**
+   * The month both dialogs open on: the one filtered on, else the oldest with
+   * trips left to book. The current month held none in January, when
+   * December's trips are booked.
+   */
+  const dialogMonth = () => {
+    if (month !== 'all') return monthBounds(month)
+    const oldest = draftTrips.reduce<string | null>(
+      (min, trip) => (min === null || trip.trip_date < min ? trip.trip_date : min),
+      null,
+    )
+    return monthBounds((oldest ?? todayIsoStockholm()).slice(0, 7))
+  }
+
   const openBook = () => {
-    const base = month === 'all' ? todayIsoStockholm().slice(0, 7) : month
-    const bounds = monthBounds(base)
+    const bounds = dialogMonth()
     setBookFrom(bounds.from)
     setBookTo(bounds.to)
     setBookEntryDate(bounds.to <= todayIsoStockholm() ? bounds.to : todayIsoStockholm())
@@ -432,6 +447,7 @@ export default function MileagePage() {
   }
 
   const submitBook = async () => {
+    setBookFailure(null)
     setBooking(true)
     try {
       const res = await fetch('/api/mileage/book', {
@@ -446,7 +462,7 @@ export default function MileagePage() {
       })
       const body = await res.json().catch(() => null)
       if (!res.ok) {
-          toast({ title: getErrorMessage(body, { locale: errorLocale, fallback: t('book_error') }), variant: 'destructive' })
+        setBookFailure(getErrorMessage(body, { locale: errorLocale, fallback: t('book_error') }))
         return
       }
       setBookOpen(false)
@@ -461,7 +477,7 @@ export default function MileagePage() {
       })
       await loadTrips()
     } catch {
-      toast({ title: t('book_error'), variant: 'destructive' })
+      setBookFailure(t('book_error'))
     } finally {
       setBooking(false)
     }
@@ -506,8 +522,7 @@ export default function MileagePage() {
   }
 
   const openPush = async () => {
-    const base = month === 'all' ? todayIsoStockholm().slice(0, 7) : month
-    const bounds = monthBounds(base)
+    const bounds = dialogMonth()
     setPushFrom(bounds.from)
     setPushTo(bounds.to)
     setPushIncludeUnassigned(true)
@@ -537,8 +552,13 @@ export default function MileagePage() {
     }
   }
 
+  const pushNamesEmployees = trips.some(
+    (trip) => trip.status === 'draft' && trip.employee_id && trip.trip_date >= pushFrom && trip.trip_date <= pushTo,
+  )
+
   const submitPush = async () => {
     if (!pushRunId || !pushEmployeeId) return
+    setPushFailure(null)
     setPushing(true)
     try {
       const res = await fetch('/api/mileage/salary-push', {
@@ -549,12 +569,12 @@ export default function MileagePage() {
           employee_id: pushEmployeeId,
           from: pushFrom,
           to: pushTo,
-          include_unassigned: pushIncludeUnassigned,
+          include_unassigned: !pushNamesEmployees || pushIncludeUnassigned,
         }),
       })
       const body = await res.json().catch(() => null)
       if (!res.ok) {
-          toast({ title: getErrorMessage(body, { locale: errorLocale, fallback: t('push_error') }), variant: 'destructive' })
+        setPushFailure(getErrorMessage(body, { locale: errorLocale, fallback: t('push_error') }))
         return
       }
       setPushOpen(false)
@@ -567,7 +587,7 @@ export default function MileagePage() {
       })
       await loadTrips()
     } catch {
-      toast({ title: t('push_error'), variant: 'destructive' })
+      setPushFailure(t('push_error'))
     } finally {
       setPushing(false)
     }
@@ -697,7 +717,8 @@ export default function MileagePage() {
           </thead>
           <tbody className="stagger-enter">
             {visibleTrips.map((trip) => (
-              <tr key={trip.id} className="group hover:bg-secondary/35">
+              <Fragment key={trip.id}>
+              <tr className="group hover:bg-secondary/35">
                 <td className={`${TD_CLASS} tabular-nums whitespace-nowrap`}>
                   {formatDate(trip.trip_date)}
                 </td>
@@ -717,6 +738,15 @@ export default function MileagePage() {
                 <td className={TD_CLASS}>
                   {trip.status === 'draft' ? (
                     <Badge variant="outline">{t('status_draft')}</Badge>
+                  ) : trip.salary_run_id ? (
+                    // Repaid with that salary, and booked with it, not by a verifikat of its own.
+                    <Link href={`/salary/runs/${trip.salary_run_id}`} className={cn(QUIET_LINK_CLASS, 'whitespace-nowrap')}>
+                      {t('status_on_salary_run')}
+                    </Link>
+                  ) : trip.journal_entry_id ? (
+                    <Link href={`/bookkeeping/${trip.journal_entry_id}`} className={QUIET_LINK_CLASS}>
+                      {t('status_booked')}
+                    </Link>
                   ) : (
                     <span className="text-xs text-muted-foreground">{t('status_booked')}</span>
                   )}
@@ -758,6 +788,14 @@ export default function MileagePage() {
                   )}
                 </td>
               </tr>
+              {failureFor(trip.id) && (
+                <tr>
+                  <td colSpan={6} className="px-2 pb-2">
+                    <RowFailure>{failureFor(trip.id)}</RowFailure>
+                  </td>
+                </tr>
+              )}
+              </Fragment>
             ))}
           </tbody>
         </table>
@@ -974,14 +1012,15 @@ export default function MileagePage() {
               </div>
             )}
 
-            <div className="flex justify-end gap-2 pt-2">
+            <DialogFooter>
+              {formFailure && <DialogFailure>{formFailure}</DialogFailure>}
               <Button variant="ghost" onClick={() => setFormOpen(false)}>
                 {t('cancel')}
               </Button>
-              <Button onClick={submitForm} disabled={saving}>
-                {saving ? t('saving') : t('save_trip')}
+              <Button loading={saving} onClick={submitForm} disabled={saving}>
+                {t('save_trip')}
               </Button>
-            </div>
+            </DialogFooter>
           </div>
         </DialogContent>
       </Dialog>
@@ -1042,14 +1081,19 @@ export default function MileagePage() {
               </div>
             )}
             <p className="text-sm text-muted-foreground">{t('book_explainer')}</p>
-            <div className="flex justify-end gap-2 pt-2">
+            <DialogFooter>
+              {bookFailure ? (
+                <DialogFailure>{bookFailure}</DialogFailure>
+              ) : bookEntryDate ? (
+                <DialogConsequence>{t('book_consequence', { date: formatDate(bookEntryDate) })}</DialogConsequence>
+              ) : null}
               <Button variant="ghost" onClick={() => setBookOpen(false)}>
                 {t('cancel')}
               </Button>
-              <Button onClick={submitBook} disabled={booking}>
-                {booking ? t('booking') : t('confirm_book')}
+              <Button loading={booking} onClick={submitBook} disabled={booking}>
+                {t('confirm_book')}
               </Button>
-            </div>
+            </DialogFooter>
           </div>
         </DialogContent>
       </Dialog>
@@ -1146,18 +1190,23 @@ export default function MileagePage() {
                     />
                   </div>
                 </div>
-                <label className="flex cursor-pointer items-start gap-3 text-sm">
-                  <Checkbox
-                    checked={pushIncludeUnassigned}
-                    onCheckedChange={(v) => setPushIncludeUnassigned(v === true)}
-                    className="mt-0.5"
-                  />
-                  <span>{t('push_include_unassigned')}</span>
-                </label>
+                {/* A choice only where some trips name an employee: without
+                    any, unticking it left nothing to send. */}
+                {pushNamesEmployees && (
+                  <label className="flex cursor-pointer items-start gap-3 text-sm">
+                    <Checkbox
+                      checked={pushIncludeUnassigned}
+                      onCheckedChange={(v) => setPushIncludeUnassigned(v === true)}
+                      className="mt-0.5"
+                    />
+                    <span>{t('push_include_unassigned')}</span>
+                  </label>
+                )}
                 <p className="text-sm text-muted-foreground">{t('push_explainer')}</p>
               </>
             )}
-            <div className="flex justify-end gap-2 pt-2">
+            <DialogFooter>
+              {pushFailure && <DialogFailure>{pushFailure}</DialogFailure>}
               <Button variant="ghost" onClick={() => setPushOpen(false)}>
                 {t('cancel')}
               </Button>
@@ -1170,7 +1219,7 @@ export default function MileagePage() {
                   {t('confirm_push')}
                 </Button>
               )}
-            </div>
+            </DialogFooter>
           </div>
         </DialogContent>
       </Dialog>

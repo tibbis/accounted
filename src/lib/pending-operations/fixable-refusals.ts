@@ -22,6 +22,7 @@
  * the approvals page for the link to the fix.
  */
 import { IMPORT_HISTORY_HREF } from '@/lib/onboarding-books/skip'
+import { BANK_ACCOUNTS_HOME_HREF } from '@/lib/cash-accounts/home'
 
 export interface FixableRefusal {
   /** The operation types whose executor refuses with this code before any write; 'any' when the dispatcher itself answers it. */
@@ -39,8 +40,9 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // post_draft_entry: the same guard on a draft, also after reads only
   // (lib/operations/draft-posting.ts).
   VOUCHER_NEEDS_CONFIRMATION: { operationTypes: ['create_voucher', 'post_draft_entry'] },
-  // prepare_salary_payment_orders: a paid or booked run, or one with a
-  // payment file, may have been paid another way. The service refuses after
+  // prepare_salary_payment_orders: a paid or booked run, one with a payment
+  // file, or one with a payment that did not go through may have been paid
+  // another way. The service refuses after
   // reads only, before the draft payments are written. The person confirms
   // the pay has not left, and the approval is sent again with this code in
   // acknowledged_warnings (lib/operations/salary-run-bank-payment.ts).
@@ -71,8 +73,8 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // mark_invoice_sent only: the series already has a higher number
   // (generate_invoice_number refuses and draws nothing). The person sets
   // Nästa fakturanummer or a prefix. Not send_invoice (attachments are linked
-  // and a delivery reserved before its numbering) and not convert_to_invoice
-  // (the invoice is written, then restored).
+  // before its numbering) and not convert_to_invoice (the invoice is written,
+  // then restored).
   INVOICE_NUMBER_SERIES_BEHIND: { operationTypes: ['mark_invoice_sent'], fixHref: '/settings/invoicing' },
   // The company has no payment details for the invoice currency (bankgiro,
   // plusgiro, Swish, bank account or IBAN). The person adds them. A batch
@@ -90,7 +92,11 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // ensureFiscalPeriod returns the year it created. The other import lies
   // outside the proposal; once it is done the same proposal is right. The
   // link opens the import history, where Fortsätt and Ångra import are.
-  SIE_IMPORT_UNFINISHED: { operationTypes: ['import_sie'], fixHref: IMPORT_HISTORY_HREF },
+  // reverse_entry: the import holds the verifikat's year, and the database
+  // refuses the storno's draft, reverseEntry's first write. Refused at a later
+  // step (the import began in between), at most an unposted draft of the
+  // storno is left: it has no number, and the original stands.
+  SIE_IMPORT_UNFINISHED: { operationTypes: ['import_sie', 'reverse_entry'], fixHref: IMPORT_HISTORY_HREF },
   // import_sie: the fiscal year is closed, or the books are locked through a
   // date the file reaches (planSIEAppend, lib/import/sie-append.ts). Answered
   // after reads only, before the file is archived or a job is queued. The
@@ -105,9 +111,9 @@ export const FIXABLE_REFUSALS: Readonly<Record<string, FixableRefusal>> = {
   // time). The fix lies outside the proposal: an owner or admin turns the
   // account on (it is printed on invoices again) or hides it on invoices
   // (the approval then turns it on as an ordinary account), and either way
-  // the same proposal is right. The link opens the bookkeeping settings,
-  // where the account is listed under Avstängda bankkonton.
-  CASH_ACCOUNT_DISABLED_PAYEE: { operationTypes: ['create_transaction'], fixHref: '/settings/bookkeeping' },
+  // the same proposal is right. The link opens Konton och saldo, the bank
+  // accounts' home, where the account is listed under Avstängda bankkonton.
+  CASH_ACCOUNT_DISABLED_PAYEE: { operationTypes: ['create_transaction'], fixHref: BANK_ACCOUNTS_HOME_HREF },
   // file_arsredovisning (lib/bokslut/arsredovisning/bolagsverket-filing.ts):
   // four answers that are the approver's, never the proposal's. The first two
   // come after reads only, before Bolagsverket is called. The approver has

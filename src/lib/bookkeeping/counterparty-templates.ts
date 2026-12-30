@@ -42,8 +42,10 @@ import { stripBankNoise as stripBankMethodPhrases } from './booking-templates'
 import { bankSideOf, isMoneyLedger, learnableBankPair, settleBankLeg, type BankSide } from './bank-leg'
 import { isCardLedgerAccount } from '@/lib/cash-accounts/card-ledger'
 import { invoicePairLedger } from './invoice-clearing'
+import { isBasInternalAccount } from './result-account-ranges'
 import { learnedReverseChargeKind, rememberedReverseChargeKind, reverseChargeKindColumn } from './learned-reverse-charge-box'
 import { isSkatteverketPayment } from './skatteverket-payment'
+import { ownSkattekontoOcrFor } from './own-skattekonto-ocr'
 import { createLogger } from '@/lib/logger'
 import { dbError } from '@/lib/errors/db-error'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
@@ -478,17 +480,19 @@ export async function findCounterpartyTemplateForName(
 }
 
 /**
- * Batch counterparty template matching for multiple transactions.
- * One DB query, all matching done in memory.
+ * Batch counterparty template matching for multiple transactions: the
+ * templates are read once and matched in memory. `ownOcr` is the company's own
+ * (ownSkattekontoOcrFor) when the caller has read it for these rows.
  */
 export async function findCounterpartyTemplatesBatch(
   supabase: SupabaseClient,
   companyId: string,
-  transactions: Transaction[]
+  transactions: Transaction[],
+  ownOcr?: string | null,
 ): Promise<Map<string, CounterpartyTemplateMatch>> {
   const allTemplates = await fetchActiveTemplates(supabase, companyId)
-  const result = matchCounterpartyTemplates(allTemplates, transactions)
-  if (allTemplates.length === 0) return result
+  if (allTemplates.length === 0) return new Map()
+  const result = matchCounterpartyTemplates(allTemplates, transactions, await ownSkattekontoOcrFor(supabase, companyId, transactions, ownOcr))
 
   // Every consumer of a match applies its learned bags (the proposals and
   // their Bokför, the mapping engine, suggestions), so the codes the
@@ -511,12 +515,14 @@ export async function findCounterpartyTemplatesBatch(
  * removed: is_active false) would match, by the tiers an active rule is
  * matched by. The row's proposals take nothing from such a rule; a reader
  * that would otherwise propose from the counterparty's history asks here, so
- * a switched-off rule silences that proposal too.
+ * a switched-off rule silences that proposal too. `ownOcr` as
+ * findCounterpartyTemplatesBatch takes it.
  */
 export async function findSwitchedOffCounterpartyRules(
   supabase: SupabaseClient,
   companyId: string,
   transactions: Transaction[],
+  ownOcr?: string | null,
 ): Promise<Set<string>> {
   const switchedOff = await fetchAllRows<CategorizationTemplate>(({ from, to }) =>
     supabase
@@ -527,7 +533,9 @@ export async function findSwitchedOffCounterpartyRules(
       .order('id')
       .range(from, to),
   )
-  return new Set(matchCounterpartyTemplates(switchedOff, transactions).keys())
+  if (switchedOff.length === 0) return new Set()
+  const ocr = await ownSkattekontoOcrFor(supabase, companyId, transactions, ownOcr)
+  return new Set(matchCounterpartyTemplates(switchedOff, transactions, ocr).keys())
 }
 
 /** What the four match tiers read off a bank row. */
@@ -548,7 +556,8 @@ export async function findRuleHits(
   rule: CategorizationTemplate,
   transactions: readonly CounterpartyMatchRow[],
 ): Promise<Map<string, CounterpartyTemplateMatch>> {
-  const alone = matchCounterpartyTemplates([rule], transactions)
+  const ownOcr = await ownSkattekontoOcrFor(supabase, companyId, transactions)
+  const alone = matchCounterpartyTemplates([rule], transactions, ownOcr)
   if (alone.size === 0) return alone
   const active = await fetchActiveTemplates(supabase, companyId)
   const contenders = active.some((t) => t.id === rule.id)
@@ -556,7 +565,7 @@ export async function findRuleHits(
     : [...active, rule].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
   const hits = new Map<string, CounterpartyTemplateMatch>()
   const candidates = transactions.filter((tx) => alone.has(tx.id))
-  for (const [txId, match] of matchCounterpartyTemplates(contenders, candidates)) {
+  for (const [txId, match] of matchCounterpartyTemplates(contenders, candidates, ownOcr)) {
     if (match.template.id === rule.id) hits.set(txId, match)
   }
   return hits
@@ -588,6 +597,13 @@ export async function readSwitchedOffRulesByName(
       .order('id')
       .range(from, to),
   )
+  return counterpartyRulesByName(rows)
+}
+
+/** Counterparty rules by the names they answer to: each one's key and aliases, trimmed and lowercased. */
+export function counterpartyRulesByName(
+  rows: readonly Pick<CategorizationTemplate, 'counterparty_name' | 'counterparty_aliases' | 'debit_account' | 'credit_account'>[],
+): Map<string, SwitchedOffCounterpartyRule[]> {
   const byName = new Map<string, SwitchedOffCounterpartyRule[]>()
   for (const row of rows) {
     const rule = { debit_account: row.debit_account, credit_account: row.credit_account }
@@ -604,6 +620,7 @@ export async function readSwitchedOffRulesByName(
 function matchCounterpartyTemplates(
   allTemplates: CategorizationTemplate[],
   transactions: readonly CounterpartyMatchRow[],
+  ownOcr: string | null,
 ): Map<string, CounterpartyTemplateMatch> {
   const result = new Map<string, CounterpartyTemplateMatch>()
 
@@ -673,7 +690,7 @@ function matchCounterpartyTemplates(
     // A payment to Skatteverket books on the skattekonto by rule
     // (leadWithSkattekonto in lib/transactions/propose.ts); a template
     // learned from one, right or wrong, is never offered for it (crm#1275).
-    if (isSkatteverketPayment(tx)) continue
+    if (isSkatteverketPayment(tx, ownOcr)) continue
 
     const normalized = normalizeCounterpartyName(rawName)
     if (!normalized || normalized.length < 2) continue
@@ -1463,6 +1480,12 @@ export interface TemplateUpsertParams {
   source: CategorizationTemplateSource
   linePattern?: LinePatternEntry[] | null
   /**
+   * Every account of the booking, in templateAccountSet's terms, when the
+   * caller read them off the verifikat. Where either side is a pattern,
+   * another set is a correction. Left out, only the main pair is compared.
+   */
+  accountSet?: string
+  /**
    * The box the booking's reverse charge reported its basis in, for a single
    * pair (a pattern carries its own). Left out when the booking has no basis
    * pair to read it off: it then says nothing about the box the template holds.
@@ -1717,7 +1740,7 @@ export function learnsOtherMoms(
 }
 
 /** A pattern that is one cost line and its reverse-charge basis pair: what a single pair with a box books. */
-function isOneCostReverseCharge(pattern: readonly LinePatternEntry[] | null | undefined): boolean {
+export function isOneCostReverseCharge(pattern: readonly LinePatternEntry[] | null | undefined): boolean {
   if (!pattern || pattern.length === 0) return false
   const plan = patternReplayPlan(pattern)
   return plan.rcPair !== null && plan.entries.length === 1
@@ -1776,7 +1799,20 @@ export async function insertOrUpdateTemplate(
     const remembersBox = rememberedReverseChargeKind(existing) !== null
     const isPattern = !!params.linePattern && params.linePattern.length > 0
     const keepsPair = remembersBox && isOneCostReverseCharge(params.linePattern)
-    const isCorrection = !samePairButBankLedger(existing, params.debitAccount, params.creditAccount, moneyLedgers) ||
+    // The main pair and the moms say nothing about a pattern's other accounts:
+    // counted as one more approval, a one-off split took over a settled pair's
+    // count and booked from one click, and a plain booking a pattern's.
+    // A pair and a pattern of one reverse-charge purchase are the same booking,
+    // and an averaged pattern holds an account once however many lines booked it.
+    const holdsPattern = !!existing.line_pattern && existing.line_pattern.length > 0
+    const samePurchase = isPattern !== holdsPattern &&
+      isOneCostReverseCharge(isPattern ? params.linePattern : existing.line_pattern)
+    const distinct = (accountSet: string) => [...new Set(accountSet.split('+'))].join('+')
+    const otherAccounts = params.accountSet !== undefined &&
+      (isPattern || holdsPattern) && !samePurchase &&
+      distinct(templateAccountSet(existing)) !== distinct(params.accountSet)
+    const isCorrection = otherAccounts ||
+      !samePairButBankLedger(existing, params.debitAccount, params.creditAccount, moneyLedgers) ||
       learnsOtherMoms(existing, params) ||
       (remembersBox && isPattern && !keepsPair)
 
@@ -1831,6 +1867,11 @@ export async function insertOrUpdateTemplate(
           // Rules ladder: a changed proposal is a correction the Regler page
           // shows next to the hit count (migration 20260907121500).
           corrections: (existing.corrections ?? 0) + 1,
+          // A rule that booked on its own ('auto') now books other accounts
+          // or other moms: a person allowed the old booking, not this one.
+          // It goes back to proposing until someone allows it again
+          // (lib/rules/autopilot.ts). Undefined is left out of the write.
+          mode: existing.mode === 'auto' ? 'propose' : undefined,
           // A booking that teaches a pair (no pattern) replaces a pattern too:
           // kept, the pattern went on replaying the accounts and moms the
           // booking had just corrected, since a pattern never reads the
@@ -1979,7 +2020,7 @@ export async function upsertCounterpartyTemplate(
   // (isSkatteverketPayment), never by habit: learned, one mistaken booking
   // became the next proposal for every later payment (crm#1275). The matcher
   // skips these lines too.
-  if (isSkatteverketPayment(transaction)) return
+  if (isSkatteverketPayment(transaction, await ownSkattekontoOcrFor(supabase, companyId, [transaction]))) return
 
   // The moms the booking carried, read off its lines against the payment
   // (SEK, as the lines are).
@@ -2137,7 +2178,7 @@ function rejectedByUnlearnableReverseCharge(existing: CategorizationTemplate): b
   return momsKindOfTreatment(existing.vat_treatment) !== 'reverse_charge'
 }
 
-export type UnlearnOutcome = 'decremented' | 'deactivated'
+export type UnlearnOutcome = 'decremented' | 'deactivated' | 'asks_again'
 
 /**
  * Take back what a bank booking taught when its verifikat is reversed
@@ -2149,13 +2190,15 @@ export type UnlearnOutcome = 'decremented' | 'deactivated'
  * The template is found the way upsertCounterpartyTemplate found it (the same
  * key from the same bank text), and only a template whose pair the verifikat
  * carries, with moms it does not contradict, is touched: a booking on other
- * accounts or with moms the template was corrected away from never taught
- * what it holds now. One
+ * accounts, on one more account beside them, or with moms the template was
+ * corrected away from never taught what it holds now. One
  * occurrence comes off; a template left with none is switched off, the same
  * write as "Ta bort mall". A correction cannot be rolled back (the pair it
  * replaced is not kept): it reset the count to one, so reversing it switches
  * the template off. A rule the person set to book on its own ('auto') is
- * their instruction, not a habit, and is left alone.
+ * their instruction, not a habit: its count stands, but it goes back to
+ * proposing, so the next line waits for a person instead of being booked the
+ * way one was just rejected. onlyAutoRule touches nothing but such a rule.
  */
 export async function unlearnCounterpartyTemplate(
   supabase: SupabaseClient,
@@ -2164,6 +2207,7 @@ export async function unlearnCounterpartyTemplate(
   lines: ReadonlyArray<{ account_number: string; debit_amount: number | string; credit_amount: number | string }>,
   /** The company's VAT registration (company_settings.vat_registered), as learning reads it. */
   vatRegistered?: VatRegistration,
+  options: { onlyAutoRule?: boolean } = {},
 ): Promise<UnlearnOutcome | null> {
   const rawName = transaction.merchant_name || transaction.original_description || transaction.description
   if (!rawName || !namesCounterparty(rawName)) return null
@@ -2171,8 +2215,9 @@ export async function unlearnCounterpartyTemplate(
   if (!normalized || normalized.length < 2) return null
 
   const template = await findTemplateByKey(supabase, companyId, normalized)
-  if (!template || !template.is_active || template.mode === 'auto') return null
-  if (!verifikatCarriesPair(template, lines)) return null
+  if (!template || !template.is_active) return null
+  if (options.onlyAutoRule && template.mode !== 'auto') return null
+  if (!verifikatCarriesPair(template, lines) || booksBesideTemplate(template, lines)) return null
   // A verifikat whose moms the template has since been corrected away from
   // (no moms, where it now books reverse charge or moms of no one rate) is
   // not what it holds now: taking its occurrence back would switch off the
@@ -2183,7 +2228,27 @@ export async function unlearnCounterpartyTemplate(
   // Nor is one that reported its basis elsewhere than the pair replays it: the
   // pair was corrected to another box since, or was never taught by it.
   if (!isPattern && reportsOtherBasis(template, lines)) return null
+  if (template.mode === 'auto') return stopBookingOnItsOwn(supabase, companyId, template)
   return takeOccurrenceBack(supabase, companyId, template)
+}
+
+/** A rule on 'auto' proposes again; anyone may take it off, only an owner or admin puts it back. */
+async function stopBookingOnItsOwn(
+  supabase: SupabaseClient,
+  companyId: string,
+  template: Pick<CategorizationTemplate, 'id'>,
+): Promise<UnlearnOutcome | null> {
+  const { error } = await supabase
+    .from('categorization_templates')
+    .update({ mode: 'propose' })
+    .eq('id', template.id)
+    .eq('company_id', companyId)
+    .eq('mode', 'auto')
+  if (error) {
+    log.error('rule could not be taken off auto after a rejected booking', { companyId, templateId: template.id, error: error.message })
+    return null
+  }
+  return 'asks_again'
 }
 
 /**
@@ -2267,6 +2332,27 @@ function verifikatCarriesPair(
   return debits(template.debit_account) && credits(template.credit_account)
 }
 
+/**
+ * Whether a verifikat books an account that no booking of the template does:
+ * not one of its own, and not what comes with any booking (the money's ledger,
+ * moms, a reverse-charge basis pair, öresavrundning). Lines typed on the row
+ * over several accounts, a payout net of its fee, taught the template nothing
+ * (booksOneAccount in lib/transactions/link-learning.ts).
+ */
+function booksBesideTemplate(
+  template: Pick<CategorizationTemplate, 'debit_account' | 'credit_account' | 'line_pattern'>,
+  lines: ReadonlyArray<{ account_number: string }>,
+): boolean {
+  const own = new Set([template.debit_account, template.credit_account, ...(template.line_pattern ?? []).map((entry) => entry.account)])
+  return lines.some(({ account_number: account }) =>
+    !own.has(account) &&
+    !isMoneyLedger(account) && !isCardLedgerAccount(account) &&
+    vatAccountNature(account) === null &&
+    !isReverseChargeBasisAccount(account) && !isBasisOffsetAccount(account) &&
+    !isRoundingAccount(account),
+  )
+}
+
 /** A booked line as the moms reading takes it. */
 type MomsReadLine = { account_number: string; debit_amount: number | string; credit_amount: number | string }
 
@@ -2293,7 +2379,7 @@ function isInputVatAccount(account: string): boolean {
  * underlag)"). Read as 25 % by default, 125 kr of moms on a 725 kr
  * payment became a 25 % template, and a 12 % one a 25 % one.
  */
-function detectVatTreatment(lines: readonly MomsReadLine[], absGross: number): TemplateVatTreatment | null {
+export function detectVatTreatment(lines: readonly MomsReadLine[], absGross: number): TemplateVatTreatment | null {
   if (lines.some((l) => l.account_number === '2645')) return 'reverse_charge'
 
   let vat = 0
@@ -2394,6 +2480,9 @@ interface VoucherLinePattern {
 function extractVoucherLinePattern(
   lines: { account: string; amount: number; dimensions?: Record<string, string> }[]
 ): VoucherLinePattern | null {
+  // Internredovisning nets to zero over the year, not in the voucher: a
+  // pattern of it would book class 9 without its motkonto.
+  if (lines.some((line) => isBasInternalAccount(line.account))) return null
   type PatternLine = { account: string; amount: number; dimensions?: Record<string, string> }
   const settlement: PatternLine[] = []
   const vat: PatternLine[] = []
@@ -2586,7 +2675,14 @@ interface MultiLinePatternCount {
   accountSet: string  // sorted accounts joined by +
   voucherPatterns: VoucherLinePattern[]  // all individual patterns in this group
   count: number
+  newCount: number  // of count, the vouchers the books did not already hold
   latestDate: Date
+}
+
+/** A file voucher as the SIE learner reads it. */
+export interface SIELearningVoucher extends SIEVoucher {
+  /** The books held it before this import (a top-up of an imported year): learned then, never counted again. */
+  alreadyInBooks?: boolean
 }
 
 /**
@@ -2734,8 +2830,13 @@ function templateFieldsFromVoucherPatterns(
   const vatEntries = avgPattern.filter(e => e.type === 'vat')
   const isSimple = isSimpleShape(avgPattern)
 
-  // Determine primary business account and settlement for debit/credit fields
-  const primaryBusiness = businessEntries.sort((a, b) => (b.ratio ?? 0) - (a.ratio ?? 0))[0]
+  // Determine primary business account and settlement for debit/credit fields.
+  // A basis pair carries the cost's own amount, so it is never the primary:
+  // which of them won was the order of the lines.
+  const costEntries = businessEntries.filter(
+    e => e.account !== rcPair?.basis.account && e.account !== rcPair?.offset.account,
+  )
+  const primaryBusiness = (costEntries.length > 0 ? costEntries : businessEntries).sort((a, b) => (b.ratio ?? 0) - (a.ratio ?? 0))[0]
 
   let debitAccount: string
   let creditAccount: string
@@ -2836,11 +2937,20 @@ export function isRoutineVoucherText(normalizedName: string): boolean {
  * Groups vouchers by normalized description and account set, filters by
  * dominance and minimum occurrences. Supports both simple (single debit/credit)
  * and multi-line patterns (stored as line_pattern JSONB).
+ *
+ * A top-up's file holds the whole year, and most of it is in the books
+ * (alreadyInBooks). Those vouchers still say what a counterparty's pattern is,
+ * so one that turns up once a night is learned at its second voucher, but
+ * only a counterparty whose pattern got a new voucher is written, and a
+ * template that exists counts the new ones only. Counting the file again each
+ * night made a handful of new vouchers rewrite every template, to counts far
+ * past the bookings there were, and wrote the history back over a person's
+ * correction.
  */
 export async function populateTemplatesFromSieVouchers(
   supabase: SupabaseClient,
   companyId: string,
-  vouchers: SIEVoucher[],
+  vouchers: SIELearningVoucher[],
   options?: { recencyMonths?: number }
 ): Promise<number> {
   if (vouchers.length === 0) return 0
@@ -2893,11 +3003,12 @@ export async function populateTemplatesFromSieVouchers(
 
     let pattern = group.patterns.get(groupKey)
     if (!pattern) {
-      pattern = { accountSet, voucherPatterns: [], count: 0, latestDate: voucher.date }
+      pattern = { accountSet, voucherPatterns: [], count: 0, newCount: 0, latestDate: voucher.date }
       group.patterns.set(groupKey, pattern)
     }
     pattern.voucherPatterns.push(linePattern)
     pattern.count += 1
+    if (!voucher.alreadyInBooks) pattern.newCount += 1
     if (voucher.date > pattern.latestDate) {
       pattern.latestDate = voucher.date
     }
@@ -2922,7 +3033,7 @@ export async function populateTemplatesFromSieVouchers(
         dominant = p
       }
     }
-    if (!dominant) continue
+    if (!dominant || dominant.newCount === 0) continue
 
     const dominance = dominant.count / group.totalCount
     if (dominance < 0.6) continue
@@ -2973,7 +3084,7 @@ export async function populateTemplatesFromSieVouchers(
       aliases: item.aliases,
       ...item.fields,
       category: null,
-      occurrenceCount: item.pattern.count,
+      occurrenceCount: existing ? item.pattern.newCount : item.pattern.count,
       confidence: item.confidence,
       lastSeenDate: toDateString(item.pattern.latestDate),
       source: 'sie_import',

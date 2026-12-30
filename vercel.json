@@ -2,10 +2,7 @@
   "buildCommand": "NODE_OPTIONS=--max-old-space-size=12288 npm run build",
   "regions": ["arn1"],
   "git": {
-    "deploymentEnabled": {
-      "gh-readonly-queue/**": false,
-      "main": false
-    }
+    "deploymentEnabled": false
   },
   "crons": [
     {
@@ -187,6 +184,10 @@
     {
       "path": "/api/extensions/invoice-inbox/underlag-reconcile/cron",
       "schedule": "45 5 * * *"
+    },
+    {
+      "path": "/api/extensions/invoice-inbox/recheck/cron",
+      "schedule": "*/5 * * * *"
     },
     {
       "path": "/api/extensions/arcim-migration/worker/cron",

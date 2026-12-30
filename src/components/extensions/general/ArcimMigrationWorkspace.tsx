@@ -18,7 +18,7 @@ import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Checkbox } from '@/components/ui/checkbox'
 import { useToast } from '@/components/ui/use-toast'
-import { cn, formatDate } from '@/lib/utils'
+import { cn, formatAmount, formatDate, formatDateLong } from '@/lib/utils'
 import { useFormat } from '@/lib/hooks/use-format'
 import { ConfirmationDialog } from '@/components/ui/confirmation-dialog'
 import { AttnLine } from '@/components/ui/attn-line'
@@ -64,12 +64,14 @@ import {
   documentReconnectRefused,
   documentRunNeedsReconnect,
   documentRunReconnectPlan,
+  failedApart,
   fetchKeptDocumentImport,
   fetchResumableDocumentImport,
   parseArcimDocumentResumeMarker,
   PROVIDER_CONNECTION_REFUSED_CODES,
   PROVIDER_DOCUMENT_SCOPES_UNAVAILABLE,
   PROVIDER_IMPORT_DOCUMENTS_RUNNING_ON_SERVER,
+  placedUnderlag,
   resumableDocumentImport,
   runArcimDocumentImportToCompletion,
   resolveArcimDocumentFollowUpProvider,
@@ -82,7 +84,7 @@ import {
   type ArcimUnreachableDocumentSource,
   type FinishedDocumentImportNote,
 } from './arcim-document-import-flow'
-import { MIGRATION_PROVIDERS, missingTokenCredential, tokenCredentials } from '@/lib/providers/catalog'
+import { MIGRATION_PROVIDERS, missingTokenCredential, takesNewConnections, tokenCredentials } from '@/lib/providers/catalog'
 import type { ProviderName } from '@/lib/providers/types'
 import {
   trackMigrationConnectClicked,
@@ -376,6 +378,7 @@ import type {
   DocumentImportRunStatus,
   FailedUnderlagSample,
 } from '@/extensions/general/arcim-migration/lib/document-import-run'
+import { unmatchedUnderlagFiles, type UnmatchedReason, type UnmatchedUnderlagFile } from '@/lib/providers/underlag-unmatched'
 import type { FortnoxTopupView } from '@/extensions/general/arcim-migration/lib/fortnox-topup'
 import {
   buildMigrateRequests,
@@ -383,6 +386,7 @@ import {
 } from '@/extensions/general/arcim-migration/lib/migrate-plan'
 import { canSkipMappingStep, registrationDuringMigration } from '@/extensions/general/arcim-migration/lib/mapping-step'
 import AccountMappingStep from '@/components/import/AccountMappingStep'
+import type { Class9Year } from '@/lib/import/sie-class9'
 import ProviderMigrationProgress from './ProviderMigrationProgress'
 import ProviderMigrationIssues from './ProviderMigrationIssues'
 import EarlierMigrationsMenu from './EarlierMigrationsMenu'
@@ -399,7 +403,7 @@ import {
   applyVatTreatmentReviewAll,
   enrichChangedAccountMappingWithVat,
   enrichAccountMappingsWithVat,
-  vatReviewForRegistration,
+  vatReviewToAsk,
 } from '@/lib/import/account-vat-treatment'
 import type { VatRegistration } from '@/lib/bookkeeping/vat-registration'
 import { skippedVouchersSentence } from '@/lib/import/skipped-vouchers'
@@ -411,15 +415,17 @@ import type { BASAccount } from '@/types'
 
 // ── Types ────────────────────────────────────────────────────────
 
-type WizardStep = 'provider' | 'connect' | 'preview' | 'mapping' | 'options' | 'migrating' | 'result'
+/** 'file' is no part of the run (STEPS): a system that takes no new connections ends at its SIE file. */
+type WizardStep = 'provider' | 'file' | 'connect' | 'preview' | 'mapping' | 'options' | 'migrating' | 'result'
 
 const STEPS: WizardStep[] = ['provider', 'connect', 'preview', 'mapping', 'options', 'migrating', 'result']
 
 const STEP_LABELS: Record<WizardStep, string> = {
   provider: 'Välj system',
+  file: 'SIE-fil',
   connect: 'Anslut',
   preview: 'Förhandsgranskning',
-  mapping: 'Kontomappning',
+  mapping: 'Koppla konton',
   options: 'Alternativ',
   migrating: 'Migrerar',
   result: 'Resultat',
@@ -593,7 +599,8 @@ interface SIEData {
   omittedYears?: SourceFiscalYear[]
   basAccounts: BASAccount[]
   // Definitions no selected year uses (#63), for the options step's count.
-  preview?: { unusedAccounts?: { number: string; name: string }[] }
+  // Each year's class 9 amounts, for the mapping step.
+  preview?: { unusedAccounts?: { number: string; name: string }[]; class9Years?: Class9Year[] }
 }
 
 /**
@@ -646,7 +653,7 @@ function SieFallbackLine({ message, label = 'Ladda upp SIE-fil' }: { message: st
       {message}{' '}
       <Link
         href="/import?mode=sie"
-        className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+        className="underline decoration-foreground/25 underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
       >
         {label}
       </Link>
@@ -800,6 +807,14 @@ export function offeredProviders(status: Pick<ConnectionStatus, 'enabledProvider
   return ARCIM_PROVIDERS.filter((provider) => (enabled ? enabled.includes(provider.id) : provider.id !== 'wint'))
 }
 
+/**
+ * Whether choosing `provider` leads to its SIE file and not to a login: it
+ * takes no new connections (takesNewConnections) and the company has none.
+ */
+function comesAsFile(provider: ArcimProvider, status: Pick<ConnectionStatus, 'consents'> | null): boolean {
+  return !takesNewConnections(provider) && !status?.consents.some((c) => c.provider === provider && c.status === 1)
+}
+
 export interface ReplacedCopyUnderlagOffer {
   consentId: string
   provider: ArcimProvider
@@ -885,14 +900,27 @@ const UNREACHABLE_LEFT_OUT = {
 /** What a finished underlag run left out, named the same under its connection and in the offer. */
 function documentRunLeftOut(
   note: FinishedDocumentImportNote,
+  provider: string,
   t: ReturnType<typeof useTranslations<'extensions'>>,
 ): string[] {
   return [
     note.unmatched > 0 ? t('ext_arcim_documents_last_run_unmatched', { count: note.unmatched }) : null,
     note.locked > 0 ? t('ext_arcim_documents_last_run_locked', { count: note.locked, years: note.lockedYears }) : null,
+    note.refused > 0 ? t('ext_arcim_documents_last_run_refused_copies', { count: note.refused, provider }) : null,
     note.failed > 0 ? t('ext_arcim_documents_last_run_failed', { count: note.failed }) : null,
     ...note.unreachable.map((source) => t(UNREACHABLE_LEFT_OUT[source])),
   ].filter((item): item is string => item !== null)
+}
+
+/** The customer invoice copies a finished run put on the invoice only, which its count of verifikat leaves out. */
+function invoiceOnlyCopiesLine(
+  note: FinishedDocumentImportNote,
+  provider: string,
+  t: ReturnType<typeof useTranslations<'extensions'>>,
+): string | null {
+  if (note.invoiceOnly === 0) return null
+  const items = t('ext_arcim_documents_customer_invoice_pdfs_invoice_only', { count: note.invoiceOnly })
+  return t('ext_arcim_documents_customer_invoice_pdfs', { provider, items })
 }
 
 /**
@@ -911,7 +939,7 @@ export function UnderlagNotFetchedLine({ provider, vouchers }: { provider: strin
         {t('ext_arcim_documents_not_fetched_files', { provider })}{' '}
         <Link
           href={UNDERLAG_UPLOAD_HREF}
-          className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+          className="underline decoration-foreground/25 underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
         >
           {t('ext_arcim_documents_upload_link')}
         </Link>
@@ -926,16 +954,25 @@ export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus })
   const note = documentImportRunNote(run)
   if (!note) return null
   const line = 'mt-0.5 text-xs text-muted-foreground tabular-nums'
+  const provider = ARCIM_PROVIDERS.find(p => p.id === run.provider)?.name ?? run.provider
   if (note.kind === 'reconnect') {
-    const provider = ARCIM_PROVIDERS.find(p => p.id === note.provider)?.name ?? note.provider
     return <p className={line}>{t('ext_arcim_documents_last_run_reconnect', { date: formatDate(note.date), provider })}</p>
+  }
+  if (note.kind === 'license') {
+    return (
+      <p className={line}>
+        {t('ext_arcim_documents_last_run_license', { date: formatDate(note.date), scanned: note.scanned, total: note.total, provider })}
+      </p>
+    )
   }
   if (note.kind === 'queued') return <p className={line}>{t('ext_arcim_documents_last_run_queued')}</p>
   if (note.kind !== 'complete') {
     return (
       <p className={line}>
         {note.kind === 'stopped'
-          ? t('ext_arcim_documents_last_run_stopped', { date: formatDate(note.date), scanned: note.scanned, total: note.total })
+          ? note.total === 0
+            ? t('ext_arcim_documents_last_run_stopped_early', { date: formatDate(note.date) })
+            : t('ext_arcim_documents_last_run_stopped', { date: formatDate(note.date), scanned: note.scanned, total: note.total })
           : note.kind === 'resuming'
             ? t('ext_arcim_documents_last_run_resuming', { scanned: note.scanned, total: note.total })
             : t('ext_arcim_documents_last_run_running', { scanned: note.scanned, total: note.total })}
@@ -947,16 +984,18 @@ export function DocumentImportRunLine({ run }: { run: DocumentImportRunStatus })
   const filesNeedReconnect = run.voucherFilesNeedReconnect === true
   const left = documentRunLeftOut(
     filesNeedReconnect ? { ...note, unreachable: note.unreachable.filter(source => source !== 'voucher_files') } : note,
+    provider,
     t,
   )
-  const provider = ARCIM_PROVIDERS.find(p => p.id === run.provider)?.name ?? run.provider
+  const invoiceOnly = invoiceOnlyCopiesLine(note, provider, t)
   return (
     <>
       <p className={line}>
         {t('ext_arcim_documents_last_run_complete', { date: formatDate(note.date), present: note.present, total: note.total })}
       </p>
+      {invoiceOnly && <p className={line}>{invoiceOnly}</p>}
       {left.length > 0 && <p className={line}>{t('ext_arcim_documents_last_run_left', { items: left.join(', ') })}</p>}
-      <FailedUnderlagList samples={note.failedSamples} failed={note.failed} provider={provider} />
+      <LeftOutUnderlagLists note={note} provider={provider} />
       {filesNeedReconnect && (
         <p className="mt-0.5 text-xs text-foreground">{t('ext_arcim_documents_last_run_voucher_files_reconnect', { provider })}</p>
       )}
@@ -995,14 +1034,19 @@ export function ProviderStep({
     ?? ((connectionStatus?.sieImports.filter(i => i.status === 'completed').length ?? 0) > 0)
   const sieViaApi = (id: ArcimProvider) => ARCIM_PROVIDERS.find(p => p.id === id)?.sieViaApi === true
   const allSieViaApi = activeConsents.length > 0 && activeConsents.every(c => sieViaApi(c.provider))
-  const showSieRequiredBanner = !isLoadingStatus && !hasSieImport && !allSieViaApi
+  // Only on a status that answered: one that failed leaves none (null), and
+  // says nothing about the ledger.
+  const statusKnown = !isLoadingStatus && connectionStatus !== null
+  const showSieRequiredBanner = statusKnown && !hasSieImport && !allSieViaApi
   // A returning customer whose last connect stalled gets it back here. The
   // retry follows the same gate as the provider list below: Visma and Bokio
-  // stay behind "SIE krävs först", so only the upload is offered for them.
+  // stay behind "SIE krävs först", and a system that takes no new connections
+  // would only refuse again, so only the upload is offered for them.
   const unfinished = connectionStatus?.unfinishedConnect ?? null
   const unfinishedInfo = unfinished ? ARCIM_PROVIDERS.find(p => p.id === unfinished.provider) : undefined
   const unfinishedCanRetry = !!unfinishedInfo
     && !COMING_SOON_PROVIDERS.has(unfinishedInfo.id)
+    && !comesAsFile(unfinishedInfo.id, connectionStatus)
     && (hasSieImport || unfinishedInfo.sieViaApi)
   // Until the company has a completed ledger import, a connection that
   // fetches the ledger itself does not "sync again": its button opens the
@@ -1021,6 +1065,9 @@ export function ProviderStep({
   const replacedCopyProviderName = replacedCopyOffer
     ? ARCIM_PROVIDERS.find(p => p.id === replacedCopyOffer.provider)?.name ?? replacedCopyOffer.provider
     : ''
+  const fetchesLedger = new Intl.ListFormat('sv', { type: 'conjunction' }).format(
+    offeredProviders(connectionStatus).filter(p => p.sieViaApi && takesNewConnections(p.id)).map(p => p.name),
+  )
 
   return (
     <div className="stagger-enter space-y-8">
@@ -1030,7 +1077,7 @@ export function ProviderStep({
           : hasSieImport
             ? 'Anslut ytterligare system'
             : t('ext_arcim_continue_import_heading')}
-        lede="Vi hämtar bokföringsdata via SIE och kunder, leverantörer och fakturor via API:et."
+        lede="Vi hämtar bokföringen via SIE och kunder, leverantörer och fakturor via API:et."
       />
 
       {/* SIE-required attention (not relevant for Fortnox/Briox: they fetch
@@ -1038,9 +1085,7 @@ export function ProviderStep({
           banner. */}
       {showSieRequiredBanner && (
         <AttnLine action={{ label: 'Ladda upp SIE-fil', href: '/import?mode=sie' }}>
-          Bokio och Visma hämtar endast kunder, leverantörer och fakturor via API:et: importera
-          bokföringsdatan (kontoplan, verifikationer och balanser) via SIE-fil först. Gäller inte
-          Fortnox, Briox, Björn Lundén och WINT, där hämtas bokföringen direkt via API:et.
+          {`Bokio och Visma hämtar bara kunder, leverantörer och fakturor via API:et: importera bokföringen (kontoplan, verifikat och balanser) från en SIE-fil först. Gäller inte ${fetchesLedger}, där hämtas bokföringen direkt via API:et.`}
         </AttnLine>
       )}
 
@@ -1068,7 +1113,7 @@ export function ProviderStep({
       {/* Unfinished connect: one hairline row in the shape of the active
           connections below, with the two ways forward. */}
       {!isLoadingStatus && unfinished && unfinishedInfo && (
-        <div className="flex flex-wrap items-center gap-3 border-y border-border py-3 sm:flex-nowrap sm:gap-4">
+        <div className="flex flex-wrap items-center gap-3 border-y-hairline py-3 sm:flex-nowrap sm:gap-4">
           <ProviderMark provider={unfinishedInfo.id} name={unfinishedInfo.name} />
           <p className="min-w-0 flex-1 text-sm font-medium">
             {t('ext_arcim_unfinished_connect', { provider: unfinishedInfo.name })}
@@ -1076,7 +1121,7 @@ export function ProviderStep({
           <div className="flex w-full shrink-0 flex-wrap items-center gap-2 sm:w-auto">
             {unfinishedCanRetry && (
               <Button onClick={() => onSelect(unfinishedInfo.id)}>
-                <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
+                <ArrowUturnLeftIcon className="h-4 w-4" />
                 {t('ext_arcim_unfinished_connect_retry')}
               </Button>
             )}
@@ -1092,7 +1137,7 @@ export function ProviderStep({
       {activeConsents.length > 0 && (
         <section className="space-y-3">
           <SectionKicker>Aktiva anslutningar</SectionKicker>
-          <div className="stagger-enter divide-y divide-border" data-no-stagger>
+          <div className="stagger-enter divide-y-hairline" data-no-stagger>
             {activeConsents.map((consent) => {
               const providerInfo = ARCIM_PROVIDERS.find(p => p.id === consent.provider)
               const completedImports = connectionStatus?.sieImports.filter(i => i.status === 'completed') ?? []
@@ -1115,13 +1160,13 @@ export function ProviderStep({
                       {consent.companyName && <>{consent.companyName} · </>}
                       {lastImport ? (
                         <>
-                          Senaste import {new Date(lastImport.imported_at ?? lastImport.created_at).toLocaleDateString('sv-SE')}
+                          Senaste import {formatDateLong(lastImport.imported_at ?? lastImport.created_at, 'sv')}
                           {lastImport.transactions_count != null && (
-                            <span className="tabular-nums">, {lastImport.transactions_count} verifikationer</span>
+                            <span className="tabular-nums">, {lastImport.transactions_count} verifikat</span>
                           )}
                         </>
                       ) : (
-                        <>Ansluten {consent.createdAt ? new Date(consent.createdAt).toLocaleDateString('sv-SE') : ''}</>
+                        <>Ansluten {consent.createdAt ? formatDateLong(consent.createdAt, 'sv') : ''}</>
                       )}
                     </p>
                     {(connectionStatus?.entityCounts.customers ?? 0) > 0 && (
@@ -1206,14 +1251,14 @@ export function ProviderStep({
                         <Button
                           onClick={() => (onReconnectDocuments ?? onFetchDocuments)(consent.id, consent.provider)}
                         >
-                          <ArrowPathIcon className="h-3.5 w-3.5" />
+                          <ArrowPathIcon className="h-4 w-4" />
                           {t('ext_arcim_documents_reconnect_provider', { provider: providerInfo?.name ?? consent.provider })}
                         </Button>
                       ) : (
                         <Button
                           onClick={() => onFetchDocuments(consent.id, consent.provider)}
                         >
-                          <PaperClipIcon className="h-3.5 w-3.5" />
+                          <PaperClipIcon className="h-4 w-4" />
                           {t('ext_arcim_documents_fetch_action')}
                         </Button>
                       )
@@ -1221,14 +1266,14 @@ export function ProviderStep({
                     {continuesImport(consent.provider) ? (
                       <Button onClick={() => onResync(consent.provider, consent.id)}>
                         {connectionAction(consent.provider)}
-                        <ArrowRightIcon className="h-3.5 w-3.5" />
+                        <ArrowRightIcon className="h-4 w-4" />
                       </Button>
                     ) : (
                       <Button
                         variant="outline"
                         onClick={() => onResync(consent.provider, consent.id)}
                       >
-                        <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
+                        <ArrowUturnLeftIcon className="h-4 w-4" />
                         {connectionAction(consent.provider)}
                       </Button>
                     )}
@@ -1238,15 +1283,15 @@ export function ProviderStep({
                         disabled
                         aria-describedby={`underlag-after-ledger-${consent.id}`}
                       >
-                        <PaperClipIcon className="h-3.5 w-3.5" />
+                        <PaperClipIcon className="h-4 w-4" />
                         {t('ext_arcim_documents_fetch_action')}
                       </Button>
                     )}
                     {/* A key nothing needs any more gets a named way out
                         instead of the bare icon below. */}
                     {keyIdle && (
-                      <Button variant="outline" onClick={() => onDisconnect(consent.id)}>
-                        <TrashIcon className="h-3.5 w-3.5" />
+                      <Button variant="ghost" onClick={() => onDisconnect(consent.id)}>
+                        <TrashIcon className="h-4 w-4" />
                         {t('ext_arcim_key_remove')}
                       </Button>
                     )}
@@ -1271,7 +1316,7 @@ export function ProviderStep({
 
       {/* Provider selection: quiet list rows on the page, hairline-divided. */}
       {isLoadingStatus ? (
-        <LateReveal className="divide-y divide-border">
+        <LateReveal className="divide-y-hairline">
           {[0, 1, 2, 3].map((i) => (
             <div key={i} className="flex items-center gap-4 py-3">
               <Skeleton className="h-8 w-8 shrink-0 rounded-sm" />
@@ -1280,7 +1325,7 @@ export function ProviderStep({
           ))}
         </LateReveal>
       ) : (
-        <div className="stagger-enter divide-y divide-border" data-no-stagger>
+        <div className="stagger-enter divide-y-hairline" data-no-stagger>
           {offeredProviders(connectionStatus).map((provider) => {
             const comingSoon = COMING_SOON_PROVIDERS.has(provider.id)
             const alreadyConnected = activeConsents.some(c => c.provider === provider.id)
@@ -1290,9 +1335,10 @@ export function ProviderStep({
             // SIE import exists so users don't authenticate into a flow that
             // can't import anything yet. The /migrate route enforces this
             // server-side regardless; this is just the matching UX. Never
-            // gate on a status that has not arrived yet (same guard as the
+            // gate on a status that has not arrived (same guard as the
             // banner above).
-            const needsSieFirst = !isLoadingStatus && !hasSieImport && !provider.sieViaApi
+            const needsSieFirst = statusKnown && !hasSieImport && !provider.sieViaApi
+            const fileOnly = comesAsFile(provider.id, connectionStatus)
             const isDisabled = comingSoon || alreadyConnected || needsSieFirst
             return (
               <button
@@ -1329,6 +1375,8 @@ export function ProviderStep({
                       ? continuesImport(provider.id)
                         ? t('ext_arcim_use_action_above', { action: connectionAction(provider.id) })
                         : t('ext_arcim_connected_above')
+                      : fileOnly
+                        ? t('ext_arcim_file_only')
                       : needsSieFirst
                         ? 'Importera SIE-fil först'
                         : provider.authType === 'oauth'
@@ -1349,6 +1397,37 @@ export function ProviderStep({
           })}
         </div>
       )}
+    </div>
+  )
+}
+
+// ── File step (a system that takes no new connections) ──────────
+
+export function FileOnlyStep({ provider, error, onBack }: { provider: ArcimProvider; error: string | null; onBack: () => void }) {
+  const t = useTranslations('extensions')
+  const tUpload = useTranslations('import.sie_upload')
+  const tCommon = useTranslations('common')
+  const name = ARCIM_PROVIDERS.find(p => p.id === provider)?.name ?? provider
+  return (
+    <div className="stagger-enter space-y-8">
+      <StepHeading title={name} lede={tUpload('file_only', { provider: name })} />
+      {/* /connect did not answer: an existing connection may be there all the same. */}
+      {error && <p className="text-sm text-destructive">{error}</p>}
+      {provider === 'bjornlunden' && (
+        <div className="space-y-1 text-sm">
+          <p>{tUpload('help_bl_administration')}</p>
+          <p>{tUpload('help_lundify')}</p>
+        </div>
+      )}
+      <Button asChild>
+        <Link href="/import?mode=sie">{t('ext_arcim_unfinished_connect_sie')}</Link>
+      </Button>
+      <div className="flex border-t-hairline pt-6">
+        <Button variant="outline" onClick={onBack}>
+          <ArrowLeftIcon className="h-4 w-4" />
+          {tCommon('back')}
+        </Button>
+      </div>
     </div>
   )
 }
@@ -1428,12 +1507,12 @@ function ConnectStep({
     : isWint
       ? t('ext_arcim_wint_token_description', { appName: branding.appName.toLowerCase() })
       : provider === 'briox'
-        ? `Ange ditt konto-ID och din applikationstoken från Briox för att ge ${branding.appName.toLowerCase()} tillgång att läsa din bokföringsdata.`
+        ? `Ange ditt konto-ID och din applikationstoken från Briox för att ge ${branding.appName.toLowerCase()} tillgång till din bokföring.`
         : provider === 'bokio'
           ? t('ext_arcim_bokio_token_description', {
               appName: branding.appName.toLowerCase(),
             })
-        : `Ange din API-nyckel från ${providerName} för att ge ${branding.appName.toLowerCase()} tillgång att läsa din bokföringsdata.`
+        : `Ange din API-nyckel från ${providerName} för att ge ${branding.appName.toLowerCase()} tillgång till din bokföring.`
 
   const tokenHelpText = isClientCredentials
     ? t('ext_arcim_bl_token_help')
@@ -1453,14 +1532,14 @@ function ConnectStep({
         title={`Anslut till ${providerName}`}
         lede={authType === 'token'
           ? tokenDescription
-          : `Logga in i ${providerName} för att ge ${branding.appName.toLowerCase()} tillgång att läsa din bokföringsdata.`}
+          : `Logga in i ${providerName} för att ge ${branding.appName.toLowerCase()} tillgång till din bokföring.`}
       />
 
-      {isLoading && <SpinnerLine>Förbereder anslutning...</SpinnerLine>}
+      {isLoading && <SpinnerLine>Förbereder anslutning…</SpinnerLine>}
 
       {error && (
         <div className="space-y-1">
-          <p className="text-sm font-medium text-destructive">Anslutning misslyckades</p>
+          <p className="text-sm font-medium text-destructive">Anslutningen misslyckades</p>
           <p className="text-sm text-muted-foreground">{error}</p>
         </div>
       )}
@@ -1575,7 +1654,7 @@ function ConnectStep({
 
       {/* The manual route is offered up front, not only after a failure:
           most customers whose connect stalled never saw it. */}
-      <SieFallbackLine message="Du kan också importera din bokföringsdata manuellt via en SIE-fil." />
+      <SieFallbackLine message="Du kan också importera bokföringen från en SIE-fil." />
 
       <div className="flex border-t-hairline pt-6">
         <Button variant="outline" onClick={onBack}>
@@ -1749,7 +1828,7 @@ export function PreviewStep({
 
         {isLoading && (
           <div className="mt-3">
-            <SpinnerLine>Hämtar bokföringsdata...</SpinnerLine>
+            <SpinnerLine>Hämtar bokföringen…</SpinnerLine>
           </div>
         )}
 
@@ -1807,7 +1886,7 @@ export function PreviewStep({
               ? t('ext_arcim_year_select_oldest_first', { max: maxSelectable ?? 0 })
               : t('ext_arcim_year_select_lede')}
           </p>
-          <div className="stagger-enter divide-y divide-border" data-no-stagger>
+          <div className="stagger-enter divide-y-hairline" data-no-stagger>
             {sourceYears.map((fy) => {
               const id = `arcim-year-${fy.year}-${fy.fromDate ?? ''}`
               return (
@@ -1840,19 +1919,19 @@ export function PreviewStep({
       {error && (
         <div className="space-y-3">
           <div className="space-y-1">
-            <p className="text-sm font-medium text-destructive">Kunde inte hämta bokföringsdata</p>
+            <p className="text-sm font-medium text-destructive">Kunde inte hämta bokföringen</p>
             <p className="text-sm text-muted-foreground">{error}</p>
           </div>
           {authExpired && (
             <Button onClick={onReconnect} disabled={isLoading}>
               <ArrowUturnLeftIcon className="h-4 w-4" />
-              Återanslut {providerName}
+              Koppla {providerName} igen
             </Button>
           )}
           {/* Where signing in again may not be enough (refusalOffer), a manual
               SIE import is the reliable escape hatch. */}
           {(!authExpired || reconnectMayNotHelp) && (
-            <SieFallbackLine message="Du kan också importera din bokföringsdata manuellt via en SIE-fil." />
+            <SieFallbackLine message="Du kan också importera bokföringen från en SIE-fil." />
           )}
         </div>
       )}
@@ -1873,7 +1952,7 @@ export function PreviewStep({
           <div className="space-y-1">
             <p className="text-sm font-medium text-destructive">SIE-import krävs</p>
             <p className="text-sm text-muted-foreground">
-              Bokföringsdata (kontoplan, verifikationer och balanser) måste importeras via SIE-fil innan kunder, leverantörer och fakturor kan hämtas. Exportera en SIE-fil från {ARCIM_PROVIDERS.find(p => p.id === preview.consent.provider)?.name ?? 'ditt bokföringssystem'} och ladda upp den i {branding.appName.toLowerCase()}.
+              Bokföringsdata (kontoplan, verifikat och balanser) måste importeras via SIE-fil innan kunder, leverantörer och fakturor kan hämtas. Exportera en SIE-fil från {ARCIM_PROVIDERS.find(p => p.id === preview.consent.provider)?.name ?? 'ditt bokföringssystem'} och ladda upp den i {branding.appName.toLowerCase()}.
             </p>
           </div>
           <SieFallbackLine message="När filen är exporterad:" label="Gå till SIE-importen" />
@@ -1927,7 +2006,7 @@ function MappingStep({
   onBack: () => void
 }) {
   if (isLoading) {
-    return <SpinnerLine>Analyserar bokföringsdata och förbereder kontomappning...</SpinnerLine>
+    return <SpinnerLine>Läser bokföringen och förbereder kontokopplingen…</SpinnerLine>
   }
 
   if (error) {
@@ -1947,7 +2026,7 @@ function MappingStep({
             </ul>
           )}
         </div>
-        <SieFallbackLine message="Om problemet kvarstår kan du importera din SIE-fil manuellt istället." />
+        <SieFallbackLine message="Fungerar det ändå inte kan du importera en SIE-fil i stället." />
         <div className="flex border-t-hairline pt-6">
           <Button variant="outline" onClick={onBack}>
             <ArrowLeftIcon className="h-4 w-4" />
@@ -1964,6 +2043,7 @@ function MappingStep({
     <AccountMappingStep
       mappings={sieData.mappings}
       basAccounts={sieData.basAccounts}
+      class9Years={sieData.preview?.class9Years}
       onMappingChange={onMappingChange}
       onVatTreatmentChange={onVatTreatmentChange}
       onConfirmAllVatTreatments={onConfirmAllVatTreatments}
@@ -2054,7 +2134,7 @@ export function OptionsStep({
     <div className="stagger-enter space-y-8">
       <StepHeading
         title="Vad vill du importera?"
-        lede="Bokföringsdata importeras via SIE-fil. Kunder, leverantörer och fakturor hämtas via API:et."
+        lede="Bokföringen importeras från en SIE-fil. Kunder, leverantörer och fakturor hämtas via API:et."
       />
 
       {/* Years whose provider export failed: must be visible before the user
@@ -2064,14 +2144,14 @@ export function OptionsStep({
       {sieAvailable && failedYears.length > 0 && !sieRequiredButUnchecked && (
         <AttnLine>
           {failedYears.length === 1
-            ? `Räkenskapsår ${failedYears[0].year} kunde inte hämtas från källsystemet: om du fortsätter importeras övriga år, men ingående och utgående balanser kan sakna kontinuitet. Försök igen senare eller ladda upp en SIE-fil för det saknade året manuellt.`
-            : `Räkenskapsår ${failedYears.map(f => f.year).join(', ')} kunde inte hämtas från källsystemet: om du fortsätter importeras övriga år, men ingående och utgående balanser kan sakna kontinuitet. Försök igen senare eller ladda upp SIE-filer för de saknade åren manuellt.`}
+            ? `Räkenskapsår ${failedYears[0].year} kunde inte hämtas från det gamla programmet: om du fortsätter importeras övriga år, men ingående och utgående balanser kanske inte går ihop mellan åren. Försök igen senare eller ladda upp en SIE-fil för det saknade året manuellt.`
+            : `Räkenskapsår ${failedYears.map(f => f.year).join(', ')} kunde inte hämtas från det gamla programmet: om du fortsätter importeras övriga år, men ingående och utgående balanser kanske inte går ihop mellan åren. Försök igen senare eller ladda upp SIE-filer för de saknade åren manuellt.`}
         </AttnLine>
       )}
 
       {/* Clean hairline rows with the toggle on the right: no bordered box
           per row, no nested boxes. */}
-      <div className="stagger-enter divide-y divide-border" data-no-stagger>
+      <div className="stagger-enter divide-y-hairline" data-no-stagger>
         <OptionRow
           label="Företagsinformation"
           description="Namn, organisationsnummer, adress"
@@ -2091,7 +2171,7 @@ export function OptionsStep({
               label="Bokföringsdata (SIE)"
               description={
                 fileStatuses.length === 0
-                  ? 'Kontoplan, ingående balanser och verifikationer'
+                  ? 'Kontoplan, ingående balanser och verifikat'
                   : newFileCount === 0
                     ? yearsToReplace.length > 0
                       ? t('ext_arcim_option_sie_desc_replacing', { count: yearsToReplace.length })
@@ -2143,12 +2223,12 @@ export function OptionsStep({
             {importsLedger && (
               <div className="flex items-center gap-3 border-t-hairline py-3">
                 <div className="min-w-0 flex-1">
-                  <p className="text-sm font-medium">Verifikationsserie</p>
+                  <p className="text-sm font-medium">Verifikatserie</p>
                   <p className="mt-0.5 text-xs text-muted-foreground">{t('ext_arcim_option_series_help')}</p>
                 </div>
                 <Input
                   className="w-16 text-center"
-                  aria-label="Verifikationsserie"
+                  aria-label="Verifikatserie"
                   value={options.voucherSeries}
                   onChange={(e) => onChange({ ...options, voucherSeries: e.target.value.toUpperCase() || 'B' })}
                   maxLength={2}
@@ -2177,7 +2257,7 @@ export function OptionsStep({
         />
         <OptionRow
           label="Leverantörer"
-          description="Leverantör-register med bankuppgifter"
+          description="Leverantörsregister med bankuppgifter"
           checked={options.importSuppliers}
           onChange={() => toggleOption('importSuppliers')}
         />
@@ -2255,7 +2335,7 @@ export function OptionsStep({
         <div className="space-y-4">
           <div className="space-y-2">
             <p className="text-sm">
-              Det här hämtas från källsystemet och importeras till {branding.appName.toLowerCase()}:
+              Det här hämtas från det gamla programmet och importeras till {branding.appName.toLowerCase()}:
             </p>
             <ul className="space-y-1">
               {selectedItems.map((item) => (
@@ -2327,7 +2407,7 @@ function MigratingStep({ currentStep, progress }: { currentStep: string; progres
     <div className="stagger-enter space-y-8">
       <StepHeading
         title="Migrering pågår"
-        lede="Vänta medan vi hämtar och importerar din bokföringsdata. Det kan ta några minuter."
+        lede="Vänta medan vi hämtar och importerar bokföringen. Det kan ta några minuter."
       />
       <div className="max-w-md space-y-3">
         <div className="flex items-center justify-between gap-4 text-xs text-muted-foreground">
@@ -2335,7 +2415,7 @@ function MigratingStep({ currentStep, progress }: { currentStep: string; progres
             <SpinnerIcon className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
             <span className="truncate" role="status" aria-live="polite">{currentStep}</span>
           </span>
-          <span className="shrink-0 tabular-nums">{progress}%</span>
+          <span className="shrink-0 tabular-nums">{progress} %</span>
         </div>
         <Progress value={progress} className="h-1" />
       </div>
@@ -2370,12 +2450,12 @@ function getFYStatus(r: ImportResult): { tone: 'success' | 'warning' | 'error'; 
 
 /** Compose the opening-balance adjustment into one quiet sentence. */
 function openingBalanceSentence(ob: NonNullable<NonNullable<ImportResult['details']>['openingBalance']>): string {
-  const amount = `${Math.abs(ob.imbalance).toLocaleString('sv-SE', { minimumFractionDigits: 2 })} SEK`
+  const amount = `${formatAmount(Math.abs(ob.imbalance))} SEK`
   if (ob.explanation === 'unallocated_result') {
-    return `Ingående balanser justerade: differens på ${amount} bokförd på konto ${ob.bookedToAccount}, troligen för att föregående års resultat inte allokerats till eget kapital i källsystemet (vanligt vid byte av bokföringsprogram).`
+    return `Ingående balanser justerade: differens på ${amount} bokförd på konto ${ob.bookedToAccount}, troligen för att föregående års resultat inte har förts över till eget kapital i det gamla programmet (vanligt vid byte av bokföringsprogram).`
   }
   if (ob.explanation === 'excluded_accounts') {
-    return `Ingående balanser justerade: exkluderade systemkonton (t.ex. Fortnox 0099) hade ingående saldon, differensen (${amount}) bokförd på konto ${ob.bookedToAccount}.`
+    return `Ingående balanser justerade: systemkonton som inte importeras (t.ex. Fortnox 0099) hade ingående saldon, och differensen (${amount}) är bokförd på konto ${ob.bookedToAccount}.`
   }
   if (ob.explanation === 'rounding') {
     return `Ingående balanser justerade: avrundningsdifferens (${amount}) bokförd på konto ${ob.bookedToAccount}.`
@@ -2393,30 +2473,30 @@ function fiscalYearInfoLines(result: ImportResult): string[] {
   if (result.accountsCreated && result.accountsCreated > 0) {
     lines.push(
       result.accountsCreated === 1
-        ? '1 nytt konto lades till i kontoplanen med namn från källsystemet.'
-        : `${result.accountsCreated} nya konton lades till i kontoplanen med namn från källsystemet.`
+        ? '1 nytt konto lades till i kontoplanen med namn från det gamla programmet.'
+        : `${result.accountsCreated} nya konton lades till i kontoplanen med namn från det gamla programmet.`
     )
   }
   if (result.accountsRenamed && result.accountsRenamed > 0) {
     lines.push(
       result.accountsRenamed === 1
-        ? '1 konto fick sitt namn från källsystemet.'
-        : `${result.accountsRenamed} konton fick sina namn från källsystemet.`
+        ? '1 konto fick sitt namn från det gamla programmet.'
+        : `${result.accountsRenamed} konton fick sina namn från det gamla programmet.`
     )
   }
   if (d?.openingBalanceSkipped === 'prior_activity') {
     lines.push(
-      'Ingående balanser härleddes från föregående års utgående balans, eftersom bolaget redan hade bokförda verifikationer.'
+      'Ingående balanser hämtades från föregående års utgående balans, eftersom bolaget redan hade bokförda verifikat.'
     )
   }
   if (d?.openingBalance) lines.push(openingBalanceSentence(d.openingBalance))
   if (d?.migrationAdjustment?.created) {
     lines.push(
-      `Omföringsverifikation skapad: ${d.migrationAdjustment.accountsAdjusted} konton justerade så att balansräkning och resultaträkning matchar källsystemet.`
+      `Omföringsverifikat skapat: ${d.migrationAdjustment.accountsAdjusted} konton justerade så att balansräkning och resultaträkning matchar det gamla programmet.`
     )
   }
   if (d && d.retriedBatches > 0 && d.failedBatches === 0) {
-    lines.push(`${d.retriedBatches} ${d.retriedBatches === 1 ? 'batch' : 'batcher'} behövde omförsök.`)
+    lines.push(`${d.retriedBatches} ${d.retriedBatches === 1 ? 'del' : 'delar'} av importen behövde göras om.`)
   }
   return lines
 }
@@ -2450,7 +2530,7 @@ function untransferredResultSentences(results: ImportResult[]): string[] {
       if (seen.has(u.fiscal_period_id)) continue
       seen.set(
         u.fiscal_period_id,
-        `${u.period_name}: årets resultat på ${u.pl_net.toLocaleString('sv-SE', { minimumFractionDigits: 2 })} SEK är inte omfört till eget kapital i det året; året efter öppnar ändå med resultatet i eget kapital.`
+        `${u.period_name}: årets resultat på ${formatAmount(u.pl_net)} SEK är inte omfört till eget kapital i det året; året efter öppnar ändå med resultatet i eget kapital.`
       )
     }
   }
@@ -2483,7 +2563,7 @@ function FiscalYearLine({ result, index }: { result: ImportResult; index: number
       <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
         <span className="text-sm font-medium tabular-nums">{fyLabel}</span>
         <span className="text-sm text-muted-foreground tabular-nums">
-          {result.journalEntriesCreated.toLocaleString('sv-SE')} verifikationer
+          {result.journalEntriesCreated.toLocaleString('sv-SE')} verifikat
           {result.replacedPriorImport && result.replacedPriorImport.deletedEntries > 0 && (
             <> · ersatte {result.replacedPriorImport.deletedEntries.toLocaleString('sv-SE')} tidigare importerade</>
           )}
@@ -2494,7 +2574,7 @@ function FiscalYearLine({ result, index }: { result: ImportResult; index: number
               type="button"
               onClick={() => setShowRemarks((v) => !v)}
               aria-expanded={showRemarks}
-              className="text-muted-foreground underline-offset-2 hover:underline"
+              className="text-muted-foreground underline-offset-[3px] hover:underline"
             >
               {remarks.length === 1 ? '1 anmärkning' : `${remarks.length} anmärkningar`}
             </button>
@@ -2613,35 +2693,38 @@ const FAILED_UNDERLAG_ITEM = {
  * verifikat (a link when the verifikat is here) or its invoice, in the
  * source's own numbering. A count alone left a byrå unable to find the few
  * among thousands of verifikat without underlag before cancelling the old
- * system. Runs stored before the names were kept show nothing here. A copy
- * the provider will not hand out (a credited Bokio invoice) says so: asking
- * again does not bring it, so its copy is kept from the provider.
+ * system. Runs stored before the names were kept show nothing here.
  */
 function FailedUnderlagList({
+  summary,
   samples,
   failed,
   provider,
+  answers = [],
 }: {
+  summary: string
   samples: FailedUnderlagSample[]
   failed: number
   provider: string
+  /** What the provider answered about them, above the names. */
+  answers?: string[]
 }) {
   const t = useTranslations('extensions')
-  if (samples.length === 0) return null
+  if (failed === 0 || (samples.length === 0 && answers.length === 0)) return null
   const more = failed - samples.length
   return (
-    <DocumentDisclosure summary={t('ext_arcim_documents_failed_show')}>
+    <DocumentDisclosure summary={summary}>
+      {answers.map((answer) => <p key={answer}>{answer}</p>)}
       <ul className="space-y-0.5 tabular-nums">
         {samples.map((sample) => {
           const name = t(FAILED_UNDERLAG_ITEM[sample.kind], { label: sample.label, provider })
-          const dated = sample.date ? `${name}, ${formatDate(sample.date)}` : name
-          const text = sample.refused ? `${dated}: ${t('ext_arcim_documents_failed_item_refused', { provider })}` : dated
+          const text = sample.date ? `${name}, ${formatDate(sample.date)}` : name
           return (
             <li key={sample.uploadId}>
               {sample.journalEntryId ? (
                 <Link
                   href={`/bookkeeping/${sample.journalEntryId}`}
-                  className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+                  className="underline decoration-foreground/25 underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
                 >
                   {text}
                 </Link>
@@ -2651,9 +2734,125 @@ function FailedUnderlagList({
             </li>
           )
         })}
-        {more > 0 && <li>{t('ext_arcim_documents_failed_more', { count: more })}</li>}
+        {samples.length > 0 && more > 0 && <li>{t('ext_arcim_documents_failed_more', { count: more })}</li>}
       </ul>
     </DocumentDisclosure>
+  )
+}
+
+/**
+ * The customer invoices the provider will not hand out as PDF: which they
+ * are, and its own answer, which can say whom to ask there: Fortnox gives a
+ * phone number and a mail address for the ones it says have moved.
+ */
+function RefusedCopiesList({
+  refused,
+  refusedSamples,
+  refusedAnswers,
+  provider,
+}: Pick<FinishedDocumentImportNote, 'refused' | 'refusedSamples' | 'refusedAnswers'> & { provider: string }) {
+  const t = useTranslations('extensions')
+  const answers = refusedAnswers.flatMap(({ message, count }) =>
+    message ? [t('ext_arcim_documents_refused_copies_answer', { provider, count, message })] : [],
+  )
+  return (
+    <FailedUnderlagList
+      summary={answers.length > 0
+        ? t('ext_arcim_documents_refused_copies_show_answer', { provider })
+        : t('ext_arcim_documents_refused_copies_show')}
+      samples={refusedSamples}
+      failed={refused}
+      provider={provider}
+      answers={answers}
+    />
+  )
+}
+
+/** Why a file found no verifikat, as the heading over the files it holds for. */
+const UNMATCHED_UNDERLAG_REASON = {
+  no_verifikat: 'ext_arcim_documents_unmatched_no_verifikat',
+  no_fiscal_year: 'ext_arcim_documents_unmatched_no_fiscal_year',
+  only_reversed: 'ext_arcim_documents_unmatched_only_reversed',
+  several_posted: 'ext_arcim_documents_unmatched_several_posted',
+  date_mismatch: 'ext_arcim_documents_unmatched_date_mismatch',
+  no_voucher_ref: 'ext_arcim_documents_unmatched_no_voucher_ref',
+} as const satisfies Record<UnmatchedReason, string>
+
+/**
+ * Which files "Utan matchande verifikat" counts, one click down: what each
+ * sits on in the source, under the reason it was left out. A voided verifikat
+ * does not come over, but its receipt can still be the underlag of another,
+ * so the person must be able to find it again.
+ */
+function UnmatchedUnderlagList({
+  summary,
+  files,
+  unmatched,
+  provider,
+}: {
+  summary: string
+  files: UnmatchedUnderlagFile[]
+  unmatched: number
+  provider: string
+}) {
+  const t = useTranslations('extensions')
+  if (files.length === 0) return null
+  const more = unmatched - files.length
+  const reasons = [...new Set(files.map((file) => file.reason))]
+  const nameOf = (file: UnmatchedUnderlagFile) => {
+    const name = file.kind === 'voucher'
+      ? t('ext_arcim_documents_failed_item_voucher', { label: file.label })
+      : file.kind === 'supplier_invoice'
+        ? t('ext_arcim_documents_failed_item_supplier_invoice', { label: file.label, provider })
+        : t('ext_arcim_documents_unmatched_item_unknown')
+    const date = file.date && (file.dateIsYearStart
+      ? t('ext_arcim_documents_unmatched_item_year', { date: formatDate(file.date) })
+      : formatDate(file.date))
+    return [name, date, file.fileName].filter(Boolean).join(', ')
+  }
+  return (
+    <DocumentDisclosure summary={summary}>
+      {reasons.map((reason) => (
+        <div key={reason ?? 'unknown'}>
+          {reason && <p className="text-foreground">{t(UNMATCHED_UNDERLAG_REASON[reason], { provider })}</p>}
+          <ul className="space-y-0.5 tabular-nums">
+            {/* One Fortnox file can sit on several verifikat: the id alone repeats. */}
+            {files.filter((file) => file.reason === reason).map((file) => (
+              <li key={`${file.uploadId}|${file.label}|${file.date}`}>{nameOf(file)}</li>
+            ))}
+          </ul>
+        </div>
+      ))}
+      {more > 0 && <p>{t('ext_arcim_documents_failed_more', { count: more })}</p>}
+    </DocumentDisclosure>
+  )
+}
+
+/**
+ * Under a finished run's "Kom inte med" line: what to do about the invoices no
+ * new run brings, and the files behind its counts, each list named by its count.
+ */
+function LeftOutUnderlagLists({ note, provider }: { note: FinishedDocumentImportNote; provider: string }) {
+  const t = useTranslations('extensions')
+  return (
+    <>
+      {note.refused > 0 && (
+        <p className="mt-0.5 text-xs text-muted-foreground">{t('ext_arcim_documents_refused_copies_help', { count: note.refused, provider })}</p>
+      )}
+      <UnmatchedUnderlagList
+        summary={t('ext_arcim_documents_last_run_unmatched_show')}
+        files={note.unmatchedFiles}
+        unmatched={note.unmatched}
+        provider={provider}
+      />
+      <RefusedCopiesList {...note} provider={provider} />
+      <FailedUnderlagList
+        summary={t('ext_arcim_documents_last_run_failed_show')}
+        samples={note.failedSamples}
+        failed={note.failed}
+        provider={provider}
+      />
+    </>
   )
 }
 
@@ -2795,7 +2994,7 @@ export function DocumentImportFollowUp({
   const openYearsLink = (
     <Link
       href="/settings/fiscal-years"
-      className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+      className="underline decoration-foreground/25 underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
     >
       {t('ext_arcim_documents_locked_open_years')}
     </Link>
@@ -2825,7 +3024,7 @@ export function DocumentImportFollowUp({
           icon={InformationCircleIcon}
           action={entry.scope === reconnectScope ? (
             <Button variant="outline" onClick={onReconnect}>
-              <ArrowPathIcon className="h-3.5 w-3.5" />
+              <ArrowPathIcon className="h-4 w-4" />
               {state.provider === 'fortnox'
                 ? t('ext_arcim_documents_reconnect_action')
                 : t('ext_arcim_documents_reconnect_provider', { provider })}
@@ -2862,7 +3061,7 @@ export function DocumentImportFollowUp({
       {t('ext_arcim_documents_upload_instead')}{' '}
       <Link
         href={UNDERLAG_UPLOAD_HREF}
-        className="underline decoration-foreground/25 underline-offset-4 transition-colors duration-150 hover:text-foreground"
+        className="underline decoration-foreground/25 underline-offset-[3px] transition-colors duration-150 hover:text-foreground"
       >
         {t('ext_arcim_documents_upload_link')}
       </Link>
@@ -2924,7 +3123,8 @@ export function DocumentImportFollowUp({
       ...unreachableNotes,
     ]
     const finished = state.finished ?? null
-    const leftOut = finished ? documentRunLeftOut(finished, t) : []
+    const leftOut = finished ? documentRunLeftOut(finished, provider, t) : []
+    const invoiceOnly = finished ? invoiceOnlyCopiesLine(finished, provider, t) : null
     // A run the server finished on this connection leads: its files are on
     // their verifikat, and fetching again (for files added in the source
     // since) is the quiet way on that says it only adds what is missing. An
@@ -2940,10 +3140,11 @@ export function DocumentImportFollowUp({
           present: finished.present,
           total: finished.total,
         })}
-        sub={leftOut.length > 0 ? (
+        sub={invoiceOnly || leftOut.length > 0 ? (
           <>
-            {t('ext_arcim_documents_last_run_left', { items: leftOut.join(', ') })}
-            <FailedUnderlagList samples={finished.failedSamples} failed={finished.failed} provider={provider} />
+            {invoiceOnly && <span className="block">{invoiceOnly}</span>}
+            {leftOut.length > 0 && t('ext_arcim_documents_last_run_left', { items: leftOut.join(', ') })}
+            <LeftOutUnderlagLists note={finished} provider={provider} />
           </>
         ) : undefined}
       >
@@ -3006,11 +3207,12 @@ export function DocumentImportFollowUp({
       // The run is a success with exceptions, never a scoreboard: what landed
       // leads, and only the counts above zero follow, each with its own way
       // forward.
-      const { linked, skipped, unmatched, failed, failedSamples, customerInvoicePdfs } = state.result
+      const { unmatched, customerInvoicePdfs } = state.result
+      const apart = failedApart(state.result)
       // Customer invoice copies (Fortnox, Visma, Bokio) say where they went: a copy on the
       // invoice only is archived but not on a verifikat, so the lead, which
       // counts what is on the verifikat, leaves it out.
-      const invoiceOnly = customerInvoicePdfs?.invoiceOnly ?? 0
+      const { onVerifikat, alreadyThere, invoiceOnly } = placedUnderlag(state.result)
       const customerParts = [
         (customerInvoicePdfs?.linked ?? 0) > 0
           ? t('ext_arcim_documents_customer_invoice_pdfs_linked', { count: customerInvoicePdfs?.linked ?? 0 })
@@ -3019,19 +3221,15 @@ export function DocumentImportFollowUp({
         (customerInvoicePdfs?.skipped ?? 0) > 0
           ? t('ext_arcim_documents_customer_invoice_pdfs_skipped', { count: customerInvoicePdfs?.skipped ?? 0 })
           : null,
-        // Among "Kunde inte hämtas" below: the ones a retry will not bring.
-        (customerInvoicePdfs?.refused ?? 0) > 0
-          ? t('ext_arcim_documents_customer_invoice_pdfs_refused', { count: customerInvoicePdfs?.refused ?? 0, provider })
-          : null,
       ].filter((part): part is string => part !== null)
       const customerSummary = customerParts.length > 0
         ? t('ext_arcim_documents_customer_invoice_pdfs', { provider, items: customerParts.join(', ') })
         : null
-      const skippedLine = skipped > 0 ? t('ext_arcim_documents_result_skipped', { count: skipped }) : null
+      const skippedLine = alreadyThere > 0 ? t('ext_arcim_documents_result_skipped', { count: alreadyThere }) : null
       body = (
         <DocumentState
           icon={<CheckCircleIcon className={cn(DOCUMENT_STATE_ICON, 'text-foreground')} aria-hidden="true" />}
-          lead={t('ext_arcim_documents_result_lead', { count: linked - invoiceOnly })}
+          lead={t('ext_arcim_documents_result_lead', { count: onVerifikat })}
           sub={skippedLine || customerSummary ? (
             <>
               {skippedLine}
@@ -3039,21 +3237,37 @@ export function DocumentImportFollowUp({
             </>
           ) : undefined}
         >
-          {(failed > 0 || lockedCount > 0 || unmatched > 0) && (
-            <ul className="divide-y divide-border border-y border-border">
-              {failed > 0 && (
+          {(apart.failed > 0 || apart.refused > 0 || lockedCount > 0 || unmatched > 0) && (
+            <ul className="divide-y-hairline border-y-hairline">
+              {apart.failed > 0 && (
                 <DocumentOutcomeRow
-                  count={failed}
+                  count={apart.failed}
                   tone="failed"
                   label={t('ext_arcim_documents_failed')}
                   hint={t('ext_arcim_documents_partial_failure')}
-                  detail={<FailedUnderlagList samples={failedSamples ?? []} failed={failed} provider={provider} />}
+                  detail={
+                    <FailedUnderlagList
+                      summary={t('ext_arcim_documents_failed_show')}
+                      samples={apart.failedSamples}
+                      failed={apart.failed}
+                      provider={provider}
+                    />
+                  }
                 >
                   <Button variant="outline" onClick={onImport}>
-                    <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
+                    <ArrowUturnLeftIcon className="h-4 w-4" />
                     {t('ext_arcim_documents_retry_import')}
                   </Button>
                 </DocumentOutcomeRow>
+              )}
+              {/* No "Försök igen": the provider answers the same again. */}
+              {apart.refused > 0 && (
+                <DocumentOutcomeRow
+                  count={apart.refused}
+                  label={t('ext_arcim_documents_refused_copies', { provider })}
+                  hint={t('ext_arcim_documents_refused_copies_help', { count: apart.refused, provider })}
+                  detail={<RefusedCopiesList {...apart} provider={provider} />}
+                />
               )}
               {lockedCount > 0 && (
                 <DocumentOutcomeRow
@@ -3065,7 +3279,7 @@ export function DocumentImportFollowUp({
                     <Link href="/settings/fiscal-years">{t('ext_arcim_documents_locked_open_years')}</Link>
                   </Button>
                   <Button variant="outline" onClick={onDiscover}>
-                    <ArrowUturnLeftIcon className="h-3.5 w-3.5" />
+                    <ArrowUturnLeftIcon className="h-4 w-4" />
                     {t('ext_arcim_documents_retry_discovery')}
                   </Button>
                 </DocumentOutcomeRow>
@@ -3075,6 +3289,14 @@ export function DocumentImportFollowUp({
                   count={unmatched}
                   label={t('ext_arcim_documents_unmatched')}
                   hint={t('ext_arcim_documents_unmatched_help')}
+                  detail={
+                    <UnmatchedUnderlagList
+                      summary={t('ext_arcim_documents_failed_show')}
+                      files={unmatchedUnderlagFiles(state.result.provider, state.result.unmatchedSamples)}
+                      unmatched={unmatched}
+                      provider={provider}
+                    />
+                  }
                 />
               )}
             </ul>
@@ -3200,7 +3422,7 @@ export function DocumentImportFollowUp({
 }
 
 const NEXT_STEPS: { title: string; sub: string }[] = [
-  { title: 'Granska importerade verifikationer', sub: 'Kontrollera att bokföringen ser korrekt ut i huvudboken' },
+  { title: 'Granska importerade verifikat', sub: 'Kontrollera att bokföringen ser rätt ut i huvudboken' },
   { title: 'Stäm av balansräkningen', sub: 'Jämför ingående balanser och saldon mot ditt tidigare system' },
   { title: 'Kontrollera kunder och leverantörer', sub: 'Verifiera kontaktuppgifter, organisationsnummer och bankinfo' },
 ]
@@ -3288,7 +3510,7 @@ export function ResultStep({
             </p>
           </div>
         )}
-        <SieFallbackLine message="Du kan istället importera din bokföringsdata manuellt via en SIE-fil." />
+        <SieFallbackLine message="Du kan i stället importera bokföringen från en SIE-fil." />
         <div className="flex flex-col-reverse gap-3 border-t-hairline pt-6 sm:flex-row sm:justify-between">
           <Button variant="outline" onClick={onDone}>Klar</Button>
           <Button onClick={onRetry}>
@@ -3426,11 +3648,11 @@ export function ResultStep({
   const verdict = nothingNew
     ? 'Allt är redan uppdaterat.'
     : (anySieFailed || apiFailed)
-      ? 'Migreringen är delvis genomförd.'
+      ? 'Migreringen är delvis klar.'
       : totalJournalEntries > 0
         ? fyCount === 1
-          ? `${totalJournalEntries.toLocaleString('sv-SE')} verifikationer är på plats.`
-          : `${totalJournalEntries.toLocaleString('sv-SE')} verifikationer över ${fyCount} räkenskapsår är på plats.`
+          ? `${totalJournalEntries.toLocaleString('sv-SE')} verifikat är på plats.`
+          : `${totalJournalEntries.toLocaleString('sv-SE')} verifikat över ${fyCount} räkenskapsår är på plats.`
         : inPlaceVerdict ?? (sieRemarks || (review?.missing ?? 0) > 0
           ? 'Migreringen är klar, med anmärkningar.'
           : 'Migreringen är klar.')
@@ -3662,7 +3884,7 @@ export function ResultStep({
       {sieResults.length > 0 && (
         <section className="space-y-3">
           <SectionKicker>Bokföringsdata (SIE)</SectionKicker>
-          <div className="stagger-enter divide-y divide-border" data-no-stagger>
+          <div className="stagger-enter divide-y-hairline" data-no-stagger>
             {sieResults.map((r, i) => (
               <FiscalYearLine key={i} result={r} index={i} />
             ))}
@@ -3682,7 +3904,7 @@ export function ResultStep({
       {sieResults.length > 0 && omittedYears.length > 0 && (
         <section className="space-y-3">
           <SectionKicker>{t('ext_arcim_omitted_years_kicker')}</SectionKicker>
-          <div className="stagger-enter divide-y divide-border" data-no-stagger>
+          <div className="stagger-enter divide-y-hairline" data-no-stagger>
             {omittedYears.map((fy) => (
               <p key={`${fy.year}-${fy.fromDate ?? ''}`} className="py-3 text-sm tabular-nums">
                 {fiscalYearSpanLabel(fy)}
@@ -3746,7 +3968,7 @@ export function ResultStep({
       {!nothingNew && (
         <section className="space-y-3">
           <SectionKicker>Nästa steg</SectionKicker>
-          <ol className="stagger-enter divide-y divide-border" data-no-stagger>
+          <ol className="stagger-enter divide-y-hairline" data-no-stagger>
             {NEXT_STEPS.map((step, i) => (
               <li key={step.title} className="flex items-baseline gap-4 py-3">
                 <span className="text-[13px] text-muted-foreground tabular-nums">{i + 1}</span>
@@ -3791,7 +4013,7 @@ const STEP_ERROR_LABELS: Record<MigrationStepError['step'], string> = {
   salesInvoices: 'Kundfakturor',
   supplierInvoices: 'Leverantörsfakturor',
   assets: 'Anläggningstillgångar',
-  registrationLinks: 'Koppling till verifikationer',
+  registrationLinks: 'Koppling till verifikat',
   reconciliation: 'Avstämning av betalningar',
 }
 
@@ -3878,10 +4100,13 @@ function entityRowStatus(imported: number, reasons?: SkipReasons): 'success' | '
 
 export default function ArcimMigrationWorkspace({
   initialProvider,
+  moreYears = false,
 }: WorkspaceComponentProps & {
   /** Deep-linked old system (onboarding branch question): jump straight to
    *  its connect step instead of showing the provider list. */
   initialProvider?: string
+  /** Opened by moreYearsHref: straight to the connected system's year picker. */
+  moreYears?: boolean
 }) {
   const { toast } = useToast()
   const t = useTranslations('extensions')
@@ -3935,7 +4160,7 @@ export default function ArcimMigrationWorkspace({
   const { settings: companySettings } = useCompanySettings()
   const vatRegistered = registrationDuringMigration(preview?.companyInfo, companySettings?.vat_registered)
   const sieData = useMemo(
-    () => fetchedSieData && { ...fetchedSieData, mappings: vatReviewForRegistration(fetchedSieData.mappings, vatRegistered) },
+    () => fetchedSieData && { ...fetchedSieData, mappings: vatReviewToAsk(fetchedSieData.mappings, vatRegistered) },
     [fetchedSieData, vatRegistered],
   )
   const companyAccountsForVatRef = useRef<BASAccount[]>([])
@@ -4003,7 +4228,7 @@ export default function ArcimMigrationWorkspace({
       clearDocumentReconnectFailureCleanup()
       const reason = typeof data.reason === 'string' && data.reason
         ? data.reason
-        : 'OAuth-anslutningen misslyckades. Försök igen.'
+        : 'Det gick inte att ansluta. Försök igen.'
       const reconnectAction = documentReconnectActionRef.current
       if (reconnectAction) {
         documentReconnectActionRef.current = null
@@ -4014,7 +4239,7 @@ export default function ArcimMigrationWorkspace({
         const returnTo = documentReconnectReturnRef.current
         if (returnTo) {
           dispatchDocumentImport({ type: 'reconnect-cancelled', phase: returnTo })
-          if (data.cancelled !== true) toast({ title: 'Anslutning misslyckades', description: reason, variant: 'destructive' })
+          if (data.cancelled !== true) toast({ title: 'Anslutningen misslyckades', description: reason, variant: 'destructive' })
           return
         }
         dispatchDocumentImport(documentReconnectRefused(reconnectAction, reason, documentImportState.problem))
@@ -4024,7 +4249,7 @@ export default function ArcimMigrationWorkspace({
       // callback: the customer chose to stop, the provider did not fail.
       finishConnectAttempt(data.cancelled === true ? 'cancelled' : 'provider_error')
       setError(reason)
-      toast({ title: 'Anslutning misslyckades', description: reason, variant: 'destructive' })
+      toast({ title: 'Anslutningen misslyckades', description: reason, variant: 'destructive' })
     }
   })
   // Knowledge-graph theater for the migrating step, built from the already
@@ -4144,7 +4369,7 @@ export default function ArcimMigrationWorkspace({
 
       setMigrationOptions(prev => optionsAfterPreview(prev, data.sieAvailable))
     } catch (err) {
-      setError(err instanceof Error ? getUserErrorMessage(err) : 'Kunde inte hämta förhandsgranskning')
+      setError(err instanceof Error ? getUserErrorMessage(err) : 'Kunde inte hämta förhandsgranskningen')
     } finally {
       setIsLoading(false)
     }
@@ -4156,9 +4381,15 @@ export default function ArcimMigrationWorkspace({
 
   const handleSelectProvider = useCallback(async (provider: ArcimProvider) => {
     connectRequestRef.current = { provider }
+    const request = connectRequestRef.current
+    // False after Tillbaka or another choice: the answer is then for a step
+    // that is no longer on screen, and changes nothing.
+    const onScreen = () => connectRequestRef.current === request
     setSelectedProvider(provider)
     setDocumentsOnly(false)
-    setStep('connect')
+    // The file step shows at once. /connect is asked all the same: it knows a
+    // connection whose first import never finished, and that one goes on.
+    setStep(comesAsFile(provider, connectionStatus) ? 'file' : 'connect')
     setIsLoading(true)
     setError(null)
     // Drop the previous attempt's consent and one-time URLs before asking for
@@ -4175,13 +4406,17 @@ export default function ArcimMigrationWorkspace({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ provider }),
       })
+      const data = res.ok ? await res.json() : await res.json().catch(() => ({}))
+      if (!onScreen()) return
 
       if (!res.ok) {
-        const data = await res.json().catch(() => ({}))
+        if (apiErrorCode(data) === 'BL_CONNECTION_REFUSED') {
+          setStep('file')
+          return
+        }
         throw new Error(apiErrorMessage(data, `HTTP ${res.status}`))
       }
 
-      const data = await res.json()
       setConsentId(data.consentId)
       setAuthType(data.authType)
       setActivationUrl(typeof data.activationUrl === 'string' ? data.activationUrl : null)
@@ -4197,11 +4432,18 @@ export default function ArcimMigrationWorkspace({
       }
       // Token-based providers stay on connect step for credential input
     } catch (err) {
-      setError(err instanceof Error ? getUserErrorMessage(err) : 'Anslutning misslyckades')
+      if (onScreen()) setError(err instanceof Error ? getUserErrorMessage(err) : 'Anslutningen misslyckades')
     } finally {
-      setIsLoading(false)
+      if (onScreen()) setIsLoading(false)
     }
-  }, [loadPreview])
+  }, [connectionStatus, loadPreview])
+
+  const handleBackToProviders = useCallback(() => {
+    connectRequestRef.current = null
+    setStep('provider')
+    setIsLoading(false)
+    setError(null)
+  }, [])
 
   // Re-sync with existing consent: go straight to preview
   const handleResync = useCallback(async (provider: ArcimProvider, existingConsentId: string) => {
@@ -4279,7 +4521,7 @@ export default function ArcimMigrationWorkspace({
       }, 500, 3000)
     } catch (err) {
       finishConnectAttempt('provider_error')
-      setError(err instanceof Error ? getUserErrorMessage(err) : 'Anslutning misslyckades')
+      setError(err instanceof Error ? getUserErrorMessage(err) : 'Anslutningen misslyckades')
     } finally {
       setIsLoading(false)
     }
@@ -4390,7 +4632,7 @@ export default function ArcimMigrationWorkspace({
       if (options?.onFailure) {
         options.onFailure()
       } else {
-        setError(err instanceof Error ? getUserErrorMessage(err) : 'Kunde inte återansluta')
+        setError(err instanceof Error ? getUserErrorMessage(err) : 'Kunde inte ansluta igen')
         setAuthExpired(true)
       }
     } finally {
@@ -4655,7 +4897,7 @@ export default function ArcimMigrationWorkspace({
       }
     } else if (migrationStatus === 'error') {
       const callbackProvider = url.searchParams.get('provider') as ArcimProvider | null
-      const reason = url.searchParams.get('reason') || 'OAuth-anslutningen misslyckades. Försök igen.'
+      const reason = url.searchParams.get('reason') || 'Det gick inte att ansluta. Försök igen.'
       const cancelled = url.searchParams.get('cancelled') === '1'
       url.searchParams.delete('migration')
       url.searchParams.delete('provider')
@@ -4680,7 +4922,7 @@ export default function ArcimMigrationWorkspace({
       const attempt = takeConnectAttempt()
       if (attempt) trackMigrationConnectFinished(attempt, cancelled ? 'cancelled' : 'provider_error')
       setError(reason)
-      toast({ title: 'Anslutning misslyckades', description: reason, variant: 'destructive' })
+      toast({ title: 'Anslutningen misslyckades', description: reason, variant: 'destructive' })
       if (callbackProvider) {
         setSelectedProvider(callbackProvider)
         setStep('connect')
@@ -4715,6 +4957,16 @@ export default function ArcimMigrationWorkspace({
     const provider = ARCIM_PROVIDERS.find((p) => p.id === initialProvider)
     if (!provider || COMING_SOON_PROVIDERS.has(provider.id)) return
     if (isLoadingStatus) return
+    // The link to the years one run could not fetch is the re-run itself: it
+    // opens the connection's year picker, on the years not imported yet.
+    const rerun = moreYears && connectionStatus?.hasCompletedSieImport
+      ? connectionStatus.consents.find((consent) => consent.provider === provider.id && consent.status === 1)
+      : undefined
+    if (rerun) {
+      preselectedRef.current = true
+      void handleResync(rerun.provider, rerun.id)
+      return
+    }
     // A migration from this provider already ran: stay on the provider list,
     // whose row offers "Hämta underlag" next to the re-run. Preselecting
     // started a fresh migration instead, and a customer who came for the
@@ -4759,7 +5011,7 @@ export default function ArcimMigrationWorkspace({
         if (Array.isArray(validationErrors)) {
           setErrorDetails(validationErrors.filter((e): e is string => typeof e === 'string'))
           throw new UserFacingError(
-            'Bokföringsdatan hos leverantören klarade inte valideringen. Felen nedan måste rättas i källsystemet innan importen kan fortsätta.'
+            'Bokföringen hos leverantören har fel som stoppar importen. Felen nedan måste rättas i det gamla programmet innan importen kan fortsätta.'
           )
         }
         // The way forward is a button on the preview step, so say it there.
@@ -4782,7 +5034,7 @@ export default function ArcimMigrationWorkspace({
 
       // Auto-skip only when the page has nothing to ask: no blank target, no
       // VAT review, and no class 9 account suggested onto 2999 OBS-konto.
-      if (canSkipMappingStep(vatReviewForRegistration(enrichedMappings, vatRegistered), { unmapped: data.mappingStats.unmapped, allImported: data.allImported })) {
+      if (canSkipMappingStep(vatReviewToAsk(enrichedMappings, vatRegistered), { unmapped: data.mappingStats.unmapped, allImported: data.allImported })) {
         setStep('options')
       }
     } catch (err) {
@@ -4832,9 +5084,9 @@ export default function ArcimMigrationWorkspace({
   ) => {
     setSieData(prev => prev ? {
       ...prev,
-      mappings: applyVatTreatmentReview(prev.mappings, sourceAccount, treatment, rate),
+      mappings: applyVatTreatmentReview(prev.mappings, sourceAccount, treatment, rate, vatRegistered),
     } : null)
-  }, [])
+  }, [vatRegistered])
 
   const handleConfirmAllVatTreatments = useCallback(() => {
     setSieData(prev => prev ? {
@@ -4873,7 +5125,7 @@ export default function ArcimMigrationWorkspace({
 
     setStep('migrating')
     setDocumentsOnly(false)
-    setMigrationStep('Startar migrering...')
+    setMigrationStep('Startar migrering…')
     setMigrationProgress(5)
     setError(null)
     dispatchDocumentImport({ type: 'reset' })
@@ -4893,14 +5145,14 @@ export default function ArcimMigrationWorkspace({
       // preview, including on retries.
       const filesToImport = sieData ? sieFilesToImport(sieData.fileStatuses, migrationOptions) : []
       if (sieData && filesToImport.length > 0) {
-        setMigrationStep('Importerar bokföringsdata (SIE)...')
+        setMigrationStep('Importerar bokföringen (SIE)…')
         setMigrationProgress(10)
         setSieImportResults([])
 
         for (let i = 0; i < filesToImport.length; i++) {
           const progress = 10 + Math.round((i / filesToImport.length) * 40)
           setMigrationProgress(progress)
-          setMigrationStep(`Importerar bokföringsdata (SIE): fil ${i + 1} av ${filesToImport.length}...`)
+          setMigrationStep(`Importerar bokföringen (SIE): fil ${i + 1} av ${filesToImport.length}…`)
 
           // Name the year in every per-file failure: a multi-year re-sync
           // that dies on ONE year must say which, or the user cannot act on
@@ -4985,7 +5237,7 @@ export default function ArcimMigrationWorkspace({
 
       let hadStepErrors = false
       if (hasApiImport) {
-        setMigrationStep('Importerar kunder, leverantörer och fakturor...')
+        setMigrationStep('Importerar kunder, leverantörer och fakturor…')
         setMigrationProgress(55)
 
         // Company metadata and the optional asset register retain their existing
@@ -5059,14 +5311,14 @@ export default function ArcimMigrationWorkspace({
 
       if (hadStepErrors) {
         toast({
-          title: 'Migrering delvis genomförd',
+          title: 'Migreringen är delvis klar',
           description: 'Vissa delar kunde inte hämtas från leverantören. Se detaljerna i resultatet.',
           variant: 'destructive',
         })
       } else {
         toast({
           title: 'Migrering klar',
-          description: 'Din bokföringsdata har importerats.',
+          description: 'Bokföringen är importerad.',
         })
       }
     } catch (err) {
@@ -5213,6 +5465,10 @@ export default function ArcimMigrationWorkspace({
         />
       )}
 
+      {step === 'file' && selectedProvider && (
+        <FileOnlyStep provider={selectedProvider} error={error} onBack={handleBackToProviders} />
+      )}
+
       {step === 'connect' && selectedProvider && (
         <ConnectStep
           provider={selectedProvider}
@@ -5224,10 +5480,7 @@ export default function ArcimMigrationWorkspace({
           consentId={consentId}
           onOpenProviderWindow={handleOpenProviderWindow}
           onTokenSubmit={handleTokenSubmit}
-          onBack={() => {
-            setStep('provider')
-            setError(null)
-          }}
+          onBack={handleBackToProviders}
         />
       )}
 

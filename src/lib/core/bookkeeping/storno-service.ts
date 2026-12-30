@@ -16,6 +16,7 @@ import {
 import { linkBusinessEventToDraft, type BusinessEventLink } from '@/lib/bookkeeping/business-event-link'
 import { isCashAccountBusy, retryWhileCashAccountBusy } from '@/lib/bookkeeping/cash-account-busy'
 import { withAllLines } from '@/lib/bookkeeping/entry-lines'
+import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { buildStornoLines } from '@/lib/bookkeeping/line-side'
 import { storedLineValues } from '@/lib/bookkeeping/line-balance'
 import { isKronorCurrency } from '@/lib/bookkeeping/currency-utils'
@@ -217,7 +218,8 @@ function incompleteCurrencyChange(
  * error that triggered the rollback is the one the caller sees.
  *
  * @returns true when the entry is now cancelled, false when the cleanup was
- * refused or failed (the entry is left as it was).
+ * refused or failed (the entry is left as it was). A cleanup whose answer was
+ * lost may have landed, so a failed one is settled by the entry's own status.
  */
 async function cancelEntry(
   supabase: SupabaseClient,
@@ -227,10 +229,70 @@ async function cancelEntry(
 ): Promise<boolean> {
   const { error } = await cancelOrphanedEntry(supabase, companyId, userId, entryId)
   if (error) {
+    if ((await entryAsItStands(supabase, companyId, entryId))?.status === 'cancelled') return true
     console.error(`[storno] cancelEntry: failed to cancel ${entryId}:`, error.message)
     return false
   }
   return true
+}
+
+/** An entry of this correction as the database has it now, null when it cannot be read. */
+async function entryAsItStands(
+  supabase: SupabaseClient,
+  companyId: string,
+  entryId: string,
+): Promise<{ id: string; status: string; voucher_series: string; voucher_number: number } | null> {
+  // read-error-ignored: asked after another call already failed, whose error is the answer when this one cannot tell more
+  const { data } = await supabase
+    .from('journal_entries')
+    .select('id, status, voucher_series, voucher_number')
+    .eq('id', entryId)
+    .eq('company_id', companyId)
+    .maybeSingle()
+  return data
+}
+
+/**
+ * Cancel a draft whose commit answered an error, and say what is left of it.
+ * The commit may have landed all the same (the answer was lost), so when the
+ * cancel does not go through either, the entry's own status settles it: the
+ * verifikat when it is posted, null when nothing stands, 'unknown' when it
+ * cannot be read.
+ */
+async function cancelUncommitted(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  entryId: string,
+): Promise<LeftEntry | 'unknown' | null> {
+  if (await cancelEntry(supabase, companyId, userId, entryId)) return null
+  const entry = await entryAsItStands(supabase, companyId, entryId)
+  if (!entry) return 'unknown'
+  return entry.status === 'posted' ? entry : null
+}
+
+type LeftEntry = { id: string; voucher_series: string; voucher_number?: number }
+
+/**
+ * The answer of a correction that stopped with one of its own verifikat still
+ * posted: it names that verifikat, and the storno that stands `beside` it, so
+ * the correction is not made once more. What stopped it goes to the log.
+ */
+function leftPosted(
+  entry: LeftEntry,
+  operation: 'post_reversal_entry' | 'post_corrected_entry',
+  stoppedBy: string,
+  beside?: LeftEntry,
+): BookkeepingDatabaseError {
+  const vouchers = [beside, entry].flatMap((left) => (left?.voucher_number ? [formatVoucher(left)] : []))
+  console.error(`[storno] correctEntry: ${entry.id} is left posted after: ${stoppedBy}`)
+  return new BookkeepingDatabaseError(
+    operation,
+    `${entry.id} is left posted: the correction stopped after it`,
+    undefined,
+    entry.id,
+    vouchers.join(', ') || undefined,
+  )
 }
 
 /**
@@ -318,39 +380,15 @@ async function resolveCorrectionPeriod(
 }
 
 /**
- * Correct an existing posted journal entry using the storno method.
- *
- * The storno (reversal) is created in the original entry's period and date,
- * so the original nets to zero where it was booked. The corrected entry
- * defaults to the original's date/period too, but `options.newEntryDate` /
- * `options.newFiscalPeriodId` let a caller re-book it elsewhere: used to move
- * a verifikation booked on the wrong year to its correct period (see
- * recordateEntry). When the date/period is the correction, identical lines are
- * allowed (the move itself is the meaningful change). A `newEntryDate` without
- * `newFiscalPeriodId` resolves its period here, refused when it is closed,
- * locked or uncovered (the ändringsverifikation dialog's date field).
- *
- * Lines that are the original with debit and credit swapped are refused
- * (MeaninglessCorrectionError 'negates_original') unless `sidesSwapped` says
- * the original itself was booked the wrong way round: the storno already
- * reverses the original, so the same reversal again as the rättelse leaves
- * every account at minus the original (crm#1397).
- *
- * An original whose own date takes no write (its year closed or locked, or
- * on or before the company lock date) is refused, unless
- * `inFirstOpenPeriodWhenLocked` is set (the person's correction doors): then
- * the storno and the corrected verifikat are rättelseposter dated in the
- * first open, unlocked period after it (assertStornoTarget), their texts name
- * the original's voucher and date, and nothing is written to the original or
- * its year: it stays 'posted' with its bank rows, payments and underlag, and
- * the links run from the new verifikat (reverses_id, correction_of_id).
- *
- * Returns: { reversal, corrected } - the two new entries created
+ * Every refusal of a rättelse that reads no more than the books, and where
+ * its two verifikat land. correctEntry starts here; a door that stages a
+ * correction asks it first, so nobody approves what this refuses. An API
+ * key's unattended ceiling is left to correctEntry: a staged correction may
+ * be approved by a person. Writes nothing.
  */
-export async function correctEntry(
+export async function prepareCorrection(
   supabase: SupabaseClient,
   companyId: string,
-  userId: string,
   originalEntryId: string,
   correctedLines: CreateJournalEntryLineInput[],
   options?: {
@@ -402,14 +440,7 @@ export async function correctEntry(
     /** Posting port: the events of the two new verifikat (CorrectionBusinessEvents). */
     businessEvents?: CorrectionBusinessEvents
   }
-): Promise<{
-  reversal: JournalEntry
-  corrected: JournalEntry
-  transactionRelinkError?: string
-  documentRelinkError?: string
-  /** A payment row or a booked record (invoice, inbox item, utlägg) that stayed on the reversed original. */
-  recordRelinkError?: string
-}> {
+) {
   // Validate the corrected lines are balanced
   const balance = validateBalance(correctedLines)
   if (!balance.valid) {
@@ -576,6 +607,63 @@ export async function correctEntry(
     }
   }
 
+  return { original, originalLines, stornoTarget, correctedDate, correctedPeriodId }
+}
+
+/**
+ * Correct an existing posted journal entry using the storno method.
+ *
+ * The storno (reversal) is created in the original entry's period and date,
+ * so the original nets to zero where it was booked. The corrected entry
+ * defaults to the original's date/period too, but `options.newEntryDate` /
+ * `options.newFiscalPeriodId` let a caller re-book it elsewhere: used to move
+ * a verifikation booked on the wrong year to its correct period (see
+ * recordateEntry). When the date/period is the correction, identical lines are
+ * allowed (the move itself is the meaningful change). A `newEntryDate` without
+ * `newFiscalPeriodId` resolves its period here, refused when it is closed,
+ * locked or uncovered (the ändringsverifikation dialog's date field).
+ *
+ * Lines that are the original with debit and credit swapped are refused
+ * (MeaninglessCorrectionError 'negates_original') unless `sidesSwapped` says
+ * the original itself was booked the wrong way round: the storno already
+ * reverses the original, so the same reversal again as the rättelse leaves
+ * every account at minus the original (crm#1397).
+ *
+ * An original whose own date takes no write (its year closed or locked, or
+ * on or before the company lock date) is refused, unless
+ * `inFirstOpenPeriodWhenLocked` is set (the person's correction doors): then
+ * the storno and the corrected verifikat are rättelseposter dated in the
+ * first open, unlocked period after it (assertStornoTarget), their texts name
+ * the original's voucher and date, and nothing is written to the original or
+ * its year: it stays 'posted' with its bank rows, payments and underlag, and
+ * the links run from the new verifikat (reverses_id, correction_of_id).
+ *
+ * Returns: { reversal, corrected } - the two new entries created
+ */
+export async function correctEntry(
+  supabase: SupabaseClient,
+  companyId: string,
+  userId: string,
+  originalEntryId: string,
+  correctedLines: CreateJournalEntryLineInput[],
+  options?: Parameters<typeof prepareCorrection>[4]
+): Promise<{
+  reversal: JournalEntry
+  corrected: JournalEntry
+  transactionRelinkError?: string
+  documentRelinkError?: string
+  /** A payment row or a booked record (invoice, inbox item, utlägg) that stayed on the reversed original. */
+  recordRelinkError?: string
+}> {
+  const { original, originalLines, stornoTarget, correctedDate, correctedPeriodId } = await prepareCorrection(
+    supabase,
+    companyId,
+    originalEntryId,
+    correctedLines,
+    options,
+  )
+  const moved = stornoTarget.moved
+
   // An API key's unattended ceiling, for both verifikat before either is
   // drafted: the storno (the original's amount) and the corrected one. The
   // commit asks again, but by then a refused correction would cancel a storno
@@ -696,17 +784,22 @@ export async function correctEntry(
   }
 
   // Post the reversal entry: number, status and commit stamp together.
-  const { error: postReversalError } = await commitStornoOrCorrectionDraft(
+  const { error: postReversalError, voucherNumber: stornoNumber } = await commitStornoOrCorrectionDraft(
     supabase,
     companyId,
     reversalEntry.id
   )
 
   if (postReversalError) {
-    await cancelEntry(supabase, companyId, userId, reversalEntry.id)
+    // Unknown is answered with the commit's error: a storno that stands
+    // refuses the next attempt (assertNoStandingStorno).
+    const left = await cancelUncommitted(supabase, companyId, userId, reversalEntry.id)
+    if (left && left !== 'unknown') throw leftPosted(left, 'post_reversal_entry', postReversalError.message)
     if (postReversalError instanceof UnattendedCommitLimitExceededError) throw postReversalError
     throw new BookkeepingDatabaseError('post_reversal_entry', postReversalError.message)
   }
+  const voucher_series = original.voucher_series || 'A'
+  const postedStorno = { id: reversalEntry.id, voucher_series, voucher_number: stornoNumber }
 
   // A moved storno leaves the original 'posted', so no compare-and-set on it
   // keeps a concurrent second correction out: the one whose storno does not
@@ -718,13 +811,7 @@ export async function correctEntry(
     // that reads as nothing happened.
     const dropStorno = async (refusal: Error): Promise<never> => {
       if (await cancelEntry(supabase, companyId, userId, reversalEntry.id)) throw refusal
-      console.error(
-        `[storno] correctEntry: moved storno ${reversalEntry.id} of ${originalEntryId} could not be cancelled; it stands without a corrected verifikat`,
-      )
-      throw new BookkeepingDatabaseError(
-        'post_reversal_entry',
-        `storno ${reversalEntry.id} could not be cancelled after: ${refusal.message}`,
-      )
+      throw leftPosted(postedStorno, 'post_reversal_entry', refusal.message)
     }
     let standing = false
     try {
@@ -744,6 +831,7 @@ export async function correctEntry(
   // The original entry was never modified, so no rollback needed.
 
   let correctedEntry: typeof reversalEntry
+  let correctedNumber: number | undefined
 
   try {
     // Account IDs were resolved (and standard BAS accounts seeded) in Step 0,
@@ -812,23 +900,32 @@ export async function correctEntry(
     }
 
     // Post the corrected entry: number, status and commit stamp together.
-    const { error: postCorrectedError } = await commitStornoOrCorrectionDraft(
+    const { error: postCorrectedError, voucherNumber } = await commitStornoOrCorrectionDraft(
       supabase,
       companyId,
       correctedEntry.id
     )
 
     if (postCorrectedError) {
-      await cancelEntry(supabase, companyId, userId, correctedEntry.id)
+      const left = await cancelUncommitted(supabase, companyId, userId, correctedEntry.id)
+      // The storno is the one known to stand. It is kept: without it, a
+      // corrected verifikat that did land would count the amounts twice.
+      if (left === 'unknown') throw leftPosted(postedStorno, 'post_reversal_entry', postCorrectedError.message)
+      if (left) throw leftPosted(left, 'post_corrected_entry', postCorrectedError.message, postedStorno)
       if (postCorrectedError instanceof UnattendedCommitLimitExceededError) throw postCorrectedError
       throw new BookkeepingDatabaseError('post_corrected_entry', postCorrectedError.message)
     }
+    correctedNumber = voucherNumber
   } catch (err) {
+    // The corrected verifikat is posted after all, or may be, and could not be
+    // cancelled. Its storno stays with it.
+    if (err instanceof BookkeepingDatabaseError && err.postedEntryId) throw err
     // Cancel the reversal entry (posted → cancelled). Original was never
     // modified so no rollback needed: it's still 'posted'.
-    await cancelEntry(supabase, companyId, userId, reversalEntry.id)
-    throw err
+    if (await cancelEntry(supabase, companyId, userId, reversalEntry.id)) throw err
+    throw leftPosted(postedStorno, 'post_reversal_entry', err instanceof Error ? err.message : String(err))
   }
+  const postedCorrection = { id: correctedEntry.id, voucher_series, voucher_number: correctedNumber }
 
   // A moved storno writes nothing to the original or its locked stretch (the
   // period-lock trigger refuses any write to a locked or closed year, and
@@ -862,10 +959,11 @@ export async function correctEntry(
       // netted to zero with no replacement, erasing the affärshändelse.
       const reversalCancelled = await cancelEntry(supabase, companyId, userId, reversalEntry.id)
       if (reversalCancelled) {
-        // A replacement left posted (cancelEntry logs it) would be posted a
-        // second time by a retry: busy is answered only when both are gone.
+        // A replacement left posted would be posted a second time by a retry:
+        // busy is answered only when both are gone.
         const correctedCancelled = await cancelEntry(supabase, companyId, userId, correctedEntry!.id)
-        throw stornoCompareAndSetRefusal(casError, correctedCancelled)
+        if (correctedCancelled) throw stornoCompareAndSetRefusal(casError, true)
+        throw leftPosted(postedCorrection, 'post_corrected_entry', casError?.message ?? 'the original was reversed meanwhile')
       }
 
       // The cleanup door refuses a reversal the original points at, which is
@@ -881,11 +979,14 @@ export async function correctEntry(
         .single()
       if (originalNow?.status !== 'reversed' || originalNow.reversed_by_id !== reversalEntry.id) {
         // Anything else keeps the replacement posted beside the surviving
-        // reversal, so the amounts stay right; the links need a manual look.
-        console.error(
-          `[storno] correctEntry: reversal ${reversalEntry.id} could not be cancelled after a failed CAS on ${originalEntryId}; replacement ${correctedEntry!.id} kept posted`,
+        // reversal, and both are named: they need a manual look, also at the
+        // amounts when somebody else's storno reversed the original.
+        throw leftPosted(
+          postedCorrection,
+          'post_corrected_entry',
+          `a failed CAS on ${originalEntryId}; its storno ${reversalEntry.id} could not be cancelled either`,
+          postedStorno,
         )
-        throw new EntryAlreadyReversedError()
       }
     }
 

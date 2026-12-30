@@ -1,6 +1,7 @@
 'use client'
 
 import { useState, useRef, useEffect, useMemo, useCallback, useId } from 'react'
+import { useTranslations } from 'next-intl'
 import { PlusIcon } from '@/components/icons'
 import { Input } from '@/components/ui/input'
 import { POPOVER_STICKY_FILL_CLASS } from '@/components/ui/popover-surface'
@@ -66,7 +67,11 @@ interface AccountComboboxProps {
   id?: string
 }
 
-export default function AccountCombobox({ value, accounts, onChange, onCommit, onCreateAccount, catalog, notActivatedLabel = 'Aktiveras vid bokföring', className, inputRef, disabled = false, selectedName, inlineName, flat = false, placeholder = 'Sök konto…', id }: AccountComboboxProps) {
+export default function AccountCombobox({ value, accounts, onChange, onCommit, onCreateAccount, catalog, notActivatedLabel: notActivatedLabelProp, className, inputRef, disabled = false, selectedName, inlineName, flat = false, placeholder: placeholderProp, id }: AccountComboboxProps) {
+  const t = useTranslations('chart_of_accounts')
+  // The defaults speak the UI language; a host may still pass its own words.
+  const notActivatedLabel = notActivatedLabelProp ?? t('combobox_not_activated')
+  const placeholder = placeholderProp ?? t('combobox_search')
   const [search, setSearch] = useState(value)
   const [isOpen, setIsOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -139,8 +144,12 @@ export default function AccountCombobox({ value, accounts, onChange, onCommit, o
     return groups
   }, [filteredAccounts])
 
-  // Flat list for keyboard navigation
-  const flatList = useMemo(() => filteredAccounts, [filteredAccounts])
+  // Flat list for keyboard navigation, in the order the groups show it.
+  const flatList = useMemo(() => groupedAccounts.flatMap((g) => g.accounts), [groupedAccounts])
+  // Accounts found only by what was bought are suggestions, often more than
+  // one: with one first in the list none is highlighted, so Enter picks none
+  // before the person has.
+  const opensOnSuggestion = Boolean(flatList[0]?.matchedWord)
 
   const selectAccount = useCallback(
     (accountNumber: string) => {
@@ -169,6 +178,7 @@ export default function AccountCombobox({ value, accounts, onChange, onCommit, o
         selectAccount(flatList[index].account_number)
         return
       }
+      if (opensOnSuggestion) return
       if (ACCOUNT_NUMBER_RE.test(search)) {
         // Committed number, no new interaction: advance without re-selecting.
         setIsOpen(false)
@@ -192,8 +202,8 @@ export default function AccountCombobox({ value, accounts, onChange, onCommit, o
   // Reset highlight when filtered results change. Through resetHighlight:
   // this runs after every keystroke in the search.
   useEffect(() => {
-    resetHighlight(0)
-  }, [filteredAccounts, resetHighlight])
+    resetHighlight(opensOnSuggestion ? -1 : 0)
+  }, [filteredAccounts, opensOnSuggestion, resetHighlight])
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (!isOpen && e.key === 'Enter' && ACCOUNT_NUMBER_RE.test(search)) {
@@ -269,7 +279,7 @@ export default function AccountCombobox({ value, accounts, onChange, onCommit, o
 
   const listPanelContent = groupedAccounts.map((group) => (
     <div key={group.className}>
-      <div className={cn('sticky top-0 px-2 py-1.5 text-xs font-semibold text-muted-foreground border-b border-input', POPOVER_STICKY_FILL_CLASS)}>
+      <div className={cn('sticky top-0 px-2 py-1.5 text-xs font-medium text-muted-foreground border-b-hairline', POPOVER_STICKY_FILL_CLASS)}>
         {group.className}
       </div>
       {group.accounts.map((item) => {
@@ -293,7 +303,10 @@ export default function AccountCombobox({ value, accounts, onChange, onCommit, o
             <span className={`font-mono shrink-0 ${item.isActive ? '' : 'text-muted-foreground'}`}>
               {item.account_number}
             </span>
-            <span className="flex-1 min-w-0 break-words">{item.account_name}</span>
+            <span className="flex-1 min-w-0 break-words">
+              {item.account_name}
+              {item.matchedWord && <span className="block text-xs text-muted-foreground">{item.matchedWord}</span>}
+            </span>
             {!item.isActive && (
               <span className="shrink-0 self-center text-xs text-muted-foreground whitespace-nowrap">
                 {notActivatedLabel}
@@ -305,34 +318,30 @@ export default function AccountCombobox({ value, accounts, onChange, onCommit, o
     </div>
   ))
 
+  const createAccountButton = onCreateAccount && (
+    <button
+      type="button"
+      className="mt-2 flex w-full items-center gap-2 rounded-sm border border-input bg-card px-2 py-1.5 text-left text-sm hover:bg-secondary/60"
+      onMouseDown={(e) => {
+        e.preventDefault()
+        setIsOpen(false)
+        onCreateAccount(search.trim())
+      }}
+    >
+      <PlusIcon className="h-3.5 w-3.5 shrink-0" />
+      <span className="truncate">{t('combobox_create', { query: search.trim() })}</span>
+    </button>
+  )
+
   const emptyPanelContent = (
     <>
-      <p className="text-sm text-muted-foreground">
-        Hittade inget konto som matchar.
-      </p>
+      <p className="text-sm text-muted-foreground">{t('combobox_no_match')}</p>
       {ACCOUNT_NUMBER_RE.test(search.trim()) ? (
-        <p className="text-xs text-muted-foreground mt-1">
-          Om det är ett giltigt BAS-konto aktiveras det när du bokför.
-        </p>
+        <p className="text-xs text-muted-foreground mt-1">{t('combobox_bas_hint')}</p>
       ) : (
-        <p className="text-xs text-muted-foreground mt-1">
-          Kontot kan behöva aktiveras i din kontoplan.
-        </p>
+        <p className="text-xs text-muted-foreground mt-1">{t('combobox_activate_hint')}</p>
       )}
-      {onCreateAccount && (
-        <button
-          type="button"
-          className="mt-2 flex w-full items-center gap-2 rounded-sm border border-input bg-card px-2 py-1.5 text-left text-sm hover:bg-secondary/60"
-          onMouseDown={(e) => {
-            e.preventDefault()
-            setIsOpen(false)
-            onCreateAccount(search.trim())
-          }}
-        >
-          <PlusIcon className="h-3.5 w-3.5 shrink-0" />
-          <span className="truncate">Skapa konto &quot;{search.trim()}&quot;</span>
-        </button>
-      )}
+      {createAccountButton}
     </>
   )
 
@@ -387,7 +396,13 @@ export default function AccountCombobox({ value, accounts, onChange, onCommit, o
 
       {/* Dropdown */}
       {isOpen && !disabled && flatList.length > 0 && (
-        <AnchoredDropdownPanel dropdown={dropdown}>{listPanelContent}</AnchoredDropdownPanel>
+        <AnchoredDropdownPanel dropdown={dropdown}>
+          {listPanelContent}
+          {/* No account says the word itself: creating one stays within reach. */}
+          {createAccountButton && flatList.every((item) => item.matchedWord) && (
+            <div className="px-2 pb-2">{createAccountButton}</div>
+          )}
+        </AnchoredDropdownPanel>
       )}
 
       {/* Empty state */}

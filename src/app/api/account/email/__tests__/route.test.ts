@@ -378,7 +378,7 @@ describe('POST /api/account/email', () => {
     expect(rpc).toHaveBeenCalledWith('release_email_change_request')
   })
 
-  it('returns 409 when the address already belongs to another account', async () => {
+  it('answers ACCOUNT_EMAIL_TAKEN when the address already belongs to another account', async () => {
     mockUserClient({
       user: { id: 'user-1', email: 'old@testbrand.example' },
       updateUserError: {
@@ -392,12 +392,14 @@ describe('POST /api/account/email', () => {
       method: 'POST',
       body: { email: 'taken@testbrand.example' },
     })
-    const { status, body } = await parseJsonResponse<{ error?: string }>(
+    const { status, body } = await parseJsonResponse<{ error?: { code?: string; message?: string } }>(
       await POST(req),
     )
 
+    // The form offers the merge on this code (lib/auth/account-merge-link.ts).
     expect(status).toBe(409)
-    expect(body.error).toBe('E-postadressen används redan av ett annat konto.')
+    expect(body.error?.code).toBe('ACCOUNT_EMAIL_TAKEN')
+    expect(body.error?.message).toBe('Adressen hör till ett annat konto. Är det också ditt kan du slå ihop kontona.')
   })
 
   // A BankID sign-in of a user who also has an authenticator app: GoTrue wants
@@ -465,6 +467,6 @@ describe('POST /api/account/email', () => {
     const { status, body } = await parseJsonResponse<{ error?: string }>(await POST(req))
 
     expect(status).toBe(400)
-    expect(body.error).toBe('Något gick fel. Försök igen, och kontakta support om det fortsätter.')
+    expect(body.error).toBe('Något gick fel. Försök igen, och kontakta supporten om det fortsätter.')
   })
 })

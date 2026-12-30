@@ -56,6 +56,7 @@ import {
   PaidExpenseClaimStornoError,
   RegisteredExpenseClaimStornoError,
   ReversalHookMissingError,
+  RevaluationDayNotOverError,
   SalaryRunCorrectionOwnFlowError,
   SIESourceVoucherTakenError,
   SupplierInvoiceRegistrationCreditedError,
@@ -66,6 +67,7 @@ import {
   TransactionMissingSekValueError,
   UnattendedCommitLimitExceededError,
   WithdrawnInvoiceStornoError,
+  UnexplainedPaidStornoError,
 } from '../errors'
 
 export interface RefusalSample {
@@ -115,6 +117,10 @@ export const REFUSAL_SAMPLES: RefusalSample[] = [
     details: { invoiceId: 'invoice-1', invoiceStatus: 'credited' },
   },
   {
+    error: new UnexplainedPaidStornoError('invoice-1', 'F-1001', 'customer'),
+    details: { invoiceId: 'invoice-1', invoiceNumber: 'F-1001', invoiceKind: 'customer' },
+  },
+  {
     error: new SupplierInvoiceRegistrationCreditedError('supplier-invoice-1'),
     details: { supplierInvoiceId: 'supplier-invoice-1' },
   },
@@ -146,6 +152,10 @@ export const REFUSAL_SAMPLES: RefusalSample[] = [
   {
     error: new MonthlyRevaluationHalfStandsError('entry-3', '2026-07-01', '2026-06-30', '2026-09-30'),
     details: { journal_entry_id: 'entry-3', entry_date: '2026-07-01', month_end: '2026-06-30', closing_date: '2026-09-30' },
+  },
+  {
+    error: new RevaluationDayNotOverError('2026-12-31', '2027-01-01'),
+    details: { closing_date: '2026-12-31', first_day: '2027-01-01' },
   },
   { error: new BookingReviewLimitError(5000, 1000), details: { amount_sek: 5000, limit_sek: 1000 } },
   { error: new BookkeepingDatabaseError('commit_entry', 'connection reset'), details: { operation: 'commit_entry' } },

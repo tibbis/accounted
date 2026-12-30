@@ -8,12 +8,14 @@ import { Badge } from '@/components/ui/badge'
 import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { Button } from '@/components/ui/button'
 import { PageHeaderActions } from '@/components/ui/page-header-actions'
+import { PageHeaderFailure } from '@/components/ui/page-header'
 import { SplitButton, type SplitButtonOption } from '@/components/ui/split-button'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { StartCard } from '@/components/dashboard/StartCard'
 import { TH_CLASS, TD_CLASS } from '@/components/ui/dry-table'
 import { BanknotesIcon, PlusIcon, UsersIcon } from '@/components/icons'
 import { useToast } from '@/components/ui/use-toast'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { useCompanySettings, useEmployees } from '@/lib/reference-data/hooks'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
@@ -56,6 +58,9 @@ export default function SalaryPage() {
   // The month being created (formatRunPeriod), 'default' when the server
   // picks it; null when nothing is being started.
   const [startingKey, setStartingKey] = useState<string | null>(null)
+  // A run that could not be started says so where it was asked for: under the
+  // top bar, the month's checklist or the start card (keyed by that place).
+  const startFailure = useRowFailure()
   // The months "Starta lönekörning" offers: the default month (one click on
   // the button face) and the recent months behind its caret. Known only once
   // the run list has loaded; null means "let the server decide" and the
@@ -98,8 +103,9 @@ export default function SalaryPage() {
   // the button or its menu names, sent explicitly so the click creates exactly
   // that month; null lets the server pick. A month that has a run by now
   // (someone else started it meanwhile) answers 409 and is opened instead.
-  async function startRun(period: RunPeriod | null, extraRun = false) {
+  async function startRun(period: RunPeriod | null, extraRun = false, from: 'header' | 'cycle' | 'start' = 'header') {
     setStartingKey(period ? formatRunPeriod(period) : 'default')
+    startFailure.clear()
     try {
       const res = await fetch('/api/salary/runs', {
         method: 'POST',
@@ -128,18 +134,10 @@ export default function SalaryPage() {
         router.push(`/salary/runs/${existingId}`)
         return
       }
-      toast({
-        title: t('start_run_failed'),
-        description: message,
-        variant: 'destructive',
-      })
+      startFailure.fail(from, `${t('start_run_failed')}: ${message}`)
     } catch (err) {
       // A network failure used to end in silence: the button just stopped.
-      toast({
-        title: t('start_run_failed'),
-        description: getErrorMessage(err, { context: 'salary', locale }),
-        variant: 'destructive',
-      })
+      startFailure.fail(from, `${t('start_run_failed')}: ${getErrorMessage(err, { context: 'salary', locale })}`)
     } finally {
       setStartingKey(null)
     }
@@ -188,10 +186,13 @@ export default function SalaryPage() {
 
   // First time: no run and nobody to pay. The start card below leads with
   // adding an employee, and the top bar does not offer a run that would be
-  // created empty. A roster that could not be read is not "nobody".
+  // created empty: the card's second link does, for the company that pays
+  // nobody and still has an AGI to file (a nolldeklaration). A roster that
+  // could not be read is not "nobody".
   const firstTime = !loading && !runsFailed && !employeesError && runs.length === 0 && employees.length === 0
 
   const header = (
+    <>
     <div className="page-header page-header-wrap flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
       <h1 className="page-header-title">{tNav('v2_salary_runs')}</h1>
       {/* One primary in the top bar; Anställda is the sidebar row beside
@@ -220,6 +221,8 @@ export default function SalaryPage() {
           ))}
       </PageHeaderActions>
     </div>
+    <PageHeaderFailure>{startFailure.failureFor('header')}</PageHeaderFailure>
+    </>
   )
 
   if (loading) {
@@ -279,6 +282,7 @@ export default function SalaryPage() {
               title={tStart('salary_title')}
               body={tStart('salary_body_no_employees')}
               primary={{ label: tStart('salary_primary_add'), href: '/salary/employees?new=1' }}
+              secondary={{ label: tStart('salary_secondary_no_employees'), onClick: () => startRun(defaultChoice) }}
             />
           </div>
         ) : (
@@ -288,11 +292,14 @@ export default function SalaryPage() {
         <div className="space-y-8">
           {/* The month's payroll as a checklist (payroll plan, phase 1): what
               is done, the step to take now, who takes it and by when. */}
-          <PayrollCycleSection
-            refreshKey={runs.map((run) => `${run.id}:${run.status}`).join(',')}
-            onStartRun={() => startRun(defaultChoice)}
-            canWrite={canWrite}
-          />
+          <div>
+            <PayrollCycleSection
+              refreshKey={runs.map((run) => `${run.id}:${run.status}`).join(',')}
+              onStartRun={() => startRun(defaultChoice, false, 'cycle')}
+              canWrite={canWrite}
+            />
+            <RowFailure className="mt-2">{startFailure.failureFor('cycle')}</RowFailure>
+          </div>
           <div>
           {runs.length === 0 ? (
             canWrite ? (
@@ -303,8 +310,9 @@ export default function SalaryPage() {
                   eyebrow={tStart('salary_eyebrow_next')}
                   title={tStart('salary_title')}
                   body={tStart('salary_body_ready', { count: employees.length })}
-                  primary={{ label: tStart('salary_primary_run'), onClick: () => startRun(defaultChoice) }}
+                  primary={{ label: tStart('salary_primary_run'), onClick: () => startRun(defaultChoice, false, 'start') }}
                 />
+                <RowFailure className="mt-2">{startFailure.failureFor('start')}</RowFailure>
               </div>
             ) : (
               <EmptyState icon={BanknotesIcon} title={t('empty_runs_title')} description={t('empty_runs_description')} />
@@ -324,9 +332,11 @@ export default function SalaryPage() {
                 <tbody className="stagger-enter">
                   {(showAllRuns ? runs : runs.slice(0, RUNS_SHOWN)).map(run => {
                     // PostgREST count embed: employee_count is [{ count: n }].
-                    const employeeCount = (
-                      run as SalaryRun & { employee_count?: { count: number }[] }
-                    ).employee_count?.[0]?.count
+                    const { employee_count, salaries_not_paid_out: notPaidOut } = run as SalaryRun & {
+                      employee_count?: { count: number }[]
+                      salaries_not_paid_out?: number
+                    }
+                    const employeeCount = employee_count?.[0]?.count
                     const inFlight = run.status !== 'booked' && run.status !== 'corrected'
                     // The same status as the run header and the payslip page
                     // (lib/salary/run-status-display.ts): in-flight states wear
@@ -353,12 +363,20 @@ export default function SalaryPage() {
                         {/* overflow-hidden: see #2003, nothing in this cell
                             truncates so it must clip. */}
                         <td className={cn(TD_CLASS, 'max-w-0 w-full overflow-hidden whitespace-nowrap date-figures')}>
-                          <span className="inline-flex items-center gap-2">
+                          <span className={cn('inline-flex items-center gap-2', notPaidOut && 'max-w-full flex-wrap gap-y-1')}>
                             {statusDisplay && statusDisplay.chip === null ? (
                               <span className="text-muted-foreground">{statusLabel}</span>
                             ) : (
                               <Badge variant={statusDisplay?.chip ?? 'secondary'} className="font-normal">
                                 {statusLabel}
+                              </Badge>
+                            )}
+                            {/* The status cannot say it: booking a run marks
+                                it paid, whatever became of its payments. It
+                                wraps where the cell would clip it. */}
+                            {notPaidOut && (
+                              <Badge variant="warning" className="h-auto min-h-5.5 whitespace-normal py-0.5 font-normal">
+                                {t('run_payments_stopped', { count: notPaidOut })}
                               </Badge>
                             )}
                             {inFlight && (

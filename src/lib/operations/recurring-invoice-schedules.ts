@@ -30,6 +30,7 @@ import {
   listRecurringSchedules,
   updateRecurringSchedule,
 } from '@/lib/invoices/recurring-schedule-actions'
+import { MAX_INTERVAL_MONTHS } from '@/lib/invoices/recurring-run-date'
 import { defineOperation } from './types'
 import { stagedTitle } from '@/lib/pending-operations/staged-title'
 
@@ -51,7 +52,7 @@ const ScheduleLine = RecurringScheduleItemSchema.safeExtend({
   ),
   description: RecurringScheduleItemSchema.shape.description.describe('The line text. May use the placeholders listed under notes.'),
   unit: RecurringScheduleItemSchema.shape.unit.describe('st, tim, dag, mån. Default st.'),
-  unit_price: RecurringScheduleItemSchema.shape.unit_price.describe('Price per unit excl. VAT.'),
+  unit_price: RecurringScheduleItemSchema.shape.unit_price.describe("Price per unit excl. VAT, in the schedule's currency. An article's price is in its own currency and is not converted."),
   vat_rate: RecurringScheduleItemSchema.shape.vat_rate.describe(
     'Omitted or null: the customer\'s default rate at each run. A rate outside that default set (non-zero to a foreign business) bills the default.',
   ),
@@ -70,7 +71,7 @@ const CreateInput = CreateRecurringScheduleObjectSchema.extend({
   customer_id: C.customer_id.describe('The customer the invoices go to (GET /customers, gnubok_list_customers).'),
   name: C.name.describe('Internal name of the schedule, not printed on the invoice.'),
   day_of_month: C.day_of_month.describe('Day the invoice is created; 29-31 clamp to the last day in shorter months.'),
-  interval_months: C.interval_months.describe('Months between invoices, any whole number 1-12. Default 1 (monthly); 3 = quarterly, 6 = half-yearly, 12 = yearly.'),
+  interval_months: C.interval_months.describe(`Months between invoices, any whole number 1-${MAX_INTERVAL_MONTHS}. Default 1 (monthly); 3 = quarterly, 6 = half-yearly, 12 = yearly, 24 = every other year.`),
   send_hour: C.send_hour.describe('Whole hour (0-23) in Europe/Stockholm time at which the schedule runs. Default 8.'),
   payment_terms_days: C.payment_terms_days.describe('due_date = invoice_date + these days. Default 30.'),
   currency: C.currency.describe('Default SEK.'),
@@ -103,7 +104,7 @@ const UpdateInput = UpdateRecurringScheduleObjectSchema.extend({
   schedule_id: SCHEDULE_ID,
   customer_id: U.customer_id.describe('Move the schedule to another customer of the company.'),
   day_of_month: U.day_of_month.describe('1-31, clamped in shorter months. A change moves next_run_date to the next run on the new day.'),
-  interval_months: U.interval_months.describe('Months between invoices, 1-12. A change alone leaves next_run_date as it is.'),
+  interval_months: U.interval_months.describe(`Months between invoices, 1-${MAX_INTERVAL_MONTHS}. A change alone leaves next_run_date as it is.`),
   send_hour: U.send_hour.describe('Whole hour (0-23) in Europe/Stockholm time.'),
   your_reference: U.your_reference.describe('null clears it.'),
   our_reference: U.our_reference.describe('null clears it.'),
@@ -145,7 +146,7 @@ const UpdateInput = UpdateRecurringScheduleObjectSchema.extend({
     .string()
     .min(1)
     .optional()
-    .describe('The one_off_revision you read. The change is refused when other one-off lines wait now, so a line added since is not removed. Staging one_off_items fills it in.'),
+    .describe('The one_off_revision you read. The change is refused when other one-off lines wait now, so a line added since is not removed, or the currency is another. Staging one_off_items fills it in.'),
 })
   .strict()
   .superRefine(refineUpdateRecurringSchedule)
@@ -175,7 +176,7 @@ const ListedSchedule = z.object({
   customer_id: z.string().uuid(),
   customer_name: z.string().nullable(),
   day_of_month: z.number().int().describe('1-31; clamps to the last day in shorter months.'),
-  interval_months: z.number().int().describe('Months between runs, 1-12 (3 = quarterly, 12 = yearly).'),
+  interval_months: z.number().int().describe(`Months between runs, 1-${MAX_INTERVAL_MONTHS} (3 = quarterly, 12 = yearly, 24 = every other year).`),
   send_hour: z.number().int().describe('Whole hour 0-23 in Europe/Stockholm time.'),
   payment_terms_days: z.number().int(),
   currency: z.string(),
@@ -191,7 +192,7 @@ const ListedSchedule = z.object({
   default_dimensions: z.record(z.string(), z.string()).describe('Tags copied onto every invoice the schedule creates.'),
   items: z.array(ListedLine),
   one_off_items: z.array(ListedLine).describe('Lines waiting for the next invoice only, printed after items.'),
-  one_off_revision: z.string().describe('Changes when other one-off lines wait: send it as expected_one_off_revision.'),
+  one_off_revision: z.string().describe('Changes when other one-off lines wait or the currency is changed: send it as expected_one_off_revision.'),
 })
 
 const EXAMPLE_SCHEDULE = {
@@ -219,7 +220,7 @@ const EXAMPLE_SCHEDULE = {
     { line_type: 'product', description: 'Support {månad}', quantity: 1, unit: 'st', unit_price: 5000, vat_rate: null, dimensions: {}, article_id: null, accrue_to_period: false },
   ],
   one_off_items: [],
-  one_off_revision: 'cbe5cfdf7c2118a9',
+  one_off_revision: 'cbe5cfdf7c2118a9-SEK',
 }
 
 export const recurringInvoiceSchedulesList = defineOperation({
@@ -257,7 +258,7 @@ export const recurringInvoiceSchedulesList = defineOperation({
     name: 'gnubok_list_recurring_schedules',
     title: 'List Recurring Invoice Schedules',
     description:
-      "List the company's recurring invoice schedules: auto-create customer invoices on day_of_month (clamps to the last day in shorter months) every interval_months months (1-12) at send_hour, Europe/Stockholm. Shows status, auto_send and next_run_date.",
+      `List the company's recurring invoice schedules: auto-create customer invoices on day_of_month (clamps to the last day in shorter months) every interval_months months (1-${MAX_INTERVAL_MONTHS}) at send_hour, Europe/Stockholm. Shows status, auto_send and next_run_date.`,
     keywords: ['återkommande fakturor', 'stående faktura', 'abonnemang'],
   },
   run: (ctx, input) => listRecurringSchedules(ctx, input),
@@ -364,7 +365,8 @@ export const recurringInvoiceSchedulesUpdate = defineOperation({
       'Turning auto_send on, or moving an auto-sending schedule to another customer, needs that customer\'s email address (400, details.field auto_send). Only a proposal that sets auto_send true is high risk; a customer move alone stays medium.',
       'items replaces every line: send the ones to keep too, each with its article_id and accrue_to_period.',
       'one_off_items sent again after the invoice they were for was created puts them on the next invoice too. Send expected_generated_count with them (the generated_count you read): 400 (details.field expected_generated_count) when an invoice was created since.',
-      'one_off_items replaces the lines waiting: send those too. expected_one_off_revision (the one_off_revision you read) answers 400 when other lines wait now.',
+      'one_off_items replaces the lines waiting: send those too. expected_one_off_revision (the one_off_revision you read) answers 400 when other lines wait now or the currency is another.',
+      'Another currency answers 400 VALIDATION_ERROR (details.field currency) while a one-off line with a price is on no issued invoice: send one_off_items with the new prices in the same change, and first send or remove a draft that has one.',
       'An active schedule whose next run would fall after end_date answers 400 VALIDATION_ERROR (details.field end_date): move end_date later, set it to null, or pause the schedule.',
     ],
     example: {
@@ -429,9 +431,3 @@ export const recurringInvoiceSchedulesUpdate = defineOperation({
   },
   run: (ctx, input, { dryRun }) => updateRecurringSchedule(ctx, input, { dryRun }),
 })
-
-export const RECURRING_INVOICE_SCHEDULE_OPERATIONS = [
-  recurringInvoiceSchedulesList,
-  recurringInvoiceSchedulesCreate,
-  recurringInvoiceSchedulesUpdate,
-] as const

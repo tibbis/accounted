@@ -12,6 +12,7 @@
  */
 import type { z } from 'zod'
 import { parseAmountInput } from '@/lib/money'
+import { holdsMissingMedelantal } from '@/lib/salary/medelantal'
 import { cashFlowPrinciples } from '../cash-flow-content'
 import type { EditableNoteKey } from '../note-overrides'
 import { effectiveDisclosureTexts } from '../register-disclosures'
@@ -23,13 +24,6 @@ export type NarrativePatch = z.input<typeof NarrativeUpdateSchema>
 
 export type NotesQuestionKey = 'long_term_debt' | 'securities_pledged' | 'contingent_liabilities' | 'parent_company'
 
-export const NOTES_QUESTION_KEYS = [
-  'long_term_debt',
-  'securities_pledged',
-  'contingent_liabilities',
-  'parent_company',
-] as const satisfies readonly NotesQuestionKey[]
-
 /** The completeness issue each question settles (completeness.ts, disclosureChecks). */
 export const NOTES_QUESTION_CODES: Readonly<Record<NotesQuestionKey, string>> = {
   long_term_debt: 'AR-NOTE-LONG-DEBT-UNCONFIRMED',
@@ -38,9 +32,12 @@ export const NOTES_QUESTION_CODES: Readonly<Record<NotesQuestionKey, string>> = 
   parent_company: 'AR-NOTE-PARENT-UNCONFIRMED',
 }
 
+/** This year's medelantal anställda, asked for in its note when it cannot be counted from Löner (completeness.ts). */
+export const AVERAGE_EMPLOYEES_CODE = 'AR-NOTE-EMPLOYEES-UNKNOWN'
+
 /** Whether the step asks this issue as a question of its own (else it is listed). */
 export function isNotesQuestionCode(code: string): boolean {
-  return (Object.values(NOTES_QUESTION_CODES) as string[]).includes(code)
+  return code === AVERAGE_EMPLOYEES_CODE || (Object.values(NOTES_QUESTION_CODES) as string[]).includes(code)
 }
 
 /**
@@ -129,7 +126,10 @@ export function notesAnswers(report: ArsredovisningData): NotesAnswers {
 /** Where the step says a note's text comes from. */
 export function noteSource(note: NoteEntry, answers: NotesAnswers): NoteSource {
   const subject = noteSubject(note)
-  if (subject === 'average_employees') return answers.typed.average_employees === null ? 'payroll' : 'own_figure'
+  if (subject === 'average_employees') {
+    if (answers.typed.average_employees !== null) return 'own_figure'
+    return holdsMissingMedelantal([note]) ? null : 'payroll'
+  }
   if (subject === 'securities_pledged' || subject === 'contingent_liabilities') {
     return answers.typed[subject].trim() || !answers.register[subject] ? 'answer' : 'register'
   }
@@ -146,7 +146,7 @@ export function noteSource(note: NoteEntry, answers: NotesAnswers): NoteSource {
 /**
  * The save a text answer (ställda säkerheter, eventualförpliktelser) makes.
  * Ja with a text stores the text; Ja without one is no answer yet, unless the
- * register's text is there to print. Nej stores no text and prints "Inga."
+ * register's text is there to print. Nej stores no text: K2 prints no note, K3 "Inga."
  * Null when Nej cannot be stored: the register's text would still print (the
  * typed text only ever replaces it), so the register has to change instead.
  */
@@ -256,7 +256,7 @@ export function principleParagraphs(report: Pick<ArsredovisningData, 'k3_disclos
   ]
 }
 
-/** A K3 note's text as the company may write over it. */
+/** A note's text as the company may write over it. */
 export interface OwnNoteText {
   /** What the editor starts from: the stored own text, else the generated one. */
   text: string
@@ -267,7 +267,7 @@ export interface OwnNoteText {
 }
 
 /**
- * The text of a note the company may write itself (K3, note-overrides.ts),
+ * The text of a note the company may write itself (note-overrides.ts),
  * without the principle paragraphs the report adds after it: an own text
  * holding them would print them twice. Null for a note without a key, or one
  * whose text does not end with the paragraphs it should (it is not offered

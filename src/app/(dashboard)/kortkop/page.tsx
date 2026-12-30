@@ -14,12 +14,14 @@ import { Button } from '@/components/ui/button'
 import { EmptyState } from '@/components/ui/empty-state'
 import { Skeleton } from '@/components/ui/skeleton'
 import { useToast } from '@/components/ui/use-toast'
+import { useHeaderFailure } from '@/components/ui/row-failure'
 import { ListPager } from '@/components/common/ListPager'
 import { ListStatusFilter } from '@/components/common/ListStatusFilter'
 import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-table'
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
-import { cn, formatCurrency, formatDate } from '@/lib/utils'
+import { cn, formatDate, formatRowAmount } from '@/lib/utils'
+import { BUTTON_LABEL_CLASS } from '@/components/transactions/list-widths'
 import { useSpendFetchToast, useSpendHealthText, useSpendKindText, type SpendFetchResultJson } from '@/components/spend/reason-text'
 import type { SpendConnectionJson, SpendItemJson } from '@/components/spend/types'
 
@@ -79,6 +81,8 @@ export default function SpendPage() {
   const [openItemId, setOpenItemId] = useState<string | null>(searchParams.get('item'))
   const [fetching, setFetching] = useState(false)
   const [bookingAll, setBookingAll] = useState(false)
+  // Hämta nu and Bokför klara say a failure under the top bar they sit in.
+  const headerFailure = useHeaderFailure()
   /**
    * Ready expenses across every page, not only the one shown, in the
    * versions the page read: "Bokför klara" books exactly these.
@@ -135,17 +139,18 @@ export default function SpendPage() {
 
   async function fetchNow() {
     setFetching(true)
+    headerFailure.clear()
     try {
       const res = await fetch('/api/spend/fetch', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) })
       const json = await res.json()
       if (!res.ok || json.error) {
-        toast({ title: t('fetch_failed'), description: getErrorMessage(json, { statusCode: res.status, locale: errorLocale }), variant: 'destructive' })
+        headerFailure.fail(`${t('fetch_failed')}: ${getErrorMessage(json, { statusCode: res.status, locale: errorLocale })}`)
         return
       }
       fetchToast((json.data?.results ?? []) as SpendFetchResultJson[])
       void load()
     } catch {
-      toast({ title: t('fetch_failed'), variant: 'destructive' })
+      headerFailure.fail(t('fetch_failed'))
     } finally {
       setFetching(false)
     }
@@ -160,6 +165,7 @@ export default function SpendPage() {
   async function bookReady() {
     if (readyTotal === 0) return
     setBookingAll(true)
+    headerFailure.clear()
     let booked = 0
     let failed = 0
     // What a booking left for a person (a receipt that could not be linked), said once.
@@ -177,7 +183,7 @@ export default function SpendPage() {
         })
         const json = await res.json()
         if (!res.ok || json.error) {
-          toast({ title: t('book_failed'), description: getErrorMessage(json, { statusCode: res.status, locale: errorLocale }), variant: 'destructive' })
+          headerFailure.fail(`${t('book_failed')}: ${getErrorMessage(json, { statusCode: res.status, locale: errorLocale })}`)
           return
         }
         booked += (json.data?.booked ?? []).length as number
@@ -189,7 +195,7 @@ export default function SpendPage() {
         ...(warning ? { description: errorLocale === 'en' ? warning.message_en : warning.message_sv } : {}),
       })
     } catch {
-      toast({ title: t('book_failed'), variant: 'destructive' })
+      headerFailure.fail(t('book_failed'))
     } finally {
       setBookingAll(false)
       void load()
@@ -227,6 +233,7 @@ export default function SpendPage() {
             </div>
           ) : undefined
         }
+        failure={headerFailure.failure}
       />
 
       {stuck ? (
@@ -278,7 +285,7 @@ export default function SpendPage() {
         </div>
       ) : (
         <div className="stagger-enter">
-          <div className="overflow-x-auto">
+          <div className="@container overflow-x-auto">
             <table className="w-full border-collapse text-[13px]">
               <thead>
                 <tr>
@@ -310,7 +317,7 @@ export default function SpendPage() {
                     <td className={cn(TD_CLASS, 'whitespace-nowrap text-muted-foreground')}>{kindText(item.kind)}</td>
                     <td className={cn(TD_CLASS, 'max-w-[220px] truncate')}>{item.merchant_name ?? ''}</td>
                     <td className={cn(TD_CLASS, 'max-w-[160px] truncate text-muted-foreground')}>{item.person_name ?? ''}</td>
-                    <td className={cn(TD_CLASS, 'whitespace-nowrap text-right tabular-nums')}>{formatCurrency(item.amount, item.currency)}</td>
+                    <td className={cn(TD_CLASS, 'whitespace-nowrap text-right tabular-nums')}>{formatRowAmount(item.amount, item.currency)}</td>
                     <td className={cn(TD_CLASS, 'whitespace-nowrap text-right tabular-nums text-muted-foreground')}>
                       {item.document_ids.length > 0 ? item.document_ids.length : ''}
                     </td>
@@ -320,7 +327,15 @@ export default function SpendPage() {
                     <td className={cn(TD_CLASS, 'whitespace-nowrap text-right')} onClick={(e) => e.stopPropagation()}>
                       {canWrite && !item.journal_entry_id && (item.status === 'ready' || item.status === 'review') ? (
                         <Button variant="outline" className={HOVER_REVEAL_CLASS} onClick={() => setOpenItemId(item.id)}>
-                          {item.status === 'ready' ? t('action_book') : t('action_review')}
+                          {item.status === 'ready' ? (
+                            // It opens the booking to look through, so never a bare Bokför.
+                            <>
+                              <span className={BUTTON_LABEL_CLASS.long.short}>{t('action_review')}</span>
+                              <span className={BUTTON_LABEL_CLASS.long.whole}>{t('action_review_and_book')}</span>
+                            </>
+                          ) : (
+                            t('action_review')
+                          )}
                         </Button>
                       ) : null}
                     </td>
@@ -370,7 +385,7 @@ function ItemStatus({ item, t }: { item: SpendItemJson; t: ReturnType<typeof use
       <Link
         href={`/bookkeeping/${item.journal_entry_id}`}
         onClick={(e) => e.stopPropagation()}
-        className="text-xs text-muted-foreground underline decoration-border underline-offset-4 hover:text-foreground"
+        className="text-xs text-muted-foreground underline decoration-border underline-offset-[3px] hover:text-foreground"
       >
         {t('status_booked')}
       </Link>

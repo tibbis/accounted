@@ -1,4 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
+import { databaseRefusal } from '@/lib/errors/database-refusal'
 import { codedRefusal } from '@/lib/errors/refusal'
 
 const EXTERNAL_LEDGER_REPORTS = new Set([
@@ -16,10 +17,10 @@ const EXTERNAL_LEDGER_REPORTS = new Set([
   // lease (skatteverket/lib/vat-submit.ts).
   'gnubok_vat_declaration_submit',
   // Filing reports served by the operation registry (lib/operations/filing-reports.ts,
-  // vat-settlement.ts): the v1 doors hold the lease by their reports.* id.
+  // vat-settlement.ts, vat-registrations.ts): the v1 doors hold the lease by their reports.* id.
   'gnubok_get_ink2_declaration','gnubok_get_ink3_underlag','gnubok_get_ne_bilaga','gnubok_get_periodisk_sammanstallning',
   'gnubok_get_cash_flow_statement','gnubok_get_bokslutsbilagor','gnubok_get_behandlingshistorik',
-  'gnubok_get_vat_settlement_proposal',
+  'gnubok_get_vat_settlement_proposal','gnubok_get_vat_registration_report',
   'gnubok_get_forenklat_arsbokslut',
   // Reports of the registry (filing-reports.ts, budgets.ts) whose v1 doors
   // hold the lease by their reports.* id: the MCP tools read the same books.
@@ -70,7 +71,6 @@ export async function readSIEUndoLockRefusal(supabase: SupabaseClient, companyId
  * tool that reads the import, where the generic CONFLICT gave the database's
  * words and no way on.
  */
-const READ_HOLD = /^SIE_IMPORT_HOLD\b/
 const READ_HOLD_EN = 'An SIE import of the company is not finished: reports, exports and filings of its books wait until it is completed or undone.'
 
 /** Keep a multi-request export/filing outside unfinished imports. */
@@ -78,7 +78,7 @@ export async function withSIEPeriodRead<T>(supabase: SupabaseClient, companyId: 
   purpose: 'sie_export' | 'vat_submission' | 'report_export', read: () => Promise<T>,
 ): Promise<T> {
   const {data:token,error} = await supabase.rpc('acquire_sie_period_read',{p_company_id:companyId,p_purpose:purpose})
-  if (error?.code === '55000' && READ_HOLD.test(error.message)) throw codedRefusal('SIE_IMPORT_UNFINISHED', READ_HOLD_EN)
+  if (error?.code === '55000' && databaseRefusal(error.message)?.code === 'SIE_IMPORT_UNFINISHED') throw codedRefusal('SIE_IMPORT_UNFINISHED', READ_HOLD_EN)
   if (error || !token) throw Object.assign(new Error(error?.message ?? 'Importkontrollen kunde inte genomföras.'), {
     code: error?.code === '55000' ? 'CONFLICT' : error?.code,
   })

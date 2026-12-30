@@ -53,6 +53,8 @@ import { paidAtFromDate } from '@/lib/invoices/paid-at'
 import { invoicePayableRefusal } from '@/lib/invoices/invoice-payable'
 import { settleInvoicePayment } from '@/lib/invoices/settle-invoice-payment'
 import { refundCreditNote, type RefundCreditNoteRow } from '@/lib/invoices/refund-credit-note'
+import type { DuplicateGuardBypassActor, SeenPayment } from '@/lib/invoices/duplicate-guard-history'
+import { askSamePayment } from '@/lib/invoices/same-payment'
 import { unlinkedPaymentRefusal } from '@/lib/invoices/unlinked-payment'
 import type { UnlinkedVerifikatRefusal } from '@/lib/invoices/unlinked-verifikat'
 import { requireAccountingMethod } from '@/lib/company/accounting-method'
@@ -74,7 +76,7 @@ import { roundOre } from '@/lib/money'
 // payment/cash JE generators, which re-propagate the bag onto every leg:
 // dropping the column here silently untags the payment voucher.
 const INVOICE_MARK_PAID_RESPONSE_COLUMNS =
-  'id, invoice_number, customer_id, invoice_date, due_date, delivery_date, status, currency, exchange_rate, exchange_rate_date, subtotal, subtotal_sek, vat_amount, vat_amount_sek, total, total_sek, vat_treatment, vat_rate, moms_ruta, vat_treatment_override, delivery_country, your_reference, our_reference, notes, reverse_charge_text, credited_invoice_id, document_type, converted_from_id, paid_at, paid_amount, remaining_amount, default_dimensions, payment_cash_account_id, created_at, updated_at'
+  'id, invoice_number, customer_id, invoice_date, due_date, delivery_date, status, currency, exchange_rate, exchange_rate_date, subtotal, subtotal_sek, vat_amount, vat_amount_sek, total, total_sek, vat_treatment, vat_rate, moms_ruta, vat_treatment_override, delivery_country, vat_registration_id, seller_vat_number, your_reference, our_reference, notes, reverse_charge_text, credited_invoice_id, document_type, converted_from_id, paid_at, paid_amount, remaining_amount, default_dimensions, payment_cash_account_id, created_at, updated_at'
 
 const InvoiceMarkPaidResponse = z.object({
   id: z.string().uuid(),
@@ -117,9 +119,11 @@ registerEndpoint({
     'For foreign-currency invoices, supply `exchange_rate_difference` (SEK delta vs the invoice\'s booked rate) to book the FX adjustment correctly: the bank takes that figure plus the delta, 1510 clears what it carries and the gap lands on 3960/7960. Omitting it on a non-SEK invoice books the bank at what 1510 carries, with no FX gain/loss.',
     'Custom `lines` are journal lines and therefore SEK, while `total` / `paid_amount` / `remaining_amount` are stored in the invoice currency. A line total equal to what 1510 carries pays the whole remainder, any other its share of that (at `invoice.exchange_rate` when the ledger cannot say); a non-SEK invoice with no exchange_rate on file returns 400 MATCH_INVOICE_BOOKING_RATE_MISSING rather than silently treating the SEK amount as invoice currency. When a SEK invoice\'s own verifikat booked its öresavrundning, lines that settle it in full credit 1510 what it carries for it: lines that would leave öre on 1510 return 400 INVOICE_PAID_ORE_LEFT with details.carried, the figure to credit.',
     'Cash basis (kontantmetoden) recognizes revenue HERE, not at :mark-sent. The dashboard tracks this via company_settings.accounting_method.',
+    'Without custom `lines` the bank account takes the "Att betala" the invoice prints: a SEK total with öre is rounded to whole kronor and 3740 takes the öre (687.50 is booked as 688), unless öresavrundning is off (`ore_rounding` on the invoice, else the company setting), account 3740 is inactive or rounding would leave nothing to pay (0.40). An invoice whose own verifikat booked the rounding is paid at what 1510 carries for it. Any other is rounded only when Accounted has it on record as sent (from there, or marked as sent there, since 2026-07-24): one brought over from another system or registered from the books is booked at its exact total, as is a self-billed invoice. What is left of an invoice that is part-paid or credited in part is not rounded anew: 1510 is credited with what it still carries for the invoice, and of one credited in part the bank account takes `remaining_amount`, the öre between them on 3740. When another amount arrived, send it as `lines`, or match the bank transaction.',
     'Faktureringsmetoden with defer_invoice_booking (Registrera men bokför inte): an invoice sent without its verifikat is booked first by the :book step (Debit 1510 / Credit revenue + output VAT, dated on the invoice date), then the payment clears that 1510. sale_journal_entry_id in the response names it, and the dry run returns it as sale_entry. When the book step refuses (invoice date in a locked period PERIOD_LOCKED, no fiscal year INVOICE_BOOK_NO_FISCAL_PERIOD, a partially paid invoice INVOICE_BOOK_INVALID_STATUS), or the payment date is locked (PERIOD_LOCKED with details.payment_date), the payment is refused with that code, details.sale_first is true, and nothing is booked.',
     'Credit notes: the refund is recorded for an issued SEK credit note with its verifikat and no ROT/RUT, up to what the customer has tillgodo (409 CREDIT_NOTE_REFUND_UNSUPPORTED or CREDIT_NOTE_REFUND_NOTHING_OWED otherwise). Custom `lines` must debit 1510 only. When the credit note\'s verifikat booked its öresavrundning, the refund that settles it pays back what 1510 carries for it, so refunded_amount can differ from the total by the öre; custom `lines` that would leave öre on 1510 return 400 CREDIT_NOTE_REFUND_ORE_LEFT with details.owed, the figure to send. 409 CREDIT_NOTE_REFUND_LIKELY_BOOKED when a manual verifikat already debits 1510 with the amount; `force: true` (fresh Idempotency-Key) books it anyway.',
     '409 VOUCHER_POSTED_NOT_LINKED: the books already hold a payment or refund verifikat for the document that it does not name (details.journal_entry_id, details.voucher). Nothing more is booked, under dry-run and with `force: true` too: link or reverse that verifikat first.',
+    '409 PAYMENT_ALREADY_RECORDED: custom `lines` for the same amount and payment_date as a payment (or refund) already on the document. Two equal part payments in one day can both be real, so it is a question: details names the payment on file (journal_entry_id, voucher, amount, recorded_at). When an earlier call got no answer, that is the payment it booked, so stop there. When this is another payment, resend with `expected_journal_entry_id` set to details.journal_entry_id and a fresh Idempotency-Key; `force: true` does not answer it. Also evaluated under dry-run. A payment booked beside another this way is recorded in behandlingshistorik.',
     'Duplicate-payment guard: if an unlinked inbound bank transaction looks like this payment, returns 409 INVOICE_PAID_LIKELY_DUPLICATE with candidate transactions. Retry with `force: true` to bypass, but the retry MUST use a fresh Idempotency-Key (the original is body-hash bound; reusing it returns 400 IDEMPOTENCY_KEY_REUSE). The guard is also evaluated under dry-run, so a successful dry-run does not guarantee a successful commit.',
   ],
   example: {
@@ -193,7 +197,15 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
         }[]
       | undefined
     let force = false
+    let beside: SeenPayment | undefined
     let paymentAccount: string | undefined
+    // Who answers a warning, as the behandlingshistorik names them.
+    const actor: DuplicateGuardBypassActor = {
+      user_id: ctx.userId,
+      actor_id: ctx.apiKeyId ?? null,
+      actor_type: ctx.actor.type,
+      actor_label: ctx.actor.label ?? null,
+    }
     if (rawBody) {
       const parsed = MarkInvoicePaidSchema.safeParse(rawBody)
       if (!parsed.success) return v1ValidationError(ctx, parsed.error)
@@ -201,12 +213,17 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       bodyPaymentDate = parsed.data.payment_date
       customLines = parsed.data.lines
       force = parsed.data.force === true
+      const seenEntryId = parsed.data.expected_journal_entry_id
+      if (seenEntryId) beside = { journalEntryId: seenEntryId, actor }
       paymentAccount = parsed.data.payment_account
     }
 
     // Pre-flight: fetch invoice with relations needed for journal entry.
-    // journal_entry_id (booking-state routing) and deduction_total (ROT/RUT
-    // settlement derivation) are fetched ad hoc: they stay out of
+    // journal_entry_id (booking-state routing), deduction_total and
+    // deduction_reclaimed_total (what of the invoice is the customer's to pay),
+    // ore_rounding (what the invoice says that it rounds, before the company's
+    // setting) and credited_ore_rounding (the öre a credit note's refund pays
+    // back) are fetched ad hoc: they stay out of
     // INVOICE_MARK_PAID_RESPONSE_COLUMNS so the response contract is
     // unchanged. The items carry every column the booking builders read
     // (INVOICE_ITEM_FULL_COLUMNS, pinned by its test): without
@@ -216,7 +233,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     const { data: invoice, error: fetchErr } = await ctx.supabase
       .from('invoices')
       .select(
-        `${INVOICE_MARK_PAID_RESPONSE_COLUMNS}, journal_entry_id, deduction_total, is_self_billed, customer:customers(id, name, customer_type), items:invoice_items(${INVOICE_ITEM_FULL_COLUMNS})`,
+        `${INVOICE_MARK_PAID_RESPONSE_COLUMNS}, journal_entry_id, deduction_total, deduction_reclaimed_total, ore_rounding, credited_ore_rounding, is_self_billed, external_invoice_number, customer:customers(id, name, customer_type), items:invoice_items(${INVOICE_ITEM_FULL_COLUMNS})`,
       )
       .eq('company_id', ctx.companyId!)
       .eq('id', invoiceId)
@@ -233,6 +250,17 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     }
 
     const typed = invoice as unknown as Invoice & { customer?: { name?: string } }
+    // The customer's number on a self-billed invoice, its own öresavrundning,
+    // the part of its deduction Skatteverket refused and the öre a credit note
+    // takes back are read for the verifikat: the answers built from this row
+    // leave them out, as the stored row does.
+    const {
+      external_invoice_number: _customersNumber,
+      ore_rounding: _oreRounding,
+      credited_ore_rounding: _creditedOre,
+      deduction_reclaimed_total: _reclaimed,
+      ...shown
+    } = typed as typeof typed & { deduction_reclaimed_total?: number | null }
 
     // The account the entry debits (a refund credits): the one the caller
     // names, else the invoice's payee, else the primary bank account. Asked
@@ -263,6 +291,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
         settlementAccountNumber: refundAccount,
         customLines,
         force,
+        beside,
         dryRun: ctx.dryRun,
       })
       if (!refund.ok) {
@@ -275,7 +304,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
         })
       }
       const { items: _refundItems, customer: _refundCustomer, journal_entry_id: _creditVoucher, deduction_total: _refundDeduction, ...refundHeader } =
-        typed as Invoice & { deduction_total?: number | null }
+        shown as typeof shown & { deduction_total?: number | null }
       if (refund.dryRun) {
         return dryRunPreview(
           {
@@ -422,6 +451,33 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
           rate: fxRate!,
         })
       : paymentAmount
+
+    // The same payment sent again, its first answer lost: asked for the dry
+    // run too, and before the remainder is, so a repeat hears which payment is
+    // booked rather than that the amount is too large. settleInvoicePayment
+    // asks again before it books.
+    if (customLines) {
+      try {
+        const asked = await askSamePayment(
+          ctx.supabase,
+          ctx.companyId!,
+          {
+            side: 'customer',
+            invoiceId,
+            currency: typed.currency,
+            amount: paymentAmountInInvoiceCurrency,
+            paymentDate,
+            lines: customLines,
+          },
+          beside?.journalEntryId,
+        )
+        if (!asked.ok) {
+          return v1ErrorResponseFromCode(asked.code, ctx.log, { requestId: ctx.requestId, details: asked.details })
+        }
+      } catch (err) {
+        return v1ErrorResponse(err, ctx.log, { requestId: ctx.requestId })
+      }
+    }
 
     // Ledger math + overpayment guard via the shared planInvoicePayment helper:
     // the single source of truth across all three mark-paid surfaces (this route,
@@ -574,7 +630,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       if (typeof previewAccount !== 'string') return previewAccount
       return dryRunPreview(
         {
-          ...typed,
+          ...shown,
           status: newStatus,
           paid_amount: newPaidAmount,
           remaining_amount: newRemaining,
@@ -611,16 +667,8 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       settlementAccountNumber,
       paymentSource: 'manual',
       // force on a partial overrides nothing: the guard never runs there.
-      ...(force && guardApplies
-        ? {
-            duplicateGuardBypass: {
-              user_id: ctx.userId,
-              actor_id: ctx.apiKeyId ?? null,
-              actor_type: ctx.actor.type,
-              actor_label: ctx.actor.label ?? null,
-            },
-          }
-        : {}),
+      ...(force && guardApplies ? { duplicateGuardBypass: actor } : {}),
+      beside,
     })
 
     if (!result.ok) {
@@ -685,7 +733,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       .eq('id', invoiceId)
       .maybeSingle()
     const { items: _items, customer: _customer, journal_entry_id: _registration, deduction_total: _deduction, ...header } =
-      typed as Invoice & { deduction_total?: number | null }
+      shown as typeof shown & { deduction_total?: number | null }
     const updated = stored ?? {
       ...header,
       status: settledStatus,

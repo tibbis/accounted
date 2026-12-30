@@ -86,13 +86,13 @@ describe('a finished import whose noted records all came in', () => {
   it('still names a verifikat with another amount as that, with both amounts', () => {
     const text = words(result(noted, everyRecordIn))
     expect(text).toContain('Verifikatet från Fortnox har ett annat belopp än fakturan')
-    expect(text).toContain('Verifikation K 5: 11 240 kr på kundfordringar, fakturan 11 200 kr')
+    expect(text).toContain('Verifikat K 5: 11 240 kr på kundfordringar, fakturan 11 200 kr')
   })
 
   it('says when a verifikat may belong to another invoice too, instead of that none was found', () => {
     const text = words(result(review([issue({ error_code: 'MIGRATION_REGISTRATION_AMBIGUOUS' })], { missing: 0, noted: 1 }), everyRecordIn))
     expect(text).toContain('Verifikatet kan höra till fler än en faktura, så vi lät bli att koppla. Titta om samma faktura finns två gånger.')
-    expect(text).not.toContain('inget säkert verifikat')
+    expect(text).not.toContain('inget verifikat som säkert')
   })
 
   it('points a paid invoice at the verifikat it already has, by the names on that page', () => {
@@ -188,6 +188,8 @@ describe('the Hem line about files still in the earlier system', () => {
       'Underlag för upp till 1 240 verifikat finns kvar i Fortnox. Hämta hit dem när du vill, innan du säger upp Fortnox.'],
     ['voucher_files_stopped', { provider: 'Bokio' },
       'Det finns underlag kvar att hämta i Bokio. Koppla Bokio igen och hämta hit dem när du vill, innan du säger upp Bokio.'],
+    ['voucher_files_unfinished', { provider: 'Fortnox' },
+      'Det finns underlag kvar att hämta i Fortnox. Hämta hit dem när du vill, innan du säger upp Fortnox.'],
   ]
   it.each(LINES)('says what there is to gain, with the quiet glyph (%s)', (key, params, sentence) => {
     const markup = line(key, params)

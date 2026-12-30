@@ -57,7 +57,8 @@ export interface SendEmailResult {
   errorCode?: 'SENDER_DOMAIN_UNVERIFIED'
   /**
    * On a failure: true when the mail may have gone out anyway (no answer, a
-   * server error after the provider took it, an idempotency conflict);
+   * server error after the provider took it, an idempotency conflict, a
+   * relay that took it for only some of the recipients);
    * false when the provider refused it, so nothing went out. Absent: the
    * service cannot tell, and a caller that must not send twice reads it as
    * unknown.

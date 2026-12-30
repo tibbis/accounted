@@ -5,7 +5,6 @@ import {
   MAIL_SETTINGS_HREF,
   mailReaderLine,
   mailboxStateLine,
-  mailboxOwnerInitials,
   offersGmailConnect,
   parseMailCallback,
   parseMailConnections,
@@ -105,14 +104,14 @@ describe('the scheduled reader', () => {
       },
     })
     expect(parsed?.connections.map((c) => c.reader)).toEqual([
-      { consented: true, lastReadAt: '2026-12-16T11:45:00Z', lastErrorCode: null, nextReadAt: null },
-      { consented: false, lastReadAt: null, lastErrorCode: null, nextReadAt: null },
+      { consented: true, lastReadAt: '2026-12-16T11:45:00Z', lastErrorCode: null, nextReadAt: null, catchUpFrom: null },
+      { consented: false, lastReadAt: null, lastErrorCode: null, nextReadAt: null, catchUpFrom: null },
     ])
     expect(readsAutomatically(parsed)).toBe(true)
   })
 
   it('says when it last read, or why it stands still, in one calm word', () => {
-    const on = { consented: true, lastReadAt: null, lastErrorCode: null, nextReadAt: null }
+    const on = { consented: true, lastReadAt: null, lastErrorCode: null, nextReadAt: null, catchUpFrom: null }
     expect(mailReaderLine(null)).toEqual({ kind: 'off' })
     expect(mailReaderLine({ ...on, consented: false, lastReadAt: '2026-12-16T11:45:00Z' })).toEqual({ kind: 'off' })
     expect(mailReaderLine(on)).toEqual({ kind: 'not_yet' })
@@ -122,8 +121,16 @@ describe('the scheduled reader', () => {
     expect(mailReaderLine({ ...on, lastErrorCode: 'CONNECTOR_MAIL_PROVIDER_ERROR', lastReadAt: '2026-12-16T11:45:00Z' })).toEqual({ kind: 'retrying' })
   })
 
+  it('says a catch-up is under way while it reads the year back, its pacing pauses included, but never over a stop', () => {
+    const on = { consented: true, lastReadAt: '2026-12-21T21:20:00Z', lastErrorCode: null, nextReadAt: null, catchUpFrom: '2025-07-17' }
+    expect(mailReaderLine(on)).toEqual({ kind: 'catching_up', since: '2025-07-17' })
+    expect(mailReaderLine({ ...on, lastErrorCode: 'CONNECTOR_RATE_LIMITED' })).toEqual({ kind: 'catching_up', since: '2025-07-17' })
+    expect(mailReaderLine({ ...on, lastErrorCode: 'CONNECTOR_MAIL_RECONNECT_REQUIRED' })).toEqual({ kind: 'reconnect' })
+    expect(mailReaderLine({ ...on, catchUpFrom: null })).toEqual({ kind: 'read', at: '2026-12-21T21:20:00Z' })
+  })
+
   it('says one state per mailbox: the reader\'s while it is on, the search\'s otherwise', () => {
-    const on = { consented: true, lastReadAt: '2026-12-20T18:30:00Z', lastErrorCode: null, nextReadAt: null }
+    const on = { consented: true, lastReadAt: '2026-12-20T18:30:00Z', lastErrorCode: null, nextReadAt: null, catchUpFrom: null }
     // The reader on: the last read, whatever the search did (the old row said "Inte genomsökt än" beside it).
     expect(mailboxStateLine(mailbox({ reader: on }))).toEqual({ kind: 'reader', line: { kind: 'read', at: '2026-12-20T18:30:00Z' } })
     expect(mailboxStateLine(mailbox({ reader: { ...on, lastReadAt: null } }))).toEqual({ kind: 'reader', line: { kind: 'not_yet' } })
@@ -139,7 +146,7 @@ describe('the scheduled reader', () => {
   })
 
   it('says the access is automatic wherever the company has the reader: connecting turns it on', () => {
-    const off = { consented: false, lastReadAt: null, lastErrorCode: null, nextReadAt: null }
+    const off = { consented: false, lastReadAt: null, lastErrorCode: null, nextReadAt: null, catchUpFrom: null }
     expect(readsAutomatically(null)).toBe(false)
     expect(readsAutomatically(view({ readerAvailable: false, connections: [] }))).toBe(false)
     // No mailbox yet: the line beside Koppla Gmail says what connecting starts.
@@ -223,13 +230,6 @@ describe('the owner and the stop of a mailbox', () => {
       [false, null, null],
     ])
   })
-
-  it('puts the owner\'s initials on the avatar, else the address\'s first letter', () => {
-    expect(mailboxOwnerInitials({ ownerName: 'Anna Berg', emailAddress: 'x@y.se' })).toBe('AB')
-    expect(mailboxOwnerInitials({ ownerName: 'åsa', emailAddress: 'x@y.se' })).toBe('Å')
-    expect(mailboxOwnerInitials({ ownerName: null, emailAddress: 'kvitton@example.se' })).toBe('K')
-    expect(mailboxOwnerInitials({ ownerName: ' ', emailAddress: '' })).toBe('?')
-  })
 })
 
 describe('offersGmailConnect', () => {
@@ -261,7 +261,7 @@ describe('parseMailCallback', () => {
   })
 
   it('accepts every code the OAuth callback sends, scope_missing included', () => {
-    for (const code of ['connected', 'denied', 'invalid', 'expired', 'mismatch', 'no_refresh_token', 'no_address', 'failed', 'scope_missing']) {
+    for (const code of ['connected', 'denied', 'invalid', 'expired', 'mismatch', 'no_refresh_token', 'no_address', 'no_gmail', 'failed', 'scope_missing']) {
       expect(parseMailCallback(code)).toBe(code)
     }
   })

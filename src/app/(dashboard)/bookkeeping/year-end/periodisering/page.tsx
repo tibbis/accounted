@@ -37,19 +37,23 @@ import type {
   PeriodiseringConfidence,
 } from '@/lib/bokslut/accruals/auto-detect'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
+import { FIELD_CLASS, FIELD_LINE_CLASS } from '@/components/ui/field-classes'
 
 type Step = 'vacation' | 'audit' | 'auto' | 'manual' | 'review'
 
 const STEP_ORDER: Step[] = ['vacation', 'audit', 'auto', 'manual', 'review']
 
-/** An enskild firma has no revisor, so its step 2 is the bokslutsarvode. */
-function stepLabels(isEnskildFirma: boolean): Record<Step, string> {
+/**
+ * The steps' names (year_end_accruals.step_*). An enskild firma has no
+ * revisor, so its step 2 is the bokslutsarvode.
+ */
+function stepLabels(isEnskildFirma: boolean, t: (key: string) => string): Record<Step, string> {
   return {
-    vacation: 'Semester',
-    audit: isEnskildFirma ? 'Bokslutsarvode' : 'Revisionsarvode',
-    auto: 'Auto-detektering',
-    manual: 'Manuella tillägg',
-    review: 'Granska & posta',
+    vacation: t('step_vacation'),
+    audit: t(isEnskildFirma ? 'step_audit_ef' : 'step_audit'),
+    auto: t('step_auto'),
+    manual: t('step_manual'),
+    review: t('step_review'),
   }
 }
 
@@ -77,10 +81,11 @@ function confidenceVariant(c: PeriodiseringConfidence): 'secondary' | 'outline' 
   return 'outline'
 }
 
-function confidenceLabel(c: PeriodiseringConfidence): string {
-  if (c === 'high') return 'Hög säkerhet'
-  if (c === 'medium') return 'Medel säkerhet'
-  return 'Låg säkerhet'
+/** The suggestion's confidence in words (year_end_accruals.confidence_*). */
+function confidenceLabel(c: PeriodiseringConfidence, t: (key: string) => string): string {
+  if (c === 'high') return t('confidence_high')
+  if (c === 'medium') return t('confidence_medium')
+  return t('confidence_low')
 }
 
 export default function PeriodiseringWizardPage() {
@@ -97,6 +102,7 @@ export default function PeriodiseringWizardPage() {
   const tNav = useTranslations('nav')
   const tCommon = useTranslations('common')
   const tAccruals = useTranslations('year_end_accruals')
+  const tErrors = useTranslations('common')
   const [periods, setPeriods] = useState<PeriodOption[] | null>(null)
   const [selectedPeriodId, setSelectedPeriodId] = useState<string | null>(
     searchParams.get('period') ?? null,
@@ -172,7 +178,7 @@ export default function PeriodiseringWizardPage() {
         const body = await res.json()
         if (cancelled) return
         if (!res.ok) {
-          setLoadError(getUserErrorMessage(body?.error) ?? 'Kunde inte ladda periodiseringar')
+          setLoadError(getUserErrorMessage(body?.error) ?? tAccruals('load_failed'))
           return
         }
         const data = body.data as ProposalResponse
@@ -185,7 +191,7 @@ export default function PeriodiseringWizardPage() {
         setAutoState({ selections: initial })
       })
       .catch(() => {
-        if (!cancelled) setLoadError('Kunde inte ladda periodiseringar')
+        if (!cancelled) setLoadError(tAccruals('load_failed'))
       })
       .finally(() => {
         if (!cancelled) setLoading(false)
@@ -193,7 +199,7 @@ export default function PeriodiseringWizardPage() {
     return () => {
       cancelled = true
     }
-  }, [selectedPeriodId, loadAttempt])
+  }, [selectedPeriodId, loadAttempt, tAccruals])
 
   const vacationProposal = useMemo(
     () => proposal?.proposals.find((p) => p.kind === 'vacation_liability_change') ?? null,
@@ -202,7 +208,7 @@ export default function PeriodiseringWizardPage() {
   const notices = useMemo(() => proposal?.notices ?? [], [proposal])
 
   const currentStepIndex = STEP_ORDER.indexOf(step)
-  const labels = stepLabels(isEF)
+  const labels = stepLabels(isEF, tAccruals)
   const progressValue = ((currentStepIndex + 1) / STEP_ORDER.length) * 100
   const showWizard = selectedPeriodId !== null && (periods?.length ?? 0) > 0 && !loading && !loadError
 
@@ -247,8 +253,8 @@ export default function PeriodiseringWizardPage() {
 
       if (items.length === 0) {
         toast({
-          title: 'Inga periodiseringar att bokföra',
-          description: 'Markera minst en post innan du postar.',
+          title: tAccruals('post_nothing_title'),
+          description: tAccruals('post_nothing_description'),
         })
         return
       }
@@ -260,18 +266,18 @@ export default function PeriodiseringWizardPage() {
       })
       const body = await res.json()
       if (!res.ok) {
-        setPostError(getUserErrorMessage(body?.error) ?? 'Kunde inte bokföra periodiseringarna')
+        setPostError(getUserErrorMessage(body?.error) ?? tAccruals('post_failed'))
         return
       }
       const created = body.data?.created?.length ?? 0
       const skipped = body.data?.skipped?.length ?? 0
       setPostSummary({ created, skipped })
       toast({
-        title: `${created} verifikation${created === 1 ? '' : 'er'} bokförd${created === 1 ? '' : 'a'}`,
-        description: skipped > 0 ? `${skipped} hoppades över (redan postade).` : undefined,
+        title: tAccruals('posted_count', { count: created }),
+        description: skipped > 0 ? tAccruals('posted_skipped', { count: skipped }) : undefined,
       })
     } catch (err) {
-      setPostError(err instanceof Error ? getUserErrorMessage(err) : 'Okänt fel')
+      setPostError(err instanceof Error ? getUserErrorMessage(err) : tErrors('unknown_error'))
     } finally {
       setPosting(false)
     }
@@ -284,6 +290,8 @@ export default function PeriodiseringWizardPage() {
     manualEntries,
     proposal,
     toast,
+    tAccruals,
+    tErrors,
   ])
 
   const closingYear = useMemo(() => {
@@ -294,7 +302,7 @@ export default function PeriodiseringWizardPage() {
   return (
     <div className="space-y-8">
       <PageHeader
-        title={closingYear ? `Periodisering: Bokslut ${closingYear}` : 'Periodisering'}
+        title={closingYear ? tAccruals('page_title_year', { year: closingYear }) : tAccruals('page_title')}
         // The way back to the bokslut is the quiet parent before the title.
         parent={{ label: tNav('v2_closing'), href: '/bookkeeping/year-end' }}
       />
@@ -306,7 +314,7 @@ export default function PeriodiseringWizardPage() {
         </LateReveal>
       )}
 
-      {periodsFailed && <LoadError title="Kunde inte hämta perioder" onRetry={() => void refreshPeriods()} />}
+      {periodsFailed && <LoadError title={tAccruals('periods_load_failed')} onRetry={() => void refreshPeriods()} />}
 
       {periods !== null && periods.length === 0 && allPeriods.length === 0 && <EmptyNoFiscalYear started={false} />}
 
@@ -335,7 +343,7 @@ export default function PeriodiseringWizardPage() {
             <CardContent className="space-y-2">
               <div className="flex justify-between text-sm">
                 <span className="sm:hidden text-primary font-medium">
-                  Steg {currentStepIndex + 1}/{STEP_ORDER.length}: {labels[step]}
+                  {tAccruals('step_progress', { current: currentStepIndex + 1, total: STEP_ORDER.length, label: labels[step] })}
                 </span>
                 {STEP_ORDER.map((s, i) => (
                   <span
@@ -430,15 +438,13 @@ function VacationStep({
   onChange: (v: boolean) => void
   onNext: () => void
 }) {
+  const t = useTranslations('year_end_accruals')
   return (
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Steg 1: Semesterlöneskuld</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            Justering av 2920 mot 7090 plus 31,42 % sociala avgifter (2940 / 7519).
-            Saldot rullas vidare till nästa år.
-          </p>
+          <CardTitle className="text-base">{t('vacation_title')}</CardTitle>
+          <p className="text-sm text-muted-foreground">{t('vacation_description')}</p>
         </CardHeader>
         <CardContent>
           {proposal ? (
@@ -453,7 +459,7 @@ function VacationStep({
                     onCheckedChange={(c) => onChange(Boolean(c))}
                   />
                   <Label htmlFor="accept-vacation" className="text-sm cursor-pointer select-none">
-                    Boka denna justering
+                    {t('vacation_accept')}
                   </Label>
                 </div>
               </div>
@@ -470,15 +476,13 @@ function VacationStep({
               ))}
             </div>
           ) : (
-            <p className="text-sm text-muted-foreground italic">
-              Ingen justering behövs: semesterlöneskulden ligger redan rätt.
-            </p>
+            <p className="text-sm text-muted-foreground italic">{t('vacation_none')}</p>
           )}
         </CardContent>
       </Card>
       <StepBar>
         <Button onClick={onNext}>
-          Nästa <ArrowRightIcon className="h-4 w-4" />
+          {t('next')} <ArrowRightIcon className="h-4 w-4" />
         </Button>
       </StepBar>
     </div>
@@ -498,18 +502,14 @@ function AuditStep({
   onBack: () => void
   onNext: () => void
 }) {
+  const t = useTranslations('year_end_accruals')
+  const tCommon = useTranslations('common')
   return (
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">
-            {isEF ? 'Steg 2: Bokslutsarvode' : 'Steg 2: Revisions- / bokslutsarvode'}
-          </CardTitle>
-          <p className="text-sm text-muted-foreground">
-            {isEF
-              ? 'Periodisera arvode för bokslut (2991). Posten vänds första dagen i nästa räkenskapsår när fakturan kommer.'
-              : 'Periodisera arvode för revision (2992) eller bokslut (2991). Posten vänds första dagen i nästa räkenskapsår när fakturan kommer.'}
-          </p>
+          <CardTitle className="text-base">{t(isEF ? 'audit_title_ef' : 'audit_title')}</CardTitle>
+          <p className="text-sm text-muted-foreground">{t(isEF ? 'audit_description_ef' : 'audit_description')}</p>
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="flex items-center gap-2">
@@ -519,13 +519,13 @@ function AuditStep({
               onCheckedChange={(c) => onChange({ ...state, enabled: Boolean(c) })}
             />
             <Label htmlFor="audit-enabled" className="text-sm cursor-pointer select-none">
-              Periodisera arvode för detta bokslut
+              {t('audit_enable')}
             </Label>
           </div>
           {state.enabled && (
             <div className="grid grid-cols-2 gap-4 rounded-lg p-4 bg-control shadow-raised">
               <div className="space-y-1">
-                <Label className="text-xs">Belopp (kr)</Label>
+                <Label className="text-xs">{t('audit_amount')}</Label>
                 <Input
                   type="number"
                   step="1"
@@ -536,16 +536,16 @@ function AuditStep({
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">Konto</Label>
+                <Label className="text-xs">{t('audit_account')}</Label>
                 <select
-                  className="rounded-lg h-9 text-sm px-2 w-full bg-control shadow-raised"
+                  className={cn(FIELD_CLASS, FIELD_LINE_CLASS)}
                   value={state.liabilityAccount}
                   onChange={(e) =>
                     onChange({ ...state, liabilityAccount: e.target.value as '2991' | '2992' })
                   }
                 >
-                  <option value="2992">2992: Revision</option>
-                  <option value="2991">2991: Bokslut</option>
+                  <option value="2992">{t('audit_account_2992')}</option>
+                  <option value="2991">{t('audit_account_2991')}</option>
                 </select>
               </div>
             </div>
@@ -554,10 +554,10 @@ function AuditStep({
       </Card>
       <StepBar>
         <Button variant="ghost" onClick={onBack}>
-          Tillbaka
+          {tCommon('back')}
         </Button>
         <Button onClick={onNext}>
-          Nästa <ArrowRightIcon className="h-4 w-4" />
+          {t('next')} <ArrowRightIcon className="h-4 w-4" />
         </Button>
       </StepBar>
     </div>
@@ -579,29 +579,19 @@ function AutoStep({
   onBack: () => void
   onNext: () => void
 }) {
+  const t = useTranslations('year_end_accruals')
+  const tCommon = useTranslations('common')
   return (
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Steg 3: Auto-detekterade periodiseringar</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            Fakturor (kund och leverantör) i den stängda perioden vars beskrivning
-            innehåller en datumintervall som sträcker sig in i nästa räkenskapsår.
-            Granska och bekräfta: högst säkra förslag är förvalda.
-          </p>
-          {isEF && (
-            <p className="text-xs text-muted-foreground">
-              Enskild firma med förenklat årsbokslut (K1) behöver normalt inte
-              periodisera poster under 5 000 kr. Förslag under gränsen är avmarkerade.
-            </p>
-          )}
+          <CardTitle className="text-base">{t('auto_title')}</CardTitle>
+          <p className="text-sm text-muted-foreground">{t('auto_description')}</p>
+          {isEF && <p className="text-xs text-muted-foreground">{t('auto_ef_note')}</p>}
         </CardHeader>
         <CardContent className="space-y-3">
           {suggestions.length === 0 && (
-            <p className="text-sm text-muted-foreground italic">
-              Inga fakturor med tydlig datumintervall hittades. Du kan ändå lägga
-              till manuella periodiseringar i nästa steg.
-            </p>
+            <p className="text-sm text-muted-foreground italic">{t('auto_none')}</p>
           )}
           {suggestions.map((s) => {
             const key = suggestionKey(s)
@@ -627,19 +617,17 @@ function AutoStep({
                       {s.source_label}
                     </Label>
                     {s.confidence === 'high' ? (
-                      <span className="text-xs text-muted-foreground">{confidenceLabel(s.confidence)}</span>
+                      <span className="text-xs text-muted-foreground">{confidenceLabel(s.confidence, t)}</span>
                     ) : (
                       <Badge variant={confidenceVariant(s.confidence)}>
-                        {confidenceLabel(s.confidence)}
+                        {confidenceLabel(s.confidence, t)}
                       </Badge>
                     )}
                   </div>
                   <p className="text-xs text-muted-foreground">{s.reason}</p>
                   <div className="flex items-center gap-4 pt-1 text-xs">
                     <span className="text-muted-foreground">
-                      {s.source_type === 'supplier_invoice'
-                        ? 'Förutbetald kostnad → 1710'
-                        : 'Förutbetald intäkt → 2970'}
+                      {t(s.source_type === 'supplier_invoice' ? 'auto_target_prepaid_expense' : 'auto_target_deferred_revenue')}
                     </span>
                     <span className="ml-auto font-display tabular-nums text-base">
                       {formatCurrency(s.periodisering_amount)}
@@ -653,10 +641,10 @@ function AutoStep({
       </Card>
       <StepBar>
         <Button variant="ghost" onClick={onBack}>
-          Tillbaka
+          {tCommon('back')}
         </Button>
         <Button onClick={onNext}>
-          Nästa <ArrowRightIcon className="h-4 w-4" />
+          {t('next')} <ArrowRightIcon className="h-4 w-4" />
         </Button>
       </StepBar>
     </div>
@@ -674,14 +662,14 @@ function ManualStep({
   onBack: () => void
   onNext: () => void
 }) {
+  const t = useTranslations('year_end_accruals')
+  const tCommon = useTranslations('common')
   return (
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Steg 4: Manuella periodiseringar</CardTitle>
-          <p className="text-sm text-muted-foreground">
-            Använd mallarna nedan för vanliga fall, eller hoppa direkt till granskning.
-          </p>
+          <CardTitle className="text-base">{t('manual_title')}</CardTitle>
+          <p className="text-sm text-muted-foreground">{t('manual_description')}</p>
         </CardHeader>
         <CardContent>
           <ManualAccrualsEditor entries={entries} onChange={onChange} />
@@ -689,10 +677,10 @@ function ManualStep({
       </Card>
       <StepBar>
         <Button variant="ghost" onClick={onBack}>
-          Tillbaka
+          {tCommon('back')}
         </Button>
         <Button onClick={onNext}>
-          Granska <ArrowRightIcon className="h-4 w-4" />
+          {t('manual_next')} <ArrowRightIcon className="h-4 w-4" />
         </Button>
       </StepBar>
     </div>
@@ -726,6 +714,10 @@ function ReviewStep({
   onBack: () => void
   onPost: () => void
 }) {
+  const t = useTranslations('year_end_accruals')
+  const tCommon = useTranslations('common')
+  // A template is named by its kind, as in the editor (accrual_editor.template_<kind>).
+  const tEditor = useTranslations('accrual_editor')
   const auditAmount = parseAmountInput(auditState.amount) ?? NaN
   const auditValid = auditState.enabled && Number.isFinite(auditAmount) && auditAmount > 0
   const selectedSuggestions = suggestions.filter((s) => selections[suggestionKey(s)])
@@ -742,38 +734,35 @@ function ReviewStep({
     <div className="space-y-6">
       <Card>
         <CardHeader>
-          <CardTitle className="text-base">Steg 5: Granska & posta</CardTitle>
+          <CardTitle className="text-base">{t('review_title')}</CardTitle>
           <p className="text-sm text-muted-foreground">
-            {totalCount === 0
-              ? 'Inga periodiseringar valda. Gå tillbaka och välj minst en.'
-              : `${totalCount} periodisering${totalCount === 1 ? '' : 'ar'} kommer att bokföras som separata verifikationer.`}
+            {totalCount === 0 ? t('review_none') : t('review_count', { count: totalCount })}
           </p>
         </CardHeader>
         <CardContent className="space-y-3">
           {vacationProposal && vacationAccepted && (
-            <ReviewLine label={vacationProposal.label} amount={vacationProposal.amount} note="Rullas vidare" />
+            <ReviewLine label={vacationProposal.label} amount={vacationProposal.amount} note={t('review_note_rolled')} />
           )}
           {auditValid && (
             <ReviewLine
               label={
-                auditState.liabilityAccount === '2991'
-                  ? 'Beräknat arvode för bokslut'
-                  : 'Beräknat arvode för revision'
+                t(auditState.liabilityAccount === '2991' ? 'review_fee_bokslut' : 'review_fee_revision')
               }
               amount={auditAmount}
-              note="Vänds 1 januari"
+              note={t('review_note_reversed')}
             />
           )}
           {selectedSuggestions.map((s) => (
             <ReviewLine
               key={suggestionKey(s)}
-              label={`Auto: ${s.source_label}`}
+              label={t('review_auto_label', { label: s.source_label })}
               amount={s.periodisering_amount}
-              note={s.source_type === 'supplier_invoice' ? 'Förutbetald kostnad' : 'Förutbetald intäkt'}
+              note={t(s.source_type === 'supplier_invoice' ? 'review_note_prepaid_expense' : 'review_note_deferred_revenue')}
             />
           ))}
           {validManual.map((m) => {
             const tpl = templateOf(m.templateKind)
+            const tplName = tpl ? tEditor(`template_${tpl.kind}`) : null
             // The tags the result leg will carry, e.g. "KS01 · P001".
             const dims = Object.entries(m.dimensions ?? {})
               .filter(([, v]) => v)
@@ -783,9 +772,9 @@ function ReviewStep({
             return (
               <ReviewLine
                 key={m.id}
-                label={`${tpl?.name ?? 'Periodisering'}: ${m.description}`}
+                label={`${tplName ?? t('review_manual_fallback')}: ${m.description}`}
                 amount={parseAmountInput(m.amount) ?? 0}
-                note={[tpl?.name, dims].filter(Boolean).join(' · ')}
+                note={[tplName, dims].filter(Boolean).join(' · ')}
               />
             )
           })}
@@ -801,31 +790,30 @@ function ReviewStep({
       {postSummary && (
         <Card>
           <CardContent className="text-sm">
-            {postSummary.created} verifikation{postSummary.created === 1 ? '' : 'er'} bokförd
-            {postSummary.created === 1 ? '' : 'a'}.
-            {postSummary.skipped > 0 && ` ${postSummary.skipped} hoppades över (redan postade).`}
+            {t('posted_count', { count: postSummary.created })}.
+            {postSummary.skipped > 0 && ` ${t('posted_skipped', { count: postSummary.skipped })}`}
           </CardContent>
         </Card>
       )}
 
       <StepBar>
         <Button variant="ghost" onClick={onBack} disabled={posting}>
-          Tillbaka
+          {tCommon('back')}
         </Button>
         <Button
           onClick={onPost}
           disabled={!canWrite || totalCount === 0 || postSummary !== null}
           loading={canWrite && posting}
-          title={!canWrite ? 'Endast användare med skrivrättigheter kan posta periodiseringar.' : undefined}
+          title={!canWrite ? t('review_needs_write') : undefined}
         >
           {!canWrite ? (
             <>
-              <LockClosedIcon className="h-4 w-4" /> Posta alla
+              <LockClosedIcon className="h-4 w-4" /> {t('review_post_all')}
             </>
           ) : posting ? (
-            'Bokför…'
+            t('review_posting')
           ) : (
-            'Posta alla'
+            t('review_post_all')
           )}
         </Button>
       </StepBar>

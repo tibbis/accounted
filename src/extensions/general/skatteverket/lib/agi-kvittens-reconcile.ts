@@ -6,6 +6,7 @@ import { completeTaxDeadline } from '@/lib/deadlines/complete-tax-deadline'
 import { agiReportingPeriod, formatAgiPeriodDashed } from '@/lib/deadlines/agi-reporting-period'
 import { addMonthsIso, previousMonthEndIso } from '@/lib/dates/iso'
 import { isSalaryExtraRunsEnabled } from '@/lib/env/salary-extra-runs-switch'
+import { isSandboxCompanyOrThrow } from '@/lib/sandbox/guard'
 import { agiGetKvittenser } from './agi-client'
 import { isApigwClientRefusal } from './api-client'
 import { auditUserIdFor } from './audit'
@@ -14,6 +15,7 @@ import { resolveUserReadAuth } from './resolve-auth'
 import { sendKvittensNotification } from './kvittens-notification'
 import { recordAgiKvittenser } from './agi-kvittens-history'
 import { agiInlamningKey } from './agi-submission-status'
+import { agiUploadKey } from './agi-upload-claim'
 import type { SkatteverketAGIKvittens } from '../types'
 
 /**
@@ -63,6 +65,8 @@ export type AgiReconcileOutcome =
   | { status: 'no_token' }
   | { status: 'expired_token'; error: string }
   | { status: 'no_company_settings' }
+  /** A sandbox company: Skatteverket was not asked. */
+  | { status: 'sandbox' }
   /**
    * Skatteverket's gateway refused the APIGW client, see above. `route` is the
    * client that was (or would have been) refused; `asked` is false when the
@@ -244,6 +248,8 @@ export async function reconcileAgiDeclaration(
     return { status: 'gateway_refused', route, asked: false }
   }
 
+  if (await isSandboxCompanyOrThrow(supabase, companyId)) return { status: 'sandbox' }
+
   let kvittRes: Awaited<ReturnType<typeof agiGetKvittenser>>
   try {
     kvittRes = await agiGetKvittenser(resolved.auth, arbetsgivare, period, {
@@ -418,8 +424,9 @@ export async function promoteAgiDeclaration(
 
   // Clear the locally-cached submission state so the panel doesn't
   // pop a stale "awaiting signature" view if the user revisits, and the
-  // tracked inlämning (agiInlamningKey): it is signed now, so a correction's
-  // underlag has no draft of ours to take out of Eget utrymme first.
+  // tracked inlämning (agiInlamningKey) with any upload that got no answer
+  // (agiUploadKey): the draft is signed now, so a correction's underlag has
+  // none of ours to take out of Eget utrymme first.
   // No declaration-id guard is needed here: the cache key is
   // deliberately period-scoped and agi_declarations is UNIQUE per
   // company+period, so no two declarations share a key and there is
@@ -429,7 +436,7 @@ export async function promoteAgiDeclaration(
     .delete()
     .eq('company_id', companyId)
     .eq('extension_id', 'skatteverket')
-    .in('key', [`agi_submission_${period}`, agiInlamningKey(period)])
+    .in('key', [`agi_submission_${period}`, agiInlamningKey(period), agiUploadKey(period)])
 
   // The declaration is already flipped to submitted above, and reconciliation
   // only revisits pending_signature rows: from here on everything is

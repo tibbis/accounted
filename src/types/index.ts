@@ -278,6 +278,8 @@ export interface UserUiState {
   tx_columns?: { hidden?: string[] }
   // Leverantörsfakturor's extra columns switched on (lib/supplier-invoices/list-columns).
   si_columns?: { shown?: string[] }
+  // Kundfakturor's extra columns switched on: 'invoice_date' (app/(dashboard)/invoices/page).
+  ci_columns?: { shown?: string[] }
   // Kom igång steps this user chose to skip, keyed per company
   // (companyId -> step ids, lib/onboarding/checklist SKIPPABLE_SETUP_STEPS).
   setup_skipped?: Record<string, string[]>
@@ -295,9 +297,25 @@ export interface UserUiState {
   // keyed per company (companyId -> ISO timestamp, lib/questions/consent).
   // Hides the ask for this person only; the company's answer is not touched.
   agent_questions_not_now?: Record<string, string>
+  // The move whose receipt this user closed on Hem, keyed per company
+  // (companyId -> ISO timestamp of that move, lib/providers/move-receipt.ts):
+  // it is shown again only when something newer has been moved.
+  move_receipt_closed?: Record<string, string>
   // When this user answered Hem's offer of a weekly run, scheduled or not now,
   // keyed per company (companyId -> ISO timestamp, lib/worklist/hem-step).
   weekly_run_answered?: Record<string, string>
+  // The day and time this user last asked Claude to run every week, keyed per
+  // company (companyId -> choice, lib/agent-skills/routine.ts). What was asked
+  // for, never proof that it runs: Claude holds the schedule, and a run is seen
+  // when it reaches Accounted (lib/agent-skills/unattended-run.ts).
+  weekly_run_choice?: Record<string, { day: string; time: string }>
+  // Hem's blocks as this user ordered them and the ones shown, keyed per
+  // company (companyId -> choice, lib/hem/blocks.ts). Null in a patch goes
+  // back to the default.
+  hem_blocks?: Record<string, { order: string[]; on: string[] } | null>
+  // The pages this user's own AI built, linked on Hem, keyed per company
+  // (companyId -> name and link, lib/hem/pages.ts). Never what a page shows.
+  hem_pages?: Record<string, Array<{ title: string; url: string }>>
   // The newest mailed file this user has seen not saved, keyed per company
   // (companyId -> ISO timestamp of its arrival, lib/inkorg/unsaved-arrivals):
   // the line at the top of Inkommande shows only what came in after it.
@@ -314,6 +332,10 @@ export interface UserUiState {
   // per company (companyId -> ISO timestamp, lib/kallor/sources.ts
   // kallorSuggestion).
   kallor_hint_closed?: Record<string, string>
+  // When this user put off Hitta's line that offers to connect the mail
+  // ("Inte nu"), keyed per company (companyId -> ISO timestamp,
+  // components/decision-inbox/HittaMailLine.tsx).
+  hitta_mail_hint_closed?: Record<string, string>
   // When this user closed the Inkorg's line about the pages it took in (Att
   // bokföra, Att godkänna, Frågor; lib/worklist/inkorg-moved.ts): ISO
   // timestamp. Per user, not per company: it is the menu that changed.
@@ -461,6 +483,7 @@ export type VatTreatment =
   | 'export'            // Non-EU export (0%)
   | 'exempt'            // VAT exempt
   | 'outside_scope'     // No Swedish VAT: not a supply made in Sweden (dröjsmålsränta on a räntefaktura, no ruta)
+  | 'foreign_registration' // Made under a VAT registration in another country (invoices.vat_registration_id, no ruta)
 
 /**
  * The moms a learned counterparty template stores: a treatment, or 'unknown'
@@ -548,6 +571,14 @@ export type InvoiceQrMode = (typeof INVOICE_QR_MODES)[number]
  */
 export const INVOICE_LAYOUTS = ['standard', 'letter', 'centered'] as const
 export type InvoiceLayout = (typeof INVOICE_LAYOUTS)[number]
+
+/**
+ * The size of the company logo on the invoice PDF
+ * (company_settings.invoice_logo_size): which slot the logo is scaled to fit
+ * (lib/invoices/pdf/geometry.ts: LOGO_SLOTS). Must match the CHECK constraint.
+ */
+export const INVOICE_LOGO_SIZES = ['small', 'standard', 'large'] as const
+export type InvoiceLogoSize = (typeof INVOICE_LOGO_SIZES)[number]
 
 export interface InvoicePaymentAccount {
   bank_name: string | null
@@ -894,6 +925,9 @@ export interface CompanySettings {
   // The PDF layout (INVOICE_LAYOUTS). Optional in TS: a row read before the
   // column's migration has it absent, and renders as standard.
   invoice_layout?: InvoiceLayout
+  // The logo's size on the PDF (INVOICE_LOGO_SIZES). Optional in TS for the
+  // same reason; absent renders as standard.
+  invoice_logo_size?: InvoiceLogoSize
 
   // Editable invoice email texts. null = all defaults.
   invoice_email_texts: InvoiceEmailTexts | null
@@ -901,6 +935,10 @@ export interface CompanySettings {
   // PDF (default false). Optional in TS: absent on a row read before the
   // column's migration, which sends the full email.
   invoice_email_simple?: boolean
+  // The company logo (logo_url) under the invoice email's sign-off (default
+  // false). Optional in TS: absent on a row read before the column's
+  // migration, which shows no logo.
+  invoice_email_show_logo?: boolean
   // Fixed invoice-email recipients. null and [] both mean no fixed copies
   // (the company-email fallback ended with migration 20260914110000).
   invoice_email_cc_addresses?: string[] | null
@@ -1162,8 +1200,9 @@ export interface CashAccount extends CashAccountPayeeFields {
   // here so rows built in code before the column existed still type, and read
   // as 'bank' when absent (isCardCashAccount).
   kind?: CashAccountKind
-  // Card rows only: who issued the card and the last four digits of the
-  // cards billed on the statement.
+  // card_issuer: card rows only, who issued the card. card_last4: the last
+  // four digits of the cards that pay from the account, on a card or a bank
+  // row (20261229160500).
   card_issuer?: CardIssuer | null
   card_last4?: string[] | null
   created_at: string
@@ -1659,7 +1698,7 @@ export interface SalesOrder {
    * Null: saved before the column existed, so its document says (source_vat).
    * Read through lib/sales-orders/vat-statement.ts.
    */
-  vat_statement?: import('@/lib/invoices/invoice-vat-override').InvoiceVatOverride | null
+  vat_statement?: import('@/lib/sales-orders/vat-statement').SalesOrderVatStatement | null
   currency: string
   subtotal: number
   vat_amount: number
@@ -1848,6 +1887,13 @@ export interface SupplierInvoice {
    * narrow selects do not carry it.
    */
   reverse_charge_kind?: SupplierInvoiceReverseChargeKind | null
+  /**
+   * The VAT registration in another country the purchase is reported under and
+   * its kind there (migration 20261224014507). Null = the Swedish number. Goes
+   * with vat_treatment 'foreign_registration' and never with reverse_charge.
+   */
+  vat_registration_id?: string | null
+  registration_purchase?: import('@/lib/bookkeeping/registration-purchases').RegistrationPurchase | null
 
   payment_reference: string | null
   /**
@@ -1950,6 +1996,12 @@ export interface SupplierInvoiceItem {
   // absent, pre-migration fixtures) deducts all of it. Only read on a
   // reverse-charge invoice (reverseChargeDeductionShareOf).
   reverse_charge_deduction_share?: number | null
+  // On a purchase reported under a VAT registration in another country: the
+  // account the row's deductible VAT is debited on, and the one the VAT the
+  // company itself owes (reverse_charge_rate of line_total) is credited on.
+  // Null on every other row.
+  vat_account?: string | null
+  self_assessed_vat_account?: string | null
 
   // Periodisering: when set, the registration entry debits
   // accrual_balance_account instead of account_number, and an
@@ -2017,6 +2069,16 @@ export interface InvoicePayment {
 }
 
 // Invoice
+/** One of several buyers sharing an invoice's skattereduktion (invoices.deduction_buyers). */
+export interface StoredDeductionBuyer {
+  id: string
+  name: string
+  personnummer_encrypted: string
+  personnummer_last4: string
+  /** The buyer's part in basis points; null on every buyer when they share equally. */
+  share_bp: number | null
+}
+
 export interface Invoice {
   id: string
   user_id: string
@@ -2053,6 +2115,18 @@ export interface Invoice {
 
   /** Per-invoice öresavrundning override: the printed Att betala and the issue verifikat's 1510 and 3740. null = inherit company_settings.ore_rounding. */
   ore_rounding: boolean | null
+  /**
+   * The öresavrundning a credit note takes back from its original
+   * (creditedOreRounding, migration 20261229060000), signed as its total:
+   * -0,25 on the partial one that credits the last of 999,75 invoiced as
+   * 1 000. The credit note of the whole of a paid invoice states what the
+   * payment left on 3740, 0 included, when the payment settles it
+   * (readPaidInvoiceOreRounding). Null on a partial one that takes none back,
+   * on any other full credit note, and on every other document; at most one
+   * credit note per invoice has it. getDisplayTotal prints it. Optional in TS
+   * for pre-migration fixtures.
+   */
+  credited_ore_rounding?: number | null
 
   // VAT
   vat_treatment: VatTreatment
@@ -2068,6 +2142,11 @@ export interface Invoice {
   // for pre-migration fixtures.
   vat_treatment_override?: import('@/lib/invoices/invoice-vat-override').InvoiceVatTreatmentOverride | null
   delivery_country?: string | null
+  // The VAT registration in another country the invoice is made under and the
+  // number it prints (migration 20261223194307). Null = the Swedish number.
+  // The two above are then read from that country (registration-vat-rules.ts).
+  vat_registration_id?: string | null
+  seller_vat_number?: string | null
   // Räntefaktura (migration 20261127160500). On an invoice paid late: the
   // räntefaktura that charges its dröjsmålsränta, set once (null = not
   // charged). On the räntefaktura itself: true, so it earns no dröjsmålsränta
@@ -2179,6 +2258,10 @@ export interface Invoice {
   deduction_total?: number
   deduction_personnummer_encrypted?: string | null
   deduction_personnummer_last4?: string | null
+  // Two or more buyers who share the deduction, each with their own part; the
+  // two columns above are then null (lib/invoices/deduction-buyers-stored.ts).
+  // Null for one buyer, absent on a row read before the column existed.
+  deduction_buyers?: StoredDeductionBuyer[] | null
   // The part of `deduction_total` Skatteverket refused and that was moved
   // back onto the customer by a rot_rut_reclaim voucher (debit 1510 / credit
   // 1513). The document keeps its printed deduction; the customer share is
@@ -2333,6 +2416,9 @@ export interface InvoiceItem {
   // booking in generatePerRateLines().
   article_id?: string | null
   revenue_account?: string | null
+  /** The account the line's local VAT is booked on, on an invoice made under a
+   *  VAT registration in another country; null on every other line. */
+  vat_account?: string | null
   /** The article's number, frozen-copied at line-create time like revenue_account
    *  (crm#1084). Printed when company_settings.invoice_show_article_number is on;
    *  null on free-text rows and on lines written before the column existed. */
@@ -2604,6 +2690,13 @@ export interface ExchangeRate {
   currency: string
   rate: number
   date: string
+  /**
+   * An earlier day's rate standing in for the day asked for: that day's own is
+   * not published yet, or could not be read. Absent on the day's rate, also
+   * when that is the last bank day's before a weekend or a holiday
+   * (lib/currency/riksbanken.ts). A closing rate is never one of these.
+   */
+  provisional?: true
 }
 
 // ============================================================
@@ -2857,6 +2950,8 @@ export interface AccrualReplanResult {
   period_end_after: string
   release_day_before: number | null
   release_day_after: number | null
+  description_before: string | null
+  description_after: string | null
   /** Total minus the posted months: what the months not yet posted share. */
   remaining_amount: number
   before: AccrualReplanMonth[]
@@ -3163,6 +3258,12 @@ export interface IncomeStatementReport {
   ovriga_rorelseintakter?: number
   /** Operating result before finansiella poster: total_revenue - total_expenses. */
   rorelseresultat?: number
+  /**
+   * BAS class 9 in the result's sign, which net_result leaves out, and
+   * net_result with it. Only when class 9 is not zero
+   * (lib/reports/internal-accounting.ts).
+   */
+  internal_accounting?: { amount: number; result: number }
   /** Which accounts each figure sums, returned so callers never guess. */
   definitions?: Record<string, { accounts: string; definition: string }>
   period: { start: string; end: string }
@@ -3175,17 +3276,20 @@ export interface BalanceSheetSection {
 }
 
 /**
- * A non-latest fiscal year whose P&L (class 3-8) does not net to zero: its
- * result was never booked into equity (omföring av årets resultat saknas).
- * The next derived opening balance carries it on the form's closing account
+ * A non-latest fiscal year whose accounts outside the balance sheet do not net
+ * to zero: its result was never booked into equity (omföring av årets resultat
+ * saknas), or it was closed without its class 9 (class_9_only). The next
+ * derived opening balance carries it on the form's closing account
  * (prior_opening_balance_lines), so it no longer shows as a balance-sheet
  * differens; the SIE import names these years.
  */
 export interface UntransferredResult {
   fiscal_period_id: string
   period_name: string
-  /** Class 3-8 net (credit-positive = profit), rounded to öre. */
+  /** What the accounts outside the balance sheet net to (credit-positive = profit), rounded to öre. */
   pl_net: number
+  /** The result is in equity: pl_net is class 9 alone, which the year was closed without. */
+  class_9_only?: true
 }
 
 /**
@@ -3299,6 +3403,12 @@ export interface ResultatrapportReport {
   }
   net_result_current: number
   net_result_prior: number
+  /**
+   * BAS class 9 in the report's sign, which the net result leaves out, and
+   * the net result with it. Only when class 9 is not zero in either period
+   * (lib/reports/internal-accounting.ts).
+   */
+  internal_accounting?: { current: number; prior: number; result_current: number; result_prior: number }
   period: { start: string; end: string }
   prior_period: { start: string; end: string } | null
   /** Omitted when the window holds no posted vouchers, or the report is dimension-filtered. */
@@ -3971,8 +4081,23 @@ export interface InboxChannelContext {
   /** Set by lib/stripe/billing-invoice-inbox.ts: Accounted's own paid subscription invoice, by Stripe's id and number. */
   stripe_invoice_id?: string | null
   stripe_invoice_number?: string | null
-  /** Set by lib/receipt-hunt/ingest.ts: which mailbox the receipt came out of. */
+  /**
+   * Which connected mailbox the document came out of, by its address: set by
+   * lib/receipt-hunt/ingest.ts and by the mailbox reader's door
+   * (lib/intake/received-mail.ts ReceivedMailDoor.mailbox).
+   */
   mail_mailbox?: string | null
+  /**
+   * Filed here by another company's mailbox, because the document is this
+   * company's (lib/operations/inbox-whose.ts): that company's id. Such an item
+   * is never moved again.
+   */
+  filed_from_company_id?: string | null
+  /**
+   * When the one-time re-check of older open items claimed this one
+   * (invoice-inbox lib/recheck-open-mail.ts): it is never re-checked again.
+   */
+  rechecked_at?: string | null
   mail_provider?: 'gmail' | 'microsoft' | null
   mail_subject?: string | null
   mail_from?: string | null
@@ -4322,6 +4447,24 @@ export interface VatDeclaration {
    */
   negativeVinstmarginal?: number
   /**
+   * Verifikat of the period that book the price of one of its asset sales, or
+   * of an advance from a customer, on a försäljningskonto as well, without
+   * moms: ruta 05 has the price from the asset register or from 242x already.
+   * `reversedElsewhere`: its storno is dated in another period. Changes no
+   * figure, feeds SALES_OUTPUT_VAT_SHORTFALL.
+   * Produced by `fetchAssetSalesBookedTwice()` (lib/reports/vat-declaration.ts),
+   * never by hand; absent when there are none.
+   */
+  assetSalesBookedTwice?: Array<{ voucher: string; amount: number; reversedElsewhere?: true }>
+  /**
+   * The price of advances from customers delivered or paid back in the period
+   * and paid in an earlier one that had ended by December 2026: its return may
+   * have been filed without the price in ruta 05. Per payment, with the oldest
+   * counted as used first. Changes no figure, feeds ADVANCE_PAID_EARLIER. Produced by `fetchCustomerAdvancesOfPeriod()`
+   * (lib/reports/vat-declaration.ts), never by hand; absent when there is none.
+   */
+  advancesPaidEarlier?: Array<{ voucher: string; paid: string; amount: number }>
+  /**
    * Förenklad vinstmarginalbeskattning (ML 2023:200 20 kap. 14 and 15 §§), for
    * a company with accounts in ruta 07: its answer whether it applies it
    * (company_settings.vat_vmb_forenklad, null when not answered), and when it
@@ -4577,6 +4720,7 @@ export type YearEndBlockerCode =
   | 'UNEXPLAINED_VOUCHER_GAP'
   | 'SEQUENCE_COUNTER_BEHIND'
   | 'TRIAL_BALANCE_UNBALANCED'
+  | 'CLASS_9_NOT_ZERO'
   | 'CONTINUITY_MISMATCH'
   | 'NEXT_PERIOD_HAS_IB'
   | 'NEXT_PERIOD_LOCKED'
@@ -4595,11 +4739,15 @@ export type YearEndBlockerCode =
   | 'VOUCHER_GAP_CHECK_FAILED'
   | 'COMPANY_LOCK_DATE'
   | 'COMPANY_LOCK_DATE_CHECK_FAILED'
+  | 'UNDERLAG_FETCH_UNFINISHED'
+  | 'UNDERLAG_FETCH_CHECK_FAILED'
 
 export interface YearEndBlocker {
   code: YearEndBlockerCode
   /** Swedish, user-facing: bokslut is a stays-Swedish surface. */
   message: string
+  /** UNDERLAG_FETCH_UNFINISHED: the program the underlag come from, by its id. */
+  provider?: string
 }
 
 export interface YearEndValidation {
@@ -4651,6 +4799,8 @@ export interface YearEndPreview {
    * only, never a blocker: zero tax is legitimate with underskottsavdrag.
    */
   bolagsskattMissing: boolean
+  /** Why the year cannot be closed for what it holds outside classes 1-8 (uncarriedBalanceMessage), or null. */
+  uncarriedBalance: string | null
   /**
    * The second verifikat the close books: the omföring of the result off the
    * result account in the next period. Null when the form closes straight
@@ -5462,7 +5612,8 @@ export interface WebshopOrder {
    * Nyehandel and api order rows (null on the other platforms' rows, on refund rows and on
    * rows synced before it was stored). A customer that the create-invoice
    * route creates from the order gets it when VIES confirms it
-   * (orderBuyerVatNumber).
+   * (orderBuyerVatNumber), and one already in the register without a number
+   * when the call asks for it (orderVatNumberForCard).
    */
   customer_vat_number: string | null
   /**
@@ -5698,6 +5849,10 @@ export interface InvoiceExtractionResult {
     // On a credit note: the number of the invoice it credits (ML 17 kap
     // 22 § requires the reference). Optional: older readings lack it.
     creditedInvoiceNumber?: string | null
+    // The buyer's own purchase order number, when the document says it is the
+    // buyer's (EN 16931 BT-13): what matches the invoice to a purchase. Never
+    // the seller's order number. Optional: older readings lack it.
+    purchaseOrderNumber?: string | null
   }
   lineItems: ExtractedInvoiceLineItem[]
   totals: {
@@ -5735,6 +5890,14 @@ export interface InvoiceExtractionResult {
   // (lib/documents/inbox-kind.ts), which stops counting it once a person
   // names a seller or types the document.
   sellerIsOwnCompany?: boolean
+  // The party the document is addressed to (Kund, Fakturamottagare, Bill to),
+  // as read; null or absent when it names none or was read before this.
+  buyer?: { name: string | null; orgNumber: string | null; vatNumber: string | null } | null
+  // Set by the reader (never the model) when that buyer is provably another
+  // company: its organisationsnummer or VAT number is not the receiving
+  // company's (markBuyerElsewhere). Read through addressedElsewhere
+  // (lib/inkorg/decision.ts), which asks before anything is booked from it.
+  buyerIsOtherCompany?: boolean
   // On such a reading: whether it was read as a credit note before it became
   // the company's own (ownSalesReading), which documentKind 'other' no longer
   // says. Read through ownInvoiceIsCredit and ownInvoiceIsSale. Absent on
@@ -5751,10 +5914,18 @@ export interface InvoiceExtractionResult {
 
 export interface ExtractedInvoiceLineItem {
   description: string
+  /**
+   * What the supplier of an e-invoice wrote about the line beside its name,
+   * which is `description`: the phone number a fee is for. For reading only.
+   * The words that sort a document or choose an account are read off the name.
+   */
+  itemDescription?: string | null
   quantity: number
   unitPrice: number | null
   lineTotal: number
   vatRate: number | null
+  /** The seller's number for the article (BT-155), or the EAN when the line has only that. Older readings lack it. */
+  articleNumber?: string | null
   accountSuggestion: string | null
   suggestedTemplateId?: string
 }
@@ -5925,11 +6096,25 @@ export interface Employee {
    */
   regional_support?: boolean
   /**
+   * FoU-avdrag: works with research or development, so every salary run asks
+   * whether the month gives the avdrag (lib/salary/rd-month.ts, migration
+   * 20261223150507). Absent before the migration.
+   */
+  rd_deduction?: boolean
+  /**
    * Idrottsersättning from an ideell förening: no skatteavdrag and no
    * arbetsgivaravgifter (lib/salary/sports-compensation.ts, migration
    * 20261220180537). Absent before the migration.
    */
   sports_compensation?: boolean
+  /**
+   * An A1 certificate from another country, first and last day, both or
+   * neither: no arbetsgivaravgifter on pay for days it covers
+   * (lib/salary/foreign-social-insurance.ts, migration 20261229034000).
+   * Absent before the migration.
+   */
+  foreign_social_insurance_from?: string | null
+  foreign_social_insurance_to?: string | null
   employment_type: EmploymentType
   // Which BAS wage series the employee books on (employment_type 'employee'
   // only): arbetare 70xx, tjänstemän 72xx. lib/salary/account-mapping.ts.
@@ -6079,6 +6264,7 @@ export interface SalaryRunEmployee {
   avgifter_amount: number
   avgifter_amount_override: number | null
   avgifter_basis: number
+  avgifter_category: string | null
   avgifter_basis_override: number | null
   override_reason: string | null
   vacation_accrual: number
@@ -6101,6 +6287,13 @@ export interface SalaryRunEmployee {
    *  (line-item-roles.ts pricedRateAndDegree). NULL degree: none saved. */
   priced_hourly_rate?: number | null
   priced_employment_degree?: number | null
+  /** The employer's FoU-avdrag answer for the payout month, with who gave it
+   *  and when (lib/salary/rd-month.ts). Null: not answered, no avdrag. */
+  rd_month?: 'hours_met' | 'four_months_before' | 'not_met' | null
+  /** The month the answer is about, YYYY-MM: read both through rdMonthAnswer (rd-month-answers.ts). */
+  rd_month_period?: string | null
+  rd_month_set_by?: string | null
+  rd_month_set_at?: string | null
   ytd_gross: number
   ytd_tax: number
   /** null = unknown: the cutover opening balance had no historical net
@@ -6131,6 +6324,8 @@ export interface SalaryLineItem {
   sort_order: number
   /** The registered utlägg an expense_reimbursement line repays (#2331). */
   source_expense_claim_id?: string | null
+  /** The körjournal trips a mileage line pays (claimed and freed with the line). */
+  source_mileage_trip_ids?: string[] | null
   /** Engångsskatt percentage (migration 20260919120200); null = taxed by the monthly table. */
   one_off_tax_percent?: number | null
   /** Engine provenance (migration 20260919120000): 'vacation_compensation' on the

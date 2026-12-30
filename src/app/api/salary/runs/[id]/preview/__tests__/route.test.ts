@@ -231,7 +231,7 @@ describe('GET /api/salary/runs/[id]/preview', () => {
     const { error } = await response.json()
     expect(error.code).toBe('NO_OPEN_PERIOD_FOR_DATE')
     expect(error.message).toBe(
-      'Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först, under Inställningar → Bokföring → Räkenskapsår. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
+      'Det finns ingen räkenskapsperiod som täcker det valda datumet. Skapa eller öppna räkenskapsåret först, under Inställningar → Bokföring och skatt → Räkenskapsår. Är företagets första räkenskapsår kortare än tolv månader kan du i stället förlänga det där, till högst 18 månader.',
     )
     expect(error.details).toEqual({ date: '2027-01-25' })
   })
@@ -365,7 +365,7 @@ describe('GET /api/salary/runs/[id]/preview: previews the booking builder (feedb
   it('drops the zero-shaped avgifter entry for a run without avgifter, like the booking', async () => {
     enqueue({ data: CALCULATED_RUN }) // salary_runs
     enqueue({
-      data: [{ ...EMPLOYEE_ROW, avgifter_amount: 0, avgifter_basis: 0, employee: { employment_type: 'employee', f_skatt_status: 'f_skatt' } }],
+      data: [{ ...EMPLOYEE_ROW, avgifter_amount: 0, avgifter_basis: 0, avgifter_category: 'exempt', employee: { employment_type: 'employee' } }],
     }) // salary_run_employees
 
     const response = await GET(

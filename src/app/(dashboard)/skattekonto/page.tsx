@@ -5,6 +5,7 @@ import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useTranslations, useLocale } from 'next-intl'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { BulkSelectionBar } from '@/components/ui/bulk-selection-bar'
 import { Badge } from '@/components/ui/badge'
 import { PageHeader } from '@/components/ui/page-header'
@@ -38,12 +39,13 @@ import {
 } from '@/components/ui/destructive-confirm-dialog'
 import { DialogLoadingSkeleton } from '@/components/ui/dialog-loading-skeleton'
 import { cn, formatRowAmount } from '@/lib/utils'
+import { BUTTON_LABEL_CLASS } from '@/components/transactions/list-widths'
 import {
   formatCurrency,
   formatDate,
-  formatDateLong,
   formatDateTime,
 } from '@/lib/utils'
+import { useFormat } from '@/lib/hooks/use-format'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { useBulkSelection } from '@/lib/hooks/use-bulk-selection'
 import { rowsNeedingInterestDate } from '@/lib/skatteverket/interest-period'
@@ -132,6 +134,7 @@ interface TransaktionerEnvelope {
 
 export default function SkattekontoPage() {
   const { toast } = useToast()
+  const { formatDateLong } = useFormat()
   const { canWrite, lockedTitle } = useViewerLock()
   const t = useTranslations('skattekonto')
   const errorLocale = useLocale() as ErrorLocale
@@ -201,6 +204,8 @@ export default function SkattekontoPage() {
   const [showIgnored, setShowIgnored] = useState(false)
   // Skatteverket's informationstext: folded until asked for.
   const [showSkvMessages, setShowSkvMessages] = useState(false)
+  // A row action that failed says so under its row (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   const { dialogProps: ignoreConfirmProps, confirm: confirmIgnore } =
     useDestructiveConfirm()
   // Bulk ignore (hover-checkbox pattern from /transactions and /orders): a
@@ -387,7 +392,7 @@ export default function SkattekontoPage() {
       setReconnectMessage(null)
       setNeedsReconnect(false)
       toast({
-        title: 'Skattekonto synkroniserat',
+        title: t('sync_done_title'),
         description: `${json.data.booked} bokförda, ${json.data.upcoming} kommande`,
       })
       await reload()
@@ -455,6 +460,7 @@ export default function SkattekontoPage() {
   }
 
   async function unignoreRow(id: string) {
+    clearRowFailure()
     try {
       const res = await fetch(
         `/api/extensions/ext/skatteverket/skattekonto/transaktioner/${id}/ignore`,
@@ -466,20 +472,12 @@ export default function SkattekontoPage() {
       )
       if (!res.ok) {
         const json = await res.json().catch(() => ({}))
-        toast({
-          title: t('unignore_failed'),
-          description: getUserErrorMessage(json, { statusCode: res.status }),
-          variant: 'destructive',
-        })
+        failRow(id, `${t('unignore_failed')}: ${getUserErrorMessage(json, { statusCode: res.status })}`)
         return
       }
       await reload()
     } catch (err) {
-      toast({
-        title: t('unignore_failed'),
-        description: err instanceof Error ? getUserErrorMessage(err) : undefined,
-        variant: 'destructive',
-      })
+      failRow(id, err instanceof Error ? `${t('unignore_failed')}: ${getUserErrorMessage(err)}` : t('unignore_failed'))
     }
   }
 
@@ -511,12 +509,8 @@ export default function SkattekontoPage() {
         )
         if (!res.ok) {
           const json = await res.json().catch(() => ({}))
-          toast({
-            title: t('ignore_failed'),
-            description: getUserErrorMessage(json, { statusCode: res.status }),
-            variant: 'destructive',
-          })
-          throw new Error('ignore failed')
+          // The confirm stays open and says why (DialogFailure); Avbryt still leaves.
+          return `${t('ignore_failed')}: ${getUserErrorMessage(json, { statusCode: res.status })}`
         }
       },
     )
@@ -820,7 +814,7 @@ export default function SkattekontoPage() {
             </Button>
           ) : (
             // The span carries the tooltip: `title` is suppressed on disabled elements.
-            <span title={lockedTitle ?? (!hasSkvCapability ? 'Synk mot Skatteverket kräver ett abonnemang' : undefined)}>
+            <span title={lockedTitle ?? (!hasSkvCapability ? 'Hämtning från Skatteverket kräver ett abonnemang' : undefined)}>
               <Button size="toolbar"
                 variant="ghost"
                 onClick={syncNow}
@@ -828,7 +822,7 @@ export default function SkattekontoPage() {
                 className="text-muted-foreground hover:text-foreground"
               >
                 <ArrowPathIcon className={`mr-2 h-4 w-4 ${syncing ? 'animate-spin' : ''}`} />
-                {syncing ? 'Synkroniserar…' : 'Synkronisera nu'}
+                {syncing ? 'Synkar…' : 'Synka nu'}
               </Button>
             </span>
           )
@@ -879,7 +873,7 @@ export default function SkattekontoPage() {
           // With a reconnect pending the header holds Anslut igen, not the
           // sync button this sentence names: say why there is no saldo instead.
           <p className="py-4 text-sm text-muted-foreground">
-            {showReconnect ? reconnectBody : 'Inget saldo hämtat ännu: klicka på ”Synkronisera nu”.'}
+            {showReconnect ? reconnectBody : 'Inget saldo hämtat ännu: klicka på ”Synka nu”.'}
           </p>
         ) : (
           <>
@@ -1046,6 +1040,7 @@ export default function SkattekontoPage() {
         onMatch={openMatch}
         onIgnore={ignoreRow}
         onUnignore={(row) => void unignoreRow(row.id)}
+        failureFor={failureFor}
       />
 
       {/* Ignored rows never disappear silently: a standing count line with a
@@ -1145,7 +1140,7 @@ export default function SkattekontoPage() {
       <Dialog open={showPayment} onOpenChange={setShowPayment}>
         <DialogContent size="confirm">
           <DialogHeader>
-            <DialogTitle className="text-lg">
+            <DialogTitle>
               {t('payment_title')}
             </DialogTitle>
             {belowZero ? (
@@ -1255,6 +1250,7 @@ function SkattekontoTable({
   onMatch,
   onIgnore,
   onUnignore,
+  failureFor,
 }: {
   tx: TransaktionerEnvelope['data'] | null
   showIgnored: boolean
@@ -1266,6 +1262,7 @@ function SkattekontoTable({
   onMatch: (row: StoredSkattekontoTransaction) => void
   onIgnore: (row: StoredSkattekontoTransaction) => void
   onUnignore: (row: StoredSkattekontoTransaction) => void
+  failureFor?: (id: string) => string | null
 }) {
   const t = useTranslations('skattekonto')
   const { refusalReason } = useSkattekontoBulkOutcome()
@@ -1321,7 +1318,7 @@ function SkattekontoTable({
     // whatever hangs outside the table, so the selection checkbox has a
     // column of its own (transactions-page pattern).
     <div
-      className="-mx-4 overflow-x-auto px-2 md:-mx-6 md:px-4"
+      className="@container -mx-4 overflow-x-auto px-2 md:-mx-6 md:px-4"
       role="region"
       aria-label="Skattekontohändelser"
     >
@@ -1338,10 +1335,10 @@ function SkattekontoTable({
         <tbody className="stagger-enter">
           {sections.map((section) => (
             <Fragment key={section.key}>
-              <tr className="bg-muted/30">
+              <tr>
                 <td
                   colSpan={5}
-                  className="px-4 py-2 text-xs font-semibold text-muted-foreground"
+                  className="border-b-hairline px-4 pt-4 pb-1 text-xs font-medium text-muted-foreground"
                 >
                   {section.label}
                   {inBooks && section.key === 'booked' && section.rows.some((r) => isOpenSkattekontoRow(r, openingDate)) && (
@@ -1366,6 +1363,7 @@ function SkattekontoTable({
                   inOpeningBalance={section.key === 'booked' && isSkattekontoRowBeforeHistory(row, openingDate)}
                   refusal={section.key === 'booked' ? refusalOf(row) : null}
                   inBooks={inBooks}
+                  failure={failureFor?.(row.id) ?? null}
                 />
               ))}
             </Fragment>
@@ -1389,6 +1387,7 @@ function SkattekontoRow({
   inOpeningBalance,
   refusal,
   inBooks,
+  failure,
 }: {
   row: SkattekontoTransactionWithSuggestion
   section: TableSection['key']
@@ -1405,6 +1404,8 @@ function SkattekontoRow({
   refusal: RowRefusal | null
   /** false: the skattekonto is kept outside the books; the row is shown, never worked. */
   inBooks: boolean
+  /** Why this row's last action failed, said in a line under it (RowFailure). */
+  failure: string | null
 }) {
   const t = useTranslations('skattekonto')
   // Whether shift was held on the checkbox click, for range selection.
@@ -1417,6 +1418,7 @@ function SkattekontoRow({
   const displayDate = rowDisplayDate(row, section)
 
   return (
+    <>
     <tr
       className={cn(
         'group transition-colors duration-150 hover:bg-secondary/35',
@@ -1555,11 +1557,27 @@ function SkattekontoRow({
               title={lockedTitle}
               className={QUIET_LINK_CLASS}
             >
-              {t('action_book')}
+              {row.booking_suggestion ? (
+                t('action_book')
+              ) : (
+                // No rule matches the row: it opens a verifikat to fill in.
+                <>
+                  <span className={BUTTON_LABEL_CLASS.normal.short}>{t('action_review')}</span>
+                  <span className={BUTTON_LABEL_CLASS.normal.whole}>{t('action_review_and_book')}</span>
+                </>
+              )}
             </button>
           </span>
         )}
       </td>
     </tr>
+    {failure && (
+      <tr>
+        <td colSpan={5} className="px-4 pb-2">
+          <RowFailure>{failure}</RowFailure>
+        </td>
+      </tr>
+    )}
+    </>
   )
 }

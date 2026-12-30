@@ -82,11 +82,11 @@ const RECORD_ICONS: Record<RecordSearchKind, AppIcon> = {
 }
 
 const ACTION_ENTRIES: Entry[] = [
-  { id: 'new-invoice', label: 'Ny faktura', hint: 'Skapa & skicka faktura', icon: DocumentTextIcon, href: '/invoices/new', keywords: 'fakturera ny invoice send create' },
+  { id: 'new-invoice', label: 'Ny faktura', hint: 'Skapa och skicka faktura', icon: DocumentTextIcon, href: '/invoices/new', keywords: 'fakturera ny invoice send create' },
   // The hint names the page as the menu does (Bankrader). It said
   // "transaktionsinkorgen", and the actions are listed first, so "inkorg"
   // opened the bank rows instead of the inbox.
-  { id: 'book-transaction', label: 'Boka transaktion', hint: 'Gå till bankraderna', icon: ArrowsRightLeftIcon, href: '/transactions', keywords: 'transaktion bokför kategorisera categorize' },
+  { id: 'book-transaction', label: 'Bokför transaktion', hint: 'Gå till bankraderna', icon: ArrowsRightLeftIcon, href: '/transactions', keywords: 'boka transaktion bokför kategorisera categorize' },
   { id: 'new-customer', label: 'Lägg till kund', icon: UsersIcon, href: '/customers', keywords: 'kund customer ny lägg till' },
   { id: 'new-supplier-invoice', label: 'Skapa leverantörsfaktura', icon: WalletIcon, href: '/supplier-invoices?new=1', keywords: 'leverantörsfaktura supplier invoice ny' },
   { id: 'reports', label: 'Visa resultaträkning', hint: 'Rapporter', icon: ChartBarIcon, href: '/reports', keywords: 'rapport resultat balans report' },
@@ -131,7 +131,7 @@ export function localizeEntry<E extends Entry>(entry: E, translate: (key: string
  * The actions, with "Lägg till företag" (the user menu's door, under the
  * label the menu shows, found by the words people typed for it in PH 216 and
  * PH 202: company_switcher.add_company_keywords) unless it is null: a sandbox
- * has no such door. With the booking screen switched on, "Boka transaktion"
+ * has no such door. With the booking screen switched on, "Bokför transaktion"
  * is Att bokföra, where the menu row of that name leads (toBookDoor).
  */
 export function actionEntries(
@@ -141,7 +141,7 @@ export function actionEntries(
   const entries = bookingScreen
     ? ACTION_ENTRIES.map((e) =>
         e.id === 'book-transaction'
-          ? // Named in the reader's language (action_to_book); "Boka transaktion" stays searchable.
+          ? // Named in the reader's language (action_to_book); "Bokför transaktion" stays searchable.
             { ...e, id: 'to-book', href: toBookDoor(true, e.href) }
           : e,
       )
@@ -156,7 +156,7 @@ export const PAGE_ALIASES: PageAlias[] = [
   { id: 'leverantörer', label: 'Leverantörer', icon: TruckIcon, href: '/suppliers' },
   { id: 'kundfakturor', label: 'Kundfakturor', icon: DocumentTextIcon, href: '/invoices', keywords: 'fakturor fakturering invoices kundfaktura' },
   { id: 'leverantörsfakturor', label: 'Leverantörsfakturor', icon: WalletIcon, href: '/supplier-invoices' },
-  { id: 'bokföring', label: 'Bokföring', icon: BookOpenIcon, href: '/bookkeeping', keywords: 'verifikat verifikationer journal ledger' },
+  { id: 'bokföring', label: 'Bokföring', icon: BookOpenIcon, href: '/bookkeeping', keywords: 'verifikat verifikation journal ledger' },
   { id: 'kontoplan', label: 'Kontoplan', icon: QueueListIcon, href: '/chart-of-accounts', keywords: 'kontoplan konton bas chart of accounts konto' },
   { id: 'anläggningstillgångar', label: 'Anläggningstillgångar', icon: CubeIcon, href: '/assets', keywords: 'tillgångar assets' },
   { id: 'rapporter', label: 'Rapporter', icon: ChartBarIcon, href: '/reports' },
@@ -172,7 +172,7 @@ export const PAGE_ALIASES: PageAlias[] = [
   // reconciliation aliases, so those words would hijack Enter from the
   // reconciliation page. They live in ReportDescriptor.searchTerms instead,
   // where the library shows a list.
-  { id: 'rapport-huvudbok', label: 'Visa rapport: Huvudbok', icon: BookOpenIcon, href: '/reports/huvudbok', keywords: 'rapport huvudbok ledger general konto saldo transaktioner per konto verifikat verifikationer verifikationer per konto kontoutdrag kontoanalys kontokort kontohistorik balance account statement transactions vouchers' },
+  { id: 'rapport-huvudbok', label: 'Visa rapport: Huvudbok', icon: BookOpenIcon, href: '/reports/huvudbok', keywords: 'rapport huvudbok ledger general konto saldo transaktioner per konto verifikat verifikation verifikationer per konto kontoutdrag kontoanalys kontokort kontohistorik balance account statement transactions vouchers' },
   { id: 'rapport-kundreskontra', label: 'Visa rapport: Kundreskontra', icon: UsersIcon, href: '/reports/kundreskontra', keywords: 'rapport kundreskontra ar kundfordringar' },
   { id: 'avstamning', label: 'Avstämning', hint: 'Stäm av bank och skattekonto', icon: ScaleIcon, href: '/accounts', keywords: 'avstämning stäm av bank skattekonto matcha reconcile reconciliation 1630 1930' },
   { id: 'rapport-bankavstamning', label: 'Bankavstämning', hint: 'Stäm av bank mot bokföring', icon: ArrowsRightLeftIcon, href: '/accounts', keywords: 'avstämning stäm av bank matcha banktransaktioner reconcile reconciliation 1930' },

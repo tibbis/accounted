@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { Badge } from '@/components/ui/badge'
+import { RowFailure } from '@/components/ui/row-failure'
 import { Button } from '@/components/ui/button'
 import { useViewerLock } from '@/components/ui/viewer-lock'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -18,6 +19,7 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { useToast } from '@/components/ui/use-toast'
+import type { AccountingFramework } from '@/types'
 import { formatCurrency, formatDate } from '@/lib/utils'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import {
@@ -67,6 +69,8 @@ export const PREVIOUS_EQUITY_SECTION_ID = 'k3d-previous-equity'
 const SECTION_HEADING_CLASS = 'font-sans text-xs font-medium text-muted-foreground'
 
 interface K3DisclosureEditorProps {
+  /** A K2 year asks only for the notes the person writes (disclosures/k2.ts), under its own heading. */
+  framework?: AccountingFramework
   periodId: string
   evaluations: readonly DisclosureEvaluation[]
   answers: DisclosureAnswers
@@ -88,8 +92,12 @@ interface K3DisclosureEditorProps {
  * text it needs, and what is still missing. Saved on its own through the
  * narrative endpoint (only the changed answers are sent; the server merges).
  * The requirement texts are the document's Swedish; the chrome is translated.
+ *
+ * A K2 year uses it for the notes its books call for and only the person can
+ * write: the same questions and save, without what K3 asks about equity.
  */
 export function K3DisclosureEditor({
+  framework = 'k3',
   periodId,
   evaluations,
   answers,
@@ -102,6 +110,9 @@ export function K3DisclosureEditor({
   onDirtyChange,
 }: K3DisclosureEditorProps) {
   const t = useTranslations('k3Disclosures')
+  const isK3 = framework === 'k3'
+  /** The heading, the help and the save, in the framework's own words. */
+  const chrome = (key: 'title' | 'help' | 'save' | 'saved' | 'save_error') => t(isK3 ? key : `k2.${key}`)
   const { canWrite, lockedTitle } = useViewerLock()
   const { toast } = useToast()
   const [draft, setDraft] = useState<Record<string, DisclosureAnswer | undefined>>(answers)
@@ -114,6 +125,8 @@ export function K3DisclosureEditor({
   // amount enters the answer once it reads as one (withAmountText).
   const [typedAmounts, setTypedAmounts] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
+  // A save that failed says so under its button (RowFailure), never in a toast.
+  const [saveFailure, setSaveFailure] = useState<string | null>(null)
   // What the answers were last read as, or what the last save sent: an answer
   // changed since is the person's, and the next read keeps it.
   const base = useRef({ answers: draft, overrides: draftOverrides, separate, stated: previousYearMovements })
@@ -200,6 +213,7 @@ export function K3DisclosureEditor({
     setDraftStated((current) => ({ ...current, [post]: (current[post] ?? []).filter((_, i) => i !== index) }))
 
   const save = async () => {
+    setSaveFailure(null)
     setSaving(true)
     try {
       const response = await fetch(`/api/bookkeeping/fiscal-periods/${periodId}/arsredovisning/narrative`, {
@@ -223,14 +237,10 @@ export function K3DisclosureEditor({
         separate: separate !== equityStatementSeparate ? separate : since.separate,
         stated: statedEquityBaseAfterSave(since.stated, statedEdit.patch),
       }
-      toast({ title: t('saved') })
+      toast({ title: chrome('saved') })
       onSaved(typeof body.data?.updated_at === 'string' ? body.data.updated_at : null)
     } catch (err) {
-      toast({
-        title: t('save_error'),
-        description: err instanceof Error ? getUserErrorMessage(err) : undefined,
-        variant: 'destructive',
-      })
+      setSaveFailure(err instanceof Error ? `${chrome('save_error')}: ${getUserErrorMessage(err)}` : chrome('save_error'))
     } finally {
       setSaving(false)
     }
@@ -239,8 +249,8 @@ export function K3DisclosureEditor({
   return (
     <div className="space-y-6 border-t-hairline pt-4">
       <div className="flex items-center gap-2">
-        <h3 className={SECTION_HEADING_CLASS}>{t('title')}</h3>
-        <HelpPopover>{t('help')}</HelpPopover>
+        <h3 className={SECTION_HEADING_CLASS}>{chrome('title')}</h3>
+        <HelpPopover>{chrome('help')}</HelpPopover>
       </div>
 
       {unsupported.length > 0 && (
@@ -434,25 +444,29 @@ export function K3DisclosureEditor({
         </div>
       )}
 
-      <div className="space-y-2">
-        <Label htmlFor="k3d-equity-comment">{t('equity_comment')}</Label>
-        <Textarea
-          id="k3d-equity-comment"
-          value={draft[EQUITY_REQUIREMENT_ID]?.text ?? ''}
-          onChange={(event) => setAnswer(EQUITY_REQUIREMENT_ID, { text: event.target.value })}
-          rows={3}
-          maxLength={8000}
-        />
-      </div>
+      {isK3 && (
+        <>
+          <div className="space-y-2">
+            <Label htmlFor="k3d-equity-comment">{t('equity_comment')}</Label>
+            <Textarea
+              id="k3d-equity-comment"
+              value={draft[EQUITY_REQUIREMENT_ID]?.text ?? ''}
+              onChange={(event) => setAnswer(EQUITY_REQUIREMENT_ID, { text: event.target.value })}
+              rows={3}
+              maxLength={8000}
+            />
+          </div>
 
-      <label className="flex cursor-pointer items-center gap-3 text-sm">
-        <Checkbox
-          id="k3d-equity-separate"
-          checked={separate}
-          onCheckedChange={(checked) => setSeparate(Boolean(checked))}
-        />
-        {t('equity_separate')}
-      </label>
+          <label className="flex cursor-pointer items-center gap-3 text-sm">
+            <Checkbox
+              id="k3d-equity-separate"
+              checked={separate}
+              onCheckedChange={(checked) => setSeparate(Boolean(checked))}
+            />
+            {t('equity_separate')}
+          </label>
+        </>
+      )}
 
       {showStated && (
         <div id={PREVIOUS_EQUITY_SECTION_ID} className="space-y-4">
@@ -526,8 +540,9 @@ export function K3DisclosureEditor({
           disabled={!canWrite || !dirty || statedEdit.blocked.length > 0 || unreadableAmounts}
           title={lockedTitle}
         >
-          {t('save')}
+          {chrome('save')}
         </Button>
+        <RowFailure className="mt-1">{saveFailure}</RowFailure>
       </div>
     </div>
   )

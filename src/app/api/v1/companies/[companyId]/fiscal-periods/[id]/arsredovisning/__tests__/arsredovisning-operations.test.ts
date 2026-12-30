@@ -542,6 +542,30 @@ describe('POST .../arsredovisning/narrative', () => {
       expect(wrote(k2Client)).toBe(false)
     })
 
+    it('saves uppskrivningar for a K3 year, and refuses them for a K2 year, on goodwill and below zero', async () => {
+      const rows = { ByggnaderMark: { 'revaluation.arets': 200_000, 'revaluation.avskrivningar': 5_000 } }
+      const k3Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k3', source: 'user' }, error: null }
+      const k3Client = use({ ...WITH_STORED, fiscal_period_frameworks: k3Year })
+      expect((await post({ fixed_asset_note_rows: rows })).status).toBe(200)
+      expect(saved(k3Client)).toMatchObject(rows)
+
+      const refusedClient = use({ ...WITH_STORED, fiscal_period_frameworks: k3Year })
+      const onGoodwill = await post({ fixed_asset_note_rows: { Goodwill: { 'revaluation.arets': 1_000 } } })
+      expect(onGoodwill.status).toBe(400)
+      expect(JSON.stringify(await onGoodwill.json())).toContain('goodwill')
+      expect((await post({ fixed_asset_note_rows: { ByggnaderMark: { 'revaluation.arets': -1 } } })).status).toBe(400)
+      expect(wrote(refusedClient)).toBe(false)
+
+      const k2Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k2', source: 'user' }, error: null }
+      const k2Client = use({ ...WITH_STORED, fiscal_period_frameworks: k2Year })
+      const inK2 = await post({ fixed_asset_note_rows: rows })
+      expect(inK2.status).toBe(400)
+      const body = await inK2.json()
+      expect(body.error.details.field).toBe('fixed_asset_note_rows')
+      expect(body.error.message).toContain('finns bara i anläggningsnoten i en årsredovisning enligt K3')
+      expect(wrote(k2Client)).toBe(false)
+    })
+
     it('lets a K3 year clear rows: clearing states nothing', async () => {
       const k3Year = { data: { fiscal_period_id: PERIOD_ID, framework: 'k3', source: 'user' }, error: null }
       const client = use({
@@ -810,6 +834,70 @@ describe('POST .../arsredovisning/narrative', () => {
       expect((await post({ comparison_figures: null })).status).toBe(200)
       expect(saved(cleared)).toEqual({})
       expect(buildCanonicalAnnualReport).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('the years of the flerårsöversikt typed in by hand', () => {
+    const YEAR_2024 = { period_start: '2024-01-01', net_revenue: 1_234_567, result_after_financial: -48_210, soliditet_pct: 41.5 }
+    const YEAR_2023 = { ...YEAR_2024, period_start: '2023-01-01' }
+    /** The row with the years stated before. */
+    const tables = (stated: Record<string, unknown> = {}) => ({
+      fiscal_periods: PERIOD,
+      arsredovisning_submissions: NONE,
+      arsredovisning_narratives: {
+        data: { id: 'narr-1', company_id: COMPANY_ID, fiscal_period_id: PERIOD_ID, flerarsoversikt_years: stated, updated_at: 'x' },
+        error: null,
+      },
+    })
+    const saved = (client: Client) =>
+      (client.calls.find((c) => c.table === 'arsredovisning_narratives' && c.method === 'update')?.args[0] as Record<string, unknown>)
+        .flerarsoversikt_years
+
+    beforeEach(() => {
+      vi.mocked(buildCanonicalAnnualReport).mockResolvedValue({
+        ...MODEL,
+        report: { ...MODEL.report, fiscal_period: { id: PERIOD_ID, period_start: '2026-01-01', period_end: '2026-12-31' } },
+        overview_years: {
+          missing: [],
+          previous_year_missing: false,
+          unplaced: [],
+          recorded: [{ id: 'fp-2025', name: '2025', period_start: '2025-01-01', period_end: '2025-12-31', has_figures: true, first: false }],
+        },
+      } as never)
+    })
+
+    it('saves the next year missing, checked against the report, and leaves the years stated before', async () => {
+      const client = use(tables({ '2024-12-31': YEAR_2024 }))
+      const res = await post({ flerarsoversikt_years: { '2023-12-31': YEAR_2023 } })
+      expect(res.status).toBe(200)
+      expect(saved(client)).toEqual({ '2024-12-31': YEAR_2024, '2023-12-31': YEAR_2023 })
+      expect(buildCanonicalAnnualReport).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, PERIOD_ID, { stage: 'draft', includeIxbrl: false })
+    })
+
+    it('400 not_the_missing_year for a year in the books, with the dates of the year that can be stated', async () => {
+      const client = use(tables())
+      const res = await post({ flerarsoversikt_years: { '2025-12-31': { ...YEAR_2024, period_start: '2025-01-01' } } })
+      expect(res.status).toBe(400)
+      expect((await res.json()).error.details).toMatchObject({
+        field: 'flerarsoversikt_years',
+        rule: 'not_the_missing_year',
+        expected: { period_end: '2024-12-31' },
+      })
+      expect(wrote(client)).toBe(false)
+    })
+
+    it('removes a year without a check: removing states nothing', async () => {
+      const client = use(tables({ '2024-12-31': YEAR_2024, '2023-12-31': YEAR_2023 }))
+      expect((await post({ flerarsoversikt_years: { '2023-12-31': null } })).status).toBe(200)
+      expect(saved(client)).toEqual({ '2024-12-31': YEAR_2024 })
+      expect(buildCanonicalAnnualReport).not.toHaveBeenCalled()
+    })
+
+    it('a dry run answers the refusal too, and writes nothing when there is none', async () => {
+      const client = use(tables())
+      expect((await post({ flerarsoversikt_years: { '2023-12-31': YEAR_2023 } }, '?dry_run=true')).status).toBe(400)
+      expect((await post({ flerarsoversikt_years: { '2024-12-31': YEAR_2024 } }, '?dry_run=true')).status).toBe(200)
+      expect(wrote(client)).toBe(false)
     })
   })
 })

@@ -19,10 +19,11 @@ const itemsMock = vi.fn()
 const matchMock = vi.fn()
 const signoffMock = vi.fn()
 const residualMock = vi.fn()
+const unmatchRefusalMock = vi.fn()
 
 vi.mock('@/lib/reconciliation/service', () => ({
   getAccountStatus: (...args: unknown[]) => statusMock(...args),
-  listReconciliationAccounts: vi.fn(),
+  readReconciliationAccounts: async () => ({ accounts: [], failed_reads: [] }),
 }))
 vi.mock('@/lib/reconciliation/items', async () => {
   const actual = await vi.importActual<typeof import('@/lib/reconciliation/items')>('@/lib/reconciliation/items')
@@ -31,6 +32,7 @@ vi.mock('@/lib/reconciliation/items', async () => {
 vi.mock('@/lib/reconciliation/actions', () => ({
   matchPairs: (...args: unknown[]) => matchMock(...args),
   unmatchLink: vi.fn(),
+  unmatchRefusal: (...args: unknown[]) => unmatchRefusalMock(...args),
   setItemIgnored: vi.fn(),
 }))
 vi.mock('@/lib/reconciliation/signoff', () => ({
@@ -229,6 +231,58 @@ describe('reconciliation MCP tools', () => {
         { account_key: 'skattekonto' }, COMPANY, USER, supabase as never,
       )
       expect(none).not.toHaveProperty('before_history')
+    })
+  })
+
+  describe('a skattekonto kept outside the books', () => {
+    const listing = (fetchedAt: string | null) => ({
+      items: [{ item_id: ROW, bucket: 'unmatched_external', actions: [] }],
+      count: 1, total_count: 1, has_more: false, older_unmatched_count: 0,
+      outside_books: { fetched_at: fetchedAt },
+    })
+    const list = (supabase: unknown) =>
+      tool('gnubok_list_reconciliation_items').execute({ account_key: 'skattekonto' }, COMPANY, USER, supabase as never) as Promise<{
+        items: unknown[]
+        outside_books: { fetched_at: string | null; note: string }
+      }>
+
+    it('items: the rows come with a note that they are no work and how fresh they are', async () => {
+      const { supabase } = createQueuedMockSupabase()
+      itemsMock.mockResolvedValue(listing('2026-08-20T04:00:00.000Z'))
+      const out = await list(supabase)
+      expect(out.items).toHaveLength(1)
+      expect(out.outside_books.fetched_at).toBe('2026-08-20T04:00:00.000Z')
+      expect(out.outside_books.note).toMatch(/for reading only/)
+      expect(out.outside_books.note).toMatch(/last read at about 2026-08-20T04:00:00\.000Z/)
+    })
+
+    it('items: rows from an imported statement never claim that Skatteverket was read', async () => {
+      const { supabase } = createQueuedMockSupabase()
+      itemsMock.mockResolvedValue(listing(null))
+      expect((await list(supabase)).outside_books.note).toMatch(/has not been read/)
+    })
+
+    it('status still refuses, and points to the list that can be read; the list itself explains the connection', async () => {
+      const refusalOf = async (name: string, supabase: unknown) => {
+        const err = await tool(name)
+          .execute({ account_key: 'skattekonto' }, COMPANY, USER, supabase as never)
+          .then(() => null, (e: unknown) => e)
+        return toToolError(err, { toolName: name }).error
+      }
+      const outside = createQueuedMockSupabase()
+      outside.enqueue({ data: { entity_type: 'enskild_firma', skattekonto_in_books: false }, error: null })
+      statusMock.mockResolvedValue(null)
+      expect(await refusalOf('gnubok_get_reconciliation_status', outside.supabase)).toMatchObject({
+        code: 'SKATTEKONTO_NOT_IN_BOOKS',
+        remediation: { tool: 'gnubok_list_reconciliation_items' },
+      })
+      // Nothing queued: no Skatteverket login is on file, and the list says that.
+      const noLogin = createQueuedMockSupabase()
+      itemsMock.mockResolvedValue(null)
+      expect(await refusalOf('gnubok_list_reconciliation_items', noLogin.supabase)).toMatchObject({
+        code: 'SKATTEVERKET_NOT_CONNECTED',
+        remediation: { description: expect.stringMatching(/BankID/) },
+      })
     })
   })
 
@@ -905,6 +959,23 @@ describe('reconciliation MCP tools', () => {
     error = await refusal(pairArgs)
     expect(error.code).toBe('TRANSIENT_ERROR')
     expect(error.retryable).toBe(true)
+
+    // A failed skattekonto read says so in our words, which name no timeout.
+    matchMock.mockResolvedValueOnce({
+      dry_run: true,
+      considered: 1,
+      applied: [],
+      skipped: [
+        {
+          pair: { external_ids: [ROW], journal_entry_ids: [ENTRY] },
+          code: 'TRANSIENT_ERROR',
+          message: 'Kunde inte läsa skattekonto-transaktionen.',
+        },
+      ],
+    })
+    error = await refusal(pairArgs)
+    expect(error.code).toBe('TRANSIENT_ERROR')
+    expect(error.retryable).toBe(true)
   })
 
   it('reconcile_match refuses a pair without both id arrays as VALIDATION_ERROR before the engine runs', async () => {
@@ -1078,6 +1149,33 @@ describe('reconciliation MCP tools', () => {
     )) as Record<string, unknown>
     expect(out).toMatchObject({ staged: false, dry_run: true, risk_level: 'low' })
     expect(out.preview).toEqual({ account_key: 'skattekonto', external_id: ROW })
+  })
+
+  // The approval refused both of these every time, so the person approved a
+  // card that could only fail.
+  it('reconcile_unmatch refuses a row whose verifikat is its booking, naming the storno, and stages nothing', async () => {
+    const { supabase, findCall } = createQueuedMockSupabase()
+    const bankKey = 'bank:44444444-4444-4444-8444-444444444444'
+    unmatchRefusalMock.mockResolvedValueOnce('RECONCILIATION_UNLINK_IS_BOOKING')
+    const err = await tool('gnubok_reconcile_unmatch')
+      .execute({ account_key: bankKey, external_id: ROW }, COMPANY, USER, supabase as never)
+      .then(() => null, (e: unknown) => e)
+    expect(toToolError(err, { toolName: 'gnubok_reconcile_unmatch' }).error).toMatchObject({
+      code: 'RECONCILIATION_UNLINK_IS_BOOKING',
+      remediation: { tool: 'gnubok_reverse_journal_entry' },
+    })
+    expect(unmatchRefusalMock).toHaveBeenCalledWith(supabase, COMPANY, bankKey, ROW)
+    expect(findCall('pending_operations', 'insert')).toBeUndefined()
+  })
+
+  it('reconcile_unmatch refuses an id that is no id, before anything is read', async () => {
+    const { supabase } = createQueuedMockSupabase()
+    unmatchRefusalMock.mockClear()
+    const err = await tool('gnubok_reconcile_unmatch')
+      .execute({ account_key: 'skattekonto', external_id: `${ROW}3` }, COMPANY, USER, supabase as never)
+      .then(() => null, (e: unknown) => e)
+    expect(toToolError(err, { toolName: 'gnubok_reconcile_unmatch' }).error.code).toBe('VALIDATION_ERROR')
+    expect(unmatchRefusalMock).not.toHaveBeenCalled()
   })
 })
 

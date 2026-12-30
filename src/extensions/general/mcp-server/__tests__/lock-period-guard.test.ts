@@ -17,6 +17,15 @@
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { createQueuedMockSupabase } from '@/tests/helpers'
+
+// Default: no underlag on their way from a previous program, without a read
+// (the queue below hands rows out in call order).
+const { readUnderlagFetch } = vi.hoisted(() => ({ readUnderlagFetch: vi.fn() }))
+vi.mock('@/lib/providers/underlag-fetch', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/providers/underlag-fetch')>()),
+  readUnderlagFetch,
+}))
+
 import { tools } from '../server'
 import { getStructuredError } from '@/lib/errors/get-structured-error'
 
@@ -33,6 +42,7 @@ const PERIOD = {
 
 beforeEach(() => {
   vi.clearAllMocks()
+  readUnderlagFetch.mockResolvedValue(null)
 })
 
 describe('gnubok_lock_period staging guard', () => {
@@ -52,6 +62,26 @@ describe('gnubok_lock_period staging guard', () => {
     expect(supabase.from).toHaveBeenCalledTimes(1)
   })
 
+  it('refuses to stage a lock of a year whose underlag are still being fetched, and says where to follow it', async () => {
+    readUnderlagFetch.mockResolvedValue({ state: 'running', provider: 'fortnox', providerName: 'Fortnox', scanned: 4120, total: 6916 })
+    const { supabase, enqueue, findCalls } = createQueuedMockSupabase()
+    enqueue({ data: PERIOD }) // fiscal_periods
+    enqueue({ data: null, count: 0 }) // untriaged: none
+    enqueue({ data: null, count: 0 }) // business: none
+    enqueue({ data: null, count: 3 }) // verifikat from the previous program
+
+    const err = await lockPeriod
+      .execute({ fiscal_period_id: 'fp-1' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' })
+      .then(() => null, (e: Error) => e)
+
+    const refusal = getStructuredError(err)
+    expect(refusal.code).toBe('PERIOD_UNDERLAG_FETCH_UNFINISHED')
+    expect(refusal.message_sv).toContain('FY 2026 kan inte låsas än')
+    expect(refusal.remediation).toMatchObject({ tool: 'gnubok_connect_migration', args: { provider: 'fortnox' } })
+    expect(tools.some((t) => t.name === refusal.remediation?.tool)).toBe(true)
+    expect(findCalls('pending_operations', 'insert')).toHaveLength(0)
+  })
+
   it('refuses to stage while untriaged transactions exist (the predicate the old check never matched)', async () => {
     const { supabase, enqueue } = createQueuedMockSupabase()
     enqueue({ data: PERIOD }) // fiscal_periods
@@ -62,7 +92,7 @@ describe('gnubok_lock_period staging guard', () => {
       lockPeriod.execute(
         { fiscal_period_id: 'fp-1' }, 'company-1', 'user-1', supabase as never, { type: 'api_key' },
       ),
-    ).rejects.toThrow(/Kan inte låsa period: 3 banktransaktion\(er\) i perioden saknar bokföring \(3 ej hanterade\)/)
+    ).rejects.toThrow(/Perioden kan inte låsas: 3 banktransaktioner i perioden saknar bokföring \(3 ej hanterade\)/)
 
     const fromCalls = (supabase.from as ReturnType<typeof vi.fn>).mock.calls
     expect(fromCalls.some((args) => args[0] === 'pending_operations')).toBe(false)
@@ -79,11 +109,10 @@ describe('gnubok_lock_period staging guard', () => {
       .then(() => null, (e: Error) => e)
 
     expect(err).toBeInstanceOf(Error)
-    // Route regex: "saknar bokföring"; inferCode regex:
-    // /Kan inte låsa period:.*affärstransaktion/ (same phrases the
-    // period-service message carries).
+    // "saknar bokföring" is what the refusal code is inferred from; the rest
+    // is the sentence period-service says for the same refusal.
     expect(err!.message).toMatch(/saknar bokföring/)
-    expect(err!.message).toMatch(/Kan inte låsa period:.*affärstransaktion/)
+    expect(err!.message).toMatch(/Perioden kan inte låsas:.*affärshändelser/)
   })
 
   it('refuses to stage over business-triaged rows with no verifikat anchor anywhere', async () => {
@@ -132,7 +161,7 @@ describe('gnubok_lock_period staging guard', () => {
     // Deliberately matches NEITHER remediation matcher: an unreachable DB
     // must not send an agent off booking transactions.
     expect(err!.message).not.toMatch(/saknar bokföring/)
-    expect(err!.message).not.toMatch(/Kan inte låsa period/)
+    expect(err!.message).not.toMatch(/Perioden kan inte låsas/)
 
     const fromCalls = (supabase.from as ReturnType<typeof vi.fn>).mock.calls
     expect(fromCalls.some((args) => args[0] === 'pending_operations')).toBe(false)

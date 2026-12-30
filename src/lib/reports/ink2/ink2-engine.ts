@@ -5,7 +5,9 @@ import {
   loadTaxAdjustmentSnapshot,
   MEMBERSHIP_FEE_ACCOUNT,
 } from '@/lib/bokslut/tax-provision/tax-adjustment-service'
+import { typedAndBookedWarnings } from '@/lib/reports/tax-adjustments'
 import { isYearTaxAccount } from '@/lib/bookkeeping/bas-data/result-accounts'
+import { ink2rFieldChoice } from './field-choices'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { roundOre, sumOre, truncateToWholeKronor } from '@/lib/money'
@@ -40,6 +42,8 @@ import type {
   INK2SRutor,
   INK2AccountMapping,
   INK2RSRUCode,
+  Ink2Check,
+  Ink2UnmappedAccount,
 } from './types'
 import {
   INK2R_ASSET_CODES,
@@ -59,12 +63,15 @@ import {
 import { computeSarskildLoneskattUnderlag } from './sarskild-loneskatt-underlag'
 import { priorYearDeficit, priorYearDeficitWarning } from './prior-year-deficit'
 import { bolagsskattOn } from './corporate-tax'
+import { exceededAvsattningCap, PFOND_AB_RATE_PCT, yearsAvsattning } from './avsattning-cap'
+import { fileInEtjanstInstead } from './filing-path'
 
 import { isEntityType, keepsShareRegister, resultClosingAccounts, usesInk2 } from '@/lib/company/entity-type'
 import { arsredovisningUpplysningarFrom } from './arsredovisning-upplysningar'
 import { confirmedFigureWarnings, gavaOvrigUpplysningWarning, ink2ConfirmedFigures } from './confirmed-figures'
 import { loadInk2Inputs } from './inputs'
 import { companyIdentityFrom } from '@/lib/company/org-number'
+import { readRegisteredFormNotice } from '@/lib/company/registered-form'
 import { sruSubmitterAddressProblem } from '@/lib/reports/sru/submitter-address'
 import { ink2FieldTableWarning, resolveInk2FieldTable } from './field-table'
 import { outsideFileWarnings } from './outside-file'
@@ -328,7 +335,7 @@ export async function generateINK2Declaration(
 
   // The balance sheet reads the closed books, the income statement the
   // pre-closing books. See the module docblock for why the two differ.
-  const [taxAdjustments, closedTrialBalance, preClosingTrialBalance, buildingTax, chartAccounts, inputs, realProperty] =
+  const [taxAdjustments, closedTrialBalance, preClosingTrialBalance, buildingTax, chartAccounts, inputs, realProperty, registeredForm] =
     await Promise.all([
       loadTaxAdjustmentSnapshot(supabase, companyId, fiscalPeriodId, entityType),
       generateTrialBalance(supabase, companyId, fiscalPeriodId, { closingEntry: 'include' }),
@@ -350,6 +357,8 @@ export async function generateINK2Declaration(
       loadInk2Inputs(supabase, companyId, fiscalPeriodId),
       // INK2S 4.17 and 4.18: the deductions on the register's tax plans.
       loadAccumulatedTaxDeductions(supabase, companyId, period as FiscalPeriod),
+      // The register names a form whose return is not INK2 (a handelsbolag set up as an aktiebolag).
+      readRegisteredFormNotice(supabase, companyId, orgNumber, entityType),
     ])
 
   // INK2S 4.7 and 4.8 a/c: each verifikat that books a result on a
@@ -407,6 +416,11 @@ export async function generateINK2Declaration(
   if (gavaWarning) warnings.push(gavaWarning)
   // The warnings that also refuse the SRU file (see INK2Declaration.sruBlockers).
   const sruBlockers: string[] = []
+  const unmappedAccounts: Ink2UnmappedAccount[] = []
+  // The register's form stops the file only where both forms' profiles settle
+  // it; otherwise its text leads the warnings that follow the reasons.
+  if (registeredForm?.stops) sruBlockers.push(registeredForm.text)
+  else if (registeredForm) warnings.unshift(registeredForm.text)
 
   // Collect each account's contribution to its SRU code, keeping the raw
   // balance so a reclassified account can be re-oriented under its new code.
@@ -432,10 +446,28 @@ export async function generateINK2Declaration(
       const classChar = accountNumber.charAt(0)
       if (hasBalance && classChar >= '1' && classChar <= '8') {
         // Only warn for standard BAS range accounts that weren't mapped. The
-        // amount is then on no field, so the form cannot be the books.
-        const unmappedWarning = `Konto ${accountNumber} (${accountNameMap.get(accountNumber) || 'okänt'}) kunde inte mappas till ett SRU-fält. Ange kontots SRU-kod under Kontoplan, eller boka om beloppet till ett BAS-konto med SRU-kod, så kommer beloppet med i deklarationen.`
+        // amount is then on no field, so the form cannot be the books. An
+        // account in a kontogrupp whose field only a BAS range gives is
+        // rebooked (field-choices.ts rebook): a code typed for it would put it
+        // on a field other figures miss.
+        const fieldChoice = ink2rFieldChoice(accountNumber, entityType)
+        const unmappedWarning =
+          `Konto ${accountNumber} (${accountNameMap.get(accountNumber) || 'okänt'}) kunde inte kopplas till ett SRU-fält. ` +
+          (fieldChoice.rebook
+            ? 'Bokför om beloppet till ett BAS-konto med SRU-kod, så kommer beloppet med i deklarationen.'
+            : 'Ange kontots SRU-kod under Kontoplan, eller bokför om beloppet till ett BAS-konto med SRU-kod, så kommer beloppet med i deklarationen.')
         warnings.push(unmappedWarning)
         sruBlockers.push(unmappedWarning)
+        unmappedAccounts.push({
+          accountNumber,
+          accountName: accountNameMap.get(accountNumber) || '',
+          balance: roundOre(
+            classChar <= '2' ? (balanceSheetBalances.get(accountNumber) ?? 0) : (incomeBalances.get(accountNumber) ?? 0),
+          ),
+          inChart: savedSruCodes.has(accountNumber),
+          choices: fieldChoice.choices,
+          suggested: fieldChoice.suggested,
+        })
       }
       continue
     }
@@ -461,7 +493,7 @@ export async function generateINK2Declaration(
 
   // BAS has no field for class 9: only an account the company gave an SRU code is on the form.
   const class9 = class9Warning(
-    closedTrialBalance.rows.filter(
+    preClosingTrialBalance.rows.filter(
       (row) => !findMappingForAccount(row.account_number, savedSruCodes.get(row.account_number)),
     ),
   )
@@ -615,13 +647,7 @@ export async function generateINK2Declaration(
   const lossBroughtForward = hasTaxedShareSale(bookedShareSales, inputs.shareSales)
     ? await loadShareLossBroughtForward(supabase, companyId, period)
     : 0
-  const shares = ink2ShareSales(
-    bookedShareSales,
-    inputs.shareSales,
-    inputs.fieldValues,
-    shareSaleContextFrom(taxAdjustments),
-    lossBroughtForward,
-  )
+  const shares = ink2ShareSales(bookedShareSales, inputs, shareSaleContextFrom(taxAdjustments), lossBroughtForward)
   const shareRutor = shares.rutor
   for (const blocker of shares.blockers) {
     warnings.push(blocker)
@@ -692,6 +718,7 @@ export async function generateINK2Declaration(
       `Medlemsavgifter ${Math.trunc(membershipFees.amount)} kr har tagits upp som ej skattepliktiga (INK2S 4.5c). De administrationskostnader som avgifterna täcker är inte avdragsgilla och ska anges som ytterligare ej avdragsgilla kostnader (INK2S 4.3c) i bokslutets skattemässiga justeringar.`,
     )
   }
+  warnings.push(...typedAndBookedWarnings(adjustmentItems, (period as FiscalPeriod).is_closed))
 
   // 4.14 a empty and no underskottsregister row for the year: say when last
   // year's own declaration in the app ended in an underskott (never entered
@@ -708,6 +735,31 @@ export async function generateINK2Declaration(
   warnings.push(...uppraekning.warnings)
   warnings.push(...buildingTax.warnings)
   warnings.push(...slp.warnings)
+
+  // The avsättning against what the överskott this form declares allows. The
+  // bokslut holds the tax until it is corrected; a year that went past the
+  // step, or came in closed, is told here. Books that can no longer be changed
+  // keep the avsättning, and what is not deducted is added back on 4.3c.
+  // Without a row for every account, the överskott is not the year's yet.
+  const avsattning = Math.trunc(yearsAvsattning(preClosingTrialBalance.rows, Number(fyEnd.slice(0, 4))).deducted)
+  const avsattningCap = exceededAvsattningCap(avsattning, taxableResult + avsattning)
+  if (avsattningCap !== null && unmappedAccounts.length === 0) {
+    let wayOut = ' Saknas en skattemässig justering, fyll i den i bokslutet (Dispositioner). Rätta annars avsättningen där, innan deklarationen och årsredovisningen lämnas in.'
+    if ((period as FiscalPeriod).is_closed) {
+      // The manual 4.3c can be that part already: nothing says which costs it is.
+      const addedBack = Math.trunc(manualNonDeductible?.amount ?? 0)
+      const inOrder = addedBack > 0 && exceededAvsattningCap(avsattning - addedBack, taxableResult + avsattning - addedBack) === null
+      wayOut =
+        (inOrder
+          ? ` Är de ${addedBack} kr som lagts till som ytterligare ej avdragsgilla kostnader (punkt 4.3c) den del av avsättningen som inte får dras av, är avdraget rätt och inget behöver ändras i deklarationen.`
+          : '')
+        + ` Saknas${inOrder ? ' annars' : ''} en skattemässig justering, eller är avsättningen för hög, rätta det i bokslutet (Dispositioner) om räkenskapsåret kan öppnas igen (Inställningar > Bokföring och skatt > Räkenskapsår).`
+        + ` Är årsredovisningen redan undertecknad eller fastställd tar du i stället upp justeringen som saknas, eller ${avsattning - avsattningCap} kr av avsättningen i punkt 4.3c, i deklarationen. ${fileInEtjanstInstead('det beloppet')}`
+    }
+    warnings.push(
+      `Avsättningen till periodiseringsfond är ${avsattning} kr, men högst ${avsattningCap} kr får dras av: ${PFOND_AB_RATE_PCT} av överskottet före avdraget (IL 30 kap. 5 §).${wayOut}`,
+    )
+  }
 
   // The year's bolagsskatt booked on 8910 against the tax on the överskott
   // this form declares, computed the way the bokslut books it. Apart, the
@@ -730,7 +782,7 @@ export async function generateINK2Declaration(
 
   // Add warnings
   if (!(period as FiscalPeriod).is_closed) {
-    warnings.push('Räkenskapsåret är inte stängt; deklarationen kan genereras, men siffrorna kan ändras om fler bokföringar görs.')
+    warnings.push('Räkenskapsåret är inte stängt; deklarationen kan skapas, men siffrorna kan ändras om fler bokföringar görs.')
   } else if (partTransferred === null) {
     const resultLeft = resultLeftWarning(unclosedResult)
     if (resultLeft) warnings.push(resultLeft)
@@ -794,6 +846,20 @@ export async function generateINK2Declaration(
     }
   }
 
+  // The balance sheet as it is filed: the result added above, to follow an
+  // open year by, is not in it.
+  // No warning is not enough: it keeps quiet when neither side is above zero.
+  const tiesAsFiled =
+    partTransferred === null &&
+    !balanceWarning &&
+    agreesInBooks(withOre.totalAssets, withOre.totalEquityLiabilities) &&
+    agreesInBooks(resultNotInEquity, 0)
+  const passedChecks: Ink2Check[] = [
+    ...(tiesAsFiled ? (['balance'] as const) : []),
+    ...(resultClosedIntoEquity && !mismatch && !emptiedWarning ? (['result'] as const) : []),
+    ...(unmappedAccounts.length === 0 && !class9 ? (['accounts'] as const) : []),
+  ]
+
   // INFO.SRU names the submitter's postnummer and postort (both mandatory).
   const addressProblem = sruSubmitterAddressProblem({ postalCode: settings?.postal_code, city: settings?.city })
   if (addressProblem) {
@@ -846,5 +912,7 @@ export async function generateINK2Declaration(
     // The reasons the file is refused come first, as on the NE-bilaga.
     warnings: [...sruBlockers, ...warnings.filter((warning) => !sruBlockers.includes(warning))],
     sruBlockers,
+    unmappedAccounts,
+    passedChecks,
   }
 }

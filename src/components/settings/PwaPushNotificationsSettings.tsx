@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Switch } from '@/components/ui/switch'
 import { SettingsGroup, SettingsRow, SettingsRowEnd } from '@/components/settings/SettingsRows'
 import { useToast } from '@/components/ui/use-toast'
+import { RowFailure } from '@/components/ui/row-failure'
 import {
   fetchPushEventSettings,
   fetchVapidPublicKey,
@@ -51,6 +52,7 @@ export function PwaPushNotificationsSettings() {
   const [saving, setSaving] = useState(false)
   const [testing, setTesting] = useState(false)
   const [events, setEvents] = useState<PushEventSettings | null>(null)
+  const [failure, setFailure] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
@@ -98,6 +100,7 @@ export function PwaPushNotificationsSettings() {
   async function handleSubscribeChange(next: boolean) {
     if (!vapidKey) return
     setSaving(true)
+    setFailure(null)
     const previous = subscribed
     setSubscribed(next)
     try {
@@ -108,14 +111,14 @@ export function PwaPushNotificationsSettings() {
       })
     } catch (error) {
       setSubscribed(previous)
-      // Compare the thrown code here and pass only a translated string to the
-      // toast. A variable that holds error.message is treated as a raw
+      // Compare the thrown code here and pass only a translated string.
+      // A variable that holds error.message is treated as a raw
       // user-facing error even when it is only compared.
       let title = t('pwa_push_save_failed')
       if (error instanceof Error && error.message === 'permission-denied') {
         title = t('pwa_push_permission_denied')
       }
-      toast({ title, variant: 'destructive' })
+      setFailure(title)
     } finally {
       setSaving(false)
     }
@@ -123,19 +126,18 @@ export function PwaPushNotificationsSettings() {
 
   async function handleTestPush() {
     setTesting(true)
+    setFailure(null)
     try {
       const result = await sendTestPush()
       if (result === 'sent') {
         toast({ title: t('pwa_push_test_sent') })
         return
       }
-      toast({
-        title:
-          result === 'no_subscriptions'
-            ? t('pwa_push_test_no_subscription')
-            : t('pwa_push_test_failed'),
-        variant: 'destructive',
-      })
+      setFailure(
+        result === 'no_subscriptions'
+          ? t('pwa_push_test_no_subscription')
+          : t('pwa_push_test_failed'),
+      )
     } finally {
       setTesting(false)
     }
@@ -144,15 +146,16 @@ export function PwaPushNotificationsSettings() {
   async function handleEventChange(key: PushEventSettingKey, next: boolean) {
     if (!events) return
     const previous = events
+    setFailure(null)
     setEvents({ ...events, [key]: next })
     try {
       const ok = await savePushEventSetting(key, next)
       if (ok) return
       setEvents(previous)
-      toast({ title: t('pwa_push_save_failed'), variant: 'destructive' })
+      setFailure(t('pwa_push_save_failed'))
     } catch {
       setEvents(previous)
-      toast({ title: t('pwa_push_save_failed'), variant: 'destructive' })
+      setFailure(t('pwa_push_save_failed'))
     }
   }
 
@@ -194,6 +197,7 @@ export function PwaPushNotificationsSettings() {
             variant="outline"
             onClick={() => void handleTestPush()}
             disabled={!subscribed || saving || testing}
+            loading={testing}
           >
             {testing ? t('pwa_push_test_sending') : t('pwa_push_test')}
           </Button>
@@ -211,6 +215,7 @@ export function PwaPushNotificationsSettings() {
             </SettingsRow>
           ))
         : null}
+      <RowFailure className="px-1">{failure}</RowFailure>
     </SettingsGroup>
   )
 }

@@ -36,6 +36,8 @@ function sre(overrides: Record<string, unknown> = {}) {
     tax_withheld: 8000,
     tax_withheld_override: null,
     avgifter_rate: 0.3142,
+    avgifter_basis: 35000,
+    avgifter_category: 'standard',
     avgifter_amount: 10997,
     avgifter_amount_override: null,
     avgifter_basis_override: null,
@@ -55,6 +57,34 @@ function sre(overrides: Record<string, unknown> = {}) {
 }
 
 describe('buildPayslipData', () => {
+  it('says the avgifter on the semesteravsättning are adjusted away with the avgiftsunderlag', () => {
+    const LABEL = 'Manuell justering: Arbetsgivaravgifter på semesteravsättning'
+    const build = (accrualAvgifter: number, over: Record<string, unknown> = {}) =>
+      buildPayslipData({
+        run,
+        sre: sre({
+          avgifter_amount_override: 0,
+          avgifter_basis_override: 0,
+          override_reason: 'Omfattas av ett annat lands socialförsäkring',
+          vacation_accrual_avgifter: accrualAvgifter,
+          ...over,
+        }),
+        employee,
+        company: { name: 'Bolaget AB', org_number: '5560000000' },
+        audience: EMPLOYER,
+      })
+    const adjusted = build(0)
+    expect(adjusted.employerCost).toMatchObject({ avgifterAmount: 0, vacationAccrualAvgifter: 0, totalEmployerCost: 39200 })
+    expect(adjusted.breakdownSteps).toContainEqual({ label: LABEL, formula: 'Omfattas av ett annat lands socialförsäkring', output: 0 })
+    // A correction of variable pay takes semesteravsättning back: the calculation's step has avgifter on it too.
+    expect(build(0, { vacation_accrual: -240 }).breakdownSteps?.map((step) => step.label)).toContain(LABEL)
+    expect(build(0, { vacation_accrual: 0 }).breakdownSteps?.map((step) => step.label)).not.toContain(LABEL)
+    // Booked before the adjustment reached them: the payslip shows what was booked.
+    const booked = build(1319.74)
+    expect(booked.employerCost?.vacationAccrualAvgifter).toBe(1319.74)
+    expect(booked.breakdownSteps?.map((step) => step.label)).not.toContain(LABEL)
+  })
+
   it('assembles the payslip without overrides', () => {
     const data = buildPayslipData({ run, sre: sre(), employee, company: { name: 'Bolaget AB', org_number: '5560000000' }, audience: EMPLOYER })
 
@@ -122,8 +152,8 @@ describe('buildPayslipData', () => {
     // print it anyway.
     const data = buildPayslipData({
       run,
-      sre: sre({ avgifter_amount: 0, avgifter_amount_override: 5000, override_reason: 'fel' }),
-      employee: { ...employee, f_skatt_status: 'f_skatt' },
+      sre: sre({ avgifter_basis: 0, avgifter_category: 'exempt', avgifter_amount: 0, avgifter_amount_override: 5000, override_reason: 'fel' }),
+      employee,
       company: { name: 'Bolaget AB', org_number: '5560000000' },
       audience: EMPLOYER,
     })

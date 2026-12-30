@@ -55,10 +55,13 @@ import { isBookkeepingError } from '@/lib/bookkeeping/errors'
 import {
   issuable,
   issueAndBookInvoice,
+  issueStandingRefusal,
   lacksMomsRuta,
   type IssuableInvoice,
   type IssuePartialFailure,
 } from '@/lib/invoices/issue-and-book-invoice'
+import { refreshDraftRate } from '@/lib/invoices/refresh-draft-rate'
+import { registrationIssueRefusal } from '@/lib/invoices/registration-issue'
 import { snapshotInvoicePayee } from '@/lib/invoices/invoice-payee'
 import { invoicePartiesVerdict, simplifiedInvoiceWarning } from '@/lib/invoices/invoice-parties'
 import { paidAtIssueBlockReason } from '@/lib/invoices/paid-at-issue'
@@ -69,7 +72,7 @@ import type { CompanySettings, Invoice } from '@/types'
 // drops user_id, company_id (internal scoping). The commit books from the
 // full row (issueAndBookInvoice), never from this projection.
 const INVOICE_MARK_SENT_RESPONSE_COLUMNS =
-  'id, invoice_number, customer_id, invoice_date, due_date, delivery_date, status, currency, exchange_rate, exchange_rate_date, subtotal, subtotal_sek, vat_amount, vat_amount_sek, total, total_sek, vat_treatment, vat_rate, moms_ruta, vat_treatment_override, delivery_country, your_reference, our_reference, notes, reverse_charge_text, credited_invoice_id, document_type, converted_from_id, paid_at, paid_amount, remaining_amount, default_dimensions, payment_cash_account_id, payment_details, created_at, updated_at'
+  'id, invoice_number, customer_id, invoice_date, due_date, delivery_date, status, currency, exchange_rate, exchange_rate_date, subtotal, subtotal_sek, vat_amount, vat_amount_sek, total, total_sek, vat_treatment, vat_rate, moms_ruta, vat_treatment_override, delivery_country, vat_registration_id, seller_vat_number, your_reference, our_reference, notes, reverse_charge_text, credited_invoice_id, document_type, converted_from_id, paid_at, paid_amount, remaining_amount, default_dimensions, payment_cash_account_id, payment_details, created_at, updated_at'
 
 const InvoiceMarkSentResponse = z.object({
   id: z.string().uuid(),
@@ -81,8 +84,9 @@ const InvoiceMarkSentResponse = z.object({
   // Present only when the invoice was issued (and, when it books at issue,
   // its verifikat posted) but a follow-up step failed: the PDF archive
   // (PDF_ARCHIVE_FAILED), an accrual schedule (ACCRUAL_SCHEDULES_NOT_CREATED)
-  // or the delivery history (DELIVERY_HISTORY_NOT_RECORDED); or when it went
-  // out as a förenklad faktura without the buyer's address
+  // or the delivery history (DELIVERY_HISTORY_NOT_RECORDED); when it lost the
+  // payment link of an earlier try (PAYMENT_LINK_FAILED, as on :send); or when
+  // it went out as a förenklad faktura without the buyer's address
   // (BUYER_ADDRESS_MISSING).
   warnings: z
     .array(z.object({ code: z.string(), message: z.string() }))
@@ -94,6 +98,7 @@ const PARTIAL_FAILURE_WARNING_CODES: Record<string, string> = {
   pdf_archive: 'PDF_ARCHIVE_FAILED',
   accrual_schedules: 'ACCRUAL_SCHEDULES_NOT_CREATED',
   delivery_history: 'DELIVERY_HISTORY_NOT_RECORDED',
+  payment_link: 'PAYMENT_LINK_FAILED',
 }
 
 registerEndpoint({
@@ -102,7 +107,7 @@ registerEndpoint({
   path: '/api/v1/companies/:companyId/invoices/:id/mark-sent',
   summary: 'Transition a draft invoice to sent (without emailing).',
   description:
-    'Marks a draft invoice as sent: for invoices delivered outside Accounted (an external e-invoice provider, postal, manual email). Not needed after a successful Peppol send (POST /invoices/{id}/send-peppol, gnubok_send_invoice_peppol or the dashboard): that flow issues the invoice itself. If a Peppol send reports that the invoice was sent but could not be marked as sent (issuance.ok=false with warning PEPPOL_SENT_NOT_ISSUED, invoice still in draft), :mark-sent is the documented recovery and completes the issuance; a number already allocated is reused, never consumed twice. Peppol sending needs a per-company access grant (POST /peppol/access-request, or Inställningar > Kopplingar > E-faktura via Peppol (Settings > Connections > E-invoicing via Peppol) in the dashboard; check an invoice with GET /invoices/{id}/peppol): senders whose org number is not a personnummer (every legal form except enskild firma), standard invoices only, Swedish org-number buyers whose org number is not a personnummer, SEK with taxable Swedish VAT at 6/12/25 % only, no ROT/RUT deductions. Allocates the F-series invoice_number atomically (ML 17 kap 24§ p.2). When the invoice books at issue (faktureringsmetoden without defer_invoice_booking; under kontantmetoden only a sale to a business in another EU country, vat_treatment reverse_charge, which the VAT return and the EC Sales List report for the period of the invoice, ML 7 kap. 29-30 §§), also posts the invoice journal entry (Debit AR 1510 / Credit revenue + output VAT); under defer_invoice_booking the invoice is marked sent without a verifikat and is booked afterwards with POST /invoices/{id}/book. With body paid_at_issue: { account_number } (a 19xx kassa, bank or Swish account; 1686 when a card acquirer or payment provider such as Klarna owes the money until its payout; or an account a webshop store books a payment method to) the invoice is issued already paid, a kontantfaktura: one verifikat on the invoice date, Debit that account / Credit revenue + output VAT, no 1510 leg, in either accounting method, and status ends paid (no :mark-paid afterwards). Emits invoice.sent. Idempotent and dry-runnable. The companion :send action (PR-B-2b-3) adds PDF rendering and email delivery on top of this same flow.',
+    'Marks a draft invoice as sent: for invoices delivered outside Accounted (an external e-invoice provider, postal, manual email). Not needed after a successful Peppol send (POST /invoices/{id}/send-peppol, gnubok_send_invoice_peppol or the dashboard): that flow issues the invoice itself. If a Peppol send reports that the invoice was sent but could not be marked as sent (issuance.ok=false with warning PEPPOL_SENT_NOT_ISSUED, invoice still in draft), :mark-sent is the documented recovery and completes the issuance; a number already allocated is reused, never consumed twice. Peppol sending needs a per-company access grant (POST /peppol/access-request, or Inställningar > Källor > E-faktura via Peppol (Settings > Sources > E-invoicing via Peppol) in the dashboard; check an invoice with GET /invoices/{id}/peppol): senders whose org number is not a personnummer (every legal form except enskild firma), standard invoices only, Swedish org-number buyers whose org number is not a personnummer, SEK with taxable Swedish VAT at 6/12/25 % only, no ROT/RUT deductions. Allocates the F-series invoice_number atomically (ML 17 kap 24§ p.2). When the invoice books at issue (faktureringsmetoden without defer_invoice_booking; under kontantmetoden only a sale to a business in another EU country, vat_treatment reverse_charge, which the VAT return and the EC Sales List report for the period of the invoice, ML 7 kap. 29-30 §§), also posts the invoice journal entry (Debit AR 1510 / Credit revenue + output VAT); under defer_invoice_booking the invoice is marked sent without a verifikat and is booked afterwards with POST /invoices/{id}/book. With body paid_at_issue: { account_number } (a 19xx kassa, bank or Swish account; 1686 when a card acquirer or payment provider such as Klarna owes the money until its payout; or an account a webshop store books a payment method to) the invoice is issued already paid, a kontantfaktura: one verifikat on the invoice date, Debit that account / Credit revenue + output VAT, no 1510 leg, in either accounting method, and status ends paid (no :mark-paid afterwards). Emits invoice.sent. Idempotent and dry-runnable. The companion :send action (PR-B-2b-3) adds PDF rendering and email delivery on top of this same flow.',
   useWhen:
     'You delivered the invoice through a channel other than Accounted\'s email or Peppol send (an external e-invoice provider, postal, your own SMTP) and need to record it as sent so the F-series number is allocated and the journal entry is posted; or a Peppol send was accepted by the network but reported that the invoice could not be marked as sent. With paid_at_issue: the customer paid when the invoice was issued (Swish, card, cash at the counter) and the invoice is also the receipt.',
   doNotUseFor:
@@ -110,12 +115,14 @@ registerEndpoint({
   pitfalls: [
     'Only invoices in `status=draft` can be marked sent. Other states return 409 INVOICE_UPDATE_NOT_DRAFT (re-used; the action is structurally an update).',
     'Allocation is atomic. If a concurrent transition beats the agent\'s request to the same draft, the runner-up gets 409 INVOICE_UPDATE_NOT_DRAFT and no number is consumed.',
+    'A draft that is changed while it is being issued is refused with 409 INVOICE_CHANGED_DURING_ISSUE: nothing is booked and it stays a draft. Read it again, then retry with a new Idempotency-Key. A PATCH in that moment of nothing but the references, notes, delivery_address or qr_mode is not refused.',
     'A delivery note (document_type=delivery_note) keeps its own D-series number: mark-sent books nothing and takes no F-number. It is never emailed, so this is its only way to sent.',
     'A momsfri sale (a company outside the VAT register, vat_treatment=exempt, vat_amount=0) states no moms_ruta. Any other invoice without one, an imported draft, returns 400 VALIDATION_ERROR (details.field moms_ruta): send its items again with PATCH /invoices/{id}, or re-create it.',
     'A faktura states the seller\'s and the buyer\'s name and address (ML 17 kap 24 §) on a sale to a business or another legal person, and to a private person only for construction work (a ROT or grön teknik line). A domestic sale without VAT from a VAT-registered company is an exempt supply that needs no invoice (ML 17 kap 12 §) and is not asked either. A förenklad faktura may leave them out (ML 17 kap 26-28 §§): at most 4 000 kr including VAT, or any amount from a seller outside the VAT register, but never where the buyer in another EU country pays the VAT (reverse charge, or an EU business buying from a seller outside the VAT register). Otherwise a missing company name or address (company settings) returns 400 INVOICE_SEND_SELLER_ADDRESS_MISSING and a missing customer name or address (a street plus a postal code or town, or a postal code and town) 400 INVOICE_SEND_BUYER_ADDRESS_MISSING, both before a number is allocated. A förenklad faktura without them is issued with warning SELLER_ADDRESS_MISSING or BUYER_ADDRESS_MISSING, but it must still identify the seller (its name, organisationsnummer or VAT number): without any of them it returns 400 INVOICE_SEND_SELLER_ADDRESS_MISSING.',
+    'An invoice in a foreign currency states its Swedish VAT in SEK too (ML 17 kap 29 §). A draft that holds no exchange rate and none can be read returns 503 INVOICE_SEND_RATE_MISSING before a number is allocated, and stays a draft. When Riksbanken does not answer, retry shortly. A delivery or invoice date more than seven days ahead has no rate until at most seven days remain: wait, or change the date.',
     'Idempotency-Key is mandatory. A retried mark-sent with the same key replays the cached response.',
-    'Fails closed: when the invoice\'s verifikat cannot be posted (no open or a locked period, a required dimension, an account outside the chart) the invoice stays a draft, keeps any number already allocated, and the request fails with the engine\'s code or 500 INVOICE_MARK_SENT_BOOK_FAILED (details.reason in Swedish). Two exceptions: 409 INVOICE_MARK_SENT_BOOKING_UNREAD, the booking failed and the books could not be read, so the invoice stays sent; book it with POST /invoices/{id}/book, which links the verifikat if it was posted (a paid_at_issue one with :mark-paid). And 409 VOUCHER_POSTED_NOT_LINKED, the books already hold a verifikat for it that the invoice does not name (details.journal_entry_id): nothing more is booked, link or reverse that verifikat first. An invoice date in the fiscal year right after the latest one, at most three months ahead, creates that year with the booking, unless the latest is the company\'s first, is shorter than twelve months and can be extended. Any other date that no fiscal year covers is 400 INVOICE_BOOK_NO_FISCAL_PERIOD (details.invoiceDate): create the fiscal year (POST /fiscal-periods), extend the first one (PATCH /fiscal-periods/{id}) or change the invoice date. A date in a closed year is PERIOD_LOCKED (details.reason period_is_closed, details.invoice_date). Fix the cause and retry with a new Idempotency-Key (a 4xx is cached under the old one).',
-    'paid_at_issue is only for a plain faktura: a proforma or quote (details.reason not_invoice), a självfaktura (self_billed) or an invoice with periodised lines (periodisering) returns 400 INVOICE_PAID_AT_ISSUE_NOT_ALLOWED before anything changes; issue it without paid_at_issue and record the payment with :mark-paid. account_number must be a 19xx account, 1686, or an account a webshop store books a payment method to (400 INVOICE_PAID_AT_ISSUE_ACCOUNT_NOT_ALLOWED otherwise, details.provider_accounts lists the store accounts), and exist in the chart. It always settles the full amount on the invoice date: for a partial or later payment, issue without it and use :mark-paid.',
+    'Fails closed: when the invoice\'s verifikat cannot be posted (no open or a locked period, a required dimension, an account outside the chart) the invoice stays a draft, keeps any number already allocated, and the request fails with the engine\'s code or 500 INVOICE_MARK_SENT_BOOK_FAILED (details.reason in Swedish). Two exceptions: 409 INVOICE_MARK_SENT_BOOKING_UNREAD, the booking failed and the books could not be read, so the invoice stays sent; book it with POST /invoices/{id}/book, which links the verifikat if it was posted (a paid_at_issue one with :mark-paid). And 409 VOUCHER_POSTED_NOT_LINKED, the books already hold a verifikat for it that the invoice does not name (details.journal_entry_id): nothing more is booked, the dry run answers it too, link or reverse that verifikat first. An invoice date in the fiscal year right after the latest one, at most three months ahead, creates that year with the booking, unless the latest is the company\'s first, is shorter than twelve months and can be extended. Any other date that no fiscal year covers is 400 INVOICE_BOOK_NO_FISCAL_PERIOD (details.invoiceDate): create the fiscal year (POST /fiscal-periods), extend the first one (PATCH /fiscal-periods/{id}) or change the invoice date. A date in a closed year is PERIOD_LOCKED (details.reason period_is_closed, details.invoice_date). Fix the cause and retry with a new Idempotency-Key (a 4xx is cached under the old one).',
+    'paid_at_issue is only for a plain faktura: a proforma or quote (details.reason not_invoice), a självfaktura (self_billed) or an invoice with periodised lines (periodisering) returns 400 INVOICE_PAID_AT_ISSUE_NOT_ALLOWED before anything changes; issue it without paid_at_issue and record the payment with :mark-paid. account_number must be a 19xx account, 1686, or an account a webshop store books a payment method to (400 INVOICE_PAID_AT_ISSUE_ACCOUNT_NOT_ALLOWED otherwise, details.provider_accounts lists the store accounts), and exist in the chart. It always settles the invoice in full on the invoice date, at the "Att betala" it prints, öresavrundning on 3740 included. The exact total is booked when account 3740 is inactive, though the invoice then still prints whole kronor, and when rounding would leave nothing to pay (0.40). For a partial or later payment, issue without it and use :mark-paid.',
     'A key whose membership in the company has the Invoicing role (invoicer) cannot issue an invoice paid: paid_at_issue returns 403 FORBIDDEN (details.code INVOICER_PAID_AT_ISSUE_NOT_ALLOWED) before the invoice is read, as in the dashboard. Issue it without paid_at_issue.',
   ],
   example: {
@@ -198,7 +205,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     const { data: invoice, error: fetchErr } = await ctx.supabase
       .from('invoices')
       .select(
-        `${INVOICE_MARK_SENT_RESPONSE_COLUMNS}, is_self_billed, customer:customers(id, name, customer_type, country, address_line1, address_line2, postal_code, city, address_state), items:invoice_items(id, sort_order, description, quantity, unit, unit_price, line_total, vat_rate, vat_amount, revenue_account, dimensions, accrual_period_start, accrual_period_end, deduction_type, line_type)`,
+        `${INVOICE_MARK_SENT_RESPONSE_COLUMNS}, is_self_billed, customer:customers(id, name, customer_type, country, address_line1, address_line2, postal_code, city, address_state), items:invoice_items(id, sort_order, description, quantity, unit, unit_price, line_total, vat_rate, vat_amount, revenue_account, vat_account, dimensions, accrual_period_start, accrual_period_end, deduction_type, line_type)`,
       )
       .eq('company_id', ctx.companyId!)
       .eq('id', invoiceId)
@@ -285,7 +292,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
 
     if (ctx.dryRun) {
       // The guards the commit runs before it takes a number, in its order
-      // (issueAndBookInvoice), without persisting the payee snapshot.
+      // (issueAndBookInvoice), without persisting the rate or the payee snapshot.
       if (paidAtIssue) {
         const reason = paidAtIssueBlockReason(typed)
         if (reason) {
@@ -302,6 +309,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
           })
         }
       }
+      await refreshDraftRate(ctx.supabase, ctx.companyId!, typed, { persist: false, alreadyDelivered: true })
       const payeeSnapshot = await snapshotInvoicePayee(ctx.supabase, ctx.companyId!, typed, { persist: false })
       if (!payeeSnapshot.ok) {
         return v1ErrorResponseFromCode(payeeSnapshot.code, ctx.log, {
@@ -310,11 +318,20 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
         })
       }
       typed.payment_details = payeeSnapshot.payee
-      const refused = issuable(typed, companySettings)
+      const refused =
+        issuable(typed, companySettings) ?? (await registrationIssueRefusal(ctx.supabase, ctx.companyId!, typed))
       if (refused) {
         return v1ErrorResponseFromCode(refused.code, ctx.log, {
           requestId: ctx.requestId,
           details: refused.details,
+        })
+      }
+      // A verifikat already posted for it refuses the commit, so the preview too.
+      const standing = await issueStandingRefusal(ctx.supabase, ctx.companyId!, typed, companySettings, !!paidAtIssue, ctx.log)
+      if (standing) {
+        return v1ErrorResponseFromCode(standing.code, ctx.log, {
+          requestId: ctx.requestId,
+          ...(standing.details ? { details: standing.details } : {}),
         })
       }
       // Preview the post-send state. invoice_number can't be predicted
@@ -367,6 +384,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       // plain faktura, as on the dashboard; a refused payment answers below
       // with settleInvoicePayment's own code.
       paidAtIssue: paidAtIssue ? { settlementAccountNumber: paidAtIssue.account_number } : null,
+      alreadyDelivered: true,
     })
     if (!issued.ok) {
       switch (issued.errorCode) {

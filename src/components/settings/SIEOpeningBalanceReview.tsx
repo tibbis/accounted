@@ -4,7 +4,7 @@ import { useState } from 'react'
 import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogFailure, DialogHeader, DialogTitle, DialogConsequence } from '@/components/ui/dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
 import { useToast } from '@/components/ui/use-toast'
@@ -22,6 +22,8 @@ interface FileOpeningBalance {
   total_credit: number
   /** The year before holds bokföring again: the IB follows it (PH 193). */
   previous_year_booked?: boolean
+  /** The verifikat that already books a part of the file's IB: `lines` is the rest. */
+  booked_difference?: { voucher: string; date: string } | null
 }
 
 /**
@@ -126,6 +128,9 @@ export function SIEOpeningBalanceReview({ period, canManage }: { period: FiscalP
         </div>}
         {derived && file && <div className="space-y-3">
           <p className="text-sm text-muted-foreground">{t('ib_review_file_intro', { filename: file.filename ?? '' })}</p>
+          {file.booked_difference && <p className="text-sm">
+            {t('ib_review_file_difference', { voucher: file.booked_difference.voucher, date: formatDate(file.booked_difference.date) })}
+          </p>}
           <div className="max-h-64 overflow-y-auto">
             <Table>
               <TableHeader>
@@ -166,10 +171,14 @@ export function SIEOpeningBalanceReview({ period, canManage }: { period: FiscalP
           </Button>
         </div>
         <p className="text-sm text-muted-foreground">{derived || previousYearBooked ? t('ib_review_confirm_help_derived') : t('ib_review_confirm_help')}</p>
-        {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         <DialogFooter>
-          <Button variant="outline" disabled={busy} onClick={() => setOpen(false)}>{t('fy_confirm_cancel')}</Button>
-          {canManage && <Button variant={canBook ? 'outline' : 'default'} disabled={busy} onClick={acknowledge}>
+          {error ? (
+            <DialogFailure>{error}</DialogFailure>
+          ) : (
+            <DialogConsequence>{t(canBook ? 'ib_review_book_consequence' : 'ib_review_confirm_consequence')}</DialogConsequence>
+          )}
+          <Button variant="ghost" disabled={busy} onClick={() => setOpen(false)}>{t('fy_confirm_cancel')}</Button>
+          {canManage && <Button loading={saving} variant={canBook ? 'outline' : 'default'} disabled={busy} onClick={acknowledge}>
             {saving ? t('ib_review_saving') : t('ib_review_confirm')}
           </Button>}
           {canBook && <Button loading={booking} disabled={saving} onClick={book}>{t('ib_review_book')}</Button>}

@@ -20,13 +20,18 @@ describe('fixable refusals', () => {
     // Another SIE import in the way: the job RPC rolled back, the proposal
     // waits, and the link opens the import history.
     expect(fixableRefusalFor('import_sie', 'SIE_IMPORT_UNFINISHED')?.fixHref).toBe('/import?history=sie')
+    // A storno in the year the import holds: its draft is refused, and a
+    // later step's refusal cancels the storno first. A correction posts two
+    // verifikat, so it is not kept.
+    expect(fixableRefusalFor('reverse_entry', 'SIE_IMPORT_UNFINISHED')?.fixHref).toBe('/import?history=sie')
+    expect(fixableRefusalFor('correct_entry', 'SIE_IMPORT_UNFINISHED')).toBeNull()
     expect(fixableRefusalFor('create_voucher', 'SIE_IMPORT_UNFINISHED')).toBeNull()
     // Locked books: refused before the file is archived or a job is queued.
     expect(fixableRefusalFor('import_sie', 'SIE_IMPORT_PERIOD_LOCKED')?.fixHref).toBe('/settings/bookkeeping')
     // A staged bank row on a turned-off invoice payee: refused before the
     // account or the row is written, and an owner or admin turns it on in the
     // bookkeeping settings.
-    expect(fixableRefusalFor('create_transaction', 'CASH_ACCOUNT_DISABLED_PAYEE')?.fixHref).toBe('/settings/bookkeeping')
+    expect(fixableRefusalFor('create_transaction', 'CASH_ACCOUNT_DISABLED_PAYEE')?.fixHref).toBe('/accounts')
     expect(fixableRefusalFor('categorize_transaction', 'CASH_ACCOUNT_DISABLED_PAYEE')).toBeNull()
     // A salary booking whose payment date no fiscal year covers: refused
     // before the run's status moves, and the year is created under

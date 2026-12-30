@@ -3,16 +3,21 @@ import type { EmailService, SendEmailOptions, SendEmailResult } from '@/lib/emai
 import { sendOutcome } from '@/lib/email/send-outcome'
 import { getSenderForCompany } from '@/lib/email/brand-sender'
 import { deleteDocument, uploadDocument } from '@/lib/core/documents/document-service'
+import { downloadFileName } from '@/lib/documents/upload-types'
+import { dbError } from '@/lib/errors/db-error'
 import { createServiceClient } from '@/lib/supabase/server'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
+import { createLogger } from '@/lib/logger'
 import type { InvoiceDelivery } from '@/types'
 import { claimFreeEmails, releaseFreeEmails } from '@/lib/usage/free-email'
+
+const log = createLogger('invoices/deliveries')
 
 const PDF_CONTENT_TYPE = 'application/pdf'
 
 export class InvoiceDeliverySnapshotError extends Error {
-  constructor(message: string) {
-    super(message)
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
     this.name = 'InvoiceDeliverySnapshotError'
   }
 }
@@ -38,7 +43,7 @@ export interface TrackedInvoiceEmailInput {
   pdfBuffer: Buffer
   /**
    * The invoice's own attachments (lib/invoices/invoice-attachments.ts),
-   * emailed after the PDF in this order with their original file names.
+   * emailed after the PDF in this order, each named as it leaves (downloadFileName).
    */
   extraAttachments?: NonNullable<SendEmailOptions['attachments']>
   /**
@@ -61,8 +66,13 @@ function addresses(value?: string | string[]): string[] {
 }
 
 /**
- * Persist a reusable delivery attempt before allocating an invoice number.
- * The unique preparing row is also the concurrency lock for one invoice send.
+ * The first step of every email send, before a number is allocated: who sends
+ * is checked, and the delivery gets its id. For a draft invoice nothing is
+ * written: the change from draft to sent decides which of two senders emails
+ * it, so a send that is refused keeps nobody out. An issued document can be
+ * emailed again without such a change, and a credit note by this same send, so
+ * there the id is a row that holds other senders out until the email is
+ * captured, or for 15 minutes.
  * The stateless service-role client is only transport for the service-only RPC:
  * the RPC re-authorizes userId as a writable member of companyId and scopes the
  * invoice row to the same company before it can write anything.
@@ -84,6 +94,33 @@ export async function reserveInvoiceDelivery(args: {
   throw new InvoiceDeliverySnapshotError(
     `Failed to reserve invoice delivery: ${error?.message || 'unknown error'}`,
   )
+}
+
+/**
+ * Gives back the reservation of a send that ends before its email left, so a
+ * colleague need not wait out its 15 minutes. Safe on any way out: once the
+ * email is captured there is nothing left to release, and capture comes before
+ * the email is handed to the provider. Never throws: a reservation that stays
+ * ends by itself.
+ */
+export async function releaseInvoiceDelivery(args: {
+  companyId: string
+  userId: string
+  deliveryId: string
+}): Promise<void> {
+  try {
+    const { error } = await createServiceClient().rpc('release_invoice_delivery', {
+      p_company_id: args.companyId,
+      p_delivery_id: args.deliveryId,
+      p_actor_user_id: args.userId,
+    })
+    if (error) throw error
+  } catch (err) {
+    log.warn('failed to release the invoice delivery reservation', err as Error, {
+      companyId: args.companyId,
+      deliveryId: args.deliveryId,
+    })
+  }
 }
 
 export async function sendTrackedInvoiceEmail(
@@ -128,8 +165,8 @@ export async function sendTrackedInvoiceEmail(
         { upload_source: 'system' },
       )
 
-  // These service-only RPCs re-authorize userId against companyId and bind
-  // every transition to the reserved invoice, so no caller-supplied tenant or
+  // These service-only RPCs re-authorize userId against companyId and write
+  // only deliveries of that company's invoices, so no caller-supplied tenant or
   // actor identifier is trusted merely because this client bypasses RLS.
   const deliveryWriter = createServiceClient()
   const { data: capturedDeliveryId, error: deliveryError } = await deliveryWriter.rpc(
@@ -194,7 +231,7 @@ export async function sendTrackedInvoiceEmail(
         content: pdfBuffer,
         contentType: PDF_CONTENT_TYPE,
       },
-      ...extraAttachments,
+      ...extraAttachments.map((file) => ({ ...file, filename: downloadFileName(file.filename, file.contentType) })),
     ],
   }
   // The email's place in the month's free emails, claimed just before the
@@ -338,6 +375,8 @@ export async function recordImportedInvoiceDelivery(args: {
   if (error) {
     throw new InvoiceDeliverySnapshotError(
       `Failed to persist imported invoice delivery: ${error.message || 'unknown error'}`,
+      // The import tells a database that is away from one that refuses (isOutage).
+      { cause: dbError(error, null) },
     )
   }
 
@@ -361,4 +400,24 @@ export async function fetchInvoicesWithImportedCopy(companyId: string): Promise<
       .range(from, to),
   )
   return new Set(rows.map((row) => row.invoice_id))
+}
+
+/**
+ * How many of a provider's imported originals are on their invoice only:
+ * archived, but on no verifikat, since none could be singled out for them. The
+ * underlag run counts such a copy among the files it brought, so whoever says
+ * how many are on their verifikat takes these away. Read from the documents,
+ * so it holds for a run that found the copies in place, and for one stored
+ * before anyone asked. Service client for the reason above.
+ */
+export async function countImportedCopiesOnInvoiceOnly(companyId: string, provider: string): Promise<number> {
+  const { count, error } = await createServiceClient()
+    .from('invoice_deliveries')
+    .select('id, document_attachments!inner(journal_entry_id)', { count: 'exact', head: true })
+    .eq('company_id', companyId)
+    .eq('channel', 'import')
+    .eq('provider', provider)
+    .is('document_attachments.journal_entry_id', null)
+  if (error) throw dbError(error, null)
+  return count ?? 0
 }

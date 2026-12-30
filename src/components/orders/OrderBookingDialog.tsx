@@ -9,6 +9,7 @@ import {
   DialogDescription,
   DialogHeader,
   DialogTitle,
+  DialogFooter,
 } from '@/components/ui/dialog'
 import { AttnLine } from '@/components/ui/attn-line'
 import { Button } from '@/components/ui/button'
@@ -25,6 +26,7 @@ import {
   resolvePaymentAccount,
 } from '@/lib/webshop-orders/booking-lines'
 import { saveRememberedPaymentAccount } from '@/lib/webshop-orders/payment-method-map'
+import { derivationFingerprint } from '@/lib/webshop-orders/derivation-fingerprint'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import { formatCurrency, formatDate } from '@/lib/utils'
 import { getCountryName } from '@/lib/vat/country-codes'
@@ -116,6 +118,9 @@ export default function OrderBookingDialog({
     }
   }, [order, storeSettings, paymentAccount, fxUnresolved, accountValid])
   const initialLines = prefill?.lines ?? null
+  // Which order the lines were made from: a store sync may change it while
+  // the dialog is open, and the route then refuses them.
+  const madeFrom = useMemo(() => ({ order_fingerprint: derivationFingerprint(order) }), [order])
 
   const methodLabel = order.payment_method_title || order.payment_method || ''
 
@@ -200,16 +205,16 @@ export default function OrderBookingDialog({
               {t('underlag_attach_by_hand')}{' '}
               <Link
                 href={`/bookkeeping/${underlagMissingEntryId}`}
-                className="underline decoration-foreground/25 underline-offset-4 hover:text-foreground"
+                className="underline decoration-foreground/25 underline-offset-[3px] hover:text-foreground"
               >
                 {t('action_open_entry')}
               </Link>
             </p>
-            <div className="flex justify-end">
-              <Button variant="outline" onClick={() => handleOpenChange(false)}>
+            <DialogFooter>
+              <Button onClick={() => handleOpenChange(false)}>
                 {t('close')}
               </Button>
-            </div>
+            </DialogFooter>
           </div>
         ) : fxUnresolved ? (
           <p className="text-sm text-muted-foreground">{t('fx_unresolved')}</p>
@@ -254,7 +259,7 @@ export default function OrderBookingDialog({
                 href={`/api/webshop-orders/${order.id}/underlag`}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="underline decoration-foreground/25 underline-offset-4 hover:text-foreground"
+                className="underline decoration-foreground/25 underline-offset-[3px] hover:text-foreground"
               >
                 {t('underlag_preview')}
               </a>
@@ -314,6 +319,7 @@ export default function OrderBookingDialog({
                 sourceType="webshop_order"
                 sourceId={order.id}
                 submitUrl={`/api/webshop-orders/${order.id}/book`}
+                extraBody={madeFrom}
                 onEntryCreated={(entryId, booked) => {
                   if (remember) void persistMapping()
                   if (booked.underlag_archived === false) {

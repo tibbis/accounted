@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { orderBuyerVatNumber, orderEuGoodsDestination, orderInvoiceDeliveryCountry } from '../invoice-buyer-vat'
+import { orderBuyerVatNumber, orderEuGoodsDestination, orderInvoiceDeliveryCountry, orderVatNumberForCard } from '../invoice-buyer-vat'
 import { EU_GOODS_SUPPLY_NOTICE, resolveInvoiceVatRules } from '@/lib/invoices/vat-rules'
 import { getRevenueAccount } from '@/lib/bookkeeping/invoice-accounts'
 import type { WebshopOrder } from '@/types'
@@ -75,6 +75,27 @@ describe('orderBuyerVatNumber', () => {
   })
 })
 
+describe('orderVatNumberForCard', () => {
+  const order = (overrides: Partial<OrderFields> = {}) => ({
+    ...wooOrder(overrides), customer_company: 'Beispiel GmbH' as string | null, customer_address_country: 'DE' as string | null,
+  })
+
+  it("is the checkout's number for a company in the number's country, by the card or by the order", () => {
+    expect(orderVatNumberForCard(order())).toBe('DE123456789')
+    expect(orderVatNumberForCard(order(), 'DE')).toBe('DE123456789')
+    expect(orderVatNumberForCard(order(), 'AT')).toBeNull()
+    expect(orderVatNumberForCard({ ...order(), customer_address_country: 'AT' })).toBeNull()
+  })
+
+  it('is null without a company on the order, for goods that stay in Sweden, when nothing ships, and where the store charged Swedish VAT', () => {
+    expect(orderVatNumberForCard({ ...order(), customer_company: ' ' })).toBeNull()
+    expect(orderVatNumberForCard(order({ ...swedishVat, customer_country: 'SE' }))).toBeNull()
+    expect(orderVatNumberForCard({ ...order(), ships_nothing: true })).toBeNull()
+    expect(orderVatNumberForCard(order(swedishVat))).toBeNull()
+    expect(orderVatNumberForCard(order({ customer_vat_number: null }))).toBeNull()
+  })
+})
+
 describe('orderInvoiceDeliveryCountry', () => {
   const card = {
     customer_type: 'eu_business' as const,
@@ -130,6 +151,7 @@ describe('the draft for a VIES-confirmed EU business, with the real invoice rule
     const resolved = resolveInvoiceVatRules(customer, {
       vat_treatment: null,
       delivery_country: orderInvoiceDeliveryCountry(wooOrder(), customer),
+      vat_registration_id: null,
     })
     expect(resolved.ok).toBe(true)
     if (!resolved.ok) return
@@ -142,6 +164,7 @@ describe('the draft for a VIES-confirmed EU business, with the real invoice rule
     const resolved = resolveInvoiceVatRules(customer, {
       vat_treatment: null,
       delivery_country: orderInvoiceDeliveryCountry(wooOrder({ ...swedishVat, customer_country: 'SE' }), customer),
+      vat_registration_id: null,
     })
     expect(resolved.ok).toBe(true)
     if (!resolved.ok) return
@@ -166,6 +189,7 @@ describe('the draft for a VIES-confirmed EU business, with the real invoice rule
     const resolved = resolveInvoiceVatRules(customer, {
       vat_treatment: null,
       delivery_country: orderInvoiceDeliveryCountry(serviceOrder, customer),
+      vat_registration_id: null,
     })
     expect(resolved.ok).toBe(true)
     if (!resolved.ok) return

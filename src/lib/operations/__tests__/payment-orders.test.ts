@@ -278,6 +278,37 @@ describe('payment-orders.get', () => {
     expect(String(db.findCall('payment_orders', 'select')?.[0])).toContain('signing:payment_order_batches!fk_payment_orders_batch(status)')
     expect(found.data).toMatchObject({ status: 'awaiting_signature', provider_status: 'RCVD', bank_confirming: true })
   })
+
+  it('says who cancelled the order and how its latest BankID ended unsigned, so CANC is not read as the bank\'s doing', async () => {
+    db.setTable('payment_orders', { data: orderRow(ORDER_A, { status: 'cancelled', provider_status: 'CANC', cancelled_at: '2026-10-14T14:56:00Z' }) })
+    // The order's own events, then its signing's: answered by which column the read filters on.
+    db.setTable('payment_order_events', (chain) =>
+      chain.some((c) => c.method === 'in' && c.args[0] === 'batch_id')
+        ? { data: [{ payment_order_id: null, batch_id: 'batch-1', event_type: 'error', to_status: null, detail: { code: 'SIGNING_SESSION_EXPIRED', stage: 'signing' }, occurred_at: '2026-10-14T14:50:00Z' }] }
+        : {
+            data: [
+              { payment_order_id: ORDER_A, batch_id: 'batch-1', event_type: 'submitted', to_status: 'submitted', detail: {}, occurred_at: '2026-10-14T14:47:00Z' },
+              { payment_order_id: ORDER_A, batch_id: null, event_type: 'cancelled', to_status: 'cancelled', detail: {}, occurred_at: '2026-10-14T14:56:00Z' },
+            ],
+          },
+    )
+    const found = await run(paymentOrdersGet, { payment_order_id: ORDER_A })
+    if (!found.ok || found.dryRun) throw new Error('unexpected')
+    expect(found.data).toMatchObject({
+      status: 'cancelled',
+      provider_status: 'CANC',
+      cancelled_by: 'person',
+      last_signing_failure: { code: 'SIGNING_SESSION_EXPIRED', at: '2026-10-14T14:50:00Z' },
+    })
+  })
+
+  it('answers the order without its history when the history cannot be read', async () => {
+    db.setTable('payment_orders', { data: orderRow(ORDER_A, { status: 'cancelled' }) })
+    db.setTable('payment_order_events', { data: null, error: { message: 'boom' } })
+    const found = await run(paymentOrdersGet, { payment_order_id: ORDER_A })
+    if (!found.ok || found.dryRun) throw new Error('unexpected')
+    expect(found.data).toMatchObject({ status: 'cancelled', cancelled_by: null, last_signing_failure: null })
+  })
 })
 
 describe('payment-orders.prepare', () => {
@@ -902,20 +933,36 @@ describe('the banking day a staged approval showed', () => {
     return operation.run({ ...ctx, userId: 'person-1' }, params as never, { dryRun: false })
   }
 
-  for (const { tool, operation, order } of TYPES) {
-    it(`${tool}: refuses an approval a banking day after staging, which would pay on another day than shown, before any write`, async () => {
-      const row = orderRow(ORDER_A, { ...order, requested_execution_date: '2026-12-11' })
-      const params = await stageOn(operation, row, THURSDAY)
-      expect(params.expected_orders).toEqual([expect.objectContaining({ requested_execution_date: '2026-12-11', execution_date: '2026-12-11' })])
-      expect(await commitOn(operation, row, params, FRIDAY)).toMatchObject({
-        ok: false,
-        code: 'PAYMENT_ORDERS_CHANGED_SINCE_STAGED',
-        details: { orders: [{ id: ORDER_A, requested_execution_date: '2026-12-11', execution_date: '2026-12-14', staged_execution_date: '2026-12-11' }] },
-      })
-      expect(db.findCalls('payment_orders', 'update')).toEqual([])
-      expect(db.findCalls('payment_order_events', 'insert')).toEqual([])
+  it('a skattekonto payment: refuses an approval a banking day after staging, which may pay after its due date, before any write', async () => {
+    const operation = paymentOrdersAttest
+    const row = orderRow(ORDER_A, { ...skattekonto, requested_execution_date: '2026-12-11' })
+    const params = await stageOn(operation, row, THURSDAY)
+    expect(params.expected_orders).toEqual([expect.objectContaining({ requested_execution_date: '2026-12-11', execution_date: '2026-12-11' })])
+    expect(await commitOn(operation, row, params, FRIDAY)).toMatchObject({
+      ok: false,
+      code: 'PAYMENT_ORDERS_CHANGED_SINCE_STAGED',
+      details: { orders: [{ id: ORDER_A, requested_execution_date: '2026-12-11', execution_date: '2026-12-14', staged_execution_date: '2026-12-11' }] },
     })
+    expect(db.findCalls('payment_orders', 'update')).toEqual([])
+    expect(db.findCalls('payment_order_events', 'insert')).toEqual([])
+  })
 
+  for (const { tool, operation } of TYPES) {
+    it(`${tool}: a payment to a supplier approved a banking day after staging gets the next banking day, and its history says so`, async () => {
+      const row = orderRow(ORDER_A, {
+        ...(operation === paymentOrdersRequestApproval ? { payee_check: 'new', debtor_snapshot: SNAPSHOT } : {}),
+        requested_execution_date: '2026-12-11',
+      })
+      const params = await stageOn(operation, row, THURSDAY)
+      expect(params.expected_orders).toEqual([expect.objectContaining({ execution_date: '2026-12-11' })])
+      expect(await commitOn(operation, row, params, FRIDAY)).toMatchObject({ ok: true, data: { approved_payment_order_ids: [ORDER_A] } })
+      expect(db.findCalls('payment_orders', 'update')).toEqual([[{ requested_execution_date: '2026-12-14' }], [expect.objectContaining({ status: 'approved' })]])
+      const [events] = db.findCall('payment_order_events', 'insert') as [Array<Record<string, unknown>>]
+      expect(events[0]).toMatchObject({ detail: { date_moved_from: '2026-12-11', date_moved_to: '2026-12-14' } })
+    })
+  }
+
+  for (const { tool, operation, order } of TYPES) {
     it(`${tool}: approves on the day it was staged, for the day shown`, async () => {
       const row = orderRow(ORDER_A, { ...order, requested_execution_date: '2026-12-11' })
       const params = await stageOn(operation, row, THURSDAY)

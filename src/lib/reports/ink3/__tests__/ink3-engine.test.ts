@@ -322,8 +322,38 @@ describe('INK3 checks', () => {
     const observation = { '9999': 500, '2440': -12_500 }
     const r = run({ closedRows: tb({ ...CLOSED, ...observation }), preClosingRows: tb({ ...PRE_CLOSING, ...observation }) })
     expect(plain(r.blockers)).toContainEqual(
-      'Konto 9999 Konto 9999 (500,00 kr) i klass 9 kommer inte med i deklarationen, så balansräkningen går inte ihop. Klass 9 är för intern redovisning: boka om beloppet till det konto där det hör hemma.',
+      'Konto 9999 Konto 9999 (500,00 kr) i klass 9 kommer inte med i deklarationen, så den stämmer inte med bokföringen. Klass 9 är för intern redovisning: bokför om beloppet till det konto där det hör hemma.',
     )
+  })
+
+  it('names it also when the previous system closed it with the result, so the closed books hold nothing on it', () => {
+    const r = run({
+      closedRows: tb({ ...CLOSED, '9010': 0 }),
+      preClosingRows: tb({ ...PRE_CLOSING, '4010': 59_500, '9010': 500 }),
+    })
+    expect(plain(r.blockers).slice(0, 2)).toEqual([
+      expect.stringMatching(/^Konto 9010 Konto 9010 \(500,00 kr\) i klass 9 kommer inte med i deklarationen/),
+      expect.stringMatching(/^Årets resultat enligt resultaträkningen \(18 500,00 kr\) .* på konto 2069 \(18 000,00 kr\)/),
+    ])
+  })
+
+  it('names it once when a figure the user entered stops the balance sheet too', () => {
+    const r = run({
+      closedRows: tb({ ...CLOSED, '9010': 500 }),
+      preClosingRows: tb({ ...PRE_CLOSING, '4010': 59_500, '9010': 500 }),
+      inputs: { ...NO_INPUTS, fieldOverrides: { '8730': 50_500 } },
+    })
+    expect(plain(r.blockers).join('\n')).toContain('Balansräkningen är inte i balans')
+    expect(plain(r.warnings).filter((warning) => warning.includes('klass 9'))).toHaveLength(1)
+  })
+
+  it('does not name it beside a result it does not explain', () => {
+    const r = run({
+      closedRows: tb({ ...CLOSED, '9010': 0 }),
+      preClosingRows: tb({ ...PRE_CLOSING, '4010': 59_200, '9010': 500 }),
+    })
+    expect(plain(r.blockers).join('\n')).toMatch(/Årets resultat enligt resultaträkningen \(18 800,00 kr\)/)
+    expect(plain(r.blockers).join('\n')).not.toContain('klass 9')
   })
 
   it.each([
@@ -544,8 +574,9 @@ describe('INK3 blockers', () => {
     ])
   })
 
-  // 5.12 Eget kapital is one row for all of 206x and 207x: the form is right
-  // whichever of them the result was booked to.
+  // 5.12 Eget kapital is one row for all of eget kapital: the form is right
+  // whichever account of it the result was booked to, an aktiebolag's 2099
+  // in a chart brought along from an earlier program as much as 2067.
   const NOT_2069 = 'men årets resultat är 18 000,00 kr. Bokslutet har fört hela resultatet till'
   it.each<[string, Record<string, number>, Record<string, number>, string]>([
     ['2067', { '2067': -18_000 }, { '2067': -18_000 }, `Konto 2069 står på 0,00 kr, ${NOT_2069} ett annat konto för eget kapital`],
@@ -553,6 +584,8 @@ describe('INK3 blockers', () => {
     ["2068, with earlier years'", { '2068': -38_000 }, { '2068': -18_000 }, `Konto 2069 står på 0,00 kr, ${NOT_2069} ett annat konto för eget kapital`],
     ['2069 and 2068', { '2069': -17_000, '2068': -21_000 }, { '2069': -17_000, '2068': -1_000 }, `Konto 2069 står på 17 000,00 kr, ${NOT_2069} eget kapital`],
     ["2069, which still holds last year's", { '2069': -25_000, '1930': 57_000 }, { '2069': -18_000 }, `Konto 2069 står på 25 000,00 kr, ${NOT_2069} eget kapital`],
+    ['2099', { '2068': 0, '2091': -20_000, '2099': -18_000 }, { '2099': -18_000 }, `Konto 2069 står på 0,00 kr, ${NOT_2069} ett annat konto för eget kapital`],
+    ['2019', { '2068': 0, '2010': -20_000, '2019': -18_000 }, { '2019': -18_000 }, `Konto 2069 står på 0,00 kr, ${NOT_2069} ett annat konto för eget kapital`],
   ])('does not stop a result that 8999 moved to %s, and says what 2069 holds', (_account, equity, moved, text) => {
     const books = tb({ ...PRE_CLOSING, '8999': 18_000, ...equity })
     const r = filledIn({}, {
@@ -567,6 +600,17 @@ describe('INK3 blockers', () => {
     expect(r.blockers).toEqual([])
     expect(mismatches(r.warnings)).toEqual([])
     expect(plain(r.warnings)).toContainEqual(expect.stringContaining(`${text}, så det hindrar inte deklarationen.`))
+  })
+
+  it("counts eget kapital on another form's accounts on 5.12, so the books tie (2091, 2081)", () => {
+    const books = { ...CLOSED, '2068': 0, '2081': -5_000, '2091': -15_000 }
+    const r = filledIn({}, { closedRows: tb(books) })
+    expect(r.totals).toMatchObject({ totalAssets: 50_000, totalEquityLiabilities: 50_000 })
+    expect(r.blockers).toEqual([])
+    expect(plain(r.warnings).join(' ')).not.toMatch(/Konton utan ruta|inte i balans/)
+    const equity = r.fields.find((f) => f.code === '8735')
+    expect(equity?.value).toBe(38_000)
+    expect(equity?.accounts.map((a) => [a.accountNumber, a.amount])).toEqual([['2069', 18_000], ['2081', 5_000], ['2091', 15_000]])
   })
 
   it.each<[string, Record<string, number>, Record<string, number>[] | null]>([

@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest'
+import { describe, it, expect, vi } from 'vitest'
 import {
   buildEditorPreviewRequest,
   previewRateKey,
@@ -114,7 +114,7 @@ describe('buildEditorPreviewRequest', () => {
   it("carries the invoice's own VAT statement so the preview prints its notice (crm#1007)", () => {
     const request = buildEditorPreviewRequest(form(), {
       ...options,
-      vatStatement: { vat_treatment: 'reverse_charge_domestic', delivery_country: null },
+      vatStatement: { vat_treatment: 'reverse_charge_domestic', delivery_country: null, vat_registration_id: null },
     })
     const parsed = InvoicePreviewSchema.safeParse(JSON.parse(JSON.stringify(request)))
     expect(parsed.success).toBe(true)
@@ -125,7 +125,7 @@ describe('buildEditorPreviewRequest', () => {
   it('previews a räntefaktura draft as it is sent: its treatment, and no late-payment terms', () => {
     const request = buildEditorPreviewRequest(form(), {
       ...options,
-      vatStatement: { vat_treatment: 'outside_scope', delivery_country: null },
+      vatStatement: { vat_treatment: 'outside_scope', delivery_country: null, vat_registration_id: null },
       lateInterestInvoice: true,
     })
     const parsed = InvoicePreviewSchema.safeParse(JSON.parse(JSON.stringify(request)))
@@ -183,6 +183,17 @@ describe('previewRateKey', () => {
     expect(previewRateKey({ currency: 'EUR', invoice_date: '2026-11-20', delivery_date: null })).toBe('EUR|2026-11-20')
     expect(previewRateKey({ currency: 'EUR', invoice_date: '2026-11-20', delivery_date: '2026-11-18' })).toBe('EUR|2026-11-18')
     expect(previewRateKey(null)).toBeNull()
+  })
+
+  it('is the same for every day up to a week ahead: they all take the latest known rate', () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-12-28T08:00:00Z') })
+    try {
+      const key = (invoice_date: string) => previewRateKey({ currency: 'EUR', invoice_date })
+      expect([key('2026-12-31'), key('2027-01-04')]).toEqual(['EUR|2026-12-28', 'EUR|2026-12-28'])
+      expect(key('2027-01-05')).toBe('EUR|2027-01-05')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('reads the same key back from the body a render was made from', () => {

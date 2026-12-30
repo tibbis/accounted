@@ -1,13 +1,15 @@
 'use client'
 
 import { mutate } from 'swr'
+import type { HemPageChange } from '@/lib/hem/pages'
 import type { LookChange } from '@/lib/theme/look-record'
 import type { UserUiState } from '@/types'
 
 export const USER_UI_STATE_SWR_KEY = 'user-ui-state'
 
-/** What a save sends: the changed keys. The look goes as a change to it, not whole. */
-type UiStatePatch = Partial<Omit<UserUiState, 'look'>> & { look?: LookChange }
+/** What a save sends: the changed keys. The look and the pages on Hem go as a change to them, not whole. */
+type UiStatePatch = Partial<Omit<UserUiState, 'look' | 'hem_pages'>> & { look?: LookChange; hem_pages?: Record<string, HemPageChange> }
+
 
 /**
  * Att göra PWA badge is off until the user stores an explicit true.

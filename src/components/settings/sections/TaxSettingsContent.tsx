@@ -5,6 +5,7 @@ import { useTranslations } from 'next-intl'
 import { useSearchParams, useRouter } from 'next/navigation'
 import { TaxSettingsForm } from '@/components/settings/TaxSettingsForm'
 import { TaxAssessmentNoticesPanel } from '@/components/settings/TaxAssessmentNoticesPanel'
+import { VatRegistrationsPanel } from '@/components/settings/VatRegistrationsPanel'
 import { SettingsFormWrapper } from '@/components/settings/SettingsFormWrapper'
 import { SettingsLoadError } from '@/components/settings/SettingsLoadError'
 import { SettingsLoadingSkeleton } from '@/components/settings/SettingsLoadingSkeleton'
@@ -239,7 +240,7 @@ export function TaxSettingsContent() {
       {/* The connection itself lives under Kopplingar; pages that send users
           here to (re)connect find the way on from this first row. */}
       {showSkatteverket && (
-        <SettingsGroup label={tNav('skatteverket')}>
+        <SettingsGroup>
           <SettingsRow label={tNav('skatteverket_row')} help={tIntro('skatteverket', { appName })}>
             <SettingsRowEnd>
               <Button variant="outline" asChild>
@@ -250,7 +251,7 @@ export function TaxSettingsContent() {
         </SettingsGroup>
       )}
 
-      <SettingsFormWrapper onSave={handleSave} className="space-y-0">
+      <SettingsFormWrapper onSave={handleSave} className={showSkatteverket ? 'space-y-0 pt-6' : 'space-y-0'}>
         <TaxSettingsForm
           settings={settings}
           euSalesDetected={euSalesDetected}
@@ -266,6 +267,8 @@ export function TaxSettingsContent() {
       <SettingsViewerScope>
         <TaxAssessmentNoticesPanel />
       </SettingsViewerScope>
+
+      <VatRegistrationsPanel />
     </div>
   )
 }

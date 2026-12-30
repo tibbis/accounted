@@ -35,7 +35,7 @@ import { getEntryPoint } from '../taxonomy/entry-points'
 import { getConcept, getRegistry, type TaxonomyRegistry } from '../taxonomy/registry'
 import type { IxbrlArsredovisningInput, K3CashFlowInput, K3EquityInput } from '../types'
 import { cashFlowRowPrinted, K3_CASH_FLOW_RESULT_LINES, k3ConceptAmounts } from '../k3-adapters'
-import { flowFact, renderEquityTable, signedSek } from './equity-table'
+import { equityOpeningContext, flowFact, renderEquityTable, signedSek } from './equity-table'
 import { FactWriter } from './ix'
 import { assembleXhtml, fmtRange, registerContexts, type Ctx, type GeneratedIxbrl } from './layout'
 import { divideTable, paginate, printBlock, textBlocks, type PrintBlock, type PrintPage } from './print-model'
@@ -83,7 +83,7 @@ function renderEquity(
     registry,
     equity,
     equity.posts,
-    { period: ctx.period0, opening: ctx.balans1, closing: ctx.balans0 },
+    { period: ctx.period0, opening: equityOpeningContext(writer, input, equity), closing: ctx.balans0 },
     warnings,
   )
   // The user's comment under the year's table, as the K3 example
@@ -171,7 +171,7 @@ function renderCashFlow(
     // A statement without a comparative year leaves the column empty, the
     // result line included.
     const previous = row.previous === null ? null : rrTotal ? input.totals[rrTotal].previous : row.previous
-    if (!cashFlowRowPrinted({ alwaysShow: row.alwaysShow, current, previous })) continue
+    if (!cashFlowRowPrinted({ alwaysShow: row.alwaysShow, current, previous, detailRows: row.detailRows })) continue
     if (row.section !== lastSection) {
       const title = SECTION_TITLES[row.section]
       if (title) rows.push(el('tr', { class: 'section' }, el('th', { colspan: '3' }, escapeText(title))))
@@ -191,11 +191,13 @@ function renderCashFlow(
       const fact = row.concept ? flowFact(writer, registry, row.concept, contextRef, amount) : null
       return fact ?? signedSek(amount)
     }
+    // A line under its parts is their sum, inside the section.
+    const item = row.kind === 'line' || row.kind === 'detail'
     rows.push(
       el(
         'tr',
-        { class: row.kind === 'line' ? null : row.kind === 'subtotal' ? 'subtotal' : 'total' },
-        el('th', { scope: 'row', class: row.kind === 'line' ? 'indent' : null }, escapeText(row.label)) +
+        { class: row.detailRows ? 'subtotal' : item ? null : row.kind === 'subtotal' ? 'subtotal' : 'total' },
+        el('th', { scope: 'row', class: item ? 'indent' : null }, escapeText(row.label)) +
           el('td', { class: 'num' }, cell(current, contexts.current)) +
           el('td', { class: 'num' }, ctx.period1 ? cell(previous, contexts.previous) : ''),
       ),

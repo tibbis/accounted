@@ -6,20 +6,22 @@ import { useCompany } from '@/contexts/CompanyContext'
 import { paysSportsCompensation } from '@/lib/company/entity-type'
 import { invalidateReferenceData } from '@/lib/reference-data/invalidate'
 import { useRouter } from 'next/navigation'
-import { useTranslations } from 'next-intl'
+import { useLocale, useTranslations } from 'next-intl'
 import { LateReveal, Skeleton } from "@/components/ui/skeleton"
 import { LoadError, NotFoundState } from '@/components/ui/empty-state'
 import { Button } from '@/components/ui/button'
 import { PageHeaderParent, PageHeaderBelow } from '@/components/ui/page-header'
 import { PageHeaderActions } from '@/components/ui/page-header-actions'
+import { PageMoreItem, PageMoreMenu } from '@/components/ui/page-more-menu'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Checkbox } from '@/components/ui/checkbox'
+import { HelpPopover } from '@/components/ui/help-popover'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, holdEscapeWhileUnsaved, useEditedSinceOpen } from '@/components/ui/dialog'
 import { DetailSection, DefRow, DefEmpty } from '@/components/ui/detail-section'
 import { AttnLine } from '@/components/ui/attn-line'
-import { ArrowDownOnSquareIcon } from '@/components/icons'
+import { ArrowDownOnSquareIcon, CheckCircleIcon, NoSymbolIcon } from '@/components/icons'
 import {
   DestructiveConfirmDialog,
   useDestructiveConfirm,
@@ -27,7 +29,7 @@ import {
 import { useToast } from '@/components/ui/use-toast'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
-import { formatCurrency, formatDate } from '@/lib/utils'
+import { formatCurrency, formatDate, formatDateLong } from '@/lib/utils'
 import {
   semestertillaggRateFromPercentInput,
   semestertillaggRateToPercent,
@@ -42,8 +44,8 @@ import {
   isValidClearing,
   normalizeBankNumber,
   lookupBankByClearing,
-  checkEmployeeAccountChecksum,
 } from '@/lib/payments/bank-account'
+import { employeeAccountWarning } from '@/lib/payments/swedbank'
 import type { EmployeeMasked } from '@/types'
 import { EmployeeBenefitsPanel } from '@/components/salary/EmployeeBenefitsPanel'
 import { EmployeeAbsenceLoginPanel } from '@/components/salary/EmployeeAbsenceLoginPanel'
@@ -51,6 +53,7 @@ import { EmployeeRecurringLinesPanel } from '@/components/salary/EmployeeRecurri
 import { OpeningBalancesPanel } from '@/components/salary/OpeningBalancesPanel'
 import EmployeeTaxCard, { type EmployeeTaxValue } from '@/components/salary/EmployeeTaxCard'
 import SemestertillaggRateInput from '@/components/salary/SemestertillaggRateInput'
+import { foreignSocialInsurancePatch } from '@/lib/salary/foreign-social-insurance'
 import { jamkningPatch } from '@/lib/salary/jamkning-patch'
 import { extraTaxPatch } from '@/lib/salary/extra-tax'
 import { clearableField } from '@/lib/salary/clearable-field'
@@ -81,7 +84,7 @@ const F_SKATT_LABELS: Record<string, string> = {
 
 // Section headers inside the edit dialog (same idiom as NewEmployeeDialog:
 // borderless sections split by hairline dividers, no per-section cards).
-const SECTION_HEADER = 'text-xs font-semibold text-muted-foreground'
+const SECTION_HEADER = 'text-xs font-medium text-muted-foreground'
 
 function RequiredMark() {
   return <span className="text-destructive ml-0.5">*</span>
@@ -92,6 +95,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   const t = useTranslations('salary_employee')
   const tNav = useTranslations('nav')
   const tCommon = useTranslations('common')
+  const locale = useLocale()
   const router = useRouter()
   const { toast } = useToast()
   const { canWrite } = useCanWrite()
@@ -113,6 +117,8 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   const [workplaceMode, setWorkplaceMode] = useState<WorkplaceMode>('')
   // Regionalt stöd: this employee works at a fast driftställe in a stödområde.
   const [regionalSupport, setRegionalSupport] = useState(false)
+  // FoU-avdrag: every salary run asks about this employee's month.
+  const [rdDeduction, setRdDeduction] = useState(false)
   const [salaryType, setSalaryType] = useState('monthly')
   const [vacationRule, setVacationRule] = useState('procentregeln')
   const payRateBasis = vacationPayRateBasis(vacationRule)
@@ -154,6 +160,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
     setPersonnelCategory(data.personnel_category || 'tjansteman')
     setWorkplaceMode(workplaceModeOf(data))
     setRegionalSupport(data.regional_support === true)
+    setRdDeduction(data.rd_deduction === true)
     setSalaryType(data.salary_type || 'monthly')
     setVacationRule(data.vacation_rule || 'procentregeln')
     setSemestertillaggInput(String(semestertillaggRateToPercent(data.semestertillagg_rate)))
@@ -280,6 +287,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
       // Only when changed, like the stödområde tick below.
       sports_compensation:
         tax && tax.sports_compensation !== (employee?.sports_compensation === true) ? tax.sports_compensation : undefined,
+      ...(tax ? foreignSocialInsurancePatch(tax, employee) : {}),
       tax_table_number: tax?.tax_table_number ?? undefined,
       tax_column: tax?.tax_column ?? undefined,
       tax_municipality: tax?.tax_municipality || undefined,
@@ -315,6 +323,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
       ),
       // Likewise only when changed.
       regional_support: regionalSupport !== (employee?.regional_support === true) ? regionalSupport : undefined,
+      rd_deduction: rdDeduction !== (employee?.rd_deduction === true) ? rdDeduction : undefined,
       clearing_number: clearableField(normalizeBankNumber(clearing), employee?.clearing_number),
       bank_account_number: clearableField(normalizeBankNumber(account), employee?.bank_account_number),
       vacation_rule: vacationRule,
@@ -369,39 +378,39 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   }
 
   async function handleDeactivate() {
-    // In-flight guard: the confirm dialog closes before the DELETE settles,
-    // so a second click would fire a duplicate request.
+    // In-flight guard: a second click while the DELETE runs would fire a
+    // duplicate request.
     if (deactivating) return
-    const ok = await confirmAction({
-      title: t('detail_deactivate_confirm_title'),
-      description: t('detail_deactivate_confirm'),
-      confirmLabel: t('detail_deactivate'),
-      variant: 'destructive',
-    })
-    if (!ok) return
-
-    setDeactivating(true)
-    try {
-      const res = await fetch(`/api/salary/employees/${id}`, { method: 'DELETE' })
-      if (res.ok) {
-        void invalidateReferenceData('ref:employees')
-        toast({ title: t('detail_deactivated') })
-        router.push('/salary/employees')
-      } else {
-        // The server says why (a legacy jämkning beslut that must be completed
-        // or cleared first, a missing row, a database refusal): show it, the
-        // way handleSave does. Closing the dialog silently read as "the button
-        // does nothing". #2697
-        const result = await res.json().catch(() => null)
-        toast({
-          title: t('detail_deactivate_failed'),
-          description: getErrorMessage(result, { context: 'salary', statusCode: res.status }),
-          variant: 'destructive',
-        })
-      }
-    } finally {
-      setDeactivating(false)
-    }
+    // The action runs inside the confirm: a refusal stays there, said in its footer.
+    await confirmAction(
+      {
+        title: t('detail_deactivate_confirm_title'),
+        description: t('detail_deactivate_confirm'),
+        confirmLabel: t('detail_deactivate'),
+        variant: 'destructive',
+      },
+      async () => {
+        setDeactivating(true)
+        try {
+          const res = await fetch(`/api/salary/employees/${id}`, { method: 'DELETE' })
+          if (!res.ok) {
+            // The server says why (a legacy jämkning beslut that must be
+            // completed or cleared first, a missing row, a database refusal).
+            // Closing the dialog silently read as "the button does nothing". #2697
+            const result = await res.json().catch(() => null)
+            return `${t('detail_deactivate_failed')}: ${getErrorMessage(result, { context: 'salary', statusCode: res.status })}`
+          }
+          void invalidateReferenceData('ref:employees')
+          toast({ title: t('detail_deactivated') })
+          router.push('/salary/employees')
+        } catch (err) {
+          // Not swallowed: the confirm stays open and says it in its footer.
+          return `${t('detail_deactivate_failed')}: ${getErrorMessage(err, { context: 'salary' })}`
+        } finally {
+          setDeactivating(false)
+        }
+      },
+    )
   }
 
   // The way back from "Inaktivera": the same PATCH the edit form uses, with
@@ -465,10 +474,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
   // account is judged together with its clearing, never on its own.
   const bankIssues = validateEmployeeBankAccount(clearing, account)
   const accountFormatIssue = bankIssues.some((i) => i.code === 'account_format')
-  const showChecksumWarning =
-    !bankFocused &&
-    bankIssues.length === 0 &&
-    checkEmployeeAccountChecksum(clearing, account) === 'invalid'
+  const bankWarning = bankFocused || bankIssues.length > 0 ? null : employeeAccountWarning(clearing, account)
 
   // Saved (not in-progress) values for the read view.
   const savedBankName = lookupBankByClearing(employee.clearing_number || '')
@@ -496,7 +502,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
         ? formatCurrency(employee.monthly_salary)
         : null
   const fSkattVerifiedLabel = employee.f_skatt_verified_at
-    ? t('detail_f_skatt_verified', { date: new Date(employee.f_skatt_verified_at).toLocaleDateString('sv-SE') })
+    ? t('detail_f_skatt_verified', { date: formatDateLong(employee.f_skatt_verified_at, locale) })
     : null
 
   const employeeFacts = (
@@ -531,31 +537,20 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
 
           {canWrite && (
             <PageHeaderActions className="page-header-action flex shrink-0 items-center gap-2">
-              {/* The quiet one first, the page's main action last (V7). */}
-              {employee.is_active ? (
-                <Button
-                  variant="ghost"
-                  size="toolbar"
-                  onClick={handleDeactivate}
-                  disabled={deactivating}
-                  className="text-muted-foreground hover:text-destructive"
-                >
-                  {t('detail_deactivate')}
-                </Button>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="toolbar"
-                  onClick={handleReactivate}
-                  loading={reactivating}
-                  className="text-muted-foreground hover:text-foreground"
-                >
-                  {t('detail_reactivate')}
-                </Button>
-              )}
               <Button variant="outline" size="toolbar" onClick={openEdit}>
                 {t('detail_edit')}
               </Button>
+              <PageMoreMenu loading={deactivating || reactivating}>
+                {employee.is_active ? (
+                  <PageMoreItem canWrite={canWrite} onSelect={handleDeactivate} icon={<NoSymbolIcon className="h-4 w-4" />}>
+                    {t('detail_deactivate')}
+                  </PageMoreItem>
+                ) : (
+                  <PageMoreItem canWrite={canWrite} onSelect={handleReactivate} icon={<CheckCircleIcon className="h-4 w-4" />}>
+                    {t('detail_reactivate')}
+                  </PageMoreItem>
+                )}
+              </PageMoreMenu>
             </PageHeaderActions>
           )}
         </div>
@@ -611,6 +606,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             {employee.regional_support ? t('detail_yes') : t('detail_no')}
           </DefRow>
         )}
+        {employee.rd_deduction && <DefRow label={t('form_rd_deduction')}>{t('detail_yes')}</DefRow>}
       </DetailSection>
 
       <DetailSection kicker={t('form_employment_salary')}>
@@ -718,6 +714,16 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             <span className="text-muted-foreground">{' · '}{t('tax_sports_label')}</span>
           )}
         </DefRow>
+        {employee.foreign_social_insurance_from && employee.foreign_social_insurance_to && (
+          <DefRow label={t('tax_a1_detail_label')}>
+            <span className="tabular-nums">
+              {t('tax_jamkning_detail_period', {
+                from: formatDate(employee.foreign_social_insurance_from),
+                to: formatDate(employee.foreign_social_insurance_to),
+              })}
+            </span>
+          </DefRow>
+        )}
         <DefRow label={t('tax_municipality_label')}>{employee.tax_municipality || <DefEmpty />}</DefRow>
         <DefRow label={t('tax_table_label')}>
           {employee.tax_table_number != null ? (
@@ -833,7 +839,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
           </DialogHeader>
           <form {...editFormProps} onSubmit={handleSave} className="flex min-h-0 flex-1 flex-col">
             <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-              <div className="divide-y divide-border">
+              <div className="divide-y-hairline">
                 {/* Person & kontakt - name, contact, and address */}
                 <section className="space-y-4 py-4 first:pt-0">
                   <h3 className={SECTION_HEADER}>{t('form_personal_info')}</h3>
@@ -948,6 +954,19 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                         </div>
                       </div>
                     )}
+                    <div className="flex items-center gap-2 md:col-span-2">
+                      <Checkbox
+                        id="rd_deduction"
+                        checked={rdDeduction}
+                        onCheckedChange={(checked) => setRdDeduction(checked === true)}
+                        disabled={!canWrite}
+                      />
+                      <Label htmlFor="rd_deduction">{t('form_rd_deduction')}</Label>
+                      <HelpPopover>
+                        <p>{t('form_rd_deduction_help')}</p>
+                        <p className="mt-2">{t('form_rd_deduction_who')}</p>
+                      </HelpPopover>
+                    </div>
                   </div>
                 </section>
 
@@ -1188,6 +1207,8 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                       f_skatt_status: employee.f_skatt_status || 'a_skatt',
                       is_sidoinkomst: employee.is_sidoinkomst || false,
                       sports_compensation: employee.sports_compensation === true,
+                      foreign_social_insurance_from: employee.foreign_social_insurance_from ?? null,
+                      foreign_social_insurance_to: employee.foreign_social_insurance_to ?? null,
                       tax_table_number: employee.tax_table_number ?? null,
                       tax_column: employee.tax_column ?? 1,
                       tax_municipality: employee.tax_municipality || '',
@@ -1244,8 +1265,8 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
                       )}
                     </div>
                   </div>
-                  {showChecksumWarning && (
-                    <p className="text-xs text-attn">{t('bank_warn_checksum')}</p>
+                  {bankWarning && (
+                    <p className="text-xs text-attn">{t(`bank_warn_${bankWarning}`)}</p>
                   )}
                   <p className="text-xs text-muted-foreground">{t('form_bank_hint')}</p>
                 </section>
@@ -1255,7 +1276,7 @@ export default function EmployeeDetailPage({ params }: { params: Promise<{ id: s
             {/* Solid footer outside the scroll area: always visible, never
                 overlaps content (the body above scrolls independently). */}
             <div className="flex justify-end gap-3 border-t-hairline bg-background px-6 py-4">
-              <Button type="button" variant="outline" onClick={() => setIsEditOpen(false)}>
+              <Button type="button" variant="ghost" onClick={() => setIsEditOpen(false)}>
                 {t('form_cancel')}
               </Button>
               <Button type="submit" disabled={saving || !canWrite}>

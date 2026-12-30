@@ -396,7 +396,7 @@ describe('refreshInboxItemBankMatch', () => {
         expect(outcome).toMatchObject({ decision: { transactionId: 'tx-x', evidenceLevel: 'trolig' } })
       })
 
-      it('a registered company card still contradicts a row another card paid', async () => {
+      it('a card registered on an account, a bank account included, still contradicts a row another card paid', async () => {
         loadDocumentReading.mockResolvedValue(receiptReading)
         const { supabase, findCalls } = createTableMockSupabase({
           invoice_inbox_items: mail(receiptReadAs('1234'), []),
@@ -405,7 +405,7 @@ describe('refreshInboxItemBankMatch', () => {
         })
         const outcome = await refreshInboxItemBankMatch(supabase as never, COMPANY, 'item-2', RULES, { today: '2026-10-19' })
         expect(outcome).toMatchObject({ decision: null })
-        expect(findCalls('cash_accounts', 'eq')).toEqual(expect.arrayContaining([['company_id', COMPANY], ['kind', 'card']]))
+        expect(findCalls('cash_accounts', 'eq')).toEqual([['company_id', COMPANY]])
       })
 
       it('a card check that cannot be read leaves the card out, never the check', async () => {
@@ -662,6 +662,15 @@ describe('mayBePaidBy', () => {
   it('another currency: a row that names the supplier', () => {
     expect(mayBePaidBy(READ, [{ id: 'a', amount: -110, currency: 'EUR', merchant_name: 'KONTORSBOLAGET' }])).toBe(true)
     expect(mayBePaidBy(READ, [{ id: 'a', amount: -110, currency: 'EUR', merchant_name: 'IKEA' }])).toBe(false)
+  })
+
+  it('the amount due, when the document deducts what was settled before', () => {
+    const partly = { ...READ, totals: { total: 1250, prepaidAmount: 250 } }
+    expect(mayBePaidBy(partly, [{ id: 'a', amount: -1000, currency: 'SEK' }])).toBe(true)
+    expect(mayBePaidBy(partly, [{ id: 'a', amount: -1250, currency: 'SEK' }])).toBe(false)
+    // Settled in full: no payment is looked for.
+    const settled = { ...READ, totals: { total: 1250, prepaidAmount: 1250 } }
+    expect(mayBePaidBy(settled, [{ id: 'a', amount: -110, currency: 'EUR', merchant_name: 'KONTORSBOLAGET' }])).toBe(false)
   })
 
   it('nothing without a total', () => {

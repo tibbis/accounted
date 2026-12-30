@@ -3,16 +3,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useLocale, useTranslations } from 'next-intl'
 import {
-  ArrowDownTrayIcon,
-  ArrowTopRightOnSquareIcon,
-  CheckCircleIcon,
   ChevronRightIcon,
   DocumentArrowDownIcon,
   ExclamationTriangleIcon,
   NoSymbolIcon,
 } from '@/components/icons'
-import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { Checkbox } from '@/components/ui/checkbox'
 import { ContextPicker } from '@/components/common/ContextPicker'
 import {
@@ -25,8 +22,7 @@ import {
 import { LateReveal, Skeleton } from '@/components/ui/skeleton'
 import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { useToast } from '@/components/ui/use-toast'
-import { downloadFile, saveBlobToDisk } from '@/lib/browser/download-file'
-import { failureDescription } from '@/lib/browser/action-failure'
+import { saveBlobToDisk } from '@/lib/browser/download-file'
 import {
   getErrorMessage,
   getResponseErrorMessage,
@@ -34,23 +30,17 @@ import {
 } from '@/lib/errors/get-error-message'
 import { formatCurrency, formatDate } from '@/lib/utils'
 import { formatOrgNumberDisplay } from '@/lib/invariants/org-number'
-import { DEDUCTION_TYPE_LABEL_KEYS, GRON_TEKNIK_SERVICE_URL, type DeductionType } from '@/lib/bookkeeping/rot-rut-rules'
+import { DEDUCTION_TYPE_LABEL_KEYS, type DeductionType } from '@/lib/bookkeeping/rot-rut-rules'
 import { stockholmYearMonth, todayIsoStockholm } from '@/lib/dates/iso'
 import { begaranRequiresAnswers } from '@/lib/invoices/begaran-version'
-
-type RequestStatus =
-  | 'generated'
-  | 'submitted'
-  | 'paid'
-  | 'partially_paid'
-  | 'rejected'
-  | 'cancelled'
 
 interface Candidate {
   invoice_id: string
   invoice_number: string | null
   customer_name: string | null
   personnummer_last4: string
+  /** Only when several buyers share the invoice: one ärende each. */
+  buyers?: Array<{ name: string; personnummer_last4: string; begart_belopp: number }>
   betalnings_datum: string
   pris_for_arbete?: number
   begart_belopp: number
@@ -77,27 +67,6 @@ interface BlockedCandidate {
   customer_name: string | null
   code: string
   message: string
-}
-
-interface PayoutRequest {
-  id: string
-  name: string
-  deduction_type: DeductionType
-  status: RequestStatus
-  requested_total: number | string
-  decided_total: number | string | null
-  file_name: string
-  file_document_id: string | null
-  created_at: string
-  submitted_at: string | null
-  decided_at: string | null
-  items: Array<{
-    id: string
-    invoice_id: string
-    requested_amount: number | string
-    decided_amount: number | string | null
-    invoice: { id: string; invoice_number: string | null } | null
-  }>
 }
 
 interface RotRutPayoutDialogProps {
@@ -162,20 +131,8 @@ function YesNo({
   )
 }
 
-const SKATTEVERKET_SERVICE_URL =
-  'https://www.skatteverket.se/foretag/etjansterochblanketter/allaetjanster/tjanster/rotochrutforetag.4.361dc8c15312eff6fdfca4.html'
-
-const STATUS_VARIANT: Record<
-  RequestStatus,
-  'secondary' | 'outline' | 'muted' | 'warning' | 'destructive'
-> = {
-  generated: 'warning',
-  submitted: 'outline',
-  paid: 'muted',
-  partially_paid: 'warning',
-  rejected: 'destructive',
-  cancelled: 'secondary',
-}
+/** RowFailure key of the generate-file row. */
+const GENERATE_ROW = 'generate'
 
 export default function RotRutPayoutDialog({
   open,
@@ -195,15 +152,14 @@ export default function RotRutPayoutDialog({
   const [eligible, setEligible] = useState<Candidate[]>([])
   const [blocked, setBlocked] = useState<BlockedCandidate[]>([])
   const [otherTypeCounts, setOtherTypeCounts] = useState<Partial<Record<DeductionType, number>>>({})
-  const [requests, setRequests] = useState<PayoutRequest[]>([])
   const [selectedYear, setSelectedYear] = useState('')
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [loading, setLoading] = useState(false)
   // Why the list could not be read: said in place of the list, with "Försök igen".
   const [loadError, setLoadError] = useState<string | null>(null)
   const [generating, setGenerating] = useState(false)
-  const [updatingId, setUpdatingId] = useState<string | null>(null)
-  const [downloadingId, setDownloadingId] = useState<string | null>(null)
+  // A file that could not be made says so by the button (RowFailure), never in a toast.
+  const { failureFor, fail: failRow, clear: clearRowFailure } = useRowFailure()
   // From 2027-01-01 every invoice in a begäran states whether
   // underentreprenörer and bemanningsföretag were used. The user answers per
   // invoice and nothing is preset: the answers are given on heder och samvete.
@@ -216,22 +172,13 @@ export default function RotRutPayoutDialog({
       setLoading(true)
       setSelectedIds(new Set())
       try {
-        const [eligibleResponse, requestsResponse] = await Promise.all([
-          fetch(`/api/rot-rut/eligible?type=${nextType}`),
-          fetch(`/api/rot-rut/payout-requests?type=${nextType}`),
-        ])
-        const failedResponse = !eligibleResponse.ok
-          ? eligibleResponse
-          : !requestsResponse.ok
-            ? requestsResponse
-            : null
-        if (failedResponse) {
-          const description = await getResponseErrorMessage(failedResponse, 'invoice', locale)
+        const eligibleResponse = await fetch(`/api/rot-rut/eligible?type=${nextType}`)
+        if (!eligibleResponse.ok) {
+          const description = await getResponseErrorMessage(eligibleResponse, 'invoice', locale)
           if (sequence !== loadSequence.current) return
           setEligible([])
           setBlocked([])
           setOtherTypeCounts({})
-          setRequests([])
           setSelectedYear('')
           setLoadError(description)
           return
@@ -244,7 +191,6 @@ export default function RotRutPayoutDialog({
             other_type_counts?: Partial<Record<DeductionType, number>>
           }
         }
-        const requestsBody = (await requestsResponse.json()) as { data: PayoutRequest[] }
         if (sequence !== loadSequence.current) return
 
         const nextEligible = eligibleBody.data.eligible
@@ -258,7 +204,6 @@ export default function RotRutPayoutDialog({
         setEligible(nextEligible)
         setBlocked(eligibleBody.data.blocked)
         setOtherTypeCounts(eligibleBody.data.other_type_counts ?? {})
-        setRequests(requestsBody.data)
         setSelectedYear(focused ? focused.betalnings_datum.slice(0, 4) : (years[0] ?? ''))
         // Opened from an invoice's "Skapa begäran": that invoice is selected.
         if (focused) setSelectedIds(new Set([focused.invoice_id]))
@@ -268,7 +213,6 @@ export default function RotRutPayoutDialog({
         setEligible([])
         setBlocked([])
         setOtherTypeCounts({})
-        setRequests([])
         setSelectedYear('')
         setLoadError(getErrorMessage(error, { context: 'invoice', locale }))
       } finally {
@@ -321,13 +265,14 @@ export default function RotRutPayoutDialog({
     .filter((candidate) => selectedIds.has(candidate.invoice_id))
     .reduce((sum, candidate) => sum + Number(candidate.begart_belopp), 0)
   // A file holds at most MAX_CASES_PER_FILE ärenden. A ROT/RUT invoice is one
-  // ärende; a grön teknik invoice is one per installation type.
+  // ärende; a grön teknik invoice is one per installation type. Either way
+  // once per buyer, when several share the invoice.
   const arendenByInvoice = useMemo(
     () =>
       new Map(
         eligible.map((candidate) => [
           candidate.invoice_id,
-          isGronTeknik ? Math.max(1, candidate.installations?.length ?? 1) : 1,
+          (isGronTeknik ? Math.max(1, candidate.installations?.length ?? 1) : 1) * (candidate.buyers?.length ?? 1),
         ]),
       ),
     [eligible, isGronTeknik],
@@ -424,6 +369,7 @@ export default function RotRutPayoutDialog({
 
   async function generateFile() {
     if (!canWrite || generating || selectedIds.size === 0 || missingAnswers > 0) return
+    clearRowFailure()
     setGenerating(true)
     try {
       const response = await fetch('/api/rot-rut/payout-file', {
@@ -436,11 +382,7 @@ export default function RotRutPayoutDialog({
         }),
       })
       if (!response.ok) {
-        toast({
-          title: t('rot_rut_generate_failed_title'),
-          description: await getResponseErrorMessage(response, 'invoice', locale),
-          variant: 'destructive',
-        })
+        failRow(GENERATE_ROW, `${t('rot_rut_generate_failed_title')}: ${await getResponseErrorMessage(response, 'invoice', locale)}`)
         return
       }
       const body = (await response.json()) as {
@@ -457,74 +399,19 @@ export default function RotRutPayoutDialog({
             ? body.data.warnings.join(' ')
             : t('rot_rut_generated_description'),
       })
-      await load(type)
+      // The page behind lists the file, with the way to Skatteverket beside it.
+      onOpenChange(false)
     } catch (error) {
-      toast({
-        title: t('rot_rut_generate_failed_title'),
-        description: getErrorMessage(error, { context: 'invoice', locale }),
-        variant: 'destructive',
-      })
+      failRow(GENERATE_ROW, `${t('rot_rut_generate_failed_title')}: ${getErrorMessage(error, { context: 'invoice', locale })}`)
     } finally {
       setGenerating(false)
     }
   }
 
-  async function updateRequest(requestId: string, status: 'submitted' | 'cancelled') {
-    if (!canWrite || updatingId) return
-    setUpdatingId(requestId)
-    try {
-      const response = await fetch(`/api/rot-rut/payout-requests/${requestId}`, {
-        method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
-      })
-      if (!response.ok) {
-        toast({
-          title: t('rot_rut_update_failed_title'),
-          description: await getResponseErrorMessage(response, 'invoice', locale),
-          variant: 'destructive',
-        })
-        return
-      }
-      toast({ title: t(status === 'submitted' ? 'rot_rut_uploaded_title' : 'rot_rut_cancelled_title') })
-      await load(type)
-    } catch (error) {
-      toast({
-        title: t('rot_rut_update_failed_title'),
-        description: getErrorMessage(error, { context: 'invoice', locale }),
-        variant: 'destructive',
-      })
-    } finally {
-      setUpdatingId(null)
-    }
-  }
-
-  async function downloadArchivedFile(request: PayoutRequest) {
-    if (!request.file_document_id || downloadingId) return
-    setDownloadingId(request.id)
-    try {
-      const result = await downloadFile({
-        url: `/api/documents/${request.file_document_id}/inline`,
-        filename: request.file_name,
-        locale,
-      })
-      if (!result.ok) {
-        toast({
-          title: t('rot_rut_download_failed_title'),
-          description: failureDescription(result, {
-            timeout: t('rot_rut_download_timeout'),
-            network: t('rot_rut_download_network'),
-          }),
-          variant: 'destructive',
-        })
-      }
-    } finally {
-      setDownloadingId(null)
-    }
-  }
-
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    // Held open while the file is made: closed and opened again meanwhile, it
+    // was closed by the first file's answer.
+    <Dialog open={open} onOpenChange={(next) => { if (!generating) onOpenChange(next) }}>
       <DialogContent size="wide">
         <DialogHeader className="pr-8">
           <DialogTitle>{t('rot_rut_payout_title')}</DialogTitle>
@@ -616,7 +503,7 @@ export default function RotRutPayoutDialog({
                   }
                 />
               ) : (
-                <div className="max-h-64 divide-y overflow-y-auto">
+                <div className="max-h-64 divide-y-hairline overflow-y-auto">
                   {visibleCandidates.map((candidate) => {
                     const checkboxId = `rot-rut-${candidate.invoice_id}`
                     const checked = selectedIds.has(candidate.invoice_id)
@@ -644,8 +531,14 @@ export default function RotRutPayoutDialog({
                           </span>
                           <span className="block text-xs text-muted-foreground">
                             {t('rot_rut_paid_at', { date: formatDate(candidate.betalnings_datum) })}
-                            {' · ****'}{candidate.personnummer_last4}
+                            {!candidate.buyers && <>{' · ****'}{candidate.personnummer_last4}</>}
                           </span>
+                          {candidate.buyers?.map((buyer, index) => (
+                            <span key={index} className="block truncate text-xs tabular-nums text-muted-foreground" data-ph-mask="">
+                              {buyer.name}{' · ****'}{buyer.personnummer_last4}{' · '}
+                              {formatCurrency(buyer.begart_belopp, 'SEK')}
+                            </span>
+                          ))}
                           {!isGronTeknik && candidate.pris_for_arbete !== undefined && (
                             <span className="block text-xs tabular-nums text-muted-foreground">
                               {t('rot_rut_arende_amounts', {
@@ -772,6 +665,7 @@ export default function RotRutPayoutDialog({
                   {!generating && <DocumentArrowDownIcon className="h-4 w-4" />}
                   {t(generating ? 'rot_rut_generating_file' : 'rot_rut_generate_file')}
                 </Button>
+                <RowFailure className="basis-full text-right">{failureFor(GENERATE_ROW)}</RowFailure>
               </div>
             </section>
 
@@ -808,98 +702,6 @@ export default function RotRutPayoutDialog({
               </details>
             )}
 
-            <section className="space-y-3 border-t pt-5" aria-labelledby="rot-rut-history-title">
-              <div>
-                <h2 id="rot-rut-history-title" className="text-sm">
-                  {t('rot_rut_history_title')}
-                </h2>
-                <p className="text-xs text-muted-foreground">
-                  {isGronTeknik ? t('gron_teknik_upload_help') : t('rot_rut_upload_help')}
-                </p>
-              </div>
-              {requests.length === 0 ? (
-                <p className="text-sm text-muted-foreground">{t('rot_rut_history_empty')}</p>
-              ) : (
-                <div className="space-y-2">
-                  {requests.map((request) => {
-                    const isUpdating = updatingId === request.id
-                    const isDownloading = downloadingId === request.id
-                    return (
-                      <div key={request.id} className="rounded-lg p-3 bg-control shadow-raised">
-                        <div className="flex flex-wrap items-start justify-between gap-2">
-                          <div className="min-w-0">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <span className="truncate text-sm font-medium">{request.name}</span>
-                              {(() => {
-                                const variant = STATUS_VARIANT[request.status]
-                                const label = t(`rot_rut_status_${request.status}`)
-                                return variant === 'muted' ? (
-                                  <span className="text-xs text-muted-foreground">{label}</span>
-                                ) : (
-                                  <Badge variant={variant} className="font-normal">
-                                    {label}
-                                  </Badge>
-                                )
-                              })()}
-                            </div>
-                            <p className="mt-1 text-xs text-muted-foreground">
-                              {t('rot_rut_history_meta', {
-                                date: formatDate(request.created_at),
-                                count: request.items.length,
-                                amount: formatCurrency(Number(request.requested_total)),
-                              })}
-                            </p>
-                          </div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {request.file_document_id && (
-                              <Button
-                                type="button"
-                                variant="ghost"
-                                loading={isDownloading}
-                                onClick={() => void downloadArchivedFile(request)}
-                              >
-                                {!isDownloading && <ArrowDownTrayIcon className="h-3.5 w-3.5" />}
-                                {t('rot_rut_download_again')}
-                              </Button>
-                            )}
-                            {request.status === 'generated' && canWrite && (
-                              <>
-                                <Button
-                                  type="button"
-                                  variant="outline"
-                                  disabled={isUpdating}
-                                  onClick={() => void updateRequest(request.id, 'cancelled')}
-                                >
-                                  {t('rot_rut_cancel_request')}
-                                </Button>
-                                <Button
-                                  type="button"
-                                  loading={isUpdating}
-                                  onClick={() => void updateRequest(request.id, 'submitted')}
-                                >
-                                  {!isUpdating && <CheckCircleIcon className="h-3.5 w-3.5" />}
-                                  {t('rot_rut_mark_uploaded')}
-                                </Button>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      </div>
-                    )
-                  })}
-                </div>
-              )}
-              <Button asChild type="button" variant="outline" className="w-full sm:w-auto">
-                <a
-                  href={isGronTeknik ? GRON_TEKNIK_SERVICE_URL : SKATTEVERKET_SERVICE_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  {isGronTeknik ? t('gron_teknik_skatteverket_link') : t('rot_rut_skatteverket_link')}
-                  <ArrowTopRightOnSquareIcon className="ml-2 h-3.5 w-3.5" />
-                </a>
-              </Button>
-            </section>
           </div>
         )}
       </DialogContent>

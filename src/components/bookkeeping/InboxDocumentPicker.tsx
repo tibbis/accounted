@@ -8,11 +8,14 @@ import {
   DialogHeader,
   DialogTitle,
   DialogDescription,
+  DialogFailure,
   DialogFooter,
+  useDialogFailure,
 } from '@/components/ui/dialog'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useRowFailure } from '@/components/ui/row-failure'
 import { Skeleton, LateReveal } from '@/components/ui/skeleton'
-import { EmptyState } from '@/components/ui/empty-state'
+import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
 import { Input } from '@/components/ui/input'
 import { SegmentedControl } from '@/components/ui/segmented-control'
@@ -60,7 +63,12 @@ import type { AvailableInboxDoc } from '@/lib/documents/inbox-available'
 // show/hide toggle (crm#1003). Attaching is the row's primary click (fast
 // path) and is also offered from inside the preview dialog (preview → confirm).
 //
-// Link mode also offers "Andra verifikationer": underlag another verifikat
+// Link and sweep mode also offer "Arkiv": archived documents on no verifikat,
+// such as one taken out of the Inkorg (GET /api/arkiv/documents?loose=true,
+// lib/arkiv/documents/loose-documents.ts). Nothing holds them, so a pick links the
+// document itself, exactly as an inbox pick does.
+//
+// They also offer "Andra verifikationer": underlag another verifikat
 // already holds, read from the Arkiv list (crm#1171 item 9: one bank
 // statement backing two fees). A document row holds one verifikat for good,
 // so picking one opens a confirm and links a byte-identical copy (POST link
@@ -93,7 +101,28 @@ function pickerPreviewKind(mime: string | null, fileName: string) {
   return kind === 'html' ? null : kind
 }
 
-type PickerSource = 'inbox' | 'linked'
+type PickerSource = 'inbox' | 'archive' | 'linked'
+
+/** An archived document on no verifikat, in the shape of an inbox row: it has no inbox item to name. */
+type ArchiveDoc = Omit<AvailableInboxDoc, 'inbox_item_id' | 'file_size_bytes'> & { inbox_item_id: null }
+
+/** A document nothing holds: picking it links the document itself. */
+type FreeDoc = AvailableInboxDoc | ArchiveDoc
+
+function toArchiveDoc(row: ArkivDocumentRow): ArchiveDoc {
+  return {
+    inbox_item_id: null,
+    document_id: row.document_id,
+    file_name: row.file_name,
+    mime_type: row.mime_type,
+    source: null,
+    created_at: row.created_at,
+    supplier_name: row.counterparty,
+    amount: row.amount,
+    currency: row.currency,
+    invoice_date: row.document_date,
+  }
+}
 
 /** A document another verifikat already holds, as the Arkiv list gives it. */
 interface LinkedElsewhereDoc {
@@ -133,12 +162,19 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
   const [items, setItems] = useState<AvailableInboxDoc[]>([])
   const [search, setSearch] = useState('')
   const [linkingId, setLinkingId] = useState<string | null>(null)
-  const [previewItem, setPreviewItem] = useState<AvailableInboxDoc | null>(null)
-  // Link mode only: underlag already on another verifikat, linked as a copy.
+  const [previewItem, setPreviewItem] = useState<FreeDoc | null>(null)
+  // Link and sweep mode: the archive, as documents on no verifikat, linked
+  // themselves, and as underlag already on another verifikat, linked as a copy.
   const [source, setSource] = useState<PickerSource>('inbox')
+  const [archiveItems, setArchiveItems] = useState<ArchiveDoc[]>([])
   const [linkedItems, setLinkedItems] = useState<LinkedElsewhereDoc[]>([])
-  const [linkedLoading, setLinkedLoading] = useState(false)
+  const [arkivLoading, setArkivLoading] = useState(false)
+  const [arkivFailed, setArkivFailed] = useState(false)
+  const [arkivRetry, setArkivRetry] = useState(0)
   const [copyItem, setCopyItem] = useState<LinkedElsewhereDoc | null>(null)
+  const [copyFailure, setCopyFailure] = useDialogFailure(copyItem !== null)
+  // A pick that could not be linked says so where it was made: under its row, or in the preview's footer.
+  const { failureFor: pickFailureFor, fail: failPick, clear: clearPickFailure } = useRowFailure()
   // Sweep mode: the picked document waiting for its confirm, and how many of
   // the selected verifikat have been answered while the links run.
   const [sweepItem, setSweepItem] = useState<SweepDoc | null>(null)
@@ -179,24 +215,32 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
     }
   }, [open])
 
-  // Underlag on other verifikat: the Arkiv list, searched on the server (page
-  // text and file names) once two characters are typed, newest first.
+  // The two archive tabs: the Arkiv list, searched on the server (page text
+  // and file names) once two characters are typed, newest first.
   const serverQuery = search.trim().length >= 2 ? search.trim() : ''
   useEffect(() => {
-    if (!open || source !== 'linked' || !excludedKey) return
+    if (!open || source === 'inbox' || !excludedKey) return
     const excluded = new Set(excludedKey.split(','))
     let cancelled = false
-    setLinkedLoading(true)
+    setArkivLoading(true)
+    setArkivFailed(false)
     const timer = setTimeout(() => {
       void (async () => {
         try {
           const params = new URLSearchParams({ limit: '100' })
+          if (source === 'archive') params.set('loose', 'true')
           if (serverQuery) params.set('q', serverQuery)
           const res = await fetch(`/api/arkiv/documents?${params.toString()}`)
-          const json = (await res.json().catch(() => ({}))) as { data?: ArkivDocumentRow[] }
+          if (!res.ok) throw new Error(String(res.status))
+          const json = (await res.json()) as { data?: ArkivDocumentRow[] }
           if (cancelled) return
+          const rows = json.data ?? []
+          if (source === 'archive') {
+            setArchiveItems(rows.map(toArchiveDoc))
+            return
+          }
           setLinkedItems(
-            (json.data ?? [])
+            rows
               .filter((row) => row.linked.journal_entry_id && !excluded.has(row.linked.journal_entry_id))
               .map((row) => ({
                 document_id: row.document_id,
@@ -207,9 +251,10 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
               })),
           )
         } catch {
-          if (!cancelled) setLinkedItems([])
+          // Said in place of the list: an archive that could not be read is not an empty one.
+          if (!cancelled) setArkivFailed(true)
         } finally {
-          if (!cancelled) setLinkedLoading(false)
+          if (!cancelled) setArkivLoading(false)
         }
       })()
     }, serverQuery ? 300 : 0)
@@ -217,11 +262,12 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
       cancelled = true
       clearTimeout(timer)
     }
-  }, [open, source, excludedKey, serverQuery])
+  }, [open, source, excludedKey, serverQuery, arkivRetry])
 
   async function handleCopy(doc: LinkedElsewhereDoc) {
     if (!journalEntryId) return
     setLinkingId(doc.document_id)
+    setCopyFailure(null)
     try {
       const res = await fetch(`/api/documents/${doc.document_id}/link`, {
         method: 'POST',
@@ -231,7 +277,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
       if (!res.ok) {
         const json = (await res.json().catch(() => ({}))) as { error?: string | { message?: string } }
         const description = json.error ? getErrorMessage(json, { locale: errorLocale }) : undefined
-        toast({ title: t('picker_link_failed'), description, variant: 'destructive' })
+        setCopyFailure([t('picker_link_failed'), description].filter(Boolean).join(': '))
         return
       }
       toast({ title: t('picker_copy_linked') })
@@ -239,27 +285,36 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
       onLinked?.([journalEntryId])
       onClose()
     } catch {
-      toast({ title: t('picker_link_failed'), variant: 'destructive' })
+      setCopyFailure(t('picker_link_failed'))
     } finally {
       setLinkingId(null)
     }
   }
 
-  const filtered = useMemo(() => {
+  const offersArkiv = linkMode || sweepMode
+  const showingArchive = offersArkiv && source === 'archive'
+  const showingLinked = offersArkiv && source === 'linked'
+
+  const filtered = useMemo<FreeDoc[]>(() => {
+    const free: FreeDoc[] = showingArchive ? archiveItems : items
     const q = search.trim().toLowerCase()
-    if (!q) return items
-    return items.filter((it) =>
+    // The server already matched an archive search on page text; a short query narrows by name here.
+    if (!q || (showingArchive && serverQuery)) return free
+    return free.filter((it) =>
       `${it.supplier_name ?? ''} ${it.file_name}`.toLowerCase().includes(q),
     )
-  }, [items, search])
+  }, [showingArchive, archiveItems, items, search, serverQuery])
 
-  async function handlePick(item: AvailableInboxDoc) {
+  async function handlePick(item: FreeDoc) {
+    clearPickFailure()
     // Select mode: the journal entry doesn't exist yet: hand the pick to the
     // parent and let it link after creation. Clear the preview first: the
     // preview dialog's open state is `previewItem !== null`, so leaving it set
     // would strand a floating preview after the picker closes (the component
     // stays mounted; the on-open reset only runs on the next open).
     if (onSelect) {
+      // Select mode offers the Inkorg only.
+      if (item.inbox_item_id === null) return
       setPreviewItem(null)
       onSelect(item)
       onClose()
@@ -275,7 +330,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
         mime_type: item.mime_type,
         voucher: null,
         held: false,
-        inbox_item_id: item.inbox_item_id,
+        inbox_item_id: item.inbox_item_id ?? undefined,
       })
       return
     }
@@ -287,7 +342,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           journal_entry_id: journalEntryId,
-          inbox_item_id: item.inbox_item_id,
+          inbox_item_id: item.inbox_item_id ?? undefined,
         }),
       })
       if (!res.ok) {
@@ -295,7 +350,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
           error?: string | { message?: string }
         }
           const description = json.error ? getErrorMessage(json, { locale: errorLocale }) : undefined
-        toast({ title: t('picker_link_failed'), description, variant: 'destructive' })
+        failPick(item.document_id, description ? `${t('picker_link_failed')}: ${description}` : t('picker_link_failed'))
         return
       }
       toast({ title: t('picker_linked') })
@@ -303,7 +358,8 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
       onLinked?.([journalEntryId])
       onClose()
     } catch {
-      toast({ title: t('picker_link_failed'), variant: 'destructive' })
+      // A request that never answered: said where the pick was made.
+      failPick(item.document_id, t('picker_link_failed'))
     } finally {
       setLinkingId(null)
     }
@@ -311,7 +367,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
 
   // Sweep mode: the picked document onto every selected verifikat, one link
   // per verifikat through the same route the single pick uses, one at a time.
-  // An inbox document is linked itself first, without copy: if another
+  // A document nothing holds is linked itself first, without copy: if another
   // verifikat took it since the list was read, the refusal stands, as for a
   // single pick (a second verifikat on the same receipt is usually the same
   // purchase booked twice). Once it is linked, and for a document from
@@ -406,9 +462,9 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
   const previewSrc = previewItem ? `/api/documents/${previewItem.document_id}/inline` : null
   const copySrc = copyItem ? `/api/documents/${copyItem.document_id}/inline` : null
   const sweepSrc = sweepItem ? `/api/documents/${sweepItem.document_id}/inline` : null
-  const offersLinked = linkMode || sweepMode
-  const showingLinked = offersLinked && source === 'linked'
-  const listLoading = showingLinked ? linkedLoading : loading
+  const showingArkiv = showingArchive || showingLinked
+  const listLoading = showingArkiv ? arkivLoading : loading
+  const listFailed = showingArkiv && arkivFailed
   const listCount = showingLinked ? linkedFiltered.length : filtered.length
 
   return (
@@ -416,19 +472,22 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
       <Dialog open={open} onOpenChange={(o) => !o && onClose()}>
         <DialogContent size="wide">
           <DialogHeader>
-            <DialogTitle>{showingLinked ? t('picker_linked_title') : t('picker_title')}</DialogTitle>
+            <DialogTitle>
+              {showingLinked ? t('picker_linked_title') : showingArchive ? t('picker_archive_title') : t('picker_title')}
+            </DialogTitle>
             {sweepMode && (
               <DialogDescription>{t('picker_sweep_description', { count: sweepIds.length })}</DialogDescription>
             )}
           </DialogHeader>
 
-          {offersLinked && (
+          {offersArkiv && (
             <SegmentedControl<PickerSource>
               value={source}
               onChange={setSource}
               aria-label={t('picker_source_label')}
               options={[
                 { value: 'inbox', label: t('picker_source_inbox') },
+                { value: 'archive', label: t('picker_source_archive') },
                 { value: 'linked', label: t('picker_source_linked') },
               ]}
             />
@@ -439,24 +498,26 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
             <Input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder={showingLinked ? t('picker_linked_search_placeholder') : t('picker_search_placeholder')}
+              placeholder={showingArkiv ? t('picker_linked_search_placeholder') : t('picker_search_placeholder')}
               className="pl-9"
             />
           </div>
 
-          {!listLoading && listCount > 0 && (
+          {!listLoading && !listFailed && listCount > 0 && (
             <div className="flex justify-end px-1 text-xs text-muted-foreground tabular-nums">
               {t('picker_results', { count: listCount })}
             </div>
           )}
 
-          <div className="max-h-[55vh] overflow-y-auto -mx-6 px-6 divide-y">
+          <div className="max-h-[55vh] overflow-y-auto -mx-6 px-6 divide-y-hairline">
             {listLoading ? (
               <LateReveal className="space-y-3 py-3">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <Skeleton key={i} className="h-12 w-full" />
                 ))}
               </LateReveal>
+            ) : listFailed ? (
+              <LoadError onRetry={() => setArkivRetry((n) => n + 1)} />
             ) : showingLinked ? (
               linkedFiltered.length === 0 ? (
                 hasSearch ? (
@@ -514,15 +575,22 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
                   </button>
                 </p>
               ) : (
-                <EmptyState icon={InboxIcon} title={t('picker_empty')} />
+                showingArchive ? (
+                  <EmptyState icon={DocumentTextIcon} title={t('picker_archive_empty')} />
+                ) : (
+                  <EmptyState icon={InboxIcon} title={t('picker_empty')} />
+                )
               )
             ) : (
               filtered.map((it) => {
                 const isLinking = linkingId === it.document_id
-                const sourceLabel =
-                  it.source === 'email' ? t('picker_source_email') : t('picker_source_upload')
+                const sourceLabel = showingArchive
+                  ? null
+                  : it.source === 'email'
+                    ? t('picker_source_email')
+                    : t('picker_source_upload')
                 return (
-                  <div key={it.inbox_item_id} className="flex items-center gap-1">
+                  <div key={it.inbox_item_id ?? it.document_id} className="flex flex-wrap items-center gap-1">
                     <button
                       type="button"
                       onClick={() => void handlePick(it)}
@@ -544,7 +612,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
                           {it.supplier_name && (
                             <span className="truncate font-normal">{it.file_name}</span>
                           )}
-                          <span className="shrink-0">{sourceLabel}</span>
+                          {sourceLabel && <span className="shrink-0">{sourceLabel}</span>}
                         </div>
                       </div>
                       {it.amount != null && (
@@ -566,6 +634,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
                     >
                       {t('picker_preview')}
                     </Button>
+                    {!previewItem && <RowFailure className="basis-full px-2 pb-2">{pickFailureFor(it.document_id)}</RowFailure>}
                   </div>
                 )
               })
@@ -613,6 +682,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
           )}
 
           <DialogFooter>
+            {previewItem && pickFailureFor(previewItem.document_id) && <DialogFailure>{pickFailureFor(previewItem.document_id)}</DialogFailure>}
             <Button variant="outline" onClick={() => setPreviewItem(null)}>
               {t('picker_close')}
             </Button>
@@ -664,6 +734,7 @@ export default function InboxDocumentPicker({ open, onClose, journalEntryId, jou
           )}
 
           <DialogFooter>
+            {copyFailure && <DialogFailure>{copyFailure}</DialogFailure>}
             <Button variant="outline" onClick={() => setCopyItem(null)}>
               {t('picker_close')}
             </Button>

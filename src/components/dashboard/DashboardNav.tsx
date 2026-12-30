@@ -1,5 +1,6 @@
 'use client'
 
+import dynamic from 'next/dynamic'
 import { useEffect, useState, useRef, type ComponentProps, type ComponentType, type ReactNode } from 'react'
 import { NavLink } from './NavLink'
 import { isCurrentPageHref } from './nav-prefetch'
@@ -40,11 +41,14 @@ import { menuAddress } from '@/lib/navigation/hem-address'
 import { isInvoicerPagePath, isInvoicerRole } from '@/lib/auth/invoicer-role'
 import { signOutAndNavigate } from '@/lib/auth/session-client'
 import { SettingsRail } from '@/components/settings/SettingsRail'
+import { readLastSettingsPath } from '@/lib/navigation/last-settings'
 import NewClientCompanyDialog from './NewClientCompanyDialog'
 import { AREA_SIDEBAR_ID, AreaSidebar, type AreaRow, type AreaRowGroup, type AreaSubRow } from './AreaSidebar'
 import { ShellRail, type RailEntry } from './ShellRail'
 import { useInboxCount, useNeedCount } from './need-count'
 import { useInboxPlaces } from './inbox-places'
+// The background read of the Inkorg's list loads after the page, never with the menu every page draws first.
+const InboxListWarmup = dynamic(() => import('./InboxListWarmup').then((mod) => mod.InboxListWarmup), { ssr: false })
 import { DECISION_INBOX_PLACE_PARAM } from '@/lib/worklist/decision-inbox-address'
 import { useInboxUpload } from '@/components/inkorg/UploadButton'
 import { ShellUploadContext, type ShellUpload } from './HemPhoneUpload'
@@ -106,7 +110,7 @@ interface DashboardNavProps {
 
 /** The switches of a shell with no company open: all off but offerter, which is on unless a company switches it off. */
 const NAV_GATE_DEFAULTS = {
-  dimensionsEnabled: false, salesOrdersEnabled: false, quotesEnabled: true, hasWebshop: false, hasMileage: false, hasExpenseClaims: false,
+  dimensionsEnabled: false, salesOrdersEnabled: false, quotesEnabled: true, hasWebshop: false, hasMileage: false,
   hasPosSales: false, hasSpend: false, arkivEnabled: false, agentsEnabled: false, inkorgV2Enabled: false, autogiroEnabled: false,
 }
 
@@ -253,7 +257,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     : null
   // Byrå-scope surfaces, not company surfaces: they must stay reachable even
   // when the active company is unresolved.
-  const ALWAYS_ENABLED = new Set(['/settings', '/clients', '/byra', '/byra/activity', '/byra/access', '/byra/tasks', '/byra/automations', '/byra/kpi'])
+  const ALWAYS_ENABLED = new Set(['/settings', '/clients', '/byra', '/byra/activity', '/byra/access', '/byra/tasks', '/byra/time', '/byra/automations', '/byra/kpi'])
   const isItemEnabled = (href: string) => {
     // The back-to-clients link may be absolute (cross-host cockpit); judge
     // it by its path so it stays as reachable as the relative form.
@@ -313,7 +317,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
         <AgentAvatar
           avatarId={agentIdentity.avatarId}
           size="xs"
-          alt={agentIdentity.displayName ?? 'Assistent'}
+          alt={agentIdentity.displayName ?? tNav('assistant')}
           className={className}
         />
       )
@@ -376,8 +380,16 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
     visibleAreas[0]
   const isActive = (href: string) => href === activeRowHref
 
-  // The invoicing-only role opens one settings page, its own account.
-  const settingsHref = cockpitMode ? '/settings/account?ctx=byra' : isInvoicerRole(role) ? '/settings/account' : '/settings'
+  // The settings page the person last had open, read after mount (the server
+  // markup cannot know it) and again on each page change, so the gear follows.
+  const [lastSettingsPath, setLastSettingsPath] = useState<string | null>(null)
+  useEffect(() => {
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- browser storage, readable only after mount
+    setLastSettingsPath(readLastSettingsPath())
+  }, [pathname])
+  // The invoicing-only role opens one settings page, its own account. Everyone
+  // else gets the settings page they last had open (lib/navigation/last-settings.ts).
+  const settingsHref = cockpitMode ? '/settings/account?ctx=byra' : isInvoicerRole(role) ? '/settings/account' : (lastSettingsPath ?? '/settings')
   /** Where an area's rail button lands: its first row that can be opened. */
   const areaLanding = (area: NavV3Area): string | null => {
     if (area.id === 'settings') return settingsHref
@@ -421,6 +433,8 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
   const badgeFor = (item: NavGateFlags): number | null => {
     const href = item.href
     if (cockpitMode) return null
+    // Hem as an overview counts nothing itself: the number is the Inkorg's, on the row under it.
+    if (href === '/' && navGate.hemOverviewEnabled) return null
     if (href === '/') return needCount !== null && needCount > 0 ? needCount : null
     if (item.requiresDecisionInbox) return inboxDecisions !== null && inboxDecisions > 0 ? inboxDecisions : null
     if (href === '/pending') return pendingOpsCount > 0 ? pendingOpsCount : null
@@ -431,15 +445,17 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
   /** A menu row can be opened here: its page is not gated off and is not still coming. */
   const rowOpens = (item: NavV3Item) => isItemEnabled(item.href) && !item.comingSoon
 
-  // The decision inbox's groups under its row while it is open, as a mail app's folders: each a
-  // view of the page (?grupp=), with its count; the one the page shows is the open row.
+  // The decision inbox's groups under its row, as a mail app's folders: each a view of the page
+  // (?grupp=), with its count, shown on every page so what waits is in view before the Inkorg is
+  // opened; the one the page shows is the open row while the page is open.
   const inboxGroupRows = (item: NavV3Item): AreaSubRow[] | undefined => {
-    if (!item.requiresDecisionInbox || cockpitMode || !isActive(item.href) || !inboxPlaces) return undefined
+    if (!item.requiresDecisionInbox || cockpitMode || !inboxPlaces) return undefined
+    const onInbox = isActive(item.href)
     return inboxPlaces.places.map(({ place, count }) => ({
       href: `${item.href}?${new URLSearchParams({ [DECISION_INBOX_PLACE_PARAM]: place })}`,
       label: tPlaces(`group_${place}` as never),
       count,
-      active: place === inboxPlaces.shown,
+      active: onInbox && place === inboxPlaces.shown,
       quiet: place === 'pa_vag',
     }))
   }
@@ -552,8 +568,16 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
   // browser tab and the sign-in page carry the brand.
   const brandMark = brand ? <BrandHomeLink showLabel /> : undefined
 
+  // Inkorg's count and groups before the Inkorg has been opened this session: read in the
+  // background, as the inbox reads them (InboxListWarmup), so the row says what waits.
+  const warmInbox =
+    hasCompany && !cockpitMode && !isInvoicerRole(role) && navGate.decisionInboxEnabled === true && inboxDecisions === null && company?.id
+      ? company.id
+      : null
+
   return (
     <>
+      {warmInbox && <InboxListWarmup companyId={warmInbox} questionsEnabled={navGate.companyQuestionsEnabled === true} />}
       {/* Desktop shell: the icon rail on the frame, and one panel holding the
           active area's sidebar and the page. In the byrå cockpit the rail
           holds the pages and the person's menu, and the panel is the page
@@ -802,7 +826,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
               {favoriteItems.length > 0 && (
                 <nav aria-label={tNav('v3_favorites')} className="mb-1.5">
                   <div className="flex items-center gap-3 mb-1.5 px-3">
-                    <span className="text-xs font-semibold text-muted-foreground">{tNav('v3_favorites')}</span>
+                    <span className="text-xs font-medium text-muted-foreground">{tNav('v3_favorites')}</span>
                     <div className="flex-1 h-px bg-border/30" />
                   </div>
                   <div className="space-y-0.5">
@@ -887,7 +911,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
               {visibleExtensionNavItems.length > 0 && (
                 <>
                   <div className="flex items-center gap-3 my-1.5 px-3">
-                    <span className="text-xs font-semibold text-muted-foreground">{tNav('group_extensions')}</span>
+                    <span className="text-xs font-medium text-muted-foreground">{tNav('group_extensions')}</span>
                     <div className="flex-1 h-px bg-border/30" />
                   </div>
                   <div className="space-y-0.5">
@@ -908,7 +932,7 @@ export default function DashboardNav({ navGate, isSandbox = false, extensionNavI
 
               {/* Mitt konto divider */}
               <div className="flex items-center gap-3 my-1.5 px-3">
-                <span className="text-xs font-semibold text-muted-foreground">{tNav('mitt_konto')}</span>
+                <span className="text-xs font-medium text-muted-foreground">{tNav('mitt_konto')}</span>
                 <div className="flex-1 h-px bg-border/30" />
               </div>
 

@@ -31,7 +31,7 @@ import { updateSalaryPayType } from '../pay-types'
 import { createPayslipLine, deletePayslipLine, updatePayslipLine } from '../payslip-lines'
 import { runSalaryCalculation } from '../run-calculation'
 import { addEmployeeToRun, removeEmployeeFromRun, setRunEmployeeSalary } from '../run-employees'
-import { revertSalaryRunToDraft } from '../run-status-recall'
+import { revertSalaryRunToDraft, unapproveSalaryRun } from '../run-status-recall'
 import { buildSalaryRunEntryLines, salaryRunDataFromRows, type SalaryRosterRow } from '../salary-entries'
 import { createShiftPremiumRule, deleteShiftPremiumRule, updateShiftPremiumRule } from '../shift-premium-rules'
 import { clearTaxTableCache } from '../tax-tables'
@@ -221,6 +221,42 @@ describe('the line door, end to end', () => {
       '1930',
     )
     expect(booked.salaryLines.find((l) => l.account_number === '7210')?.debit_amount).toBe(50000)
+  })
+})
+
+// The last employee taken off leaves no row to say that the run changed: the
+// amounts still on it do. Such a run could be approved and marked as paid for
+// nobody, and then not be booked.
+describe('everyone taken off a calculated run', () => {
+  beforeEach(() => {
+    clearTaxTableCache()
+    vi.stubGlobal('fetch', vi.fn(skatteverketFetch))
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('leaves it stale for the doors that approve and book, and a nollkörning once it is calculated again', async () => {
+    const db = oneEmployeeDraft()
+    const approvalArgs = { companyId: C, userId: 'u', salaryRunId: RUN, log: createLogger('test') }
+    const approve = () => approveReviewedSalaryRun(db.supabase, approvalArgs, { fromDraft: true })
+
+    expect(await calculateIn(db)()).toMatchObject({ ok: true })
+    expect(await removeEmployeeFromRun(db.supabase, { ...lineTarget, employeeId: 'anna' })).toMatchObject({ ok: true })
+    expect(rosterOf(db, RUN)).toEqual([])
+    expect(stateOf(db, RUN)).toBe('stale')
+
+    expect(await approve()).toMatchObject({
+      ok: false,
+      code: 'SALARY_APPROVE_BLOCKED',
+      verdict: { blocking: ['Lönekörningen har belopp men inga anställda: beräkna om den.'] },
+    })
+    expect(await advanceAndBookSalaryRun(db.supabase, approvalArgs)).toMatchObject({
+      ok: false,
+      code: 'SALARY_RUN_AMOUNTS_WITHOUT_EMPLOYEES',
+    })
+
+    expect(await calculateIn(db)()).toMatchObject({ ok: true })
+    expect(stateOf(db, RUN)).toBe('current')
+    expect(await approve()).toMatchObject({ ok: true })
   })
 })
 
@@ -484,8 +520,21 @@ describe('a write that lands while the run is being approved', () => {
     const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', 'src'], { encoding: 'utf8' })
       .split('\n')
       .filter((file) => /\.tsx?$/.test(file) && !file.includes('__tests__'))
-    const directApproval = /from\('salary_runs'\)\s*\.update\(\s*\{[^}]*\bstatus:\s*'approved'/
-    expect(files.filter((file) => directApproval.test(readFileSync(file, 'utf8')))).toEqual([])
+    // A step back from paid (Ångra betald, unmarkSalaryRunPaid) is not an
+    // approval: the run keeps the figures it was approved with, since the
+    // doors that edit a run refuse one past review. Only that exact write is
+    // let through, and only in the file that holds it: it also clears paid_at
+    // and hands back the booking claim.
+    const STEP_BACK_FROM_PAID = "status: 'approved', paid_at: null, booking_claim_id: null, booking_claimed_at: null"
+    const STEP_BACK_HOME = 'src/lib/salary/run-status-recall.ts'
+    const updates = /from\('salary_runs'\)\s*\.update\(\s*\{([^}]*)\}/g
+    const directApprovals = (file: string, source: string) =>
+      [...source.matchAll(updates)].filter(
+        ([, body]) =>
+          /\bstatus:\s*'approved'/.test(body) &&
+          !(file === STEP_BACK_HOME && body.replace(/\s+/g, ' ').trim().replace(/,$/, '') === STEP_BACK_FROM_PAID),
+      )
+    expect(files.filter((file) => directApprovals(file, readFileSync(file, 'utf8')).length > 0)).toEqual([])
   }, 30_000)
 })
 
@@ -1002,6 +1051,68 @@ describe('a run in review', () => {
   })
 })
 
+// An approved run keeps what it was approved with, so a write that lands while
+// it is approved clears nothing on it. Recalled, it used to read current all
+// the same, and was approved again and paid out with the old figures.
+describe('a run whose approval is recalled', () => {
+  beforeEach(() => {
+    clearTaxTableCache()
+    vi.stubGlobal('fetch', vi.fn(skatteverketFetch))
+  })
+  afterEach(() => vi.unstubAllGlobals())
+
+  it('is calculated again before it can be approved: F-skatt from after the approval is counted', async () => {
+    const db = oneEmployeeDraft()
+    const calculate = calculateIn(db)
+    const args = { companyId: C, userId: 'u', salaryRunId: RUN, log: createLogger('test') }
+    const approve = () => approveReviewedSalaryRun(db.supabase, args, { fromDraft: true, force: true })
+    const payslip = () => db.rows('salary_run_employees')[0]!
+
+    expect(await calculate()).toMatchObject({ ok: true })
+    expect(await approve()).toMatchObject({ ok: true })
+    const approved = payslip()
+    expect(Number(approved.tax_withheld)).toBeGreaterThan(0)
+    expect(approved.avgifter_amount).toBe(12568)
+
+    // The approved run keeps what it was approved with.
+    expect(await updateEmployee(db.supabase, { companyId: C, employeeId: 'anna', patch: { f_skatt_status: 'f_skatt' } })).toMatchObject({ ok: true })
+    expect(stateOf(db, RUN)).toBe('current')
+    expect(payslip()).toEqual(approved)
+
+    const ctx = { supabase: db.supabase, companyId: C, userId: 'u', log: createLogger('test') }
+    expect(await unapproveSalaryRun(ctx, RUN)).toMatchObject({ ok: true })
+    expect(stateOf(db, RUN)).toBe('stale')
+    expect(await approve()).toMatchObject({
+      ok: false,
+      code: 'SALARY_APPROVE_BLOCKED',
+      verdict: { blocking: ['anna Testsson: Beräkning saknas, kör beräkning först'] },
+    })
+
+    expect(await revertSalaryRunToDraft(ctx, RUN)).toMatchObject({ ok: true })
+    expect(await calculate()).toMatchObject({ ok: true })
+    expect(await approve()).toMatchObject({ ok: true })
+    expect(payslip()).toMatchObject({ gross_salary: 40000, tax_withheld: 0, net_salary: 40000, avgifter_amount: 0 })
+  })
+
+  it('leaves the other runs as they are', async () => {
+    const db = fresh()
+    const ctx = { supabase: db.supabase, companyId: C, userId: 'u', log: createLogger('test') }
+    expect(await unapproveSalaryRun(ctx, APPROVED)).toMatchObject({ ok: true })
+    expect(stateOf(db, APPROVED)).toBe('stale')
+    expect(stateOf(db, RUN)).toBe('current')
+  })
+
+  it('keeps its calculation when the recall is refused', async () => {
+    const db = createPayrollFakeDb({
+      ...seed(),
+      agi_declarations: [{ id: 'agi-1', company_id: C, salary_run_id: APPROVED, salary_run_ids: null, status: 'submitted' }],
+    })
+    const ctx = { supabase: db.supabase, companyId: C, userId: 'u', log: createLogger('test') }
+    expect(await unapproveSalaryRun(ctx, APPROVED)).toMatchObject({ ok: false, code: 'SALARY_RUN_UNAPPROVE_AGI_FILED' })
+    expect(stateOf(db, APPROVED)).toBe('current')
+  })
+})
+
 describe('the invalidation fails', () => {
   it('writes nothing: a run must never read current over an input it did not see', async () => {
     const db = createPayrollFakeDb(seed(), {
@@ -1044,7 +1155,7 @@ describe('the inputs, read from the code', () => {
     'src/lib/salary/create-run.ts', // a new run: nothing calculated yet
     'src/lib/salary/correct-run.ts', // a new correction run: its breakdowns stay behind
     'src/lib/salary/base-salary-line.ts', // through setRunEmployeeSalary and the calculation
-    'src/app/api/sandbox/seed/route.ts', // a seed writes whole runs
+    'src/lib/sandbox/seed/seed-company.ts', // a seed writes whole runs
   ])
 
   it('every file that writes an input table takes the step', () => {
@@ -1068,7 +1179,7 @@ describe('the inputs, read from the code', () => {
       'src/lib/salary/book-run.ts', // the booking of a paid run
       'src/lib/salary/ytd.ts', // the approval's and the booking's YTD refresh
       'src/lib/salary/payslips/vacation-balance-snapshot.ts', // the approval's and the booking's snapshot
-      'src/app/api/sandbox/seed/route.ts', // a seed writes whole runs
+      'src/lib/sandbox/seed/seed-company.ts', // a seed writes whole runs
     ])
     const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', 'src'], { encoding: 'utf8' })
       .split('\n')
@@ -1098,7 +1209,7 @@ describe('the inputs, read from the code', () => {
     // Writes of something no calculation reads, or of a run nobody has calculated.
     const NOT_AN_INPUT: Record<string, number> = {
       'src/lib/salary/pay-types.ts': 1, // a new pay type: no input names it yet
-      'src/app/api/sandbox/seed/route.ts': 99, // a seed writes whole runs
+      'src/lib/sandbox/seed/seed-company.ts': 99, // a seed writes whole runs
     }
     const files = execFileSync('git', ['ls-files', '--cached', '--others', '--exclude-standard', 'src'], { encoding: 'utf8' })
       .split('\n')

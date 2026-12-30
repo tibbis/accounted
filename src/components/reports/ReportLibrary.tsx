@@ -26,12 +26,14 @@ export function ReportLibrary({
   entityType,
   hasEmployees,
   dimensionsEnabled,
+  hasVatRegistration,
   openedAt,
   onOpen,
 }: {
   entityType?: EntityType
   hasEmployees?: boolean
   dimensionsEnabled?: boolean
+  hasVatRegistration?: boolean
   /** slug -> epoch ms for the "Senast öppnad" column. */
   openedAt: Record<string, number>
   /** Open a report; a picksAccount report passes the account picked in its row. */
@@ -39,7 +41,7 @@ export function ReportLibrary({
 }) {
   const t = useTranslations('reports')
   const [query, setQuery] = useState('')
-  const allSections = getLibrarySections(entityType, hasEmployees, dimensionsEnabled)
+  const allSections = getLibrarySections(entityType, hasEmployees, dimensionsEnabled, hasVatRegistration)
 
   // Matched against the translated name and description plus the descriptor's
   // synonyms, so the vocabulary someone arrives with ("verifikat per konto")
@@ -159,10 +161,10 @@ function SectionRows({
   const [pickingSlug, setPickingSlug] = useState<string | null>(null)
   return (
     <>
-      <tr className="bg-muted/30 max-sm:block">
+      <tr className="max-sm:block">
         <td
           colSpan={3}
-          className="px-4 py-2 text-xs font-semibold text-muted-foreground max-sm:block max-sm:px-2"
+          className="border-b-hairline px-4 pt-4 pb-1 text-xs font-medium text-muted-foreground max-sm:block max-sm:px-2"
         >
           {label}
         </td>

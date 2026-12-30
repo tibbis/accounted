@@ -9,6 +9,10 @@ import { DOCUMENT_SPLIT_MAX, DOCUMENT_SPLIT_MIN } from '@/lib/documents/viewer/s
 import { BOOKS_MOVE_STEPS } from '@/lib/onboarding-books/move-stop'
 import { MIGRATION_PROVIDER_IDS } from '@/lib/providers/catalog'
 import { CLIENT_SORTS } from '@/lib/clients/aggregate'
+import { ROUTINE_DAYS } from '@/lib/agent-skills/routine'
+import { HEM_BLOCK_IDS } from '@/lib/hem/blocks'
+import { HEM_PAGES_MAX, HEM_PAGE_TITLE_MAX, HEM_PAGE_URL_MAX, hemPageUrl, withHemPageChange } from '@/lib/hem/pages'
+import { clockTimeSchema } from '@/lib/invariants/zod'
 import { lookOwner } from '@/lib/theme/look-owner'
 import { lookWith } from '@/lib/theme/look-record'
 import { CUSTOM_PALETTE_PREFIX, PALETTE_VALUES } from '@/lib/theme/palettes'
@@ -110,11 +114,61 @@ const BodySchema = z
     agent_questions_not_now: z
       .record(z.string().uuid(), z.string().datetime())
       .optional(),
+    // Hem's receipt of the move closed by this person, per company:
+    // companyId -> ISO timestamp of the move it told of
+    // (lib/providers/move-receipt.ts). Merged per key like
+    // first_thing_closed; a later move shows it again.
+    move_receipt_closed: z
+      .record(z.string().uuid(), z.string().datetime())
+      .optional(),
     // Hem's offer of a weekly run answered (scheduled, or "Inte nu"), per
     // company: companyId -> ISO timestamp. Merged per key like
     // first_thing_closed.
     weekly_run_answered: z
       .record(z.string().uuid(), z.string().datetime())
+      .optional(),
+    // The day and time asked for with it, per company. Merged per key like
+    // first_thing_closed.
+    weekly_run_choice: z
+      .record(z.string().uuid(), z.object({ day: z.enum(ROUTINE_DAYS), time: clockTimeSchema }).strict())
+      .optional(),
+    // Hem's blocks as this person chose them, per company (lib/hem/blocks.ts):
+    // the order and the ones shown. Merged per key like first_thing_closed;
+    // one company's choice is replaced whole, null goes back to the default.
+    hem_blocks: z
+      .record(
+        z.string().uuid(),
+        z
+          .object({
+            order: z.array(z.enum(HEM_BLOCK_IDS)).max(HEM_BLOCK_IDS.length),
+            on: z.array(z.enum(HEM_BLOCK_IDS)).max(HEM_BLOCK_IDS.length),
+          })
+          .strict()
+          .nullable(),
+      )
+      .optional(),
+    // The pages this person's own AI built, linked on Hem, per company
+    // (lib/hem/pages.ts). A save sends one page to add or one link to remove,
+    // made to the list as it is stored, so a tab with an older list never
+    // takes back a page added in another. Only a page in Claude is accepted,
+    // in the form it is stored: Hem opens the link.
+    hem_pages: z
+      .record(
+        z.string().uuid(),
+        z.union([
+          z
+            .object({
+              add: z
+                .object({
+                  title: z.string().trim().min(1).max(HEM_PAGE_TITLE_MAX),
+                  url: z.string().max(HEM_PAGE_URL_MAX).refine((url) => hemPageUrl(url) === url),
+                })
+                .strict(),
+            })
+            .strict(),
+          z.object({ remove: z.string().max(HEM_PAGE_URL_MAX) }).strict(),
+        ]),
+      )
       .optional(),
     // The newest mailed file not saved that this person has seen, per
     // company: companyId -> ISO timestamp of its arrival (lib/inkorg/
@@ -139,6 +193,11 @@ const BodySchema = z
     kallor_hint_closed: z
       .record(z.string().uuid(), z.string().datetime())
       .optional(),
+    // Hitta's line offering to connect the mail, put off by this person, per
+    // company: companyId -> ISO timestamp. Merged per key like first_thing_closed.
+    hitta_mail_hint_closed: z
+      .record(z.string().uuid(), z.string().datetime())
+      .optional(),
     // The Inkorg's line about the pages it took in, closed (lib/worklist/
     // inkorg-moved.ts). Plain top-level value, replaced by the spread.
     inkorg_moved_seen: z.string().datetime().optional(),
@@ -158,6 +217,12 @@ const BodySchema = z
     // list-columns.ts): the ones this person switched on. Replaced whole,
     // never merged: the list IS the preference.
     si_columns: z
+      .object({ shown: z.array(z.string().max(32)).max(16).optional() })
+      .strict()
+      .optional(),
+    // Kundfakturor's extra columns, stored the same way: today only
+    // 'invoice_date' (app/(dashboard)/invoices/page).
+    ci_columns: z
       .object({ shown: z.array(z.string().max(32)).max(16).optional() })
       .strict()
       .optional(),
@@ -223,7 +288,7 @@ function withoutCleared<T>(record: Record<string, T | null>): Record<string, T> 
 
 type UiStatePatch = Omit<z.infer<typeof BodySchema>, 'shell' | 'nav_collapsed' | 'nav_folds'>
 
-function merged(current: UserUiState, { look, ...patch }: UiStatePatch): UserUiState {
+function merged(current: UserUiState, { look, hem_pages: pageChanges, ...patch }: UiStatePatch): UserUiState {
   return {
     ...current,
     ...patch,
@@ -248,8 +313,27 @@ function merged(current: UserUiState, { look, ...patch }: UiStatePatch): UserUiS
     ...(patch.agent_questions_not_now
       ? { agent_questions_not_now: { ...current.agent_questions_not_now, ...patch.agent_questions_not_now } }
       : {}),
+    ...(patch.move_receipt_closed
+      ? { move_receipt_closed: { ...current.move_receipt_closed, ...patch.move_receipt_closed } }
+      : {}),
     ...(patch.weekly_run_answered
       ? { weekly_run_answered: { ...current.weekly_run_answered, ...patch.weekly_run_answered } }
+      : {}),
+    ...(patch.weekly_run_choice
+      ? { weekly_run_choice: { ...current.weekly_run_choice, ...patch.weekly_run_choice } }
+      : {}),
+    ...(patch.hem_blocks
+      ? { hem_blocks: withoutCleared({ ...current.hem_blocks, ...patch.hem_blocks }) }
+      : {}),
+    ...(pageChanges
+      ? {
+          hem_pages: {
+            ...current.hem_pages,
+            ...Object.fromEntries(
+              Object.entries(pageChanges).map(([companyId, change]) => [companyId, withHemPageChange(current.hem_pages?.[companyId] ?? [], change)]),
+            ),
+          },
+        }
       : {}),
     ...(patch.inbox_unsaved_seen
       ? { inbox_unsaved_seen: { ...current.inbox_unsaved_seen, ...patch.inbox_unsaved_seen } }
@@ -262,6 +346,9 @@ function merged(current: UserUiState, { look, ...patch }: UiStatePatch): UserUiS
       : {}),
     ...(patch.kallor_hint_closed
       ? { kallor_hint_closed: { ...current.kallor_hint_closed, ...patch.kallor_hint_closed } }
+      : {}),
+    ...(patch.hitta_mail_hint_closed
+      ? { hitta_mail_hint_closed: { ...current.hitta_mail_hint_closed, ...patch.hitta_mail_hint_closed } }
       : {}),
     ...(patch.setup_skipped
       ? { setup_skipped: { ...current.setup_skipped, ...patch.setup_skipped } }
@@ -320,6 +407,9 @@ export async function POST(request: Request) {
     const next = merged((existing?.ui_state as UserUiState) ?? {}, patch)
     if (patch.look && Object.keys(next.look?.palettes ?? {}).length > LOOK_PALETTES_MAX) {
       return NextResponse.json({ error: 'Too many palettes' }, { status: 400 })
+    }
+    if (Object.entries(patch.hem_pages ?? {}).some(([companyId, change]) => 'add' in change && (next.hem_pages?.[companyId]?.length ?? 0) > HEM_PAGES_MAX)) {
+      return NextResponse.json({ error: 'Too many pages' }, { status: 400 })
     }
     const { data: written, error: writeError } = existing
       ? await supabase

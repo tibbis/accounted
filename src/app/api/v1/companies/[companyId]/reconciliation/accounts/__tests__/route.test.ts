@@ -37,7 +37,7 @@ const { listAccountsMock, statusMock, itemsMock, matchMock, unmatchMock, ignoreM
 }))
 
 vi.mock('@/lib/reconciliation/service', () => ({
-  listReconciliationAccounts: listAccountsMock,
+  readReconciliationAccounts: listAccountsMock,
   getAccountStatus: statusMock,
 }))
 vi.mock('@/lib/reconciliation/items', async () => {
@@ -134,7 +134,7 @@ describe('v1 reconciliation accounts', () => {
         idempotency_keys: { data: null },
       }),
     )
-    listAccountsMock.mockResolvedValue([{ account_key: 'skattekonto', kind: 'skattekonto' }])
+    listAccountsMock.mockResolvedValue({ accounts: [{ account_key: 'skattekonto', kind: 'skattekonto' }], failed_reads: [] })
     statusMock.mockResolvedValue({ account_key: 'skattekonto', kind: 'skattekonto', items: { proposed: [] }, bridge: [] })
     itemsMock.mockResolvedValue({ items: [], count: 0, total_count: 0, has_more: false, older_unmatched_count: 0 })
     matchMock.mockResolvedValue({ dry_run: false, considered: 1, applied: [{ external_id: ROW, journal_entry_id: ENTRY }], skipped: [] })
@@ -160,7 +160,19 @@ describe('v1 reconciliation accounts', () => {
     expect(res.status).toBe(200)
     const body = await res.json()
     expect(body.data.accounts[0].account_key).toBe('skattekonto')
+    expect(body.data.failed_reads).toEqual([])
     expect(listAccountsMock).toHaveBeenCalledWith(expect.anything(), COMPANY_ID, expect.objectContaining({ withStatus: false }))
+  })
+
+  it('GET accounts names what could not be read beside the accounts that could', async () => {
+    authOk(['reconciliation:read'])
+    listAccountsMock.mockResolvedValue({ accounts: [{ account_key: `bank:${CASH}`, kind: 'bank', status: null }], failed_reads: ['account_status'] })
+    const res = await listGET(req(BASE), params())
+    expect(res.status).toBe(200)
+    expect((await res.json()).data).toEqual({
+      accounts: [{ account_key: `bank:${CASH}`, kind: 'bank', status: null }],
+      failed_reads: ['account_status'],
+    })
   })
 
   it('GET accounts rejects a malformed date with VALIDATION_ERROR', async () => {
@@ -200,6 +212,19 @@ describe('v1 reconciliation accounts', () => {
 
     const bad = await itemsGET(req(`${BASE}/skattekonto/items?bucket=nope`), params({ accountKey: 'skattekonto' }))
     expect(bad.status).toBe(400)
+  })
+
+  it('GET items says when the skattekonto is kept outside the books, and says nothing of it otherwise', async () => {
+    authOk(['reconciliation:read'])
+    const page = { items: [{ item_id: ROW, actions: [] }], count: 1, total_count: 1, has_more: false, older_unmatched_count: 0 }
+    itemsMock.mockResolvedValue({ ...page, outside_books: { fetched_at: '2026-08-20T04:00:00.000Z' } })
+    const outside = await itemsGET(req(`${BASE}/skattekonto/items`), params({ accountKey: 'skattekonto' }))
+    expect(outside.status).toBe(200)
+    expect((await outside.json()).data.outside_books).toEqual({ fetched_at: '2026-08-20T04:00:00.000Z' })
+
+    itemsMock.mockResolvedValue(page)
+    const inBooks = await itemsGET(req(`${BASE}/skattekonto/items`), params({ accountKey: 'skattekonto' }))
+    expect((await inBooks.json()).data).not.toHaveProperty('outside_books')
   })
 
   it('POST links requires reconciliation:write and an Idempotency-Key, applies, and previews on dry run', async () => {
@@ -405,6 +430,30 @@ describe('v1 reconciliation accounts', () => {
       unmatchMock.mockRejectedValueOnce(new Error('connection reset'))
       const res = await del()
       expect(res.status).toBe(500)
+    })
+
+    it('a write that timed out is TRANSIENT_ERROR, as a failed read is: the client may send it again', async () => {
+      authOk(['reconciliation:write'])
+      const actual = await vi.importActual<typeof import('@/lib/reconciliation/actions')>('@/lib/reconciliation/actions')
+      unmatchMock.mockImplementationOnce(actual.unmatchLink)
+      mockServiceClient.mockReturnValue(
+        makeFlexibleSupabase({
+          company_members: { data: { role: 'owner' } },
+          idempotency_keys: { data: null },
+          skattekonto_transactions: [
+            { data: { id: ROW, journal_entry_id: ENTRY } },
+            { data: null, error: { code: '57014', message: 'canceling statement due to statement timeout' } },
+          ],
+        }),
+      )
+      const res = await linkDELETE(
+        req(`${BASE}/skattekonto/links/${ROW}`, { method: 'DELETE' }),
+        params({ accountKey: 'skattekonto', linkId: ROW }),
+      )
+      expect(res.status).toBe(503)
+      const body = (await res.json()) as ErrorBody
+      expect(body.error.code).toBe('TRANSIENT_ERROR')
+      expect(JSON.stringify(body)).not.toContain('statement timeout')
     })
 
     it('POST ignore answers a booked row 409 TX_IGNORE_ALREADY_BOOKED and a bad body 400', async () => {

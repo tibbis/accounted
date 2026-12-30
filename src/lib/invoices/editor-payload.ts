@@ -10,7 +10,8 @@
  * argument, every function is a pure mapping from form data to wire body.
  */
 
-import type { InvoiceVatOverride } from '@/lib/invoices/invoice-vat-override'
+import { NO_VAT_STATEMENT, type InvoiceVatOverride } from '@/lib/invoices/invoice-vat-override'
+import { buyersPayload, isSharing, type BuyerFormRow } from '@/lib/invoices/deduction-buyers-form'
 import type { DeductionType } from '@/types'
 import { SelfBillingInvoiceItemSchema } from '@/lib/api/schemas'
 
@@ -113,11 +114,11 @@ export type EditorVatStatement = InvoiceVatOverride
  */
 export function domesticReverseChargeStatement(input: {
   checked: boolean
-  /** The draft being edited already states reverse_charge_domestic. */
+  /** The draft being edited states something the form no longer does. */
   stored: boolean
 }): EditorVatStatement | undefined {
-  if (input.checked) return { vat_treatment: 'reverse_charge_domestic', delivery_country: null }
-  if (input.stored) return { vat_treatment: null, delivery_country: null }
+  if (input.checked) return { ...NO_VAT_STATEMENT, vat_treatment: 'reverse_charge_domestic' }
+  if (input.stored) return NO_VAT_STATEMENT
   return undefined
 }
 
@@ -130,6 +131,12 @@ export interface InvoiceWritePayloadOptions {
   defaultDims: Record<string, string>
   /** The invoice's own VAT treatment (domesticReverseChargeStatement); absent = not sent. */
   vatStatement?: EditorVatStatement
+  /**
+   * Edit mode: the payment link the form opened with. One that is still the
+   * same is not sent: a send can have given the draft another since, and this
+   * one would replace it.
+   */
+  openedWithPaymentLink?: string
 }
 
 /**
@@ -146,7 +153,13 @@ export interface InvoiceWritePayloadOptions {
  */
 export function buildInvoiceWritePayload<
   TItem extends DeductionItemFields & { dimensions?: Record<string, string> | null },
-  TForm extends SelfBillingCarrierFields & { items: TItem[]; document_type?: string },
+  TForm extends SelfBillingCarrierFields & {
+    items: TItem[]
+    document_type?: string
+    payment_link_url?: string
+    deduction_personnummer?: string
+    deduction_buyers?: BuyerFormRow[]
+  },
 >(data: TForm, options: InvoiceWritePayloadOptions) {
   const items =
     data.document_type && data.document_type !== 'invoice'
@@ -156,6 +169,7 @@ export function buildInvoiceWritePayload<
   const sanitizedItems = sanitizeDeductionItems(pruneItemDimensions(items))
   return {
     ...stripSelfBillingFields(data),
+    ...(data.payment_link_url === options.openedWithPaymentLink ? { payment_link_url: undefined } : {}),
     ...(options.saveAsDraft ? { save_as_draft: true } : {}),
     ...(options.vatStatement ?? {}),
     ore_rounding: options.oreRounding,
@@ -163,9 +177,13 @@ export function buildInvoiceWritePayload<
     items: sanitizedItems,
     // Invoice-level personnummer/housing only ride along when a deduction is
     // actually claimed somewhere. undefined keys disappear in JSON.
+    // The buyers who share it replace the one number.
     ...(anyDeduction
-      ? {}
-      : { deduction_personnummer: undefined, deduction_housing_designation: undefined }),
+      ? {
+          deduction_buyers: buyersPayload(data.deduction_buyers, data.deduction_personnummer),
+          ...(isSharing(data.deduction_buyers) ? { deduction_personnummer: undefined } : {}),
+        }
+      : { deduction_personnummer: undefined, deduction_buyers: undefined, deduction_housing_designation: undefined }),
   }
 }
 

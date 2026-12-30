@@ -34,17 +34,31 @@ import {
   DialogContent,
   DialogDescription,
   DialogFooter,
+  DialogFailure,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { cn } from '@/lib/utils'
 import { calendarOpeningMonth, countAbsenceDatesInWindow } from '@/lib/salary/payslip-calendar'
+import {
+  editHours,
+  editRows,
+  hoursOfEdit,
+  sentOfEdit,
+  shiftRowsOfDay,
+  shiftsOfRows,
+  UNCHANGED_DAY,
+  untimedBreak,
+  type DayEdit,
+} from '@/lib/salary/shift-rows'
 import { defaultDayHours } from '@/lib/salary/work-schedule'
+import { shiftsOfDay, shiftsText, type WorkedShift } from '@/lib/salary/worked-shifts'
 import type { SalaryType } from '@/types'
 import { getErrorMessage as getUserErrorMessage } from '@/lib/errors/get-error-message'
 import type { AbsenceType } from '@/lib/salary/absence-types'
 import { refusalsByMessage, registerAbsenceDays, type SkippedAbsenceDay } from '@/lib/salary/bulk-absence'
+import { ShiftTimesFields } from './ShiftTimesFields'
 
 // ─── Types ─────────────────────────────────────────────────────────
 
@@ -60,6 +74,10 @@ interface WorkedDay {
   id: string
   work_date: string
   hours: number
+  /** When it was worked: read together, with shiftsOfDay. */
+  start_time: string | null
+  end_time: string | null
+  shifts: WorkedShift[] | null
   notes: string | null
 }
 
@@ -367,7 +385,7 @@ export function SalaryCalendar({
   return (
     <div className="rounded-lg bg-control shadow-raised">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b-hairline px-3 py-2">
         <div className="flex items-center gap-2">
           <Button
             variant="ghost"
@@ -395,14 +413,14 @@ export function SalaryCalendar({
             className="text-xs"
             title={t('fill_weekdays_title')}
           >
-            <CalendarIcon className="h-3.5 w-3.5" />
+            <CalendarIcon className="h-4 w-4" />
             {t('fill_weekdays')}
           </Button>
         )}
       </div>
 
       {/* Weekday header */}
-      <div className="grid grid-cols-7 border-b bg-muted/40 text-xs font-medium text-muted-foreground">
+      <div className="grid grid-cols-7 border-b-hairline bg-muted/40 text-xs font-medium text-muted-foreground">
         {(['wd_mon', 'wd_tue', 'wd_wed', 'wd_thu', 'wd_fri', 'wd_sat', 'wd_sun'] as const).map(d => (
           <div key={d} className="px-2 py-1.5 text-center">{t(d)}</div>
         ))}
@@ -429,7 +447,7 @@ export function SalaryCalendar({
               onDoubleClick={() => handleCellDblClick(date)}
               disabled={readOnly}
               className={cn(
-                'relative flex min-h-[5.5rem] flex-col items-start gap-0.5 border-b border-r p-1.5 text-left text-xs transition-colors',
+                'relative flex min-h-[5.5rem] flex-col items-start gap-0.5 border-b-hairline border-r-hairline p-1.5 text-left text-xs transition-colors',
                 !readOnly && 'hover:bg-secondary/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-ring',
                 readOnly && 'cursor-default',
                 !inMonth && 'bg-muted/30 text-muted-foreground',
@@ -476,7 +494,7 @@ export function SalaryCalendar({
       </div>
 
       {/* Summary + hint */}
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t-hairline px-3 py-2 text-xs text-muted-foreground">
         <span>
           {canEnterWorked && (
             <>
@@ -496,7 +514,7 @@ export function SalaryCalendar({
       </div>
 
       {/* Legend */}
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t px-3 py-2 text-xs text-muted-foreground">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 border-t-hairline px-3 py-2 text-xs text-muted-foreground">
         {isHourly && (
           <span className="inline-flex items-center gap-1">
             <span className="inline-flex h-3 w-3 items-center justify-center rounded-full bg-secondary">
@@ -517,25 +535,25 @@ export function SalaryCalendar({
       </div>
 
       {error && (
-        <div className="border-t bg-destructive/10 px-3 py-2 text-xs text-destructive">
+        <div className="border-t-hairline bg-destructive/10 px-3 py-2 text-xs text-destructive">
           {error}
         </div>
       )}
 
       {/* Floating action bar */}
       {selected.size > 0 && !readOnly && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-t bg-muted/40 px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t-hairline bg-muted/40 px-3 py-2">
           <div className="text-xs">
             <span className="font-medium tabular-nums">{selected.size}</span>{' '}
             {t('days_selected', { count: selected.size })}
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="ghost" onClick={clearSelection} disabled={deleting}>
-              <XMarkIcon className="h-3.5 w-3.5" />
+              <XMarkIcon className="h-4 w-4" />
               {t('clear_selection')}
             </Button>
             <Button
-              variant="outline"
+              variant="ghost"
               onClick={handleBulkDelete}
               loading={deleting}
             >
@@ -559,6 +577,7 @@ export function SalaryCalendar({
         <BulkWorkedDialog
           employeeId={employeeId}
           dates={Array.from(selected).sort()}
+          stored={selected.size === 1 ? workedMap.get([...selected][0]) : undefined}
           scheduledDayHours={scheduledDayHours}
           salaryRunEmployeeId={salaryRunEmployeeId}
           onClose={() => setBulkMode(null)}
@@ -616,6 +635,8 @@ interface BulkConflict { date: string; reason: string }
 interface BulkWorkedDialogProps {
   employeeId: string
   dates: string[]
+  /** One day alone shows as it is registered, its hours and its times, once the calendar has read it. */
+  stored?: WorkedDay
   /** One scheduled day for this employee: the dialog's default. */
   scheduledDayHours: number
   salaryRunEmployeeId?: string
@@ -626,19 +647,27 @@ interface BulkWorkedDialogProps {
 function BulkWorkedDialog({
   employeeId,
   dates,
+  stored,
   scheduledDayHours,
   salaryRunEmployeeId,
   onClose,
   onSaved,
 }: BulkWorkedDialogProps) {
   const t = useTranslations('salary_calendar')
-  const [hours, setHours] = useState<string>(() => String(scheduledDayHours))
+  const [edit, setEdit] = useState<DayEdit>(UNCHANGED_DAY)
   const [notes, setNotes] = useState<string>('')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [conflicts, setConflicts] = useState<BulkConflict[]>([])
 
+  // The hours follow the times. They can still be lowered by hand, for a
+  // break nobody knows the time of: the salary run names the day when its pay
+  // depends on when that was.
+  const day = { dates, stored, scheduled: scheduledDayHours }
+  const hours = hoursOfEdit(edit, day)
   const hoursNum = parseFloat(hours)
+  const rows = edit.rows ?? shiftRowsOfDay(stored ?? {})
+  const untimed = untimedBreak(day, shiftsOfRows(rows).shifts ?? [], hoursNum)
   const isClear = isFinite(hoursNum) && hoursNum === 0
 
   const handleSave = async () => {
@@ -647,7 +676,8 @@ function BulkWorkedDialog({
     setConflicts([])
     try {
       if (!isFinite(hoursNum) || hoursNum < 0 || hoursNum > 24) {
-        throw new Error(t('error_hours_range'))
+        setError(t('error_hours_range'))
+        return
       }
       // 0 hours = "no worked time on these days" → delete any existing rows.
       // Avoids tripping the DB CHECK (hours > 0) and matches user intent.
@@ -666,12 +696,17 @@ function BulkWorkedDialog({
         onSaved([])
         return
       }
+      const { problem, ...sent } = sentOfEdit(edit, hoursNum)
+      if (problem) {
+        setError(t(problem === 'half' ? 'error_times_half' : 'error_times_order'))
+        return
+      }
       const res = await fetch(`/api/salary/employees/${employeeId}/worked-hours/batch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           dates,
-          hours: hoursNum,
+          ...sent,
           notes: notes.trim() || undefined,
           salary_run_employee_id: salaryRunEmployeeId,
         }),
@@ -715,7 +750,7 @@ function BulkWorkedDialog({
               max={24}
               step={0.5}
               value={hours}
-              onChange={(e) => setHours(e.target.value)}
+              onChange={(e) => setEdit(editHours(edit, e.target.value, day))}
               autoFocus
               className="tabular-nums"
             />
@@ -723,6 +758,18 @@ function BulkWorkedDialog({
               {t('hours_zero_hint')}
             </p>
           </div>
+
+          {!isClear && (
+            <ShiftTimesFields
+              rows={rows}
+              onChange={(next) => {
+                setEdit(editRows(edit, next, day))
+                setError(null)
+              }}
+              note={untimed > 0 && t('times_untimed_break', { hours: untimed })}
+              help={dates.length > 1 ? `${t('times_help')} ${t('times_help_many')}` : t('times_help')}
+            />
+          )}
 
           <div className="space-y-1.5">
             <label className="text-xs font-medium" htmlFor="bulk-w-notes">{t('notes_label')}</label>
@@ -747,17 +794,15 @@ function BulkWorkedDialog({
             </div>
           )}
 
-          {error && (
-            <div className="rounded-lg bg-destructive/10 p-2 text-xs text-destructive">{error}</div>
-          )}
         </div>
 
         <DialogFooter className="gap-2">
+          {error && <DialogFailure>{error}</DialogFailure>}
           <Button variant="outline" onClick={onClose} disabled={submitting}>{t('close')}</Button>
           {conflicts.length > 0 ? (
             <Button onClick={() => onSaved(conflicts)}>{t('ok')}</Button>
           ) : (
-            <Button onClick={handleSave} loading={submitting}>
+            <Button variant={isClear ? 'destructive' : 'default'} onClick={handleSave} loading={submitting}>
               {isClear ? t('delete') : t('save')}
             </Button>
           )}
@@ -945,12 +990,10 @@ function BulkAbsenceDialog({
             </div>
           )}
 
-          {error && (
-            <div className="rounded-lg bg-destructive/10 p-2 text-xs text-destructive">{error}</div>
-          )}
         </div>
 
         <DialogFooter className="gap-2">
+          {error && <DialogFailure>{error}</DialogFailure>}
           <Button variant="outline" onClick={close} disabled={submitting}>{t('close')}</Button>
           {notRegistered ? (
             <Button onClick={close}>{t('ok')}</Button>
@@ -1054,7 +1097,10 @@ function DayInspectorDialog({
                 <ClockIcon className="h-4 w-4 text-muted-foreground" />
                 <div>
                   <div className="font-medium">{t('worked_time')}</div>
-                  <div className="text-xs text-muted-foreground tabular-nums">{t('hours_count', { hours: String(worked.hours) })}</div>
+                  <div className="text-xs text-muted-foreground tabular-nums">
+                    {t('hours_count', { hours: String(worked.hours) })}
+                    {shiftsOfDay(worked).length > 0 && ` · ${shiftsText(worked)}`}
+                  </div>
                   {worked.notes && <div className="text-xs text-muted-foreground italic">{worked.notes}</div>}
                 </div>
               </div>
@@ -1100,13 +1146,11 @@ function DayInspectorDialog({
             </p>
           )}
 
-          {error && (
-            <div className="rounded-lg bg-destructive/10 p-2 text-xs text-destructive">{error}</div>
-          )}
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={onClose}>{t('close')}</Button>
+          {error && <DialogFailure>{error}</DialogFailure>}
+          <Button onClick={onClose}>{t('close')}</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

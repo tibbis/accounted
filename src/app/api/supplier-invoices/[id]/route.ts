@@ -1,18 +1,21 @@
 import { NextResponse } from 'next/server'
 import { withRouteContext } from '@/lib/api/with-route-context'
 import { validateBody } from '@/lib/api/validate'
+import { supplierInvoiceUnderlagDocument } from '@/lib/core/documents/payment-underlag'
 import { UpdateSupplierInvoiceSchema } from '@/lib/api/schemas'
 import { deleteSupplierInvoice } from '@/lib/supplier-invoices/manage'
 import { updateSupplierInvoiceHeader } from '@/lib/supplier-invoices/update-header'
 import { sessionFailureResponse } from '@/lib/operations/session'
+import { unlinkedVerifikat } from '@/lib/invoices/unlinked-verifikat'
 import { unlinkablePaymentIds, type UnlinkablePaymentRow } from '@/lib/invoices/supplier-voucher-unlink'
 import { releasesItsUnderlag, releasesItsUnderlagNow } from '@/lib/supplier-invoices/released-underlag'
 import { readAttestHold } from '@/lib/supplier-invoices/attest-hold'
 import { SETTLED_SUPPLIER_INVOICE_STATUSES } from '@/lib/supplier-invoices/stages'
+import { registrationWasReversed } from '@/lib/supplier-invoices/standing-registration'
 
 export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   'supplier_invoice.get',
-  async (_request, { supabase, companyId }, { params }) => {
+  async (_request, { supabase, companyId, log }, { params }) => {
   const { id } = await params
 
   const { data: invoice, error } = await supabase
@@ -71,12 +74,41 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
   // page's bank-app code waits for the same attest. Null when the policy
   // cannot be read: the page then offers no code.
   let waitsForAttest: boolean | null = false
+  // A payment verifikat the invoice does not know of: it may be paid already,
+  // so the page's bank-app code waits for this too. Null as above.
+  let paymentAlreadyBooked: boolean | null = false
   if (!SETTLED_SUPPLIER_INVOICE_STATUSES.has(invoice.status)) {
     try {
       waitsForAttest = (await readAttestHold(supabase, companyId, { strict: true }))(invoice)
     } catch {
       waitsForAttest = null
     }
+    try {
+      paymentAlreadyBooked = (await unlinkedVerifikat(supabase, companyId, [invoice.id], 'supplier_payment')).size > 0
+    } catch {
+      paymentAlreadyBooked = null
+    }
+  }
+
+  // An invoice whose registration a storno took out of the books: crediting it
+  // books it first, which the page's confirm says. A hint: the credit decides,
+  // and unread the confirm speaks of the credit alone.
+  let registrationReversed = false
+  if (!invoice.registration_journal_entry_id && !invoice.is_credit_note && !SETTLED_SUPPLIER_INVOICE_STATUSES.has(invoice.status)) {
+    try {
+      registrationReversed = await registrationWasReversed(supabase, companyId, invoice.id)
+    } catch {
+      registrationReversed = false
+    }
+  }
+
+  // The file the page shows as the invoice: its own, or the one on its
+  // registration verifikat. Unread, the page shows the invoice's own.
+  let underlagDocumentId: string | null = invoice.document_id ?? null
+  try {
+    underlagDocumentId = await supplierInvoiceUnderlagDocument(supabase, companyId, invoice)
+  } catch (error) {
+    log.warn('supplier_invoice underlag read failed', { error: error instanceof Error ? error.message : String(error) })
   }
 
   return NextResponse.json({
@@ -86,6 +118,9 @@ export const GET = withRouteContext<{ params: Promise<{ id: string }> }>(
       credited_original: creditedOriginal,
       register_again_inbox_item_id: registerAgainInboxItemId,
       waits_for_attest: waitsForAttest,
+      payment_already_booked: paymentAlreadyBooked,
+      registration_reversed: registrationReversed,
+      underlag_document_id: underlagDocumentId,
     },
   })
   },

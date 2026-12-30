@@ -12,9 +12,9 @@ export default {
   ],
   sanctioned: ['lib/bookkeeping/settlement-account.ts'],
   allowed: {
-    'app/api/sandbox/seed/salary-vouchers.ts': 'the demo company books every bank leg on its seeded 1930.',
+    'lib/sandbox/seed/salary-vouchers.ts': 'the demo company books every bank leg on its seeded 1930.',
     'components/extensions/general/BookDirectlyDialog.tsx': 'a placeholder while the cash accounts load: the settlement follows the bank row or resolveAccount.',
-    'components/import/BankFileConfirmStep.tsx': 'an account to import a bank file onto, not a payment.',
+    'components/import/BankFileReviewStep.tsx': 'an account to import a bank file onto, not a payment.',
     'components/transactions/DuplicateBookingDialog.tsx': 'a bank row of its own: the account of the booked twin.',
     'components/transactions/MatchVoucherDialog.tsx': 'a bank row of its own: the dialog reads the row\'s account.',
     'components/transactions/TransactionBookingDialog.tsx': 'a bank row of its own: the placeholder the template swaps for the row\'s account.',

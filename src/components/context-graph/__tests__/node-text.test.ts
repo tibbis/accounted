@@ -13,6 +13,8 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import type { GraphNode } from '@/lib/context-graph/types'
 import { markupText } from '@/tests/markup-text'
+import { loadUiLabels, menuTrail } from '@/lib/agent/ask/ui-map'
+import { gateContext } from '@/lib/agent/ask/__tests__/ui-fixture'
 
 const locale = vi.hoisted(() => ({ current: 'sv' as 'sv' | 'en' }))
 
@@ -112,7 +114,7 @@ beforeEach(() => {
 
 describe('the legend of the context graph', () => {
   it('names each family in Swedish and in English', () => {
-    expect(CHIP_FAMILIES.map((family) => familyLabel(family, wiki('sv') as unknown as (key: string) => string))).toEqual(['Minne', 'Ur bokföringen', 'Väntar', 'Kunskap'])
+    expect(CHIP_FAMILIES.map((family) => familyLabel(family, wiki('sv') as unknown as (key: string) => string))).toEqual(['Minne', 'Från bokföringen', 'Väntar', 'Kunskap'])
     expect(CHIP_FAMILIES.map((family) => familyLabel(family, wiki('en') as unknown as (key: string) => string))).toEqual(['Memory', 'From the books', 'Waiting', 'Knowledge'])
   })
 
@@ -141,7 +143,7 @@ describe('the legend of the context graph', () => {
   }
 
   it('draws each chip as its dot and its word, with no number', () => {
-    expect(chips('sv').map((chip) => chip.text)).toEqual(['Minne', 'Ur bokföringen', 'Väntar', 'Kunskap'])
+    expect(chips('sv').map((chip) => chip.text)).toEqual(['Minne', 'Från bokföringen', 'Väntar', 'Kunskap'])
     expect(chips('en').map((chip) => chip.text)).toEqual(['Memory', 'From the books', 'Waiting', 'Knowledge'])
     for (const chip of chips('sv')) {
       // One element, the dot, then the word: nothing after it.
@@ -156,7 +158,7 @@ describe('the legend of the context graph', () => {
       atoms: Array.from({ length: GRAPH_CAPS.skills + 5 }, (_, i) => ({ atom_id: `horizontal/area-${i}`, title: `Area ${i}` })),
       memory: Array.from({ length: GRAPH_CAPS.facts + 30 }, (_, i) => ({ fact_id: `f${i}`, kind: 'fact', content: `Fakta nummer ${i}.` })),
     }
-    expect(chips('sv', much).map((chip) => chip.text)).toEqual(['Minne', 'Ur bokföringen', 'Väntar', 'Kunskap'])
+    expect(chips('sv', much).map((chip) => chip.text)).toEqual(['Minne', 'Från bokföringen', 'Väntar', 'Kunskap'])
     expect(chips('en', much).map((chip) => chip.text)).toEqual(['Memory', 'From the books', 'Waiting', 'Knowledge'])
   })
 
@@ -300,6 +302,30 @@ describe('the panel of a knowledge dot', () => {
       expect(text(node, 'sv').kind, kind).toBe(word)
       expect(text(node, 'sv'), kind).toEqual(describeNode(node, wiki('sv'), (date) => date, 0))
     }
+  })
+})
+
+describe('the dot of a connection', () => {
+  const connected = buildContextGraph({ ...BRIEFING, skatteverket_connection: { status: 'active' } })
+  const link = (id: string, language: Language) => {
+    const { banking: bank, skatteverket } = MESSAGES[language].settings_nav
+    return describeNode(connected.nodes.find((node) => node.id === id)!, wiki(language), (date) => date, 0, { home: '', accounts: '', deadlines: '', bank, skatteverket }).link
+  }
+
+  it.each([
+    ['bank', '/settings/banking'],
+    ['skatteverket', '/settings/skatteverket'],
+  ])('%s opens the page the connection is managed on, by the name the settings menu gives it', async (id, href) => {
+    for (const language of ['sv', 'en'] as const) {
+      const name = menuTrail(href, { ctx: gateContext(), labels: await loadUiLabels(language) })?.at(-1)
+      expect(link(id, language)).toEqual({ href, label: language === 'sv' ? `Öppna ${name}` : `Open ${name}` })
+    }
+  })
+
+  it('gets the page names from the settings menu, in the host', () => {
+    const host = fs.readFileSync(path.resolve(__dirname, '../ContextGraph.tsx'), 'utf8')
+    expect(host).toContain("bank: tSettings('banking')")
+    expect(host).toContain("skatteverket: tSettings('skatteverket')")
   })
 })
 

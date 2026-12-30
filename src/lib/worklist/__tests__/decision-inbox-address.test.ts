@@ -29,6 +29,9 @@ describe('the inbox address', () => {
     expect(DECISION_INBOX_ITEM_PARAM).toBe('dokument')
     for (const source of INTAKE_SOURCE_IDS) expect(parseSource(source)).toBe(source)
     for (const raw of [null, undefined, '', 'Gmail', 'door:mailbox', 'mailbox;']) expect(parseSource(raw)).toBeNull()
+    // One connected mailbox, by its address; anything else that starts the same is no source.
+    expect(parseSource('mailbox:Jakob@Gmail.example')).toBe('mailbox:jakob@gmail.example')
+    for (const raw of ['mailbox:', 'mailbox:nope', 'mailbox:a b@c.se', 'mailbox:a@b']) expect(parseSource(raw)).toBeNull()
     expect(parseItemId('6f1c0a52-9b44-4c40-9a4e-2f6f1e0c9a11')).toBe('6f1c0a52-9b44-4c40-9a4e-2f6f1e0c9a11')
     for (const raw of [null, '', 'a/b', '<x>', 'a'.repeat(65)]) expect(parseItemId(raw)).toBeNull()
   })
@@ -75,6 +78,10 @@ describe('the inbox address', () => {
     expect(decisionInboxHref('tx:a1', 'q:b2')).toBe('/att-gora?rad=tx%3Aa1&nasta=q%3Ab2')
     expect(decisionInboxHref('tx:a1', 'tx:a1')).toBe('/att-gora?rad=tx%3Aa1')
     expect(decisionInboxHref('tx:a1', 'nonsense')).toBe('/att-gora?rad=tx%3Aa1')
+    // The search the row was found by comes back with it, and the sort it was listed in.
+    expect(decisionInboxHref('tx:a1', 'q:b2', ' kontor ')).toBe('/att-gora?rad=tx%3Aa1&nasta=q%3Ab2&q=kontor')
+    expect(decisionInboxHref('tx:a1', null, '', { column: 'amount', direction: 'desc' })).toBe('/att-gora?rad=tx%3Aa1&sort=amount&dir=desc')
+    expect(decisionInboxHref('tx:a1', null, '', null)).toBe('/att-gora?rad=tx%3Aa1')
     expect(decisionInboxHref(null, 'q:b2')).toBe('/att-gora')
   })
 

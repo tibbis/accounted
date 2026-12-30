@@ -7,12 +7,12 @@
     "ledger -> deadlines": 4,
     "ledger -> import": 9,
     "ledger -> inbox": 2,
-    "ledger -> parties": 4,
+    "ledger -> parties": 5,
     "ledger -> payroll": 8,
-    "ledger -> skatteverket": 5,
+    "ledger -> skatteverket": 6,
     "ledger -> transactions": 11,
     "ledger -> vat": 20,
-    "ledger -> year-end": 11,
+    "ledger -> year-end": 12,
     "platform -> payroll": 1
   },
   "undeclaredBlockToBlock": {
@@ -24,10 +24,10 @@
     "invoicing -> collections": 6,
     "invoicing -> payroll": 8,
     "invoicing -> supplier-invoices": 4,
-    "payments -> invoicing": 1,
+    "payments -> invoicing": 4,
     "supplier-invoices -> invoicing": 4,
     "transactions -> collections": 1,
-    "transactions -> invoicing": 22,
+    "transactions -> invoicing": 24,
     "transactions -> skatteverket": 10,
     "transactions -> supplier-invoices": 1
   },
@@ -37,6 +37,7 @@
   "compositionSeams": {
     "importers": [
       "lib/bookkeeping/engine.ts -> lib/composition/reversal-hooks",
+      "lib/bookkeeping/underlag-fetch-hold.ts -> lib/composition/underlag-fetch",
       "lib/bookkeeping/voucher-warnings-guard.ts -> lib/composition/voucher-block-warnings",
       "lib/cash-accounts/ledger-change.ts -> lib/composition/ledger-move-twins",
       "lib/events/outbox-dispatcher.ts -> lib/composition/async-event-consumers",
@@ -62,6 +63,7 @@
       "lib/transactions/ingest.ts -> lib/composition/ingest-feeds",
       "lib/transactions/ingest.ts -> lib/composition/ingest-matchers",
       "lib/transactions/ingest.ts -> lib/composition/open-invoices",
+      "lib/transactions/match-batch.ts -> lib/composition/payment-named-on-row",
       "lib/transactions/parts-apply.ts -> lib/composition/open-invoices",
       "lib/transactions/propose.ts -> lib/composition/assistant-reads",
       "lib/transactions/propose.ts -> lib/composition/clearing-proposals",
@@ -110,6 +112,7 @@
       "lib/composition/open-invoices.ts -> lib/invoices/bank-open-invoices",
       "lib/composition/payment-attest-gate.ts -> lib/supplier-invoices/attest-policy-read",
       "lib/composition/payment-attest-gate.ts -> lib/supplier-invoices/expense-claim-attest",
+      "lib/composition/payment-named-on-row.ts -> lib/payments/orders/row-names-payment",
       "lib/composition/reconciliation-signoffs.ts -> lib/reconciliation/schemas",
       "lib/composition/reconciliation-signoffs.ts -> lib/reconciliation/signoff-store",
       "lib/composition/reversal-hooks.ts -> lib/bokslut/assets/component-reversal",
@@ -117,6 +120,7 @@
       "lib/composition/reversal-hooks.ts -> lib/collections/settlement-reversal",
       "lib/composition/reversal-hooks.ts -> lib/customer-loss/reversal",
       "lib/composition/reversal-hooks.ts -> lib/expenses/claim-verifikat-reversal",
+      "lib/composition/reversal-hooks.ts -> lib/expenses/payout-reversal",
       "lib/composition/reversal-hooks.ts -> lib/invoices/counterparty-setoff/reversal",
       "lib/composition/reversal-hooks.ts -> lib/invoices/invoice-verifikat-reversal",
       "lib/composition/reversal-hooks.ts -> lib/invoices/migrated-deduction-reversal",
@@ -125,6 +129,7 @@
       "lib/composition/reversal-hooks.ts -> lib/supplier-invoices/registration-reversal",
       "lib/composition/saved-facts.ts -> lib/agent-context/remembered-facts",
       "lib/composition/unbooked-bank-lines.ts -> lib/transactions/unbooked",
+      "lib/composition/underlag-fetch.ts -> lib/providers/underlag-fetch",
       "lib/composition/voucher-block-warnings.ts -> lib/invoices/voucher-open-invoice-warning",
       "lib/composition/voucher-block-warnings.ts -> lib/vat/voucher-filed-period-warning",
       "lib/composition/voucher-block-warnings.ts -> lib/vat/voucher-rc-basis-twice-warning"

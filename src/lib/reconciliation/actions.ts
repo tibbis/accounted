@@ -3,6 +3,9 @@ import { eventBus } from '@/lib/events/bus'
 import { createLogger } from '@/lib/logger'
 import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { dbError } from '@/lib/errors/db-error'
+import { isTransientFailure } from '@/lib/errors/get-structured-error'
+import { toError } from '@/lib/errors/to-error'
+import { thrownRefusal } from '@/lib/pending-operations/thrown-refusal'
 import { isUuid } from '@/lib/invariants/uuid'
 import { hasBankLineJunctionRow } from '@/lib/transactions/is-booked'
 import {
@@ -16,6 +19,7 @@ import {
   type BankLegRoom,
 } from '@/lib/transactions/voucher-bank-leg'
 import { chunk } from '@/lib/utils'
+import { mapWithConcurrency } from '@/lib/concurrency'
 import { roundOre } from '@/lib/money'
 import {
   evaluateSkattekontoLink,
@@ -32,6 +36,7 @@ import { setTransactionIgnored } from '@/lib/transactions/ignore'
 import {
   linkTransactionToVouchers,
   manualLink,
+  readUnlinkableBankRow,
   unlinkReconciliation,
   type BankLinkRefusalCode,
   type UnlinkReconciliationResult,
@@ -49,6 +54,7 @@ import { BULK_PROPOSAL_CONFIDENCE_FLOOR } from './match-strength'
 import { parseAccountKey } from './schemas'
 import { readProposedBankRows } from './items'
 import { DEFAULT_SETTLEMENT_ACCOUNT } from './cash-account-scope'
+import { LINK_EVENT_CONCURRENCY } from './limits'
 import { linkBasisForReconciliationMethod, type LinkEvidence } from '@/lib/links/link-basis'
 
 const log = createLogger('reconciliation/actions')
@@ -115,6 +121,8 @@ export type PairSkipCode =
    * row is its own affärshändelse: book it, or unlink the other row first.
    */
   | 'VOUCHER_BANK_LEG_CONSUMED'
+  /** The database did not answer in time or was busy: the same pair can be sent again. */
+  | 'TRANSIENT_ERROR'
   | 'UNKNOWN'
 
 export interface AppliedLink {
@@ -196,7 +204,14 @@ function skipCodeFor(err: unknown): { code: PairSkipCode; message: string; linke
       ...(err.linkedRowIds && err.linkedRowIds.length > 0 ? { linked_external_ids: err.linkedRowIds } : {}),
     }
   }
-  return { code: 'UNKNOWN', message: err instanceof Error ? err.message : String(err) }
+  // A call that failed, no refusal of the pair: its own text is for the log,
+  // so what that text says of a retry goes in the code.
+  log.error('reconciliation pair skipped on a failed call', toError(err))
+  // dbError's outage: the database gave no answer, so there is no code to read.
+  const transient =
+    (err as { outage?: unknown } | null)?.outage === true ||
+    isTransientFailure(err, err instanceof Error ? err.message : String(err))
+  return { code: transient ? 'TRANSIENT_ERROR' : 'UNKNOWN', message: thrownRefusal(err).error }
 }
 
 /**
@@ -789,7 +804,7 @@ export async function matchPairs(
         continue
       }
       // How many verifikat one row may split across is the engine's rule
-      // (MAX_BANK_ROW_SPLIT, refused as INVALID_SPLIT), not repeated here.
+      // (MAX_BANK_ROW_VOUCHER_LINKS, refused as INVALID_SPLIT), not repeated here.
       // Explicit allocations must name exactly the pair's verifikat, once each.
       const given = pair.allocations
       if (given) {
@@ -829,7 +844,9 @@ export async function matchPairs(
         }
         for (const a of r.allocations) {
           applied.push({ external_id: externalId, journal_entry_id: a.journal_entry_id, allocated_amount: a.amount })
-          if (!dryRun) await emitMatched(externalId, a.journal_entry_id)
+        }
+        if (!dryRun) {
+          await mapWithConcurrency(r.allocations, LINK_EVENT_CONCURRENCY, (a) => emitMatched(externalId, a.journal_entry_id))
         }
       } catch (err) {
         const { code, message } = skipCodeFor(err)
@@ -1088,15 +1105,15 @@ function bankUnlinkRefusal(r: UnlinkReconciliationResult): Error {
         'LINK_IS_BOOKING',
       )
     default:
-      return dbError(r.cause ?? { message: r.error ?? 'Kunde inte koppla bort transaktionen' })
+      return dbError(r.cause ?? { message: r.error ?? 'Kunde inte koppla från transaktionen' })
   }
 }
 
 /**
  * The registered code (lib/errors/structured-errors.ts) the v1 API answers a
- * refusal of this surface with, or null for one that is no business refusal
- * (a failed write), which stays a server error. The page routes and the MCP
- * executor read err.code themselves.
+ * refusal of this surface with, or null for one that is no business refusal,
+ * which stays a server error. The page routes and the MCP executor read
+ * err.code themselves.
  */
 export function reconciliationRefusalCode(err: SkattekontoLinkError): string | null {
   switch (err.code) {
@@ -1111,6 +1128,26 @@ export function reconciliationRefusalCode(err: SkattekontoLinkError): string | n
     default:
       return null
   }
+}
+
+/**
+ * The registered code unmatchLink refuses a bank row's link with, or null:
+ * the MCP tool asks it before it stages an unlink, so nobody approves one
+ * that is always refused. An id that is no bank row of the company may be a
+ * settlement, which unmatchLink resolves, so it is not judged here.
+ */
+export async function unmatchRefusal(
+  supabase: SupabaseClient,
+  companyId: string,
+  accountKey: string,
+  linkId: string,
+): Promise<string | null> {
+  if (parseAccountKey(accountKey)?.kind !== 'bank') return null
+  const link = await readUnlinkableBankRow(supabase, companyId, linkId)
+  if (link.success || link.code === 'TRANSACTION_NOT_FOUND') return null
+  const refusal = bankUnlinkRefusal(link)
+  if (!(refusal instanceof SkattekontoLinkError)) throw refusal
+  return reconciliationRefusalCode(refusal)
 }
 
 /**

@@ -20,6 +20,11 @@ import { errorResponseFromCode } from '@/lib/errors/get-structured-error'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
 import type { CreateJournalEntryLineInput, SupplierInvoice, SupplierInvoiceItem } from '@/types'
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({
+  unlinkedVerifikatRefusal: vi.fn(async () => null),
+  unlinkedVerifikat: vi.fn(async () => new Map()),
+}))
 vi.mock('@/lib/bookkeeping/engine', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/bookkeeping/engine')>()),
   findFiscalPeriod: vi.fn(),
@@ -161,6 +166,7 @@ function match(
         amount_sek: null,
         cash_account_id: null,
         document_id: null,
+        description: 'Bank', original_description: null, reference: null, end_to_end_id: null,
         potential_supplier_invoice_id: SI,
         is_business: booked ? true : null,
         journal_entry_id: booked ? OWN_JE : null,

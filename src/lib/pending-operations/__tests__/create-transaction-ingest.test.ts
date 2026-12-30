@@ -255,8 +255,8 @@ describe('commitPendingOperation: create_transaction through ingestTransactions'
       })
       expect(result.error).toBe(
         'Bankkontot på 1930 är avstängt och markerat att visas på fakturor, så transaktionen sparades inte. ' +
-          'En ägare eller administratör behöver aktivera det under Inställningar → Bokföring (då visas det på fakturor igen) ' +
-          'eller dölja det på fakturor under Inställningar → Försäljning → Fakturor.',
+          'En ägare eller administratör behöver aktivera det under Pengar → Konton och saldo (då visas det på fakturor igen) ' +
+          'eller dölja det på fakturor under Inställningar → Försäljning och inköp → Fakturor.',
       )
       expect(statusWrites.at(-1)).toEqual({ status: 'pending' })
       expect(mockIngest).not.toHaveBeenCalled()
@@ -499,7 +499,7 @@ describe('commitPendingOperation: create_transaction through ingestTransactions'
     expect(mockIngest.mock.calls[0][3][0]).toMatchObject({ amount: 1500, currency: 'USD' })
   })
 
-  it('500 with the database message when ingest could not insert the row', async () => {
+  it('500 without the database message when ingest could not insert the row', async () => {
     mockIngest.mockResolvedValueOnce(
       ingestResult({ imported: 0, errors: 1, transaction_ids: [], first_error: { message: 'insert failed', code: 'XX000' } }) as never,
     )
@@ -513,5 +513,6 @@ describe('commitPendingOperation: create_transaction through ingestTransactions'
 
     expect(result.status).toBe('failed')
     expect(result.http_status).toBe(500)
+    expect(JSON.stringify(result)).not.toContain('insert failed')
   })
 })

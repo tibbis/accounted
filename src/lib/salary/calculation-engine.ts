@@ -13,6 +13,8 @@ import { isBenefitItemType, resolveTaxableBenefits } from './benefit-payments'
 import { degreeAdjustedMonthlySalary } from './work-schedule'
 import { isVaxaStodRefundMonth, VAXA_STOD_CONFIGURED_CAP_FROM, VAXA_STOD_REFUND_STEP_LABEL } from './vaxa-stod'
 import { computeExtraTax, type StatutoryTaxBranch } from './extra-tax'
+import { FOREIGN_SOCIAL_INSURANCE_CATEGORY } from './foreign-social-insurance'
+import { isNoUnderlagCategory } from './no-underlag-category'
 import { SPORTS_COMPENSATION_CATEGORY } from './sports-compensation'
 import type { SalaryLineItemType } from '@/types'
 import { isBaseSalaryDisplayLine, lineTypesWithRole } from './line-item-roles'
@@ -44,6 +46,12 @@ export interface SalaryCalculationInput {
    * own rules. Omitted = false.
    */
   sportsCompensation?: boolean
+  /**
+   * An A1 certificate from another country covers every day the pay is for
+   * (lib/salary/foreign-social-insurance.ts): no avgiftsunderlag, ordinary
+   * skatteavdrag. Read after F-skatt and idrottsersättning. Omitted = false.
+   */
+  foreignSocialInsurance?: boolean
   /**
    * Förhöjt skatteavdrag the employee asked for (lib/salary/extra-tax.ts):
    * whole kronor per run, or a requested total percentage of the taxable
@@ -86,6 +94,13 @@ export interface SalaryCalculationInput {
   vaxaStodEligible: boolean
   vaxaStodStart: string | null
   vaxaStodEnd: string | null
+
+  /**
+   * The month gives FoU-avdrag (lib/salary/rd-month-answers.ts). Changes no
+   * figure here: the avdrag is taken off the run's avgifter (rd-deduction.ts).
+   * It lowers the växa-stöd refund, so that notice then states no amount.
+   */
+  rdDeduction?: boolean
 
   /** Line items */
   lineItems: CalculationLineItem[]
@@ -239,7 +254,13 @@ export interface AvgifterCalculation {
   basis: number
   // Never 'vaxa_stod': växa-stöd is a refund, not a sats (lib/salary/vaxa-stod.ts).
   // Rows stored before that keep the value in salary_run_employees.avgifter_category.
-  category: 'standard' | 'reduced_65plus' | 'youth' | 'exempt' | typeof SPORTS_COMPENSATION_CATEGORY
+  category:
+    | 'standard'
+    | 'reduced_65plus'
+    | 'youth'
+    | 'exempt'
+    | typeof SPORTS_COMPENSATION_CATEGORY
+    | typeof FOREIGN_SOCIAL_INSURANCE_CATEGORY
   /** The personnummer could not be decrypted: rate and category are a placeholder (SalaryCalculationResult). */
   personnummerUnreadable?: true
   steps: CalculationStep[]
@@ -293,7 +314,7 @@ function absenceVacationBasisStep(input: SalaryCalculationInput): CalculationSte
   if (!(amount > 0)) return null
   return {
     label: 'Semesterlönegrundande frånvaro (Semesterlagen 16 b §)',
-    formula: 'timlön × timmar den anställde skulle ha arbetat (sjukdom, VAB och föräldraledighet inom taket)',
+    formula: 'timlön × timmar den anställda skulle ha arbetat (sjukdom, VAB och föräldraledighet inom taket)',
     input: { hourly_rate: rate, hours },
     output: amount,
   }
@@ -682,7 +703,7 @@ export function calculateSalary(
   }
   if (benefits.reduction > 0) {
     steps.push({
-      label: 'Förmånsvärde efter den anställdes betalning',
+      label: 'Förmånsvärde efter den anställdas betalning',
       formula: 'förmånsvärde − betalning via nettolöneavdrag (lägst 0)',
       input: { benefit_values: benefits.grossTotal, employee_payment: benefits.paid, reduction: benefits.reduction },
       output: totalBenefits,
@@ -918,7 +939,7 @@ export function calculateSalary(
   // ─── Step 8: Employer contributions (avgifter) ───
   const avgifterCalc = calculateAvgifterRate(input, config, paymentYear)
   const avgifterBasis =
-    input.fSkattStatus === 'f_skatt' || avgifterCalc.category === SPORTS_COMPENSATION_CATEGORY
+    input.fSkattStatus === 'f_skatt' || isNoUnderlagCategory(avgifterCalc.category)
       ? 0
       : r(grossSalary + totalBenefits)
 
@@ -963,7 +984,7 @@ export function calculateSalary(
     vacationAccrual = 0
     steps.push({
       label: 'Semesteravsättning (avstängd)',
-      formula: 'ingen semesteravsättning bokas: semester ingår i månadslönen',
+      formula: 'ingen semesteravsättning bokförs: semester ingår i månadslönen',
       input: {},
       output: 0,
     })
@@ -1116,7 +1137,10 @@ export function calculateSalary(
  * full sats whose employment started on or after 2024-05-01 (the configured
  * cap). With ungdomsrabatt the paid avgift is already reduced and how the two
  * combine is not defined here, and an earlier employment has a lower cap the
- * payroll config does not carry: both get the notice without an amount.
+ * payroll config does not carry: both get the notice without an amount. So
+ * does a month with FoU-avdrag, which makes the refund lower (Skatteverket,
+ * Forskningsavdrag: "innebär det att växa-stöd i form av återbetalning av
+ * arbetsgivaravgifterna blir lägre").
  * Reduced 67+ and exempt rows pay nothing beyond ålderspensionsavgiften, so
  * there is nothing to refund and no notice.
  */
@@ -1139,6 +1163,9 @@ function vaxaStodRefundNotice(
 
   if (category === 'youth') {
     return withoutAmount('beloppet beräknas inte här när ungdomsrabatt tillämpas')
+  }
+  if (input.rdDeduction) {
+    return withoutAmount('beloppet beräknas inte här när FoU-avdrag görs, som sänker återbetalningen')
   }
   const cap = config.avgifterVaxaStodCap
   if (cap === null || cap <= 0 || !input.employmentStart) {
@@ -1196,6 +1223,16 @@ export function calculateAvgifterRate(
       output: null,
     })
     return { rate: 0, amount: 0, basis: 0, category: SPORTS_COMPENSATION_CATEGORY, steps }
+  }
+
+  if (input.foreignSocialInsurance) {
+    steps.push({
+      label: 'Avgiftskategori',
+      formula: 'Annat lands socialförsäkring (A1-intyg): inga arbetsgivaravgifter',
+      input: {},
+      output: null,
+    })
+    return { rate: 0, amount: 0, basis: 0, category: FOREIGN_SOCIAL_INSURANCE_CATEGORY, steps }
   }
 
   // Decrypt personnummer to calculate age

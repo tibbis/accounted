@@ -79,6 +79,7 @@ vi.mock('@/lib/branding/resolve', async (importOriginal) => ({
 }))
 
 import { GET, POST } from '../route'
+import { PROPOSALS_PLACE_SV } from '@/lib/pending-operations/proposals-place'
 
 const CLAUDE: RedirectUriResolution = { allowed: true, kind: 'built_in', provider: 'claude' }
 const CHATGPT: RedirectUriResolution = { allowed: true, kind: 'built_in', provider: 'chatgpt' }
@@ -970,7 +971,7 @@ describe('approve is never pre-ticked (issue #3408, product decision 2026-10-03,
     // Bookkeeping always stages; a few non-ledger writes (document uploads,
     // quote status) commit directly, so the line does not promise more.
     expect(html).toContain(
-      '<strong>Skriv:</strong> Claude förbereder bokföring som förslag som du godkänner under Att göra &rsaquo; Att godkänna. Enklare saker, som att ladda upp underlag, görs direkt.',
+      `<strong>Skriv:</strong> Claude förbereder bokföring som förslag som du godkänner under ${PROPOSALS_PLACE_SV}. Enklare saker, som att ladda upp underlag, görs direkt.`,
     )
     expect(html).toContain('<strong>Godkänn:</strong> Claude får godkänna sina egna förslag och då bokförs det utan din granskning.')
     expect(html).toContain(
@@ -1644,6 +1645,34 @@ describe('MFA step-up on /api/mcp-oauth/authorize', () => {
 
     const response = await GET(new Request(buildAuthorizeUrl(authorizeParams)))
     expect(response.status).toBe(200)
+  })
+})
+
+describe('an anonymous sandbox visitor', () => {
+  const authorizeParams = {
+    response_type: 'code',
+    redirect_uri: 'https://claude.ai/api/mcp/auth_callback',
+    code_challenge: 'abc',
+    code_challenge_method: 'S256',
+    scope: 'mcp',
+  }
+
+  it('is refused consent on GET and POST, before any redirect_uri or company is read', async () => {
+    const supabase = buildSupabase({ id: 'anon-1' })
+    ;(supabase.auth.getUser as ReturnType<typeof vi.fn>).mockResolvedValue({
+      data: { user: { id: 'anon-1', is_anonymous: true } },
+      error: null,
+    })
+    mocks.createClient.mockResolvedValue(supabase)
+    mocks.resolveRedirectUri.mockClear()
+
+    const get = await GET(new Request(buildAuthorizeUrl(authorizeParams)))
+    expect(get.status).toBe(403)
+    expect(await get.json()).toMatchObject({ error: 'access_denied' })
+
+    const post = await POST(new Request(buildAuthorizeUrl(authorizeParams), { method: 'POST', body: consentForm('mcp') }))
+    expect(post.status).toBe(403)
+    expect(mocks.resolveRedirectUri).not.toHaveBeenCalled()
   })
 })
 

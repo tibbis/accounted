@@ -163,6 +163,9 @@ const RESOLVE_CODES: Record<string, string> = {
   not_resolvable: 'PAYMENT_ORDER_NOT_RESOLVABLE',
   payment_not_found: 'PAYMENT_ORDER_PAYMENT_NOT_FOUND',
   payment_mismatch: 'PAYMENT_ORDER_PAYMENT_MISMATCH',
+  // A signing of the order began after resolvePaymentOrder counted its days.
+  signing_recent: 'PAYMENT_RELEASE_NEEDS_BANK_CHECK',
+  bank_answer_recent: 'PAYMENT_RELEASE_NEEDS_BANK_CHECK',
 }
 
 function providerFailure(error: unknown): { code: string; details: { provider_code: string } } {
@@ -233,11 +236,9 @@ export interface StagedOrderPin {
   requested_execution_date: string | null
   /**
    * The banking day the preview showed: bankDayFor(requested_execution_date)
-   * on the day it was staged. The approval moves a draft to the banking day
-   * of the day it is approved, so one approved a banking day later would pay
-   * on another day than the one shown (a skattekonto payment possibly after
-   * its due date). A pin without it, staged before the day was pinned, is not
-   * checked on the day.
+   * on the day it was staged. Checked for a skattekonto payment only
+   * (changedSinceStaged). A pin without it, staged before the day was pinned,
+   * is not checked on the day.
    */
   execution_date?: string | null
   supplier_invoice_id?: string | null
@@ -246,15 +247,22 @@ export interface StagedOrderPin {
   payee_account?: string | null
 }
 
-type PinnedFields = Pick<PaymentOrderRow, 'id' | 'amount' | 'currency' | 'cash_account_id' | 'requested_execution_date' | 'supplier_invoice_id' | 'payee_name'> &
+type PinnedFields = Pick<PaymentOrderRow, 'id' | 'purpose' | 'amount' | 'currency' | 'cash_account_id' | 'requested_execution_date' | 'supplier_invoice_id' | 'payee_name'> &
   PayeeAccountFields
 
 /**
  * The orders their pin no longer describes: another amount, currency, paying
- * account or day, another invoice or payee where the pin names them, a
- * banking day if approved `today` other than the one the preview showed where
- * the pin carries it, or no pin. The commit (approvePaymentOrders) and the
- * BankID link that decides a staged approval both ask this.
+ * account or day, another invoice or payee where the pin names them, or no
+ * pin. The commit (approvePaymentOrders) and the BankID link that decides a
+ * staged approval both ask this.
+ *
+ * Time that passed is no change: the bank takes a payment from the next
+ * banking day, so a payment for tomorrow that is approved tomorrow gets the
+ * day after, as one approved under Betalningar does. The card and the BankID
+ * text show the day as it is now. Refused, every approval left overnight had
+ * to be proposed again, for the same later day. A skattekonto payment is the
+ * exception: the later day may be past its due date, so it is refused when
+ * approving it `today` gives another banking day than the preview showed.
  */
 export function changedSinceStaged<T extends PinnedFields>(
   orders: readonly T[],
@@ -270,7 +278,9 @@ export function changedSinceStaged<T extends PinnedFields>(
       o.currency !== pin.currency ||
       (o.cash_account_id ?? null) !== pin.cash_account_id ||
       (o.requested_execution_date ?? null) !== pin.requested_execution_date ||
-      (pin.execution_date !== undefined && bankDayFor(o.requested_execution_date, today) !== pin.execution_date) ||
+      (o.purpose === 'skattekonto' &&
+        pin.execution_date !== undefined &&
+        bankDayFor(o.requested_execution_date, today) !== pin.execution_date) ||
       (pin.supplier_invoice_id !== undefined && (o.supplier_invoice_id ?? null) !== pin.supplier_invoice_id) ||
       (pin.payee_name !== undefined && (o.payee_name ?? null) !== pin.payee_name) ||
       (pin.payee_account !== undefined && payeeAccountShown(o) !== pin.payee_account)
@@ -297,9 +307,9 @@ export async function approvePaymentOrders(
      * Each order as the approver of a staged proposal saw it: an order whose
      * amount, currency, paying account or day changed since (a skattekonto
      * order grows in place when another due amount joins its day), its
-     * invoice or payee where the pin names them, or that would get another
-     * banking day than the one shown (approved a banking day later than
-     * staged), is refused before anything is written.
+     * invoice or payee where the pin names them, or a skattekonto order that
+     * would get another banking day than the one shown (approved a banking
+     * day later than staged), is refused before anything is written.
      */
     expected?: ReadonlyArray<StagedOrderPin>
     /**
@@ -378,7 +388,7 @@ export async function approvePaymentOrders(
   // A draft may still carry a day the bank cannot pay on (a weekend, a holiday,
   // a day that has passed since it was prepared): it moves to the next banking
   // day here, while the instruction can still change, and the event says so.
-  // A staged approval only moves it to the day its approver was shown (above).
+  // A staged approval of a skattekonto payment only moves it to the day its approver was shown (above).
   const moves: Array<{ order: PaymentOrderRow; to: string }> = []
   for (const o of orders) {
     const to = bankDayFor(o.requested_execution_date, today)
@@ -508,9 +518,11 @@ export async function cancelPaymentOrder(
   const writer = createServiceClient()
   const now = new Date().toISOString()
 
+  // bank: what the bank answered of the payment the order had when it was read.
+  // It ends the order only while that is still its payment: signed again
+  // meanwhile it has another one, which can still be signed and paid.
   // release: the detail of an unsigned payment let go here although the bank
-  // refused the cancel (isReleasableUnsigned); only while the order is still
-  // that payment.
+  // refused the cancel (isReleasableUnsigned).
   const markCancelled = async (
     from: string,
     bank: { providerStatus: string | null } | null,
@@ -524,14 +536,14 @@ export async function cancelPaymentOrder(
           status: 'cancelled',
           cancelled_by: ctx.userId,
           cancelled_at: now,
-          // Only what the bank said; undefined keys are left out of the request.
+          // The bank's answer, when it gave one; undefined keys are left out of the request.
           provider_status: providerStatus ?? undefined,
           provider_status_at: providerStatus ? now : undefined,
         })
         .eq('id', order.id)
         .eq('company_id', ctx.companyId)
         .eq('status', from)
-      return (release ? update.eq('provider_payment_id', order.provider_payment_id as string) : update).select('id')
+      return (bank ? update.eq('provider_payment_id', order.provider_payment_id as string) : update).select('id')
     }
     let { data, error } = await attempt()
     // After the bank confirmed the cancel the order must follow: one more try.
@@ -563,6 +575,10 @@ export async function cancelPaymentOrder(
     return done
   }
 
+  // The order moved on while the bank answered. Signed again it has another
+  // payment, which can still be signed: never "the bank did not confirm".
+  const movedOn: OperationOutcome<never> = { ok: false, code: 'PAYMENT_ORDERS_WRONG_STATUS', details: { payment_order_id: order.id } }
+
   // A payment the bank holds unsigned and refused to cancel (refusedWhileUnsigned,
   // or a refusal the bank's status read showed unsigned): released here on
   // request when isReleasableUnsigned allows it, otherwise refused with whether
@@ -579,8 +595,9 @@ export async function cancelPaymentOrder(
         released_unsigned: true,
         ...extra,
       })
-      if (done) ctx.log.info('unsigned bank payment released here after the bank refused its cancel', { orderId: order.id })
-      return { ok: true, data: { cancelled: done, status: done ? 'cancelled' : order.status, released_unsigned: done } }
+      if (!done) return movedOn
+      ctx.log.info('unsigned bank payment released here after the bank refused its cancel', { orderId: order.id })
+      return { ok: true, data: { cancelled: true, status: 'cancelled', released_unsigned: true } }
     }
     return {
       ok: false,
@@ -614,13 +631,18 @@ export async function cancelPaymentOrder(
   // The PSU-ID the payment was created with leads (several banks require it on a cancel).
   const party = await buildPartyContext(ctx, order, { personalNumber: null, ipAddress: input.signer?.ipAddress ?? null, userAgent: input.signer?.userAgent ?? null }, { batchId: order.batch_id, unattended: !input.signer })
   if (!party.ok) return party.outcome
-  await logPaymentOrderEvents(writer, [
-    { company_id: ctx.companyId, payment_order_id: order.id, event_type: 'cancel_requested', from_status: order.status, actor_user_id: ctx.userId },
-  ], ctx.log)
+  const requested = { company_id: ctx.companyId, payment_order_id: order.id, event_type: 'cancel_requested' as const, from_status: order.status, actor_user_id: ctx.userId }
+  // A request that cannot be recorded stops no cancel. It is written once more
+  // when the bank has answered: what ends the payment later goes by it (release.ts).
+  const recorded = await logPaymentOrderEvents(writer, [requested], ctx.log)
+  const recordAfterAll = async () => {
+    if (!recorded) await logPaymentOrderEvents(writer, [requested], ctx.log)
+  }
   let answer: PaymentCancelResult
   try {
     answer = await provider.cancelPayment(party.ctx, order.provider_payment_id, order.provider_payment_product ?? 'domestic')
   } catch (error) {
+    await recordAfterAll()
     const failure = providerFailure(error)
     ctx.log.warn('bank payment cancel failed', { orderId: order.id, code: failure.details.provider_code })
     // The bank could not be reached, or its answer was lost: nothing more is known now.
@@ -646,7 +668,7 @@ export async function cancelPaymentOrder(
     const state = await readBankState(ctx, provider, party.ctx, order)
     if (state && CLOSED_UNPAID.has(state.status)) {
       const next = await applyProviderState(writer, order, state, ctx.userId, ctx.log)
-      if (CLOSED_UNPAID.has(next)) return { ok: true, data: { cancelled: next === 'cancelled', status: next } }
+      return CLOSED_UNPAID.has(next) ? { ok: true, data: { cancelled: next === 'cancelled', status: next } } : movedOn
     }
     if (state?.status === 'submitted') {
       // Read after the bank refused, so a signing started meanwhile counts.
@@ -670,6 +692,7 @@ export async function cancelPaymentOrder(
       details: { payment_order_id: order.id, provider_status: state?.providerStatus ?? null, provider_code: providerCode },
     }
   }
+  await recordAfterAll()
   if (answer.outcome !== 'cancelled') {
     await logPaymentOrderEvents(writer, [
       {
@@ -694,7 +717,7 @@ export async function cancelPaymentOrder(
       const state = await readBankState(ctx, provider, party.ctx, order)
       if (state && CLOSED_UNPAID.has(state.status)) {
         const next = await applyProviderState(writer, order, state, ctx.userId, ctx.log)
-        if (CLOSED_UNPAID.has(next)) return { ok: true, data: { cancelled: next === 'cancelled', status: next } }
+        return CLOSED_UNPAID.has(next) ? { ok: true, data: { cancelled: next === 'cancelled', status: next } } : movedOn
       }
       // The bank says, in this read, that it holds the payment unsigned (its
       // 'submitted': RCVD or PDNG), and no signature of it finished here:
@@ -733,11 +756,28 @@ export async function cancelPaymentOrder(
     }
     return releaseOrRefuseUnsigned(signing, answer)
   }
-  const done = await markCancelled(order.status, { providerStatus: answer.providerStatus })
+  // A cancel the bank confirmed without a code is its answer all the same, and
+  // the database ends a signed payment on the code (enforce_payment_order_lifecycle).
+  const done = await markCancelled(order.status, { providerStatus: answer.providerStatus || 'CANC' })
   if (!done) {
     ctx.log.error('bank cancelled a payment but its order had moved on', undefined, { orderId: order.id, providerPaymentId: order.provider_payment_id })
+    return movedOn
   }
-  return { ok: true, data: { cancelled: done, status: done ? 'cancelled' : order.status } }
+  return { ok: true, data: { cancelled: true, status: 'cancelled' } }
+}
+
+/**
+ * The refusal that names the day a person may let go of a payment the bank no
+ * longer knows, once they have looked in the online bank (resolvePaymentOrder).
+ */
+function releaseNeedsBankCheck(orderId: string, bankAnswer: string | null, releasableFrom: string): OperationOutcome<never> {
+  return {
+    ok: false,
+    code: 'PAYMENT_RELEASE_NEEDS_BANK_CHECK',
+    details: { payment_order_id: orderId, bank_answer: bankAnswer, releasable_from: releasableFrom },
+    messageSv: `Banken har inte bekräftat att betalningen är stoppad. Har den signerats kan den redan vara betald eller betalas senare. Därför ligger den kvar här. Gör ingen ny betalning. Kontrollera i internetbanken den ${releasableFrom} eller senare att den inte finns bland kommande, genomförda eller osignerade betalningar.`,
+    messageEn: `The bank has not confirmed that the payment is stopped. If it was signed, it may already be paid or be paid later. So it stays here. Do not make a new payment. Check in the online bank on ${releasableFrom} or later that it is not among the upcoming, completed or unsigned payments.`,
+  }
 }
 
 /**
@@ -755,7 +795,9 @@ export async function cancelPaymentOrder(
  *     the bank's last answer and the last BankID start are all more than
  *     UNANSWERED_READ_STOP_DAYS past: by then a payment that went out shows
  *     there. Signed or not: our record misses a BankID the bank never
- *     answered about.
+ *     answered about. So also an order left awaiting its signature after
+ *     its BankID finished, which the bank never reported on and no status
+ *     read closes once the sync stops asking.
  *   paid: the bank paid it; the person names the payment row on the invoice
  *     that booked it (an outcome-unknown order paid in the online bank, a
  *     stranded payment whose debit was matched by hand).
@@ -798,6 +840,10 @@ export async function resolvePaymentOrder(
     // not carry the start of the one before it, so its own making counts too,
     // and a signing that cannot be read may have started now.
     const signing = await readSigning(ctx, order)
+    // A second signature over its basket may still sign it: never let go this way (resolve_payment_order).
+    if (order.status === 'awaiting_signature' && signing?.status === 'awaiting_second_signer') {
+      return { ok: false, code: 'PAYMENT_ORDER_NOT_RESOLVABLE', details: { payment_order_id: order.id, status: order.status } }
+    }
     const unreadable = order.batch_id && !signing ? new Date().toISOString() : null
     const countedFrom = [order.provider_status_at, signing?.created_at, signing?.signing_started_at, unreadable]
       .filter((at): at is string => Boolean(at))
@@ -806,16 +852,10 @@ export async function resolvePaymentOrder(
     const releasableFrom = addDaysIso(countedFrom, UNANSWERED_READ_STOP_DAYS + 1)
     if (!input.checkedOnlineBank || todayIsoStockholm() < releasableFrom) {
       // resolve_payment_order never lets go of one in any other status: no day to name.
-      if (!['submitted', 'awaiting_second_signer', 'accepted'].includes(order.status)) {
+      if (!['submitted', 'awaiting_signature', 'awaiting_second_signer', 'accepted'].includes(order.status)) {
         return { ok: false, code: 'PAYMENT_ORDER_NOT_RESOLVABLE', details: { payment_order_id: order.id, status: order.status } }
       }
-      return {
-        ok: false,
-        code: 'PAYMENT_RELEASE_NEEDS_BANK_CHECK',
-        details: { payment_order_id: order.id, bank_answer: bankAnswer, releasable_from: releasableFrom },
-        messageSv: `Banken har inte bekräftat att betalningen är stoppad. Har den signerats kan den redan vara betald eller betalas senare. Därför ligger den kvar här. Gör ingen ny betalning. Kontrollera i internetbanken den ${releasableFrom} eller senare att den inte finns bland kommande, genomförda eller osignerade betalningar.`,
-        messageEn: `The bank has not confirmed that the payment is stopped. If it was signed, it may already be paid or be paid later. So it stays here. Do not make a new payment. Check in the online bank on ${releasableFrom} or later that it is not among the upcoming, completed or unsigned payments.`,
-      }
+      return releaseNeedsBankCheck(order.id, bankAnswer, releasableFrom)
     }
   }
 
@@ -830,6 +870,14 @@ export async function resolvePaymentOrder(
   })
   if (error) throw error
   const result = data as { ok: boolean; status?: string; code?: string; details?: unknown }
+  // A signing or a bank answer that came after the count above, seen by the
+  // function under its lock: the day counts from it.
+  const recentAt = result.code === 'signing_recent' || result.code === 'bank_answer_recent'
+    ? (result.details as { at?: string } | undefined)?.at
+    : undefined
+  if (!result.ok && recentAt) {
+    return releaseNeedsBankCheck(order.id, bankAnswer, addDaysIso(todayIsoStockholm(new Date(recentAt)), UNANSWERED_READ_STOP_DAYS + 1))
+  }
   if (!result.ok || !result.status) {
     return {
       ok: false,

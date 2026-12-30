@@ -7,8 +7,9 @@ import { createLogger } from '@/lib/logger'
 vi.mock('@/lib/api/v1/check-period-lock', () => ({
   checkPeriodLock: vi.fn(async () => ({ locked: false })),
 }))
+const refuseWhenPairBookedMock = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null))
 vi.mock('@/lib/operations/inbox-pair-guard', () => ({
-  refuseWhenPairBooked: vi.fn(async () => null),
+  refuseWhenPairBooked: (...args: unknown[]) => refuseWhenPairBookedMock(...(args as [])),
 }))
 vi.mock('@/lib/bookkeeping/account-validation', () => ({
   findUnresolvableAccounts: vi.fn(async () => []),
@@ -23,7 +24,7 @@ vi.mock('@/lib/expenses/expense-claims-service', async (importOriginal) => ({
   registerExpenseClaim: (...args: unknown[]) => registerMock(...args),
 }))
 
-import { createExpenseClaim, matchExpensePayout } from '../expense-claim-actions'
+import { createExpenseClaim, matchExpensePayout, recordExpensePayout } from '../expense-claim-actions'
 import { expenseClaimsCreate } from '@/lib/operations/expense-claims'
 
 const COMPANY = 'company-1'
@@ -87,6 +88,17 @@ describe('createExpenseClaim dry run (the staged preview)', () => {
     const outcome = await createExpenseClaim(ctx, INPUT, { dryRun: true })
 
     expect(outcome).toMatchObject({ ok: false, code: 'INBOX_ITEM_ALREADY_BOOKED', details: { inbox_item_id: 'inbox-1', supplier_invoice_id: 'si-1' } })
+  })
+
+  it('refuses an inbox item an earlier claim posted a verifikat for, as the registration does', async () => {
+    enqueue({ data: { created_journal_entry_id: null, created_supplier_invoice_id: null, document_id: 'doc-item' } }) // inbox item read
+    const standing = { journal_entry_id: 'je-1', voucher: 'A7', inbox_item_id: 'inbox-1' }
+    refuseWhenPairBookedMock.mockResolvedValueOnce({ ok: false, code: 'VOUCHER_POSTED_NOT_LINKED', details: standing, messageSv: 'Underlaget är redan bokfört som utlägg på verifikat A7', messageEn: 'A7' })
+
+    const outcome = await createExpenseClaim(ctx, INPUT, { dryRun: true })
+
+    expect(outcome).toMatchObject({ ok: false, code: 'VOUCHER_POSTED_NOT_LINKED', details: standing })
+    expect(refuseWhenPairBookedMock).toHaveBeenCalledWith(supabase, COMPANY, 'inbox-1')
   })
 })
 
@@ -206,6 +218,35 @@ describe("an employee's friskvård (7699)", () => {
 
     expect(outcome).toEqual({ ok: true, data: POSTED, created: true })
     expect(log.error).toHaveBeenCalled()
+  })
+})
+
+describe('recordExpensePayout dry run', () => {
+  const claim = (id: string, entryStatus: string) => ({
+    id,
+    status: 'registered',
+    employee_id: null,
+    claimant_name: 'Joakim',
+    liability_account: '2893',
+    amount_sek: 100,
+    entry: { status: entryStatus },
+  })
+  const preview = async (rows: unknown[]) => {
+    const { supabase: db, enqueue: queue } = createQueuedMockSupabase()
+    queue({ data: rows })
+    queue({ data: [{ id: 'line-1', source_expense_claim_id: 'stands', salary_run_employee: null }] })
+    const payoutCtx = { ...ctx, supabase: db as unknown as SupabaseClient, log: createLogger('test') } as OperationContext
+    return recordExpensePayout(payoutCtx, { claim_ids: ['stands', 'reversed'], payout_date: '2026-11-30', cash_account: '1930' }, { dryRun: true })
+  }
+
+  it('refuses a claim whose own verifikat is reversed, and names it', async () => {
+    expect(await preview([claim('stands', 'posted'), claim('reversed', 'reversed')])).toEqual({
+      ok: false,
+      code: 'EXPENSE_PAYOUT_CLAIMS_NOT_FOUND',
+      details: { claim_id: 'reversed' },
+    })
+    // With both verifikat standing it goes on to the next check.
+    expect(await preview([claim('stands', 'posted'), claim('reversed', 'posted')])).toMatchObject({ code: 'EXPENSE_PAYOUT_ON_PAYSLIP' })
   })
 })
 

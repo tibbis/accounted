@@ -84,8 +84,9 @@ describe('renderUiGrounding: the page line', () => {
       `${nav.settings} → ${settingsNav.group_accounting} → ${settingsNav.fiscal_years}`,
     )
     expect(svMenuPath('/settings/skatteverket')).toBe(
-      `${nav.settings} → ${settingsNav.group_tools} → ${settingsNav.connections} → ${settingsNav.skatteverket}`,
+      `${nav.settings} → ${settingsNav.group_tools} → ${settingsNav.ways_in} → ${settingsNav.skatteverket}`,
     )
+    expect(svMenuPath('/settings/attest')).toBe(`${nav.settings} → ${settingsNav.group_sales} → ${settingsNav.attest}`)
     expect(svMenuPath('/settings/ways-in')).toBe(`${nav.settings} → ${settingsNav.group_tools} → ${settingsNav.ways_in}`)
   })
 
@@ -156,14 +157,12 @@ describe('renderUiGrounding: the menu', () => {
         arkivEnabled: false,
         agentsEnabled: false,
         capabilities: [],
-        hasExpenseClaims: false,
       }),
       labels: SV_LABELS,
     })
     expect(out).not.toContain('(/arkiv)')
     expect(out).not.toContain('(/skills)')
     expect(out).not.toContain('(/salary)')
-    expect(out).not.toContain('(/expenses)')
     expect(out).not.toContain('(/reports/ink2-declaration)')
     expect(out).toContain('(/reports/ne-declaration)')
   })
@@ -201,7 +200,10 @@ describe('renderUiGrounding: the menu', () => {
     expect(out).toContain(
       `- ${nav.settings} → ${settingsNav.group_accounting} → ${settingsNav.bookkeeping} (/settings/bookkeeping): ${settingsNav.keywords_bookkeeping}`,
     )
-    expect(out).toContain(`${settingsNav.connections} (/settings/connections)`)
+    // Källor holds every connection, Kopplingar's words included; the old address is no section of its own.
+    expect(out).toContain(`${settingsNav.ways_in} (/settings/ways-in): ${settingsNav.keywords_ways_in}`)
+    expect(settingsNav.keywords_ways_in).toMatch(/Kopplingar/)
+    expect(out).not.toContain('(/settings/connections)')
     expect(out).toContain('(/settings/api)')
     // Byrå-scope sections never reach a company assistant.
     expect(out).not.toContain('(/settings/team)')
@@ -219,6 +221,15 @@ describe('renderUiGrounding: the menu', () => {
     expect(settingsNav.keywords_import).toMatch(/CSV/)
   })
 
+  it('says what Konton och saldo holds, so the primary bank account is found in its one home', () => {
+    const out = renderUiGrounding({ ctx: gateContext(), labels: SV_LABELS })
+    expect(out).toContain(
+      `Sidan ${nav.v3_money} → ${nav.v3_accounts_balance} (/accounts) innehåller: ${settingsNav.keywords_bank_accounts}.`,
+    )
+    expect(settingsNav.keywords_bank_accounts).toMatch(/Primärt bankkonto/)
+    expect(settingsNav.keywords_bookkeeping).not.toMatch(/Primärt bankkonto/)
+  })
+
   it('says what the export page holds, so the SIE export and the archive are findable', () => {
     const out = renderUiGrounding({ ctx: gateContext(), labels: SV_LABELS })
     expect(out).toContain(
@@ -229,14 +240,14 @@ describe('renderUiGrounding: the menu', () => {
 
   // PH 216, PH 202: the assistant told a new user it did not know where to
   // add another company: the company row is not in the sidebar tree.
-  it('says where another company is added: the company row, and the button on Företag', () => {
+  it('says where another company is added: the company row, and the settings search', () => {
     const out = renderUiGrounding({ ctx: gateContext(), labels: SV_LABELS })
     const line = out.split('\n').find((l) => l.startsWith('Företag byts och läggs till'))
     expect(line).toContain('företagsraden överst i sidomenyn (klicka på företagsnamnet)')
     expect(line).toContain(`"${sv.company_switcher.add_company}" (/select-company?choose=1)`)
-    expect(line).toContain(`${nav.settings} → ${settingsNav.group_company} → ${settingsNav.company} (/settings/company)`)
-    // The settings search finds the same section by the words.
-    expect(settingsNav.keywords_company).toContain(sv.company_switcher.add_company)
+    // The settings search answers the same words with the same door.
+    expect(line).toContain(`Sökfältet i ${nav.settings} hittar också "${sv.company_switcher.add_company}"`)
+    expect(settingsNav.add_company).toBe(sv.company_switcher.add_company)
   })
 
   // A user asked about Gör om migrering under Inställningar → Företag →
@@ -289,7 +300,7 @@ function supabaseReturning(tables: Record<string, Row>): SupabaseClient {
 describe('loadNavGateContext', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    getDashboardNavFlags.mockResolvedValue({ hasWebshop: false, hasMileageTrips: true, hasExpenseClaims: false, hasPosSales: false })
+    getDashboardNavFlags.mockResolvedValue({ hasWebshop: false, hasMileageTrips: true, hasPosSales: false })
     getCompanyEntitlements.mockResolvedValue({ capabilities: ['ai'] })
   })
 
@@ -318,7 +329,6 @@ describe('loadNavGateContext', () => {
       hasWebshop: false,
       // Existing trips keep Körjournal visible even with the toggle off.
       hasMileage: true,
-      hasExpenseClaims: false,
       hasPosSales: false,
       capabilities: ['ai'],
     })
@@ -348,7 +358,7 @@ describe('loadNavGateContext', () => {
 describe('buildUiGrounding', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    getDashboardNavFlags.mockResolvedValue({ hasWebshop: false, hasMileageTrips: false, hasExpenseClaims: false, hasPosSales: false })
+    getDashboardNavFlags.mockResolvedValue({ hasWebshop: false, hasMileageTrips: false, hasPosSales: false })
     getCompanyEntitlements.mockResolvedValue({ capabilities: ['ai'] })
   })
 

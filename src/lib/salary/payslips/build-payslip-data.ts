@@ -16,6 +16,7 @@
  * the content it had (BFL 7 kap. 1 §). Callers say which copy they render;
  * this module never guesses it.
  */
+import { adjustedToNoAvgiftUnderlag, type AvgiftUnderlagColumns } from '@/lib/salary/declared-avgifter'
 import { effectiveRow, type EffectiveFiguresInput } from '@/lib/salary/effective-figures'
 import type { PayslipData, PayslipLineItem } from '@/lib/salary/pdf/payslip-template'
 import { hasCustomDeviationWindow, isEmptyDeviationWindow, runDeviationWindow } from '@/lib/salary/deviation-period'
@@ -61,9 +62,6 @@ export interface PayslipEmployeeSource {
   tax_column: number
   clearing_number: string | null
   bank_account_number: string | null
-  /** F-skatt payees form no underlag for arbetsgivaravgifter: an avgifter
-   * override on their row is ignored, as the booking and the AGI ignore it. */
-  f_skatt_status?: string | null
 }
 
 /** salary_run_employees row with joined line_items - loose shape by design
@@ -248,15 +246,25 @@ export function buildPayslipData(params: {
   }
   // The figures the booking, the AGI and the bank file use (effectiveRow):
   // the employee sees what was booked and declared.
-  const effective = effectiveRow({
-    ...(sre as unknown as EffectiveFiguresInput),
-    employee: { f_skatt_status: emp.f_skatt_status ?? null },
-  })
+  const effective = effectiveRow(sre as unknown as EffectiveFiguresInput)
   if (effective.avgifter_overridden) {
     overrideSteps.push({
       label: 'Manuell justering: Arbetsgivaravgifter',
       formula: reason,
       output: Number(sre.avgifter_amount_override),
+    })
+  }
+  const vacationAccrualAvgifter = Number(sre.vacation_accrual_avgifter) || 0
+  // A payslip booked before the adjustment reached these keeps the figure it was booked with.
+  if (
+    adjustedToNoAvgiftUnderlag(sre as unknown as AvgiftUnderlagColumns) &&
+    effective.vacation_accrual !== 0 &&
+    vacationAccrualAvgifter === 0
+  ) {
+    overrideSteps.push({
+      label: 'Manuell justering: Arbetsgivaravgifter på semesteravsättning',
+      formula: reason,
+      output: 0,
     })
   }
   const breakdownSteps = sections.breakdown && (baseSteps.length > 0 || overrideSteps.length > 0)
@@ -268,8 +276,6 @@ export function buildPayslipData(params: {
     const lastDigits = emp.bank_account_number.slice(-4)
     bankAccount = `${emp.clearing_number}-****${lastDigits}`
   }
-
-  const vacationAccrualAvgifter = Number(sre.vacation_accrual_avgifter) || 0
 
   return {
     companyName: company.name,

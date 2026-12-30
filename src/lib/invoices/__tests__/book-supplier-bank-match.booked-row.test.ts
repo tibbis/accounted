@@ -18,6 +18,11 @@ import { createTableMockSupabase, type TableMockResolver } from '@/tests/helpers
 import { eventBus } from '@/lib/events/bus'
 import type { CreateJournalEntryLineInput, SupplierInvoice, SupplierInvoiceItem, Transaction } from '@/types'
 
+// Nothing stands unlinked in these tests: unlinked-verifikat.test.ts covers the check itself.
+vi.mock('@/lib/invoices/unlinked-verifikat', () => ({
+  unlinkedVerifikatRefusal: vi.fn(async () => null),
+  unlinkedVerifikat: vi.fn(async () => new Map()),
+}))
 vi.mock('@/lib/bookkeeping/engine', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/bookkeeping/engine')>()),
   findFiscalPeriod: vi.fn(),
@@ -48,6 +53,7 @@ const { createJournalEntry, findFiscalPeriod, cancelOrphanedEntry, reverseEntry 
 const { findUnresolvableAccounts } = await import('@/lib/bookkeeping/account-validation')
 const { logMatchEvent } = await import('@/lib/invoices/match-log')
 const { bookSupplierBankMatch } = await import('../book-supplier-bank-match')
+const { unlinkedVerifikatRefusal } = await import('../unlinked-verifikat')
 
 const COMPANY = '00000000-0000-4000-8000-00000000c001'
 const USER = '00000000-0000-4000-8000-00000000a001'
@@ -111,6 +117,7 @@ function row(state: RowState = {}) {
     amount_sek: null,
     cash_account_id: null,
     document_id: null,
+    description: 'Bank', original_description: null, reference: null, end_to_end_id: null,
     potential_supplier_invoice_id: SI,
     is_business: state.is_business ?? null,
     journal_entry_id: state.journal_entry_id ?? null,
@@ -183,6 +190,25 @@ beforeEach(() => {
   vi.mocked(cancelOrphanedEntry).mockResolvedValue({ error: null })
   vi.mocked(reverseEntry).mockResolvedValue({ id: 'je-storno' } as never)
   vi.mocked(findUnresolvableAccounts).mockResolvedValue([])
+})
+
+describe('bookSupplierBankMatch on an invoice whose payment the books already hold', () => {
+  const refusal = { code: 'VOUCHER_POSTED_NOT_LINKED' as const, details: { journal_entry_id: 'je-1', voucher: 'A7', invoice_id: SI } }
+
+  it('refuses before the storno of the row is made, and writes nothing', async () => {
+    vi.mocked(unlinkedVerifikatRefusal).mockResolvedValueOnce(refusal)
+    const { supabase, calls } = world({ entries: [OWN_ENTRY] })
+    expect(await match(supabase, { journal_entry_id: OWN_JE, is_business: true }, { stornoExisting: true })).toEqual({ ok: false, ...refusal })
+    expect(reverseEntry).not.toHaveBeenCalled()
+    expect(createJournalEntry).not.toHaveBeenCalled()
+    expect(calls.filter((c) => c.method === 'update' || c.method === 'insert')).toEqual([])
+  })
+
+  it('refuses when the books cannot be read', async () => {
+    vi.mocked(unlinkedVerifikatRefusal).mockRejectedValueOnce(new Error('timeout'))
+    expect(await match(world().supabase, {})).toMatchObject({ ok: false, code: 'BANK_ROW_READ_FAILED' })
+    expect(createJournalEntry).not.toHaveBeenCalled()
+  })
 })
 
 describe('bookSupplierBankMatch on a bank row that is already booked (accounted#58)', () => {
@@ -396,6 +422,15 @@ describe('bookSupplierBankMatch after the payment verifikat posts', () => {
       is_business: null,
     })
     expect(findCalls('transactions', 'eq')).toContainEqual(['journal_entry_id', PAYMENT_JE])
+    expect(cancelOrphanedEntry).toHaveBeenCalledTimes(1)
+  })
+
+  it('writes the invoice only while nothing was paid on it since, and says to match again when it is still open', async () => {
+    const { supabase, findCalls } = world({ invoiceCas: { data: [] }, invoiceNow: { data: { status: 'partially_paid' } } })
+    const result = await match(supabase, {})
+
+    expect(result).toEqual({ ok: false, code: 'MATCH_SI_INVOICE_CHANGED' })
+    expect(findCalls('supplier_invoices', 'eq')).toContainEqual(['paid_amount', INVOICE.paid_amount])
     expect(cancelOrphanedEntry).toHaveBeenCalledTimes(1)
   })
 

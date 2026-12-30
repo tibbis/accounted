@@ -1,18 +1,26 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import { roundOre } from '@/lib/money'
+import { createLogger } from '@/lib/logger'
+import { roundOre, sumOre } from '@/lib/money'
 import { fetchAllRows } from '@/lib/supabase/fetch-all'
 import { distinctFiledVatPeriods, filedVatPeriodsOfDates } from '@/lib/vat/filed-period-for-date'
 import { resolveCompanyEntityType, resultClosingAccounts } from '@/lib/company/entity-type'
 import { isYearEndAccount } from '@/lib/bookkeeping/bas-data/result-accounts'
 import { resolvePeriodLockForDate } from '@/lib/core/bookkeeping/period-status'
 import { whereSieImportInPlace } from '@/lib/bookkeeping/sie-import-in-place'
+import { internalAccountingNet } from '@/lib/reports/internal-accounting'
+import { generateTrialBalance } from '@/lib/reports/trial-balance'
 import { isIsoDateShaped } from '@/lib/invariants'
+import { isBasInternalAccount, OBS_ACCOUNT } from '@/lib/bookkeeping/result-account-ranges'
 import { mappingsToMap } from './account-mapper'
+import { class9AsTheYear, class9KeepRefusalSentence, class9MovementsOf, class9OffZeroNotice, class9RefusalOf, class9YearOf,
+  usesClass9, type Class9Movements } from './sie-class9'
 import { closedPeriodRefusal, prepareSIEVouchers } from './sie-import'
 import { getEffectiveOpeningBalances } from './sie-parser'
 import { appendOpeningBalanceDifferences, booksMatchFilePreviousYearWithResult, FILE_OPENING_OFF_CAUSES } from './sie-continuity'
 import type { SIEPreparedEntry, SIEPreparedLine } from './sie-job-contract'
 import type { AccountMapping, OpeningBalanceDifference, ParsedSIEFile, SIEVoucher } from './types'
+
+const log = createLogger('sie-append')
 
 /**
  * Top up an imported fiscal year with only the file's new vouchers (issue
@@ -110,6 +118,7 @@ export interface SIEAppendRefusal {
     | 'SIE_IMPORT_APPEND_INVALID_VOUCHERS'
     | 'SIE_IMPORT_APPEND_NOTHING_NEW'
     | 'SIE_IMPORT_PERIOD_LOCKED'
+    | 'SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS'
   /** Finished Swedish sentence naming what is in the way. */
   message: string
   details: Record<string, unknown>
@@ -120,6 +129,9 @@ export interface SIEAppendPlan {
   baseImportId: string | null
   fiscalYear: { start: string; end: string } | null
   counts: { total: number; present: number; conflicts: number; possibleDuplicates: number; new: number; toAdd: number }
+  /** What the vouchers are booked by, for the submit to seal: the reviewed mappings, with class 9 where the year has it.
+   * Absent in a plan refused before that. */
+  mappings?: AccountMapping[]
   /** Every voucher that is not already booked, in file order (at most LIST_LIMIT). */
   vouchers: SIEAppendVoucher[]
   vouchersTruncated: boolean
@@ -143,8 +155,8 @@ export interface SIEAppendOptions {
 
 const LIST_LIMIT = 500
 const NAMED_LIMIT = 10
-/** Placeholder batch id for the preview: the content hash leaves it out. */
-const PREVIEW_IMPORT_ID = '00000000-0000-0000-0000-000000000000'
+/** Placeholder batch id for a preview: the content hash leaves it out. */
+export const PREVIEW_IMPORT_ID = '00000000-0000-0000-0000-000000000000'
 /** Bound one sie_append_plan request below the job's 1 MB chunk. */
 const PLAN_REQUEST_BYTES = 900_000
 const PLAN_REQUEST_ENTRIES = 1_000
@@ -250,11 +262,43 @@ export function selectSIEAppendEntries(
   return result
 }
 
-/** The skipped vouchers an append cannot leave out: an unmapped account or an unbalanced one. */
+/**
+ * The skipped vouchers an append cannot leave out: an unbalanced one, or one
+ * that moves a balance on an unmapped account. One that moves none (Fortnox
+ * 0099, the same amount in debit and credit) is left out as an import leaves
+ * it out: no door offers such an account a target, so refusing it would refuse
+ * every append of a file that has one.
+ */
 export function invalidSkippedVouchers(skipped: ReturnType<typeof prepareSIEVouchers>['skippedDetails']): SIEAppendGroupResult['invalid'] {
   return skipped.flatMap((s): SIEAppendGroupResult['invalid'] => s.reason === 'unmapped'
-    ? [{ sourceId: s.voucherId, reason: 'unmapped' }]
+    ? (s.leftOut ? [] : [{ sourceId: s.voucherId, reason: 'unmapped' }])
     : s.reason === 'unbalanced' || s.reason === 'single_line' ? [{ sourceId: s.voucherId, reason: 'unbalanced' }] : [])
+}
+
+/**
+ * The vouchers left out of an append (`leftOut`) whose number the books hold: booked with amounts, and since changed in
+ * the source to move none. Asked for without lines, so one that is booked never reads as the same.
+ */
+export async function changedLeftOutVouchers(
+  supabase: SupabaseClient, companyId: string, periodId: string, program: string | null,
+  skipped: ReturnType<typeof prepareSIEVouchers>['skippedDetails'],
+): Promise<SIEAppendGroupResult['conflicts']> {
+  const asked = skipped.flatMap((s): SIEPreparedEntry[] => s.leftOut
+    ? [{ ...s.leftOut, sourceId: s.voucherId, date: s.date, description: s.description, sourceType: 'import', sieImportId: PREVIEW_IMPORT_ID, lines: [] }] : [])
+  const verdicts = await readSIEAppendVerdicts(supabase, companyId, periodId, program, asked)
+  return asked.flatMap(({ sourceOrdinal, sourceId }) => {
+    const row = verdicts.get(sourceOrdinal)
+    if (!row) throw new Error(`SIE append plan has no verdict for ${sourceId}`)
+    return row.verdict === 'new' ? [] : [{ sourceId, voucher: row.voucher }]
+  })
+}
+
+/** What a preview says of the vouchers left out because an account on them has no target; none of them moves a balance. */
+export function leftOutWithoutTargetWarnings(refs: string[]): string[] {
+  if (!refs.length) return []
+  return [refs.length === 1
+    ? `Verifikation ${refs[0]} bokförs inte: den är på ett konto utan målkonto och ändrar inget saldo.`
+    : `${refs.length} verifikationer bokförs inte: ${namedRefs(refs)}. De är på konton utan målkonto och ändrar inga saldon.`]
 }
 
 export function appendConflictRefusal(conflicts: SIEAppendGroupResult['conflicts']): SIEAppendRefusal {
@@ -274,8 +318,8 @@ export function appendInvalidRefusal(invalid: SIEAppendGroupResult['invalid']): 
     code: 'SIE_IMPORT_APPEND_INVALID_VOUCHERS',
     message: [
       unbalanced.length ? `${unbalanced.length} nya verifikationer balanserar inte på öret: ${namedRefs(unbalanced)}.` : '',
-      unmapped.length ? `${unmapped.length} nya verifikationer har konton utan mappning: ${namedRefs(unmapped)}.` : '',
-      'En påfyllnad bokför verifikationerna exakt som i källsystemet. Rätta dem där eller mappa kontona, och försök igen.',
+      unmapped.length ? `${unmapped.length} nya verifikationer har konton utan koppling: ${namedRefs(unmapped)}.` : '',
+      'En påfyllnad bokför verifikationerna exakt som i det gamla programmet. Rätta dem där eller koppla kontona, och försök igen.',
     ].filter(Boolean).join(' '),
     details: { vouchers: invalid.slice(0, 200) },
   }
@@ -352,6 +396,85 @@ async function findSIEAppendBase(supabase: SupabaseClient, companyId: string, pe
   return (data as { id: string } | null)?.id ?? null
 }
 
+interface YearImportRow {
+  id: string; company_id: string; file_hash: string; file_storage_path: string
+  /** What the job sealed: Class9Movements (absent in an import from before it did), and the net per account its
+   * verifikat booked (absent when the file had none). */
+  class9: unknown; movements: unknown
+}
+
+/**
+ * The mappings the year's class 9 is booked by, read from the input its
+ * imports sealed: for each account the first of them to book it, the year's
+ * own import before its appends. A mapping counts when the import's verifikat
+ * use the account and moved its target: one of an account the file only
+ * defines booked nothing. An import from before the job sealed its class 9
+ * answers from its archived file, since other accounts share 2999, and by its
+ * mappings alone when that cannot be read. Empty when the year has none.
+ * `wanted` is what a new file uses: past the first import with class 9, only
+ * those accounts are looked for.
+ */
+export async function yearClass9Mappings(
+  supabase: SupabaseClient, companyId: string, periodId: string, wanted: Class9Movements = {},
+): Promise<AccountMapping[]> {
+  const imports = await fetchAllRows<YearImportRow>(({ from, to }) => supabase.from('sie_imports')
+    .select('id,company_id,file_hash,file_storage_path,class9:manifest->class9Movements,movements:manifest->preparationTotals->movements')
+    .eq('company_id', companyId).eq('fiscal_period_id', periodId).eq('job_kind', 'import').eq('job_state', 'completed')
+    .order('created_at').order('id').range(from, to))
+  const booked = new Map<string, AccountMapping>()
+  const lookedFor = (account: string) => !booked.size || Object.hasOwn(wanted, account) && !booked.has(account)
+  for (const job of imports) {
+    if (booked.size && !Object.keys(wanted).some(lookedFor)) break
+    const sealed = job.class9 as Class9Movements | null
+    if (sealed && !Object.keys(sealed).some(lookedFor)) continue
+    const { data, error } = await supabase.from('sie_imports').select('mappings:manifest->input->mappings')
+      .eq('company_id', companyId).eq('id', job.id).maybeSingle()
+    if (error) throw new Error(error.message)
+    const moved = new Set((job.movements as Array<[account: string, net: number]> | null)?.map(([account]) => account))
+    const placed = ((data as { mappings?: AccountMapping[] | null } | null)?.mappings ?? [])
+      .filter(({ sourceAccount, targetAccount }) => isBasInternalAccount(sourceAccount) && moved.has(targetAccount) && lookedFor(sourceAccount))
+    if (!placed.length) continue
+    const used = sealed ?? await archivedClass9(supabase, job)
+    for (const mapping of placed) if (!used || Object.hasOwn(used, mapping.sourceAccount)) booked.set(mapping.sourceAccount, mapping)
+  }
+  return [...booked.values()]
+}
+
+/** What an import's archived file uses of class 9, or null when it cannot be read. */
+async function archivedClass9(supabase: SupabaseClient, job: YearImportRow): Promise<Class9Movements | null> {
+  try {
+    // Loaded here: sie-jobs.ts imports this file.
+    return await (await import('./sie-jobs')).readClass9Movements(supabase, job)
+  } catch (err) {
+    log.warn('archived SIE file unreadable; where the year has class 9 is read from the import\'s mappings alone',
+      { companyId: job.company_id, importId: job.id, message: err instanceof Error ? err.message : String(err) })
+    return null
+  }
+}
+
+/** The mappings with class 9 where the year has it, or null when the file (`used`) has no class 9 or the year has none. */
+export async function withClass9OfYear(
+  supabase: SupabaseClient, companyId: string, periodId: string, used: Class9Movements, mappings: AccountMapping[],
+): Promise<AccountMapping[] | null> {
+  if (!usesClass9(used)) return null
+  const booked = await yearClass9Mappings(supabase, companyId, periodId, used)
+  return booked.length ? class9AsTheYear(mappings, booked, used) : null
+}
+
+/** The mappings an append checks and seals: the reviewed ones, with class 9 where the imported year has it, as planSIEAppend books them. */
+export async function sieAppendMappings(
+  supabase: SupabaseClient, companyId: string, parsed: Pick<ParsedSIEFile, 'stats' | 'vouchers'>, mappings: AccountMapping[],
+): Promise<AccountMapping[]> {
+  const { fiscalYearStart: start, fiscalYearEnd: end } = parsed.stats
+  const used = class9MovementsOf(parsed)
+  if (!start || !end || !usesClass9(used)) return mappings
+  const { data, error } = await supabase.from('fiscal_periods').select('id')
+    .eq('company_id', companyId).lte('period_start', start).gte('period_end', end).limit(1).maybeSingle()
+  if (error) throw new Error(error.message)
+  const periodId = (data as { id: string } | null)?.id
+  return periodId && await withClass9OfYear(supabase, companyId, periodId, used, mappings) || mappings
+}
+
 export interface SIEAppendYear {
   fiscalPeriodId: string
   name: string
@@ -424,7 +547,7 @@ export async function planSIEAppend(
   supabase: SupabaseClient,
   companyId: string,
   parsed: ParsedSIEFile,
-  mappings: AccountMapping[],
+  reviewedMappings: AccountMapping[],
   options: SIEAppendOptions = {},
 ): Promise<SIEAppendPlan> {
   const start = parsed.stats.fiscalYearStart
@@ -456,6 +579,15 @@ export async function planSIEAppend(
   const closed = closedPeriodRefusal(period)
   if (closed) return emptyPlan({ code: 'SIE_IMPORT_PERIOD_LOCKED', message: closed, details: { fiscal_period_id: period.id } }, located)
 
+  const asTheYear = await withClass9OfYear(supabase, companyId, period.id, class9MovementsOf(parsed), reviewedMappings)
+  const mappings = asTheYear ?? reviewedMappings
+  // The first class 9 of the year, without the #IB an append does not book.
+  const firstClass9 = asTheYear ? null : class9YearOf(parsed)
+  const class9 = firstClass9 && class9RefusalOf(mappings, [{ ...firstClass9, opening: [] }])
+  if (class9) {
+    return emptyPlan({ code: 'SIE_IMPORT_UNSUPPORTED_ACCOUNT_CLASS', message: class9KeepRefusalSentence(class9.targets, class9.refusal),
+      details: { account_numbers: class9.targets, class_9: class9.refusal } }, located)
+  }
   const accountMap = mappingsToMap(mappings)
   const chart = await fetchAllRows<{ id: string; account_number: string }>(({ from, to }) => supabase.from('chart_of_accounts')
     .select('id,account_number').eq('company_id', companyId).order('account_number').range(from, to))
@@ -468,6 +600,7 @@ export async function planSIEAppend(
     prepared.preparedEntries)
   const selection = selectSIEAppendEntries(prepared.preparedEntries, verdicts, ordinal => parsed.vouchers[ordinal],
     accountMap, options)
+  selection.conflicts.push(...await changedLeftOutVouchers(supabase, companyId, period.id, parsed.header.program ?? null, prepared.skippedDetails))
   const invalid = [...invalidSkippedVouchers(prepared.skippedDetails), ...selection.invalid]
 
   const resultAccount = resultClosingAccounts(await resolveCompanyEntityType(supabase, companyId)).closing
@@ -501,9 +634,12 @@ export async function planSIEAppend(
   const series = [...bySeries].sort(([a], [b]) => a.localeCompare(b, 'sv'))
     .map(([source, count]) => ({ source, target: options.seriesMap?.[source] ?? source, exists: existingSeries.has(source), vouchers: count }))
 
-  const plan: SIEAppendPlan = { ...located, counts, vouchers: vouchers.slice(0, LIST_LIMIT),
+  const plan: SIEAppendPlan = { ...located, counts, mappings, vouchers: vouchers.slice(0, LIST_LIMIT),
     vouchersTruncated: vouchers.length > LIST_LIMIT, series,
-    yearSeries: [...existingSeries].sort((a, b) => a.localeCompare(b, 'sv')), warnings: [], refusal: null }
+    yearSeries: [...existingSeries].sort((a, b) => a.localeCompare(b, 'sv')), warnings: [
+      ...class9Warning(mappings, reviewedMappings),
+      ...leftOutWithoutTargetWarnings(prepared.skippedDetails.filter(s => s.leftOut).map(s => s.voucherId)),
+    ], refusal: null }
 
   if (selection.conflicts.length) return { ...plan, refusal: appendConflictRefusal(selection.conflicts) }
   // Before the #IB: what adds nothing cannot add on top of a wrong opening
@@ -532,8 +668,31 @@ export async function planSIEAppend(
   if (lock.status.lookup_failed) throw new Error('SIE append plan: the company lock date could not be read')
   if (lock.layer === 'company_lock_date') return { ...plan, refusal: lockDateRefusal(lock.status.lock_date ?? dates[0], dates[0]) }
 
-  plan.warnings.push(...await appendWarnings(supabase, companyId, period, dates, vouchers.filter(v => toAdd.has(v.sourceOrdinal))))
+  const class9Left = await class9LeftNotice(supabase, companyId, period.id,
+    selection.entries.flatMap(entry => entry.lines.map(line => [line.account_number, line.debit_amount - line.credit_amount] as const)))
+  plan.warnings.push(...(class9Left ? [class9Left] : []),
+    ...await appendWarnings(supabase, companyId, period, dates, vouchers.filter(v => toAdd.has(v.sourceOrdinal))))
   return plan
+}
+
+/** The one thing an append books otherwise than the reviewed mapping says. */
+function class9Warning(mappings: AccountMapping[], reviewed: AccountMapping[]): string[] {
+  if (mappings === reviewed) return []
+  const moved = mappings.filter((mapping, index) => mapping.targetAccount !== reviewed[index].targetAccount)
+  const targets = [...new Set(moved.map(mapping => mapping.targetAccount))].sort()
+  const where = targets.every(isBasInternalAccount) ? 'konton i klass 9'
+    : `klass 9 på ${targets.map(target => target === OBS_ACCOUNT ? `${target} OBS-konto` : target).join(', ')}`
+  return [`Räkenskapsåret är bokfört med ${where}, så de nya verifikationerna bokförs också där.`]
+}
+
+/** What the year holds on class 9 once an append's lines (net per account) are booked, when any of them is on class 9. */
+export async function class9LeftNotice(
+  supabase: SupabaseClient, companyId: string, periodId: string, added: Iterable<readonly [account: string, amount: number]>,
+): Promise<string | null> {
+  const amounts = [...added].filter(([account]) => isBasInternalAccount(account)).map(([, amount]) => amount)
+  if (!amounts.length) return null
+  const { rows } = await generateTrialBalance(supabase, companyId, periodId, { closingEntry: 'include' })
+  return class9OffZeroNotice(sumOre([internalAccountingNet(rows, row => row.closing_debit - row.closing_credit), ...amounts]))
 }
 
 async function appendWarnings(

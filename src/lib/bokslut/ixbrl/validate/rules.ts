@@ -17,6 +17,7 @@ import type { IxbrlArsredovisningInput } from '../types'
 import { isOrgNumberShaped, hasInvalidOrgNumberCheckDigit } from '@/lib/invariants/org-number'
 import { exceedsFiscalYearCap } from '@/lib/bookkeeping/validate-period-duration'
 import { addDaysIso, hasEnded, todayIsoStockholm } from '@/lib/dates/iso'
+import { holdsMissingMedelantal } from '@/lib/salary/medelantal'
 import { pateckningDatum } from '../revisorspateckning'
 import { runK3PreflightChecks } from './k3-rules'
 
@@ -89,7 +90,7 @@ const missingComparatives = (code: string, statement: string, input: IxbrlArsred
     `Jämförelsesiffror saknas i ${statement}. De krävs eftersom det här inte är företagets första räkenskapsår, ` +
       `och räkenskapsåret som slutar ${addDaysIso(input.period.start, -1)} finns inte i bokföringen eller gick inte att läsa. ` +
       'Lägg in året genom att importera en SIE-fil för det eller bokföra en bankrad daterad i det. ' +
-      'Saknas högst 18 månader kan du också lägga till det under Inställningar → Bokföring → Räkenskapsår.',
+      'Saknas högst 18 månader kan du också lägga till det under Inställningar → Bokföring och skatt → Räkenskapsår.',
   )
 
 const RULES: Rule[] = [
@@ -147,7 +148,7 @@ const RULES: Rule[] = [
   },
   (input) =>
     input.underskrifter.signers.length === 0
-      ? issue('1107', 'error', 'Underskrifter saknas: årsredovisningen måste skrivas under av styrelsen (och ev. VD).')
+      ? issue('1107', 'error', 'Underskrifter saknas: årsredovisningen måste skrivas under av styrelsen (och eventuell vd).')
       : null,
   (input) =>
     input.underskrifter.signers.some(
@@ -353,6 +354,18 @@ const RULES: Rule[] = [
         )
       : null
   },
+
+  // ---- medelantal anställda (ÅRL 5 kap. 20 §) ------------------------------
+  // A version locked while the figure was missing holds the note that says so,
+  // beside a figure of 0.
+  (input) =>
+    input.medelantalAnstallda.current === null || holdsMissingMedelantal(input.noter)
+      ? issue(
+          'ACC-MEDELANTAL',
+          'error',
+          'Uppgift om medelantal anställda saknas i noten (ÅRL 5 kap. 20 §): ange antalet under Medelantal anställda i årsredovisningen och lås sedan en ny version.',
+        )
+      : null,
 
   // ---- resultatdisposition ------------------------------------------------
   (input) => {

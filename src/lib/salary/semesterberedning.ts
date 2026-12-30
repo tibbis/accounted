@@ -71,7 +71,7 @@ import {
   type VacationLiabilityDays,
 } from './vacation-liability-days'
 import { loadProcentregelnLiabilityValues, procentregelnLiabilitySek } from './procentregeln-liability'
-import { sportsCompensationEmployeeIds } from './sports-compensation-year'
+import { vacationWithoutAvgifterIds } from './vacation-avgifter'
 import { DRIFT_TOLERANCE_SEK } from './vacation-liability-plan'
 import { vacationDayValuePolicyFrom, type VacationDayValuePolicy } from './calculation-policy'
 import {
@@ -80,6 +80,8 @@ import {
   type VacationLiabilityChangeAccount,
 } from './account-mapping'
 import { generateTrialBalance } from '@/lib/reports/trial-balance'
+import { BookkeepingDatabaseError } from '@/lib/bookkeeping/errors'
+import { formatVoucher } from '@/lib/bookkeeping/voucher-series-resolver'
 import { todayIsoStockholm } from '@/lib/dates/iso'
 import type { LinkBasisColumns } from '@/lib/links/link-basis'
 import { categoryForTemplateGroup } from '@/lib/posting/categories'
@@ -530,7 +532,7 @@ export async function previewVacationYearClose(
   // procentregeln-liability.ts), not today's salary; the estimate stands in
   // only where Accounted lacks the earning year.
   let procentValues: Awaited<ReturnType<typeof loadProcentregelnLiabilityValues>>
-  let sportsIds: Set<string>
+  let noAvgifterIds: Set<string>
   try {
     procentValues = await loadProcentregelnLiabilityValues(supabase, {
       companyId,
@@ -538,7 +540,7 @@ export async function previewVacationYearClose(
       asOfDate: yearEnd,
       employees: roster.data.filter((e) => e.vacation_rule === 'procentregeln'),
     })
-    sportsIds = await sportsCompensationEmployeeIds(supabase, companyId)
+    noAvgifterIds = await vacationWithoutAvgifterIds(supabase, companyId, yearEnd)
   } catch (err) {
     return { ok: false, code: 'INTERNAL_ERROR', details: { message: err instanceof Error ? err.message : 'unknown' } }
   }
@@ -553,7 +555,7 @@ export async function previewVacationYearClose(
       computed_liability_sek: procent
         ? procent.liability
         : roundOre(days.total_days * estimate + row.variable_vacation_pay_sek),
-      avgifter_rate: liabilityAvgifterRate(emp.personnummer, settlementYear, sportsIds.has(emp.id)),
+      avgifter_rate: liabilityAvgifterRate(emp.personnummer, settlementYear, noAvgifterIds.has(emp.id)),
     }
   })
 
@@ -797,19 +799,20 @@ export async function commitVacationYearClose(
           .update({ adjustment_entry_id: entry.id })
           .eq('id', closureId)
         if (linkError) {
-          // The verifikat IS posted; only the closure link failed. Surface
-          // it with the entry id so nobody re-posts the adjustment manually.
-          return {
-            ok: false,
-            code: 'VACATION_CLOSE_ADJUSTMENT_FAILED',
-            details: {
-              closure_id: closureId,
-              adjustment_entry_id: entry.id,
-              message: `Justeringsverifikatet är bokfört men kunde inte länkas till semesterårsavslutet: ${linkError.message}`,
-            },
-          }
+          // The verifikat IS posted; only the closure link failed. Thrown with
+          // the verifikat it names, so nobody books the adjustment again.
+          throw new BookkeepingDatabaseError(
+            'link_vacation_year_closure',
+            linkError.message,
+            linkError.code,
+            entry.id,
+            entry.voucher_number ? formatVoucher(entry) : undefined,
+          )
         }
       } catch (err) {
+        // Posted all the same: never the answer below, which asks for the
+        // adjustment to be booked by hand.
+        if (err instanceof BookkeepingDatabaseError && err.postedEntryId) throw err
         // The days roll committed; the adjustment did not. Surface loudly:
         // the closure row (sans adjustment_entry_id) shows exactly what is
         // missing, and the entry can be posted manually from the report.

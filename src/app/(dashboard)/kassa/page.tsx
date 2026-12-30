@@ -1,6 +1,6 @@
 'use client'
 
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { Fragment, useCallback, useEffect, useMemo, useState } from 'react'
 import dynamic from 'next/dynamic'
 import Link from 'next/link'
 import { useLocale, useTranslations } from 'next-intl'
@@ -15,6 +15,7 @@ import { EmptyState, LoadError } from '@/components/ui/empty-state'
 import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { TableSkeleton } from '@/components/ui/table-skeleton'
 import { useToast } from '@/components/ui/use-toast'
+import { RowFailure, useHeaderFailure, useRowFailure } from '@/components/ui/row-failure'
 import { ContextPicker } from '@/components/common/ContextPicker'
 import { ListPager } from '@/components/common/ListPager'
 import { ListStatusFilter } from '@/components/common/ListStatusFilter'
@@ -22,6 +23,7 @@ import { TH_CLASS, TD_CLASS, HOVER_REVEAL_CLASS } from '@/components/ui/dry-tabl
 import { getErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { cn, formatCurrency, formatDate, formatRowAmount } from '@/lib/utils'
+import { BUTTON_LABEL_CLASS } from '@/components/transactions/list-widths'
 import { usePosHealthText } from '@/components/pos-sales/reason-text'
 import { tenderAmount, type PosClearingBalanceJson, type PosConnectionJson, type PosDayJson } from '@/components/pos-sales/types'
 
@@ -39,6 +41,7 @@ const PAGE_SIZE = 60
  */
 export default function PosSalesPage() {
   const t = useTranslations('pos_sales')
+  const tNav = useTranslations('nav')
   const errorLocale = useLocale() as ErrorLocale
   const { canWrite } = useCanWrite()
   const { toast } = useToast()
@@ -53,6 +56,10 @@ export default function PosSalesPage() {
   const [page, setPage] = useState(0)
   const [openDayId, setOpenDayId] = useState<string | null>(null)
   const [fetching, setFetching] = useState(false)
+  // A fetch says its failure where it was asked: Hämta nu under the top bar,
+  // a day's Hämta igen under that day's row.
+  const headerFailure = useHeaderFailure()
+  const rowFailure = useRowFailure()
   const [clearing, setClearing] = useState<PosClearingBalanceJson | null>(null)
 
   const load = useCallback(async () => {
@@ -109,8 +116,11 @@ export default function PosSalesPage() {
   const venueNames = useMemo(() => new Map((connections ?? []).map((c) => [c.id, c.venue_name])), [connections])
   const stuck = activeConnections.find((c) => c.health === 'action_required') ?? null
 
-  async function fetchNow(businessDates?: string[], connectionId?: string) {
+  async function fetchNow(businessDates?: string[], connectionId?: string, dayId?: string) {
+    const fail = (reason: string) => (dayId ? rowFailure.fail(dayId, reason) : headerFailure.fail(reason))
     setFetching(true)
+    headerFailure.clear()
+    rowFailure.clear()
     try {
       const res = await fetch('/api/pos-sales/fetch', {
         method: 'POST',
@@ -119,25 +129,21 @@ export default function PosSalesPage() {
       })
       const json = await res.json()
       if (!res.ok || json.error) {
-        toast({
-          title: t('fetch_failed'),
-          description: getErrorMessage(json, { statusCode: res.status, locale: errorLocale }),
-          variant: 'destructive',
-        })
+        fail(`${t('fetch_failed')}: ${getErrorMessage(json, { statusCode: res.status, locale: errorLocale })}`)
         return
       }
       const results = (json.data?.results ?? []) as Array<{ status: string; fetched: string[]; errorCode?: string }>
       const failed = results.find((r) => r.status === 'failed')
       const fetched = results.reduce((sum, r) => sum + r.fetched.length, 0)
       if (failed) {
-        toast({ title: t('fetch_failed'), description: healthText(failed.errorCode ?? null), variant: 'destructive' })
+        fail(`${t('fetch_failed')}: ${healthText(failed.errorCode ?? null)}`)
       } else {
         toast({ title: fetched > 0 ? t('fetch_done', { count: fetched }) : t('fetch_nothing') })
       }
       void load()
       void loadClearing()
     } catch {
-      toast({ title: t('fetch_failed'), variant: 'destructive' })
+      fail(t('fetch_failed'))
     } finally {
       setFetching(false)
     }
@@ -162,7 +168,7 @@ export default function PosSalesPage() {
   return (
     <div className="space-y-8">
       <PageHeader
-        title={t('title')}
+        title={tNav('v3_pos_shop')}
         help={<HelpPopover>{t('help')}</HelpPopover>}
         action={
           activeConnections.length > 0 && canWrite ? (
@@ -171,6 +177,7 @@ export default function PosSalesPage() {
             </Button>
           ) : undefined
         }
+        failure={headerFailure.failure}
       />
 
       {stuck ? (
@@ -238,7 +245,7 @@ export default function PosSalesPage() {
         </div>
       ) : (
         <div className="stagger-enter">
-          <div className="-mx-2 overflow-x-auto">
+          <div className="@container -mx-2 overflow-x-auto">
             <table className="w-full border-collapse text-[13px]">
               <thead>
                 <tr>
@@ -257,8 +264,8 @@ export default function PosSalesPage() {
               </thead>
               <tbody>
                 {days.map((day) => (
+                  <Fragment key={day.id}>
                   <tr
-                    key={day.id}
                     className="group cursor-pointer transition-colors duration-150 hover:bg-secondary/35"
                     onClick={() => setOpenDayId(day.id)}
                   >
@@ -280,7 +287,15 @@ export default function PosSalesPage() {
                       <div className="flex items-center justify-end gap-1">
                         {canWrite && !day.journal_entry_id && day.status !== 'empty' ? (
                           <Button variant="outline" className={HOVER_REVEAL_CLASS} onClick={() => setOpenDayId(day.id)}>
-                            {day.status === 'ready' ? t('action_book') : t('action_review')}
+                            {day.status === 'ready' ? (
+                              // It opens the booking to look through, so never a bare Bokför.
+                              <>
+                                <span className={BUTTON_LABEL_CLASS.long.short}>{t('action_review')}</span>
+                                <span className={BUTTON_LABEL_CLASS.long.whole}>{t('action_review_and_book')}</span>
+                              </>
+                            ) : (
+                              t('action_review')
+                            )}
                           </Button>
                         ) : null}
                         <DropdownMenu>
@@ -302,7 +317,7 @@ export default function PosSalesPage() {
                               </a>
                             </DropdownMenuItem>
                             {canWrite && !day.journal_entry_id ? (
-                              <DropdownMenuItem onSelect={() => void fetchNow([day.business_date], day.connection_id)}>
+                              <DropdownMenuItem onSelect={() => void fetchNow([day.business_date], day.connection_id, day.id)}>
                                 {t('action_refetch')}
                               </DropdownMenuItem>
                             ) : null}
@@ -311,6 +326,14 @@ export default function PosSalesPage() {
                       </div>
                     </td>
                   </tr>
+                  {rowFailure.failureFor(day.id) && (
+                    <tr>
+                      <td colSpan={multiVenue ? 11 : 10} className="px-2 pb-2">
+                        <RowFailure>{rowFailure.failureFor(day.id)}</RowFailure>
+                      </td>
+                    </tr>
+                  )}
+                  </Fragment>
                 ))}
               </tbody>
             </table>
@@ -385,7 +408,7 @@ function DayStatus({ day, t }: { day: PosDayJson; t: ReturnType<typeof useTransl
       <Link
         href={`/bookkeeping/${day.journal_entry_id}`}
         onClick={(e) => e.stopPropagation()}
-        className="text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-4 hover:text-foreground"
+        className="text-xs text-muted-foreground underline decoration-foreground/25 underline-offset-[3px] hover:text-foreground"
       >
         {t('status_booked')}
       </Link>

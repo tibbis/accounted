@@ -7,7 +7,7 @@ import { readSIEUndoLockRefusal,withSIEPeriodRead,withSIEExternalReport } from '
 
 // crm#1022: the stage-time and dry-run lock answer is the database's own.
 describe('SIE undo lock answer', () => {
-  const sentence = 'Räkenskapsåret 2024 (2024-01-01 till 2024-12-31) är låst. Lås upp det under Inställningar > Bokföring > Räkenskapsår först och försök igen.'
+  const sentence = 'Räkenskapsåret 2024 (2024-01-01 till 2024-12-31) är låst. Lås upp det under Inställningar > Bokföring och skatt > Räkenskapsår först och försök igen.'
   it('asks sie_undo_lock_refusal for the company and import and returns its sentence', async () => {
     const {supabase}=createMockSupabase()
     supabase.rpc.mockResolvedValue({data:sentence,error:null})
@@ -98,7 +98,7 @@ describe('a report or export while an SIE import is unfinished', () => {
     expect(response.status).toBe(409)
     const {error}=await response.json()
     expect(error.code).toBe('SIE_IMPORT_UNFINISHED')
-    expect(error.message).toBe('En SIE-import för företaget är inte klar än. Vänta tills den är klar, eller öppna den under ' +
+    expect(error.message).toBe('En SIE-import för företaget är inte klar ännu. Vänta tills den är klar, eller öppna den under ' +
       'Bokföring > Importera/Exportera > Importhistorik och tryck Fortsätt eller Ångra import. Försök sedan igen.')
     expect(error.message_en).toMatch(/^An SIE import of the company is not finished yet\./)
   })

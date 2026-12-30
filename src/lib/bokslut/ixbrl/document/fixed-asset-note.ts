@@ -10,7 +10,7 @@
  * the PDF prints as text. Each row key maps to a concept of the post's
  * family:
  *   - the balance of a block (opening and closing) is one instant concept
- *     (`<Post>Anskaffningsvarden`, `…Avskrivningar`, `…Nedskrivningar`), at
+ *     (`<Post>Anskaffningsvarden`, `…Avskrivningar`, `…Nedskrivningar`, K3's `…Uppskrivningar`), at
  *     the previous balance sheet date (context balans1, TA 2.16.7) and at
  *     year end. Opening and closing share the concept, as in taxonomier.se's
  *     tagging example 9;
@@ -32,17 +32,18 @@ import type {
   FixedAssetNoteTable,
 } from '@/lib/bokslut/arsredovisning/k2-fixed-asset-note'
 import { FIXED_ASSET_CARRYING_LABEL } from '@/lib/bokslut/arsredovisning/k2-fixed-asset-note'
-import { addDaysIso } from '@/lib/dates/iso'
 import { roundWhole as wholeKronor } from '../whole-kronor'
 import { getConcept, type TaxonomyRegistry } from '../taxonomy/registry'
 import type { IxbrlArsredovisningInput } from '../types'
 import type { FactWriter } from './ix'
+import { openingBalanceContext } from './layout'
 import { el, escapeText, formatSekAbs } from './xml'
 
 /** The instant concept of each block's balance, after the post's name. */
 const BALANCE_SUFFIX: Record<FixedAssetNoteBlock['key'], string> = {
   cost: 'Anskaffningsvarden',
   depreciation: 'Avskrivningar',
+  revaluation: 'Uppskrivningar',
   impairment: 'Nedskrivningar',
 }
 
@@ -70,6 +71,33 @@ const MOVEMENT_SUFFIXES: Record<string, readonly string[]> = {
   'depreciation.omklassificeringar': ['ForandringAvskrivningarOmklassificeringar'],
   'depreciation.arets': ['ForandringAvskrivningarAretsAvskrivningar'],
   'depreciation.omrakningsdifferenser': ['ForandringAvskrivningarOmrakningsdifferenser'],
+  // Uppskrivningar (a K3 note only). Förbättringsutgifter på annans fastighet
+  // and övriga materiella anläggningstillgångar leave out "Forandring", and
+  // the taxonomy names their "Periodens uppskrivningar" AretsNedskrivningar;
+  // byggnader och mark and balanserade utgifter have a spelling of their own
+  // on some rows (K3 element list 2021-10-31 rev 2026-08-31, Noter).
+  'revaluation.fusion': ['ForandringUppskrivningarFusion', 'UppskrivningarFusion'],
+  'revaluation.forsaljningar': [
+    'ForandringUppskrivningarForsaljningarUtrangeringar',
+    'ForandringUppskrivningarAterfordaUppskrivningarForsaljningarRespUtrangeringar',
+    'UppskrivningarForsaljningarUtrangeringar',
+  ],
+  'revaluation.omklassificeringar': ['ForandringUppskrivningarOmklassificeringar', 'UppskrivningarOmklassificeringar'],
+  'revaluation.arets': ['ForandringUppskrivningarAretsUppskrivningar', 'UppskrivningarAretsNedskrivningar'],
+  'revaluation.nedskrivningar': [
+    'ForandringUppskrivningarAretsNedskrivningarUppskrivetBelopp',
+    'ForandringUppskrivningarNedskrivningarUppskrivetBelopp',
+    'UppskrivningarAretsNedskrivningarUppskrivetBelopp',
+  ],
+  'revaluation.avskrivningar': [
+    'ForandringUppskrivningarAretsAvskrivningarUppskrivetBelopp',
+    'ForandringUppskrivningarAvskrivningarUppskrivetBelopp',
+    'UppskrivningarAretsAvskrivningarUppskrivetBelopp',
+  ],
+  'revaluation.omrakningsdifferenser': [
+    'ForandringUppskrivningarOmrakningsdifferenser',
+    'UppskrivningarOmrakningsdifferenser',
+  ],
   'impairment.fusion': ['ForandringNedskrivningarFusion'],
   'impairment.forsaljningar': [
     'ForandringNedskrivningarAterfordaNedskrivningarForsaljningarRespUtrangeringar',
@@ -124,8 +152,8 @@ function plainAmount(value: number, displayMinus: boolean): string {
  * on merged posts): one piece of markup per balance sheet post, its
  * heading and its table, which print on the same sheet. The opening balances
  * sit at the previous balance sheet date (context balans1, declared here
- * when the document has no jämförelseår); a first year without opening
- * balances prints them untagged.
+ * when the document has no jämförelseår); they print untagged in a first
+ * year that opens on nothing at all.
  */
 export function renderFixedAssetTables(
   writer: FactWriter,
@@ -137,10 +165,7 @@ export function renderFixedAssetTables(
   const hasOpening = tables.some((table) =>
     table.blocks.some((block) => block.rows.some((row) => row.kind === 'opening' && wholeKronor(row.amount) !== 0)),
   )
-  if (hasOpening && !writer.hasContext('balans1')) {
-    writer.addInstantContext('balans1', addDaysIso(input.period.start, -1))
-  }
-  const openingContext = writer.hasContext('balans1') ? 'balans1' : null
+  const openingContext = openingBalanceContext(writer, input.period, hasOpening)
 
   const parts: string[] = []
   for (const table of tables) {

@@ -85,6 +85,10 @@ export const COMPANY_FEATURES = {
     env: 'HEM_NEXT_STEP_COMPANY_IDS',
     gates: 'Hem names the next step under its headline: approving what is prepared or letting the connected AI prepare is the page\'s button, connecting an AI and a weekly run are offers in the line',
   },
+  hem_overview: {
+    env: 'HEM_OVERVIEW_COMPANY_IDS',
+    gates: 'Hem as an overview: what is urgent, one row to the Inkorg, blocks the person chooses, and the pages their own AI built (where the decision inbox is on too)',
+  },
   booking_precedent: {
     env: 'BOOKING_PRECEDENT_COMPANY_IDS',
     gates: 'Bank row proposals led by how the counterparty was last booked',
@@ -114,8 +118,8 @@ export const COMPANY_FEATURES = {
   },
   inflow_sorter: {
     env: 'INFLOW_SORTER_COMPANY_IDS',
-    // Named companies only: the sorter's decisions roll out one company at a time.
-    allTokens: [],
+    // `*` opens it for every company: it rolled out one company at a time (Arcim, then ten) before
+    // it went to everyone on 2026-12-23.
     gates: 'The inflow sorter writing its decision on each inbox item as the reading lands: an exact reminder or copy linked to its supplier invoice, a letter to handle as a task in Att göra (Hantera), and the lists reading those decisions',
   },
   receipt_hunt: {
@@ -178,6 +182,18 @@ export const COMPANY_FEATURES = {
   supplier_payment_auto_book: {
     env: 'SUPPLIER_PAYMENT_AUTO_BOOK_COMPANY_IDS',
     gates: 'An outgoing bank row naming one open supplier invoice by OCR, for exactly what is left, booked as its payment',
+  },
+  linked_documents: {
+    env: 'LINKED_DOCUMENTS_COMPANY_IDS',
+    gates: 'A mail with no file that links to its invoice (Stripe, Billogram, fakturan.nu) filed by the invoice fetched from the link, not by the mail text',
+  },
+  inbox_one_question: {
+    env: 'INBOX_ONE_QUESTION_COMPANY_IDS',
+    gates: 'One model question per arriving inbox document (lib/operations/inbox-question.ts) deciding whose it is and whether the company has it already, in place of the no-document, copy, private and whose checks; on only where the inflow sorter is',
+  },
+  inbox_recheck_open_mail: {
+    env: 'INBOX_RECHECK_OPEN_MAIL_COMPANY_IDS',
+    gates: 'A one-time re-check of the open inbox items that arrived before it was switched on (invoice-inbox lib/recheck-open-mail.ts): the arrival check run once on each; switched on per company, never with `*`, and off again when it is done',
   },
 } as const satisfies Record<string, CompanyFeature>
 

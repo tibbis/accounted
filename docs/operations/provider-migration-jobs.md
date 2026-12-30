@@ -34,6 +34,11 @@ register flags must adopt the job API to obtain resumable execution.
   so a long review stops offering the retry too. A listed record that reached
   Accounted opens its own page (`target_id`), where its payment is linked to a
   verifikat or marked by hand. A job paused mid-run is resumed, never accepted.
+- Hem shows the move as a receipt (`src/lib/providers/move-receipt.ts`): what came in
+  per source, what did not and what is left. It counts registers from
+  `migration_source_records`, never from the jobs, and reads what did not come in from
+  the latest job per register. It shows for 30 days after the latest move, or while a
+  job is open, until the person closes it (`ui_state.move_receipt_closed`).
 - The authenticated worker cron runs every minute in the hosted and generated
   self-hosted schedules. Each invocation stops at a 210-second budget. Its
   five-minute lease is reclaimed after a crash. Each record write is fenced by
@@ -88,7 +93,9 @@ follows in the same way when the provider reports more paid (migration
 A draft the company already holds stops being a draft the same way when the
 provider now says it went out: it takes the status and the same payment columns
 the import writes for a new row (sent, paid, part paid, or credited for a credit
-note), and its receipt says `issuedAtProvider` (migration 20261217070914). It has
+note), and its receipt says `issuedAtProvider` (migration 20261217070914). Like a
+new row it asks for its exact total, without öresavrundning: `ore_rounding` is
+false, whatever the company's setting is (migration 20261229041723). It has
 to be the provider's invoice still (the same number, dates, customer, total, VAT
 and currency) with no deduction and no payment recorded here. The customer is the
 provider's when its source customer is mapped to the card on the invoice and the

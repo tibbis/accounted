@@ -2,6 +2,9 @@ import { describe, expect, it } from 'vitest'
 import type { TrialBalanceRow } from '@/types'
 import {
   aktieagarlanProposal,
+  booksGiveAnother,
+  confirmFigurePatch,
+  confirmedFigureFiled,
   confirmedFigureSource,
   confirmedFigureWarnings,
   gavaOvrigUpplysningWarning,
@@ -165,5 +168,39 @@ describe('1.16 Underlag för skattereduktion gåva (1581)', () => {
     for (const end of ['2026-04-30', '2026-09-30', '2026-12-31', '2025-12-31']) {
       expect(gavaOvrigUpplysningWarning(end), end).toBeNull()
     }
+  })
+})
+
+describe('booksGiveAnother (what the page shows beside a confirmed 4.7 e or f)', () => {
+  it('is true for one confirmed at another amount than the books give', () => {
+    expect(booksGiveAnother({ confirmed: 45_000, proposal: 50_000, basis: 'x' })).toBe(true)
+    expect(booksGiveAnother({ confirmed: 50_000, proposal: 50_000, basis: 'x' })).toBe(false)
+    expect(booksGiveAnother({ confirmed: null, proposal: 50_000, basis: 'x' })).toBe(false)
+  })
+
+  it('is false for a figure that is not confirmed for certain bookings (4.20 and 4.21)', () => {
+    expect(figures({ '8026': 1, '8022': 1 }).map(booksGiveAnother)).toEqual([false, false])
+  })
+})
+
+describe('confirmFigurePatch (what the page sends)', () => {
+  it('sends the basis with the amount for a figure that has one, and only the amount for the others', () => {
+    expect(confirmFigurePatch({ code: '7658', basis: '50000/0/0' }, 45_000)).toEqual({
+      field_values: { '7658': 45_000 },
+      confirmed_against: { '7658': '50000/0/0' },
+    })
+    expect(confirmFigurePatch({ code: '8022' }, 24_000)).toEqual({ field_values: { '8022': 24_000 } })
+  })
+})
+
+describe('confirmedFigureFiled (what the SRU file carries)', () => {
+  it('files a confirmed figure that is not 0, and one on the first page only above 0', () => {
+    expect(confirmedFigureFiled({ blankett: 'INK2S', confirmed: 12_000 })).toBe(true)
+    expect(confirmedFigureFiled({ blankett: 'INK2S', confirmed: -3_000 })).toBe(true)
+    expect(confirmedFigureFiled({ blankett: 'INK2S', confirmed: 0 })).toBe(false)
+    expect(confirmedFigureFiled({ blankett: 'INK2S', confirmed: null })).toBe(false)
+    expect(confirmedFigureFiled({ blankett: 'INK2', confirmed: 5_000 })).toBe(true)
+    expect(confirmedFigureFiled({ blankett: 'INK2', confirmed: -5_000 })).toBe(false)
+    expect(confirmedFigureFiled({ blankett: 'INK2', confirmed: null })).toBe(false)
   })
 })

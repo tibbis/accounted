@@ -53,7 +53,9 @@ registerEndpoint({
     'A transaction that is already booked is refused with 409 MATCH_SI_TX_ALREADY_BOOKED and nothing is written: its pointer or a bank_line link names a posted verifikat, it is linked to an existing verifikat, or a posted verifikat was booked from it without being linked to it. details names it (journal_entry_id, voucher, via: pointer, link, reconciliation, named for that last case, or concurrent when another booking took the transaction first). When details.storno_allowed is true the booking is the transaction\'s own categorization: resend with storno_existing: true to reverse it (storno) and book the payment, after every other check has passed. A samlingsverifikat, a split or a reconciliation link is never reversed here: unlink or correct it first. Before 2026-10-28 this endpoint reversed a categorization without being asked and re-pointed a reconciliation link.',
     'With storno_existing, the refusals the payment can meet are checked before the storno: own lines that do not credit the transaction\'s bank account (409 BANK_BOOKING_SETTLEMENT_CHANGED), an account outside the chart, a locked payment day (PERIOD_LOCKED), an archived or missing dimension, a company block that needs a person (409 BOOKING_REVIEW_REQUIRED), an invoice carried as unpaid over a year end after the payment (409 KONTANTMETOD_CARRIED_PAYMENT_BEFORE_CUTOFF). Nothing is reversed then. When something changes between the storno and the payment the answer is 500 MATCH_SI_PAYMENT_FAILED_AFTER_STORNO: the storno stands, the payment is not recorded, details.cause names what stopped the payment. First reverse the payment verifikat details.standing_payment_journal_entry_id names, if any (it posted and could not be cancelled), and read the transaction when details.row_released is false (it still points at the invoice). Then clear the cause and send the match again without storno_existing: the transaction is unbooked, so there is nothing to reverse, and a booking made since is then refused instead of reversed. When another booking took the transaction instead the answer is 409 MATCH_SI_ROW_TAKEN_AFTER_STORNO: read the transaction before matching it again, since storno_existing would reverse that booking.',
     'A failed read of the transaction returns 503 BANK_ROW_READ_FAILED: nothing was booked, retry the same request.',
+    '409 VOUCHER_POSTED_NOT_LINKED: the books already hold a payment verifikat for the supplier invoice that it does not name (details.journal_entry_id, details.voucher). Nothing more is booked, with `force: true` too: link it (MCP gnubok_link_supplier_invoice_to_voucher, or Koppla in the app) or reverse it (POST /journal-entries/{id}/reverse) first. When a payment row of the invoice already names it, the payment stopped before the invoice counted it: reverse it, since a link answers LINK_SI_VOUCHER_ALREADY_LINKED; the storno keeps the earlier payments.',
     'A posted verifikat that already books this payment (same SEK amount on the transaction\'s settlement account within 7 days, linked to no other transaction, e.g. a payment booked by hand) is refused with 409 MATCH_SI_POSSIBLE_DUPLICATE and nothing is written; details.candidate names it. Link the supplier invoice to that verifikat instead (POST /supplier-invoices/{id}/link-to-voucher), or, when the transaction is a separate payment, resend with force: true and expected_journal_entry_id set to details.candidate.journal_entry_id (a fresh Idempotency-Key). A stale id returns 409 MATCH_SI_FORCE_CANDIDATE_MISMATCH.',
+    'A transaction on which the bank itself names another payment of the company\'s (the id of a payment made through Betala via banken, in its text or end-to-end id) is refused with 409 BANK_ROW_NAMES_OTHER_PAYMENT and nothing is written: booked on this invoice, that payment\'s own invoice would stay open and could be paid again. details names the payment (payment_order_id, purpose, supplier_invoice_id, supplier_invoice_number, amount, currency, requested_execution_date). Match the transaction to that invoice instead, or, when a person knows the bank is wrong, resend with expected_payment_order_id set to details.payment_order_id (a fresh Idempotency-Key). force does not answer for it.',
     'Transaction must be negative (amount < 0). Positive returns MATCH_SI_NOT_EXPENSE.',
     'Supplier invoice must NOT be paid/credited already. paid/credited returns MATCH_SI_ALREADY_PAID; registered/approved/partially_paid/overdue are matchable.',
     'An invoice moved to another supplier (POST /supplier-invoices/{id}/change-supplier) between this request\'s read and its write returns 409 SI_SUPPLIER_CHANGED with details.supplier_id and records no payment: its verifikat named the old supplier and is cancelled, its number documented as a gap. Read the invoice again and retry.',
@@ -102,7 +104,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
     const rawBody = rawBodyResult.body
     const parsed = MatchSupplierInvoiceSchema.safeParse(rawBody)
     if (!parsed.success) return v1ValidationError(ctx, parsed.error)
-    const { supplier_invoice_id, lines: customLines, storno_existing, force, expected_journal_entry_id } = parsed.data
+    const { supplier_invoice_id, lines: customLines, storno_existing, force, expected_journal_entry_id, expected_payment_order_id } = parsed.data
     const txLog = ctx.log.child({ transactionId: txId, supplierInvoiceId: supplier_invoice_id })
 
     const { data: transaction, error: fetchTxErr } = await ctx.supabase
@@ -175,12 +177,15 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
       // The dialog's "Skapa ny verifikation ändå", bound to the verifikat the guard named.
       force,
       expectedJournalEntryId: expected_journal_entry_id ?? null,
+      // The payment BANK_ROW_NAMES_OTHER_PAYMENT asked about, answered.
+      expectedPaymentOrderId: expected_payment_order_id ?? null,
     })
     if (!outcome.ok) {
       if (outcome.error !== undefined) return v1ErrorResponse(outcome.error, txLog, { requestId: ctx.requestId })
       return v1ErrorResponseFromCode(outcome.code, txLog, { requestId: ctx.requestId, details: outcome.details })
     }
 
+    const warnings = [...bankPayments.warnings, ...outcome.warnings]
     return ok(
       {
         success: true,
@@ -193,7 +198,7 @@ export const POST = withApiV1<{ params: Promise<{ companyId: string; id: string 
         bank_fee_sek: customLines ? 0 : outcome.plan.bankFeeSek,
         registration_journal_entry_id: outcome.registrationJournalEntryId,
       },
-      { requestId: ctx.requestId, ...(bankPayments.warnings.length > 0 ? { warnings: bankPayments.warnings } : {}) },
+      { requestId: ctx.requestId, ...(warnings.length > 0 ? { warnings } : {}) },
     )
   },
   { requireIdempotencyKey: true },

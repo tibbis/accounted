@@ -56,6 +56,15 @@
  *     the verifikat, the purchase is booked. Taking the copy out of the Inkorg
  *     is the first answer and open_booked_entry the second; nothing is removed
  *     by itself, and the verifikat editor stays reachable under them.
+ *   - a posted verifikat looks like it books this purchase already, by hand or
+ *     by a connected card service (./purchase-on-entry.ts, read with the item's
+ *     detail). attach_to_entry puts the document on that verifikat
+ *     (POST /api/documents/:id/link), open_booked_entry shows it first, and
+ *     other_purchase says it is another purchase: the item then asks its usual
+ *     question, and nothing is stored. Adding it leads only when the amount
+ *     agrees; otherwise, and when the verifikat holds an underlag already (the
+ *     document here may be a copy), looking at the verifikat comes first.
+ *     Taking the document out never leads: the likeness can be wrong;
  *   - attach_to_payment: an invoice or a receipt whose bank row is booked already,
  *     without underlag (./booked-payment.ts): matched to that row
  *     (POST /items/:id/match-transaction with the fit check), which completes
@@ -111,7 +120,7 @@
  * Pure: codes out, the component turns them into words.
  */
 import type { ExtractedPaymentMethod } from '@/types'
-import { isOwnIssuedInvoice, ownInvoiceIsSale, resolveInboxKind, type InboxDocumentKind } from '@/lib/documents/inbox-kind'
+import { isAddressedToAnotherCompany, isOwnIssuedInvoice, ownInvoiceIsSale, resolveInboxKind, type InboxDocumentKind } from '@/lib/documents/inbox-kind'
 import type { BankMatch } from '@/lib/documents/inbox-bank-match'
 import { cardEvidence } from '@/lib/documents/bank-match/card-token'
 import { isPastDue, todayIsoStockholm } from '@/lib/dates/iso'
@@ -119,8 +128,11 @@ import { prepaidDeduction } from '@/lib/documents/reading/assemble'
 import { normalizeDate } from '@/lib/documents/extract/fields'
 import { roundOre } from '@/lib/money'
 import { isUnderlagDivergent, itemStage, removalCanBePutBack } from '@/lib/documents/inbox-item-state'
-import { itemHeadline, type InkorgItem, type ReadingRetry, type UnderlagStatus } from './items'
+import { doorOf, itemHeadline, type InkorgItem, type ReadingRetry, type UnderlagStatus } from './items'
 import type { SameFileOnEntry } from './same-file'
+import type { PurchaseOnEntry, PurchaseOnEntryBasis } from './purchase-on-entry'
+import type { SamePurchaseBasis } from '@/lib/documents/same-purchase-reading'
+import { linksToItsDocument, nothingToBook, readsAsNoBusinessDocument } from '@/lib/intake/nothing-to-book'
 import { skatteverketLetter, type SkattekontoPayment } from './skatteverket-letter'
 import { namedPaymentAccount, paymentAccountOfCard, type InkorgPaymentAccount } from './payment-accounts'
 import type { CardPayment, CardPaymentCandidate } from './card-payment'
@@ -155,6 +167,8 @@ export type DecisionAction =
   | 'open_skattekonto'
   | 'attach_to_payment'
   | 'pick_payment'
+  | 'attach_to_entry'
+  | 'other_purchase'
 
 export type DecisionQuestion =
   | 'already_paid'
@@ -172,7 +186,11 @@ export type DecisionQuestion =
   | 'supplier_invoice_done'
   | 'already_booked_with'
   | 'same_file_booked'
+  | 'purchase_on_entry'
   | 'same_invoice_handled'
+  | 'same_purchase_booked'
+  | 'same_purchase_open'
+  | 'nothing_to_book'
   | 'payment_booked'
   | 'final_tax'
   | 'skatteverket_letter'
@@ -199,6 +217,21 @@ export type DecisionEvidence =
     }
   | { kind: 'amount'; amount: number; currency: string; date: string | null }
   | { kind: 'linked_purchase' }
+  | {
+      /** A copy of a purchase booked already, or of an older one still open (./same-purchase.ts), and what made them one. */
+      kind: 'same_purchase'
+      basis: SamePurchaseBasis
+      booked: boolean
+    }
+  | {
+      /** Read, and nothing on it to book: no amount anywhere (none, or 0), no due date, no OCR and no account to pay to. */
+      kind: 'nothing_to_book'
+      zeroTotal: boolean
+      /** The mail only links to its receipt or invoice ("download your receipt here"): the document is behind the link. */
+      behindLink: boolean
+      /** It reads as no business document at all, whatever sums its text names (lib/intake/nothing-to-book.ts readsAsNoBusinessDocument). */
+      noDocument: boolean
+    }
   | { kind: 'underlag_status'; status: Exclude<UnderlagStatus, 'anchored'> }
   | { kind: 'credit_note' }
   /** bookSale: faktureringsmetoden, where the evidence says the sale can be booked against kundfordringar. */
@@ -224,6 +257,20 @@ export type DecisionEvidence =
       kind: 'same_file_on'
       voucher: string
       journalEntryId: string
+    }
+  | {
+      /**
+       * This posted verifikat looks like it books the purchase already (./purchase-on-entry.ts), what tied them, and
+       * the verifikat's own text to judge by. place: the document can be added to it (add), its period is locked
+       * (locked), a reversed or cancelled verifikat keeps the document (held), or it has an underlag already (copy).
+       */
+      kind: 'on_entry'
+      voucher: string
+      journalEntryId: string
+      date: string
+      basis: PurchaseOnEntryBasis
+      text: string
+      place: 'add' | 'locked' | 'held' | 'copy'
     }
   | {
       /** The bank row that paid it is booked already, on this verifikat, without underlag (./booked-payment.ts). */
@@ -286,6 +333,12 @@ export interface FocusDecision {
    * null when the person picks one from the list.
    */
   paymentAccount?: InkorgPaymentAccount | null
+  /**
+   * The document is addressed to another company (its buyer's number is not
+   * the company's, markBuyerElsewhere): who, said before anything is booked
+   * from it, with Ta bort ur Inkorgen first. Absent on everything else.
+   */
+  addressedElsewhere?: { name: string | null; orgNumber: string | null }
 }
 
 export const MAX_DECISION_ACTIONS = 3
@@ -394,6 +447,39 @@ function paymentBookedDecision(paid: BookedPaymentRowShown): FocusDecision {
     },
     actions: ['attach_to_payment', 'match_purchase'],
     quietActions: ['not_underlag'],
+    editorEscape: true,
+  }
+}
+
+/**
+ * A posted verifikat looks like it books the purchase already
+ * (./purchase-on-entry.ts). A proposal, so "another purchase" is always one of
+ * the answers, and taking the document out only a quiet one: when the likeness
+ * is wrong, the purchase would be left unbooked.
+ */
+function purchaseOnEntryDecision(found: PurchaseOnEntry): FocusDecision {
+  const place = found.has_underlag ? 'copy' : found.attach === 'ok' ? 'add' : found.attach
+  const answers = (): Pick<FocusDecision, 'actions' | 'quietActions'> => {
+    if (place !== 'add') {
+      return { actions: ['open_booked_entry', 'other_purchase'], quietActions: found.attach === 'ok' ? ['attach_to_entry', 'not_underlag'] : ['not_underlag'] }
+    }
+    const actions: DecisionAction[] = found.amount_agrees
+      ? ['attach_to_entry', 'open_booked_entry', 'other_purchase']
+      : ['open_booked_entry', 'attach_to_entry', 'other_purchase']
+    return { actions, quietActions: ['not_underlag'] }
+  }
+  return {
+    question: 'purchase_on_entry',
+    evidence: {
+      kind: 'on_entry',
+      voucher: found.voucher,
+      journalEntryId: found.journal_entry_id,
+      date: found.date,
+      basis: found.basis,
+      text: found.text,
+      place,
+    },
+    ...answers(),
     editorEscape: true,
   }
 }
@@ -528,12 +614,89 @@ export function nothingRead(data: InkorgItem['extracted_data']): boolean {
   )
 }
 
+/**
+ * Read, and nothing on it to book (lib/intake/nothing-to-book.ts): no
+ * amount anywhere, or only a total of 0, no due date, no OCR or payment
+ * reference and no giro or account; or a mail the connected mailbox filed
+ * reads as no business document at all (a conversation, a notification, a
+ * ticket), whatever sums it names (mailReadsAsNoDocument). Never a supplier invoice or a credit
+ * note (a bill whose amount the reading missed is registered by hand), the
+ * company's own invoice, a half of a pair or a document nothing was read off
+ * (that one is read again first: not_read).
+ */
+export function readNothingToBook(item: Pick<InkorgItem, 'extracted_data' | 'kind_hint' | 'pairing' | 'source' | 'channel_context'>): boolean {
+  const data = item.extracted_data
+  if (!data || nothingRead(data) || item.pairing) return false
+  if (isOwnIssuedInvoice(data)) return false
+  // An invoice is a bill whatever was read off it: one whose amount the reading missed is registered by hand.
+  const kind = resolveInboxKind({ kind_hint: item.kind_hint ?? null, extracted_data: data })
+  if (kind === 'credit_note' || kind === 'supplier_invoice') return false
+  return mailReadsAsNoDocument(item) || nothingToBook(data)
+}
+
+/**
+ * A mail the connected mailbox filed (picked by the reader, not by a person)
+ * that reads as no business document: asked nothing about a payment, whatever
+ * sums its text names. What a person uploaded or forwarded keeps its
+ * question: an agency's invoice read as "other" is still registered (crm#1799).
+ */
+function mailReadsAsNoDocument(item: Pick<InkorgItem, 'extracted_data' | 'kind_hint' | 'source' | 'channel_context'>): boolean {
+  if (!item.extracted_data || item.kind_hint) return false
+  return doorOf(item) === 'mailbox' && readsAsNoBusinessDocument(item.extracted_data)
+}
+
 /** An invoice its receipt from the same arrival says is paid (./pairs.ts). */
 export function paidByReceipt(item: Pick<InkorgItem, 'pairing' | 'kind_hint' | 'extracted_data'>): boolean {
   return item.pairing?.role === 'invoice' && resolveInboxKind({ kind_hint: item.kind_hint ?? null, extracted_data: item.extracted_data }) === 'supplier_invoice'
 }
 
-export function focusDecision(
+/** What the company is asked about a document before anything is booked or registered from it. */
+const PURCHASE_QUESTIONS: ReadonlySet<DecisionQuestion> = new Set<DecisionQuestion>([
+  'already_paid',
+  'invoice_paid',
+  'who_paid',
+  'credit_note',
+  'book_purchase',
+  'payment_booked',
+  'purchase_on_entry',
+  'which_payment',
+  'company_card',
+  'underlag_off_entry',
+  'already_booked_with',
+])
+
+/**
+ * The buyer a document is addressed to when the reading showed it another
+ * company (isAddressedToAnotherCompany); null otherwise, and for the company's
+ * own sales document, whose buyer is its customer.
+ */
+export function addressedElsewhere(item: Pick<InkorgItem, 'extracted_data'>): { name: string | null; orgNumber: string | null } | null {
+  const data = item.extracted_data
+  if (!data || !isAddressedToAnotherCompany(data)) return null
+  return { name: data.buyer?.name?.trim() || null, orgNumber: data.buyer?.orgNumber?.trim() || null }
+}
+
+/**
+ * The opened item's one question and its answers (focusDecisionOf). A
+ * purchase addressed to another company (a personal mailbox's private
+ * purchase, another of the owner's companies) keeps its question and its
+ * answers, so a reading that got the buyer wrong is booked as before, but
+ * says who it is addressed to and leads with Ta bort ur Inkorgen.
+ */
+export function focusDecision(item: InkorgItem, context: Parameters<typeof focusDecisionOf>[1] = {}): FocusDecision {
+  const decision = focusDecisionOf(item, context)
+  const elsewhere = PURCHASE_QUESTIONS.has(decision.question) ? addressedElsewhere(item) : null
+  if (!elsewhere) return decision
+  const answers: DecisionAction[] = ['not_underlag', ...decision.actions.filter((action) => action !== 'not_underlag')]
+  return {
+    ...decision,
+    addressedElsewhere: elsewhere,
+    actions: answers.slice(0, 3),
+    quietActions: [...answers.slice(3), ...decision.quietActions.filter((action) => action !== 'not_underlag' && !answers.includes(action))],
+  }
+}
+
+function focusDecisionOf(
   item: InkorgItem,
   context: {
     bankMatch?: BankMatch | null
@@ -546,6 +709,8 @@ export function focusDecision(
     today?: string
     /** The posted verifikat the same file sits on already (./same-file.ts), from the item's detail read. */
     sameFileOnEntry?: SameFileOnEntry | null
+    /** The posted verifikat the purchase looks booked on already (./purchase-on-entry.ts), from the item's detail read. */
+    purchaseOnEntry?: PurchaseOnEntry | null
     /** The company's cards and other accounts no bank feed brings rows in for (./payment-accounts.ts). */
     paymentAccounts?: readonly InkorgPaymentAccount[]
   } = {},
@@ -719,6 +884,44 @@ export function focusDecision(
     return { question: 'same_invoice_handled', evidence: null, actions: ['not_underlag'], quietActions: [], editorEscape: true }
   }
 
+  // The same receipt or invoice came in twice (./same-purchase.ts): a copy of
+  // one booked already is never paid, booked or matched to a payment again,
+  // and a copy of an older one still open waits for nothing, the older one is
+  // the purchase. Taking the copy out is the one answer; the editor stays
+  // reachable for the rare second purchase at the same price on the same day.
+  if (item.same_purchase) {
+    const { basis, booked } = item.same_purchase
+    return {
+      question: booked ? 'same_purchase_booked' : 'same_purchase_open',
+      evidence: { kind: 'same_purchase', basis, booked },
+      actions: ['not_underlag'],
+      quietActions: [],
+      editorEscape: true,
+    }
+  }
+
+  // Read, and nothing on it a booking or a payment could use: no amount (or a
+  // total of 0), no due date, no OCR and no account to pay to. Nobody paid for
+  // it, so nobody is asked who did: a mail that only talks about a receipt, an
+  // order confirmed at no cost, a page with the amount on another. Taking it
+  // out comes first, a new reading second; the editor stays for a person who
+  // knows what it is the underlag of.
+  if (readNothingToBook(item)) {
+    const total = item.extracted_data?.totals?.total
+    return {
+      question: 'nothing_to_book',
+      evidence: {
+        kind: 'nothing_to_book',
+        zeroTotal: typeof total === 'number' && total === 0,
+        behindLink: linksToItsDocument(item.email_body_text),
+        noDocument: mailReadsAsNoDocument(item),
+      },
+      actions: context.canRead && item.document_id ? ['not_underlag', 'retry_reading'] : ['not_underlag'],
+      quietActions: [],
+      editorEscape: true,
+    }
+  }
+
   // Paid and booked already: the bank row that paid it is on a posted verifikat
   // without underlag (./booked-payment.ts). This is that booking's document, so
   // the one answer puts it there; registering or booking it again would book
@@ -726,6 +929,17 @@ export function focusDecision(
   // check proposes (an open one) comes first.
   if (!context.bankMatch && item.booked_payment && !item.pairing) {
     return paymentBookedDecision(item.booked_payment)
+  }
+
+  // A verifikat with no tie to the Inkorg looks like it books the purchase
+  // already (./purchase-on-entry.ts). With the document's own number and
+  // amount on it, it comes before a bank row that looks like the payment:
+  // registering or booking against that row would book the purchase twice.
+  // With less, an open bank row says more: that purchase is not booked yet.
+  const onEntry = context.purchaseOnEntry
+  const paymentFound = !!context.bankMatch || (!!item.card_payment && item.card_payment.kind !== 'none')
+  if (onEntry && (!paymentFound || (onEntry.basis === 'number' && onEntry.amount_agrees))) {
+    return purchaseOnEntryDecision(onEntry)
   }
 
   // Waiting for the first decision.

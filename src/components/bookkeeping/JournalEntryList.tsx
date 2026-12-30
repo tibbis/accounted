@@ -711,9 +711,10 @@ export default function JournalEntryList({
   const [attachmentCounts, setAttachmentCounts] = useState<Record<string, number>>({})
   // Each row's first underlag (the counts carry it): what its paperclip previews on hover.
   const [firstDocument, setFirstDocument] = useState<Record<string, string>>({})
-  // Entries a customer invoice points at (registration link or payment row):
-  // backed by that invoice under BFL 5 kap 7 § (hänvisning), the same verdict
-  // the dashboard badge (verifikat_without_documents) and the verifikat page
+  // Entries a customer invoice points at (registration link or payment row),
+  // or a milersättning verifikat its booked körjournal trips back: backed by
+  // that record under BFL 5 kap 7 § (hänvisning), the same verdict the
+  // dashboard badge (verifikat_without_documents) and the verifikat page
   // reach. Not a document, so no paperclip; but no "Underlag saknas" either.
   const [invoiceReferenced, setInvoiceReferenced] = useState<Set<string>>(new Set())
   // Counts arrive in a second request, after the rows are already painted.
@@ -931,10 +932,13 @@ export default function JournalEntryList({
             `/api/documents/counts?journal_entry_ids=${batch.join(',')}`
           )
           if (!res.ok) return empty
-          const { data, invoice_references, no_doc_required } = await res.json()
+          const { data, invoice_references, mileage_references, no_doc_required } = await res.json()
           return {
             counts: (data || {}) as Record<string, number>,
-            referenced: Object.keys((invoice_references || {}) as Record<string, number>),
+            referenced: [
+              ...Object.keys((invoice_references || {}) as Record<string, number>),
+              ...Object.keys((mileage_references || {}) as Record<string, number>),
+            ],
             exempt: (no_doc_required || {}) as Record<string, string | null>,
           }
         })
@@ -1012,6 +1016,10 @@ export default function JournalEntryList({
   // be in flight; only the newest request may write state, or a slow earlier
   // response would overwrite the current sort's rows after they rendered.
   const fetchGenRef = useRef(0)
+  // Leaving the list ends its load too: "Alla" asks for none of its later chunks.
+  useEffect(() => () => {
+    fetchGenRef.current += 1
+  }, [])
 
   // `preserveSelection` marks a parent-driven background refresh (the
   // refreshToken contract: refresh in place, don't disturb the user's
@@ -1053,7 +1061,8 @@ export default function JournalEntryList({
     // One request per page. "Alla" collects the whole scope in chunks of the
     // most rows one response may carry: a single large request came back cut
     // at 1,000 rows while the count promised every verifikat. A failed chunk
-    // fails the load, so a partial list never renders as all of them.
+    // fails the load, so a partial list never renders as all of them. A load
+    // that is no longer the current one asks for no more chunks.
     // The rows' underlag counts ride along (include_counts) instead of a
     // second request to /api/documents/counts; a chunk that came back without
     // them sends the load to that route as before.
@@ -1071,14 +1080,24 @@ export default function JournalEntryList({
       chunkParams.set('include_counts', 'true')
       const res = await fetch(`/api/bookkeeping/journal-entries?${chunkParams}`)
       if (!res.ok) throw new Error(`HTTP ${res.status}`)
-      const { data, count, attachment_counts, invoice_references, no_doc_required, reversed_by, first_document, k3_transition_voucher_id } =
-        await res.json()
+      const {
+        data,
+        count,
+        attachment_counts,
+        invoice_references,
+        mileage_references,
+        no_doc_required,
+        reversed_by,
+        first_document,
+        k3_transition_voucher_id,
+      } = await res.json()
       if (reversed_by && typeof reversed_by === 'object') Object.assign(carriedReversedBy, reversed_by)
       if (typeof k3_transition_voucher_id === 'string') carriedK3TransitionVoucher = k3_transition_voucher_id
       if (first_document && typeof first_document === 'object') Object.assign(carriedFirstDocument, first_document)
       if (attachment_counts && invoice_references && no_doc_required) {
         Object.assign(carriedCounts, attachment_counts as Record<string, number>)
         carriedReferenced.push(...Object.keys(invoice_references as Record<string, number>))
+        carriedReferenced.push(...Object.keys((mileage_references || {}) as Record<string, number>))
         Object.assign(carriedExempt, no_doc_required as Record<string, string | null>)
       } else {
         countsCarried = false
@@ -1088,7 +1107,7 @@ export default function JournalEntryList({
 
     try {
       const { data: loadedEntries, count: total } = showingAll
-        ? await collectPages(fetchChunk, { want: Number.POSITIVE_INFINITY })
+        ? await collectPages(fetchChunk, { want: Number.POSITIVE_INFINITY, stillWanted: isCurrent })
         : await fetchChunk(page * pageSize, pageSize)
       if (!isCurrent()) return
       // A page past the end (an address from before verifikat went away, or
@@ -1701,7 +1720,7 @@ export default function JournalEntryList({
     return (
       <DataList className="stagger-enter">
         <DataListEmpty
-          icon={<BookOpenIcon className="h-6 w-6" />}
+          icon={<BookOpenIcon className="h-5 w-5" />}
           title={t('empty_title')}
           description={t('empty_description')}
         />
@@ -1773,7 +1792,7 @@ export default function JournalEntryList({
                   : t('filter')
               }
             >
-              <AdjustmentsHorizontalIcon className="h-3.5 w-3.5" />
+              <AdjustmentsHorizontalIcon className="h-4 w-4" />
               {t('filter')}
               {dialogFilterCount > 0 && (
                 <Badge
@@ -1828,7 +1847,7 @@ export default function JournalEntryList({
                     <SelectValue />
                   </SelectTrigger>
                   <SelectContent>
-                    <SelectItem value="all">Alla serier</SelectItem>
+                    <SelectItem value="all">{t('filter_all_series')}</SelectItem>
                     {/* The letter and its name, as the series picker in
                         Nytt verifikat shows them; a letter without a name
                         stands alone. */}
@@ -2121,7 +2140,7 @@ export default function JournalEntryList({
         >
           <FiscalYearEmpty
             offer={emptyYear}
-            icon={<BookOpenIcon className="h-6 w-6" />}
+            icon={<BookOpenIcon className="h-5 w-5" />}
             title={(year) => t('empty_year_title', { year })}
             description={t('empty_year_description')}
             onScopeChange={() => {
@@ -2140,7 +2159,7 @@ export default function JournalEntryList({
           aria-busy={loading || undefined}
         >
           <DataListEmpty
-            icon={<BookOpenIcon className="h-6 w-6" />}
+            icon={<BookOpenIcon className="h-5 w-5" />}
             title={listMode === 'drafts' ? t('empty_drafts_title') : t('empty_title')}
             description={listMode === 'drafts' ? t('empty_drafts_description') : t('empty_description')}
           />
@@ -2514,7 +2533,7 @@ export default function JournalEntryList({
             )}
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setBulkOpen(false)} disabled={bulkSubmitting}>
+            <Button variant="ghost" onClick={() => setBulkOpen(false)} disabled={bulkSubmitting}>
               {t('bulk_cancel')}
             </Button>
             <Button onClick={handleBulkConfirm} disabled={!bulkCount} loading={bulkSubmitting}>

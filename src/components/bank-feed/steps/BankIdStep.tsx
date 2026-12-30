@@ -61,7 +61,7 @@ interface BankIdStepProps {
 }
 
 /** A quiet link under a refusal, as the bank step draws its guide link. */
-const QUIET_LINK = 'text-muted-foreground underline underline-offset-2 transition-colors duration-150 hover:text-foreground'
+const QUIET_LINK = 'text-muted-foreground underline underline-offset-[3px] transition-colors duration-150 hover:text-foreground'
 
 /**
  * Step 2, BankID: before the start, the BankID mark and (when unknown) the
@@ -118,7 +118,7 @@ export function BankIdStep({
         autoComplete="off"
         value={state.personalNumber}
         onChange={(e) => dispatch({ type: 'personal_number_set', value: e.target.value })}
-        placeholder="ÅÅÅÅMMDDNNNN"
+        placeholder={t('personal_number_placeholder')}
         aria-invalid={personalNumberInvalid || undefined}
         aria-describedby="bank-connect-pn-hint"
         className="w-[200px] tabular-nums"
@@ -298,7 +298,7 @@ export function BankIdStep({
           {state.startError && <AttnLine>{state.startError}</AttnLine>}
           {onCopyReminder && (
             <div className="text-center">
-              <button type="button" onClick={onCopyReminder} className="text-xs underline underline-offset-2 hover:opacity-80">
+              <button type="button" onClick={onCopyReminder} className="text-xs underline underline-offset-[3px] hover:opacity-80">
                 {t('send_reminder')}
               </button>
             </div>
@@ -308,7 +308,7 @@ export function BankIdStep({
         <div className="space-y-3 text-center">
           <p className="text-[13px] leading-relaxed">{t('partially_authorised')}</p>
           {onCopyReminder && (
-            <button type="button" onClick={onCopyReminder} className="text-xs underline underline-offset-2 hover:opacity-80">
+            <button type="button" onClick={onCopyReminder} className="text-xs underline underline-offset-[3px] hover:opacity-80">
               {t('send_reminder')}
             </button>
           )}

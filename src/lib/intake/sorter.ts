@@ -32,7 +32,7 @@
  * runtime, so every door can call it.
  */
 import type { MailEnvelope } from '@accounted/connect-contract'
-import { isOwnIssuedInvoice, resolveInboxKind, type InboxDocumentKind } from '@/lib/documents/inbox-kind'
+import { isAddressedToAnotherCompany, isOwnIssuedInvoice, resolveInboxKind, type InboxDocumentKind } from '@/lib/documents/inbox-kind'
 import { pairsOnBankRow, type BankMatchEvidenceLevel } from '@/lib/documents/inbox-bank-match'
 import { ISO_DATE_RE } from '@/lib/invariants/iso-date'
 import { equalOre, roundOre } from '@/lib/money'
@@ -42,6 +42,7 @@ import type { EvidenceLevel } from '@/lib/suggestion-log/receipt-display'
 import type { CreditTargetResolution } from '@/lib/supplier-invoices/credit-target'
 import type { RegisteredSupplierInvoice, SupplierInvoiceDuplicateLookup } from '@/lib/supplier-invoices/duplicate-lookup'
 import { EXTRACTED_DOCUMENT_ROLES, type ExtractedDocumentRole } from '@/types'
+import { nothingToBook } from './nothing-to-book'
 
 // ---------------------------------------------------------------------------
 // The vocabulary
@@ -71,10 +72,11 @@ export type SortDestination = (typeof SORT_DESTINATIONS)[number]
  *     credit_unmatched         a credit note whose billing reference names no single invoice of its supplier
  *     confirmation_unpaired    an order or booking confirmation with no bank row
  *     purchase                 a receipt or a supplier invoice
+ *     addressed_elsewhere      a receipt or a supplier invoice addressed to another company (isAddressedToAnotherCompany)
  *     bill_seen                an amount on a letter or another document (inboxSawABill)
  *     unknown                  nothing says otherwise
  *     person_returned          a person put it back in Inkommande (Ångra on a link, Lägg i Inkommande on a
- *                              task): never sorted again
+ *                              task, from Senast borttagna, or by its type in Dokument): never sorted again
  *   link_invoice
  *     reminder_invoice_number  a reminder, the supplier card's invoice with its number and date
  *     reminder_same_document   a reminder, the supplier card's invoice with its OCR, date and amount
@@ -103,6 +105,7 @@ export const SORT_REASONS = {
     'credit_unmatched',
     'confirmation_unpaired',
     'purchase',
+    'addressed_elsewhere',
     'bill_seen',
     'unknown',
     'person_returned',
@@ -131,9 +134,10 @@ export type SortReason = SortReasonOf<SortDestination>
  *   3  a reminder links by itself only when its total is read and is exactly what is left on its invoice,
  *      and no line names a reminder, a fee or interest;
  *   4  what a door said the document is before it was read (a digital mailbox's own word for a letter)
- *      counts as its role where the reading names none (DoorContext).
+ *      counts as its role where the reading names none (DoorContext);
+ *   5  a purchase addressed to another company (isAddressedToAnotherCompany) is only likely, never strong.
  */
-export const SORT_RULES_VERSION = 4
+export const SORT_RULES_VERSION = 5
 
 /** How sure the sorter is of the place, in the words a person is shown. A person's own choice is not the sorter's. */
 export type SortConfidence = Exclude<EvidenceLevel, 'your_choice'>
@@ -195,7 +199,16 @@ export interface EnvelopeExpectation {
 const ENVELOPE_WORD_GROUPS: ReadonlyArray<{ words: readonly string[]; expect: EnvelopeExpectation }> = [
   { words: ['kreditnota', 'credit note', 'credit memo'], expect: { kind: 'credit_note', role: null } },
   {
-    words: ['kvitto', 'betalningsbekräftelse', 'betalning mottagen', 'receipt', 'payment confirmation', 'payment received'],
+    words: [
+      'kvitto',
+      'betalningsbekräftelse',
+      'betalning mottagen',
+      'betalning genomförd',
+      'receipt',
+      'payment confirmation',
+      'payment received',
+      'payment successful',
+    ],
     expect: { kind: 'receipt', role: 'receipt' },
   },
   {
@@ -223,14 +236,24 @@ function addressOf(value: string | null): string | null {
 
 type EnvelopeFields = Pick<MailEnvelope, 'from' | 'subject' | 'attachmentNames'>
 
+/**
+ * A mail address in a subject is no word of it. A mailbox called invoice@ or
+ * faktura@ is named in the subjects of mails about the account itself: a
+ * Google security alert ("Säkerhetsvarning för invoice@..."), a hosting
+ * provider's notice, a support chat ("Chat from Bolaget (invoice@...)").
+ * Each was opened and filed as underlag because the address holds the word.
+ */
+const MAIL_ADDRESS = /[^\s<>()[\]"',;]+@[^\s<>()[\]"',;]+/g
+const subjectWords = (subject: string | null): string => (subject ?? '').replace(MAIL_ADDRESS, ' ')
+
 /** True when the mail names itself as a business document. */
 function namesADocument(envelope: Pick<MailEnvelope, 'subject' | 'attachmentNames'>): boolean {
-  if (envelope.subject && DOCUMENT_WORDS.test(envelope.subject)) return true
+  if (DOCUMENT_WORDS.test(subjectWords(envelope.subject))) return true
   return envelope.attachmentNames.some((name) => DOCUMENT_WORDS.test(name))
 }
 
 function expectationOf(envelope: Pick<MailEnvelope, 'subject' | 'attachmentNames'>): EnvelopeExpectation {
-  for (const text of [envelope.subject ?? '', ...envelope.attachmentNames]) {
+  for (const text of [subjectWords(envelope.subject), ...envelope.attachmentNames]) {
     const group = GROUP_PATTERNS.find((g) => g.pattern.test(text))
     if (group) return { ...group.expect }
   }
@@ -248,26 +271,54 @@ export interface EnvelopeDoor {
  * Why a mail is left unread:
  *   sent_by_mailbox         the mailbox sent it (the company's own outgoing invoices);
  *   newsletter_or_calendar  a newsletter or a calendar notice (the hunt's pre-filter);
+ *   notification            an issue tracker's or a code host's notification (NOTIFICATION_SENDERS);
+ *   conversation            a reply with nothing attached: people writing about a document (REPLY_SUBJECT);
  *   names_no_document       neither its subject nor an attachment's name names a business document.
  */
-export const ENVELOPE_REASONS = ['sent_by_mailbox', 'newsletter_or_calendar', 'names_no_document'] as const
+export const ENVELOPE_REASONS = ['sent_by_mailbox', 'newsletter_or_calendar', 'notification', 'conversation', 'names_no_document'] as const
 export type EnvelopeReason = (typeof ENVELOPE_REASONS)[number]
 
 export type EnvelopeSort = { open: false; reason: EnvelopeReason } | { open: true; expect: EnvelopeExpectation }
 
 /**
  * Whether the mailbox door opens this mail: it was not sent from the mailbox
- * itself, it is not a newsletter or a calendar notice, and its subject or an
- * attachment's name says it is an invoice, a receipt or a confirmation of a
- * purchase.
+ * itself, it is not a newsletter, a calendar notice, a tracker's notification
+ * or a reply with nothing attached, and its subject or an attachment's name
+ * says it is an invoice, a receipt or a confirmation of a purchase.
  */
 export function sortEnvelope(envelope: EnvelopeFields, door: EnvelopeDoor): EnvelopeSort {
   const sender = addressOf(envelope.from)
   if (sender !== null && sender === door.mailboxAddress.trim().toLowerCase()) return { open: false, reason: 'sent_by_mailbox' }
   if (!looksLikeReceipt(envelope.subject, envelope.from)) return { open: false, reason: 'newsletter_or_calendar' }
+  if (sender !== null && NOTIFICATION_SENDERS.some((pattern) => pattern.test(sender))) return { open: false, reason: 'notification' }
+  if (envelope.attachmentNames.length === 0 && REPLY_SUBJECT.test(envelope.subject ?? '')) return { open: false, reason: 'conversation' }
   if (!namesADocument(envelope)) return { open: false, reason: 'names_no_document' }
   return { open: true, expect: expectationOf(envelope) }
 }
+
+/**
+ * A reply in a conversation ("Re:", "Sv:", "Svar:", "AW:", "Antw:"): people
+ * writing about an invoice or a receipt ("Re: Problem med betalning av
+ * fakturan"), not the document. Only without an attachment: a supplier that
+ * replies with the invoice attached is opened as before. A forward ("Fwd:",
+ * "VB:") is someone sending a document on, and is never one.
+ */
+const REPLY_SUBJECT = /^\s*(?:re|sv|svar|aw|antw)\s*:/i
+
+/**
+ * The addresses an issue tracker or a code host sends its notifications from:
+ * a ticket titled "Korttransaktioner med kvitton" is about receipts, never
+ * one. Only the notification senders: GitHub's and GitLab's own receipts come
+ * from their billing addresses, which are opened as before.
+ */
+const NOTIFICATION_SENDERS: readonly RegExp[] = [
+  /^gitlab@mg\.gitlab\.com$/,
+  /^notifications@github\.com$/,
+  /^(?:jira|confluence)@[a-z0-9-]+\.atlassian\.net$/,
+  /^notifications@linear\.app$/,
+  /^notify@mail\.notion\.so$/,
+  /^no-reply@asana\.com$/,
+]
 
 // ---------------------------------------------------------------------------
 // The inbox's view of a bill and of a person's upload (Arkiv's routing reads these too)
@@ -313,8 +364,9 @@ export function putInUnderlagByAPerson(
  * Whether a document Arkiv typed as a record (an agreement, a decision, minutes) leaves Inkommande for Dokument,
  * and on whose type: Arkiv's routing (route-from-arkiv.ts) moves an open item by it, and sortReading's rule 6
  * decides by it, so the two never disagree. Only for a company that sees the Dokument section, never when the
- * inbox reader saw a bill in it (inboxSawABill), and a person's own upload only on a person's type. Null when it
- * stays. Whether the type is one Underlag books from, and whether the item is still open, are the caller's.
+ * inbox reader saw a bill in it (inboxSawABill), and what a person put in Underlag or back there (personUpload) only
+ * on a person's type. Null when it stays. Whether the type is one Underlag books from, and whether the item is still
+ * open, are the caller's.
  */
 export function leavesForDokument(input: {
   reading: Record<string, unknown> | null | undefined
@@ -546,33 +598,8 @@ function reminderStays(reading: SortableReading, invoice: RegisteredSupplierInvo
   return Math.abs(total) > left ? 'reminder_with_fee' : 'reminder_amount_differs'
 }
 
-/** Any amount on the reading, its total, a line, a VAT row or one of the amounts printed on it. */
-function readingHasAnAmount(reading: SortableReading): boolean {
-  const nonZero = (value: unknown): boolean => {
-    const n = amountOf(value)
-    return n !== null && n !== 0
-  }
-  const totals = reading.totals
-  if (nonZero(totals?.total) || nonZero(totals?.subtotal) || nonZero(totals?.vatAmount)) return true
-  if ((reading.lineItems ?? []).some((line) => nonZero(line.lineTotal) || nonZero(line.unitPrice))) return true
-  if ((reading.vatBreakdown ?? []).some((row) => nonZero(row.amount))) return true
-  return (reading.prominentAmounts ?? []).some((printed) => nonZero(printed.amount))
-}
-
-const present = (value: string | null | undefined): boolean => typeof value === 'string' && value.trim() !== ''
-
-/**
- * Nothing on the reading a booking or a payment could use: no amount anywhere, no due date, no OCR or
- * payment reference, and no giro or account to pay to. Read strictly: a letter that carries any of these
- * may be booked (a skattekonto statement or specification is, against 1630), so it stays in Inkommande.
- */
-export function nothingToBook(reading: SortableReading): boolean {
-  if (readingHasAnAmount(reading)) return false
-  const invoice = reading.invoice
-  if (present(invoice?.dueDate) || present(invoice?.paymentReference)) return false
-  const supplier = reading.supplier
-  return !present(supplier?.bankgiro) && !present(supplier?.plusgiro) && !present(supplier?.iban)
-}
+/** Nothing on the reading a booking or a payment could use (./nothing-to-book.ts, its own module for the Inkorg's first view). */
+export { nothingToBook }
 
 /**
  * Arkiv's types that show a government letter is a letter to handle, not underlag: a decision, a register
@@ -636,7 +663,8 @@ function pairingConfidence(level: BankMatchEvidenceLevel | 'paired'): SortConfid
  *      never by the door alone: a Kivra or Billo delivery is sorted as any
  *      other document, its mailbox's word that it is a letter counting as a
  *      role the reading did not name (DoorContext);
- *   8. everything else: Inkommande. When in doubt, Inkommande.
+ *   8. everything else: Inkommande, a purchase addressed to another company
+ *      (isAddressedToAnotherCompany) as only likely. When in doubt, Inkommande.
  */
 export function sortReading(input: SortReadingInput): SortDecision {
   const { reading } = input
@@ -692,7 +720,10 @@ export function sortReading(input: SortReadingInput): SortDecision {
     if (kind === 'other' && role === 'notice') return decide('task', 'bank_notice', 'likely')
   }
 
-  if (kind === 'receipt' || kind === 'supplier_invoice') return decide('inkommande', 'purchase', 'strong')
+  if (kind === 'receipt' || kind === 'supplier_invoice') {
+    if (isAddressedToAnotherCompany(extracted)) return decide('inkommande', 'addressed_elsewhere', 'likely')
+    return decide('inkommande', 'purchase', 'strong')
+  }
   if (sawABill) return decide('inkommande', 'bill_seen', 'strong')
   return decide('inkommande', 'unknown', 'likely')
 }

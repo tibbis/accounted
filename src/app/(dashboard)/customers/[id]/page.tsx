@@ -6,6 +6,7 @@ import { use } from 'react'
 import Link from 'next/link'
 import { useTranslations } from 'next-intl'
 import { Button } from '@/components/ui/button'
+import { RowFailure, useHeaderFailure } from '@/components/ui/row-failure'
 import { Badge } from '@/components/ui/badge'
 import { DetailSection, DefRow, DefEmpty } from '@/components/ui/detail-section'
 import { QUIET_LINK_CLASS } from '@/components/ui/dry-table'
@@ -18,12 +19,14 @@ import {
 import { AttnLine } from '@/components/ui/attn-line'
 import { LoadError, NotFoundState } from '@/components/ui/empty-state'
 import { PageHeader } from '@/components/ui/page-header'
+import { DropdownMenuSeparator } from '@/components/ui/dropdown-menu'
+import { PageMoreItem, PageMoreMenu } from '@/components/ui/page-more-menu'
 import { RecordAction, RecordHeader } from '@/components/ui/record-header'
 import { EditCustomerDialog } from '@/components/customers/EditCustomerDialog'
 import { CustomerMergeDialog } from '@/components/customers/CustomerMergeDialog'
 import type { CustomerMergeResult } from '@/lib/customers/merge-customers'
 import { DestructiveConfirmDialog, useDestructiveConfirm } from '@/components/ui/destructive-confirm-dialog'
-import { ArchiveBoxIcon, ArrowUturnLeftIcon, EyeIcon, EyeSlashIcon, TrashIcon } from '@/components/icons'
+import { ArchiveBoxIcon, ArrowsPointingInIcon, ArrowUturnLeftIcon, EyeIcon, EyeSlashIcon, TrashIcon } from '@/components/icons'
 import { useLocale } from 'next-intl'
 import { useCanWrite } from '@/lib/hooks/use-can-write'
 import { getErrorMessage, getResponseErrorMessage, type ErrorLocale } from '@/lib/errors/get-error-message'
@@ -74,6 +77,8 @@ interface RelatedInvoice {
   currency: string
   /** The invoice's own öresavrundning choice; null follows the company setting. */
   ore_rounding: boolean | null
+  /** The öresavrundning the last partial credit note of an invoice takes back; null on every other row. */
+  credited_ore_rounding: number | null
   remaining_amount: number | null
   paid_at: string | null
   document_type: string | null
@@ -133,11 +138,16 @@ export default function CustomerDetailPage({
   const [isEditOpen, setIsEditOpen] = useState(false)
   const [isMergeOpen, setIsMergeOpen] = useState(false)
   const [isArchiving, setIsArchiving] = useState(false)
+  // Arkivera / Återställ in the bar say a failure under the bar; Ångra pressed
+  // in the done toast says it in a toast, where it was pressed.
+  const headerFailure = useHeaderFailure()
   // Full personnummer, fetched on demand and held only for this view. Cleared
   // whenever the customer is refetched so it can never outlive the row it
   // belongs to.
   const [revealedPersonalNumber, setRevealedPersonalNumber] = useState<string | null>(null)
   const [isRevealing, setIsRevealing] = useState(false)
+  // A reveal that failed says so under the personal number (RowFailure), never in a toast.
+  const [revealFailure, setRevealFailure] = useState<string | null>(null)
   const { dialogProps: confirmDialogProps, confirm: confirmAction } = useDestructiveConfirm()
 
   const isUnreadablePersonalNumber =
@@ -148,25 +158,18 @@ export default function CustomerDetailPage({
       setRevealedPersonalNumber(null)
       return
     }
+    setRevealFailure(null)
     setIsRevealing(true)
     try {
       const response = await fetch(`/api/customers/${id}/personal-number`)
       const result = await response.json()
       if (!response.ok) {
-        toast({
-          title: t('personal_number_reveal_failed_title'),
-          description: getErrorMessage(result, { context: 'customer', locale: errorLocale }),
-          variant: 'destructive',
-        })
+        setRevealFailure(`${t('personal_number_reveal_failed_title')}: ${getErrorMessage(result, { context: 'customer', locale: errorLocale })}`)
         return
       }
       setRevealedPersonalNumber(result.data.personal_number)
     } catch {
-      toast({
-        title: t('personal_number_reveal_failed_title'),
-        description: t('retry'),
-        variant: 'destructive',
-      })
+      setRevealFailure(`${t('personal_number_reveal_failed_title')}: ${t('retry')}`)
     } finally {
       setIsRevealing(false)
     }
@@ -244,15 +247,15 @@ export default function CustomerDetailPage({
   // card stays open, with Ångra in the toast and Återställ in the bar.
   async function setArchived(archived: boolean, { undo = false } = {}) {
     if (!customer) return
+    const title = archived ? t('archive_failed_title') : t('restore_failed_title')
+    const fail = (reason: string) =>
+      undo ? toast({ title, description: reason, variant: 'destructive' }) : headerFailure.fail(`${title}: ${reason}`)
     setIsArchiving(true)
+    headerFailure.clear()
     try {
       const response = await fetch(`/api/customers/${id}/archive`, { method: archived ? 'POST' : 'DELETE' })
       if (!response.ok) {
-        toast({
-          title: archived ? t('archive_failed_title') : t('restore_failed_title'),
-          description: await getResponseErrorMessage(response, 'customer', errorLocale),
-          variant: 'destructive',
-        })
+        fail(await getResponseErrorMessage(response, 'customer', errorLocale))
         return
       }
       void invalidateReferenceData('ref:customers')
@@ -269,11 +272,7 @@ export default function CustomerDetailPage({
       }
       await fetchCustomer()
     } catch {
-      toast({
-        title: archived ? t('archive_failed_title') : t('restore_failed_title'),
-        description: t('retry'),
-        variant: 'destructive',
-      })
+      fail(t('retry'))
     } finally {
       setIsArchiving(false)
     }
@@ -281,43 +280,38 @@ export default function CustomerDetailPage({
 
   async function handleDelete() {
     if (!customer) return
-    const ok = await confirmAction({
-      title: t('delete_confirm_title', { name: customer.name }),
-      description: t('delete_confirm_description'),
-      confirmLabel: t('delete_confirm_label'),
-      variant: 'destructive',
-    })
-    if (!ok) return
-
-    try {
-      const response = await fetch(`/api/customers/${id}`, {
-        method: 'DELETE',
-      })
-
-      if (!response.ok) {
-        // A refusal says why and what to do first (drafts to delete, invoices
-        // that keep the customer): show it instead of a bare "try again".
-        toast({
-          title: t('delete_failed_title'),
-          description: await getResponseErrorMessage(response, 'customer', errorLocale),
-          variant: 'destructive',
-        })
-        return
-      }
-
-      toast({
-        title: t('deleted_title'),
-        description: customer.name,
-      })
-      void invalidateReferenceData('ref:customers')
-      router.push('/customers')
-    } catch {
-      toast({
-        title: t('delete_failed_title'),
-        description: t('retry'),
+    // The action runs inside the confirm: a refusal stays there, said in its footer.
+    await confirmAction(
+      {
+        title: t('delete_confirm_title', { name: customer.name }),
+        description: t('delete_confirm_description'),
+        confirmLabel: t('delete_confirm_label'),
         variant: 'destructive',
-      })
-    }
+      },
+      async () => {
+        try {
+          const response = await fetch(`/api/customers/${id}`, {
+            method: 'DELETE',
+          })
+
+          if (!response.ok) {
+            // A refusal says why and what to do first (drafts to delete, invoices
+            // that keep the customer): show it instead of a bare "try again".
+            return `${t('delete_failed_title')}: ${await getResponseErrorMessage(response, 'customer', errorLocale)}`
+          }
+
+          toast({
+            title: t('deleted_title'),
+            description: customer.name,
+          })
+          void invalidateReferenceData('ref:customers')
+          router.push('/customers')
+        } catch {
+          // Not swallowed: the confirm stays open and says it in its footer.
+          return `${t('delete_failed_title')}: ${t('retry')}`
+        }
+      },
+    )
   }
 
   if (isLoading) {
@@ -355,14 +349,18 @@ export default function CustomerDetailPage({
           }
           actions={<>
             <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => setIsEditOpen(true)}>{t('edit')}</RecordAction>
-            <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => setIsMergeOpen(true)} title={t('merge_tooltip')}>{t('merge')}</RecordAction>
-            {customer.archived_at ? (
-              <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => void setArchived(false)} loading={isArchiving} title={t('restore_tooltip')} icon={<ArrowUturnLeftIcon className="h-4 w-4" />}>{t('restore')}</RecordAction>
-            ) : (
-              <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={() => void setArchived(true)} loading={isArchiving} title={t('archive_tooltip')} icon={<ArchiveBoxIcon className="h-4 w-4" />}>{t('archive')}</RecordAction>
-            )}
-            <RecordAction canWrite={canWrite} lockedTitle={t('viewer_disabled_tooltip')} onClick={handleDelete} destructive icon={<TrashIcon className="h-4 w-4" />}>{t('delete')}</RecordAction>
+            <PageMoreMenu loading={isArchiving}>
+              <PageMoreItem canWrite={canWrite} onSelect={() => setIsMergeOpen(true)} title={t('merge_tooltip')} icon={<ArrowsPointingInIcon className="h-4 w-4" />}>{t('merge')}</PageMoreItem>
+              {customer.archived_at ? (
+                <PageMoreItem canWrite={canWrite} onSelect={() => void setArchived(false)} title={t('restore_tooltip')} icon={<ArrowUturnLeftIcon className="h-4 w-4" />}>{t('restore')}</PageMoreItem>
+              ) : (
+                <PageMoreItem canWrite={canWrite} onSelect={() => void setArchived(true)} title={t('archive_tooltip')} icon={<ArchiveBoxIcon className="h-4 w-4" />}>{t('archive')}</PageMoreItem>
+              )}
+              <DropdownMenuSeparator />
+              <PageMoreItem canWrite={canWrite} onSelect={handleDelete} destructive icon={<TrashIcon className="h-4 w-4" />}>{t('delete')}</PageMoreItem>
+            </PageMoreMenu>
           </>}
+          failure={headerFailure.failure}
         />
       </div>
 
@@ -463,6 +461,7 @@ export default function CustomerDetailPage({
                 )}
               </Button>
             )}
+            <RowFailure className="mt-1">{revealFailure}</RowFailure>
             {isUnreadablePersonalNumber && !loadFailed && (
               <AttnLine
                 className="mt-1"
@@ -536,7 +535,7 @@ export default function CustomerDetailPage({
         }
       >
         {customer.invoices?.length > 0 ? (
-          <div className="divide-y divide-border">
+          <div className="divide-y-hairline">
             {customer.invoices.map((invoice) => {
               // The same status line as the invoice list (lib/invoices/status-display.ts):
               // overdue follows the due date, a credit note and an unsent number say so.
@@ -548,7 +547,7 @@ export default function CustomerDetailPage({
               const statusLabel = statusDisplay.labelKey ? tInvoices(statusDisplay.labelKey, statusValues) : invoice.status
               // The amount the invoice list prints (lib/bookkeeping/invoice-rounding.ts): öresavrundning applied.
               const displayedTotal = getDisplayTotal(
-                { total: Number(invoice.total), currency: invoice.currency, ore_rounding: invoice.ore_rounding },
+                { ...invoice, total: Number(invoice.total) },
                 companySettings,
               ).displayed
               return (

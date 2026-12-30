@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { describe, expect, it } from 'vitest'
 import { getPool, runAsServiceRole, withUserContext } from './setup'
+import { foreignKeyRefusal } from '@/lib/errors/foreign-key-refusal'
 import { ACTOR_HEADER, actorHeaderValue } from '@/lib/supabase/actor-header'
 import { insertAuthUser, insertCashAccount, insertCompanyMember, seedCompany } from './fixtures'
 
@@ -555,6 +556,25 @@ describe('the run follows its bank payments', () => {
     expect(events.rows.map((e) => e.detail)).toEqual([{ reason: 'salary_run_recalled' }, { reason: 'salary_run_recalled' }])
   })
 
+  it('keeps a draft whose payments were cancelled, and says why it cannot be deleted', async () => {
+    const p = await seedPayroll()
+    await createdSalaryOrders(p)
+    for (const status of ['review', 'draft']) {
+      await getPool().query(`UPDATE public.salary_runs SET status = $2 WHERE id = $1`, [p.runId, status])
+    }
+    expect(await countOrders(p.companyId, `status = 'cancelled'`)).toBe(2)
+
+    const refused = await getPool()
+      .query(`DELETE FROM public.salary_runs WHERE id = $1`, [p.runId])
+      .then(() => null, ({ code, message }: { code: string; message: string }) => ({ code, message }))
+
+    expect(foreignKeyRefusal(refused)).toMatchObject({
+      code: 'SALARY_RUN_DELETE_BLOCKED_BY_BANK_PAYMENT',
+      register: 'bank_payment',
+      referencedBy: 'payment_orders',
+    })
+  })
+
   it('names the person a service-role recall acts for, as an approval in the app commits it', async () => {
     // 20261216091742: the app's approval commits through the service role
     // pinned to the company, naming the approver in the actor header.
@@ -634,6 +654,28 @@ describe('signing a salary order', () => {
     expect(result.ok).toBe(true)
     expect(result.batch).toMatchObject({ signing_target: 'basket', order_count: 2, status: 'created' })
     expect(Number(result.batch!.total_amount)).toBe(56291)
+  })
+
+  it('never frees a signed salary to be paid again before the bank has ended its payment', async () => {
+    const p = await seedPayroll()
+    const orders = await createdSalaryOrders(p)
+    for (const order of orders) await setStatus(order.id, 'approved')
+    const { batch } = await claim(p.companyId, p.userId, orders.map((o) => o.id))
+    for (const order of orders) {
+      await getPool().query(`UPDATE public.payment_orders SET provider_payment_id = 'pay-' || id::text, provider_status = 'RCVD' WHERE id = $1`, [order.id])
+      await setStatus(order.id, 'awaiting_signature')
+    }
+    await getPool().query(`UPDATE public.payment_order_batches SET status = 'signed', signed_at = now() WHERE id = $1`, [batch!.id])
+
+    const anna = orderOf(orders, p.annaId)
+    await expect(setStatus(anna.id, 'cancelled', `, cancelled_at = now()`)).rejects.toThrow(/this payment is signed/)
+    expect(await createSalaryOrders(p)).toMatchObject({ ok: false, code: 'nothing_to_pay', details: { in_payment: 2 } })
+
+    // Once the bank has cancelled it, it is paid again.
+    await setStatus(anna.id, 'cancelled', `, cancelled_at = now(), provider_status = 'CANC'`)
+    const again = await createSalaryOrders(p)
+    expect(again.ok).toBe(true)
+    expect(again.orders!.map((o) => o.employee_id)).toEqual([p.annaId])
   })
 
   it('goes back to approved when the bank confirmed the cancel of its payment', async () => {

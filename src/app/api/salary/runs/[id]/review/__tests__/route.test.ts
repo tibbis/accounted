@@ -7,6 +7,7 @@ import {
   createMockRouteParams,
 } from '@/tests/helpers'
 import { getErrorMessage } from '@/lib/errors/get-error-message'
+import { createPayrollFakeDb } from '@/lib/salary/__tests__/payroll-fake-db'
 
 vi.mock('@/lib/init', () => ({ ensureInitialized: vi.fn() }))
 vi.mock('@/lib/auth/require-auth', () => ({ requireAuth: vi.fn() }))
@@ -119,7 +120,7 @@ describe('POST /api/salary/runs/[id]/review', () => {
     ])
     const { status, body } = await parseJsonResponse<{ warnings?: string[] }>(await review())
     expect(status).toBe(200)
-    expect(body.warnings?.[0]).toContain('F-skatt ej verifierad')
+    expect(body.warnings?.[0]).toContain('F-skatten är inte kontrollerad')
   })
 
   it('returns 400 when the run is missing or not a draft, and writes nothing', async () => {
@@ -127,7 +128,7 @@ describe('POST /api/salary/runs/[id]/review', () => {
     enqueueMany([{ data: null }]) // no draft row with this id in the company
     const { status, body } = await parseJsonResponse<{ error: string }>(await review())
     expect(status).toBe(400)
-    expect(body.error).toContain('utkaststatus')
+    expect(body.error).toContain('ett utkast')
     expect(findCalls('salary_runs', 'update')).toHaveLength(0)
   })
 
@@ -161,7 +162,7 @@ describe('POST /api/salary/runs/[id]/review', () => {
     ])
     const { status, body } = await parseJsonResponse<{ error: string }>(await review())
     expect(status).toBe(400)
-    expect(body.error).toContain('utkaststatus')
+    expect(body.error).toContain('ett utkast')
   })
 
   it("returns 409 while a calculation's save holds the draft, in flight or stopped half-way", async () => {
@@ -199,6 +200,23 @@ describe('POST /api/salary/runs/[id]/review', () => {
     expect(toast).toContain('beräkna om')
     // The run stays a draft, where it can be calculated again.
     expect(findCalls('salary_runs', 'update')).toHaveLength(0)
+  })
+
+  it('refuses a draft everyone was taken off after the calculation, and says that instead of naming nobody', async () => {
+    // The fake reads only the columns the route asks for.
+    const db = createPayrollFakeDb({
+      salary_runs: [{ ...CALCULATED_DRAFT, company_id: 'company-1', total_vacation_accrual: 3600 }],
+      salary_run_employees: [],
+    })
+    vi.mocked(requireAuth).mockResolvedValue({ user: mockUser as never, supabase: db.supabase as never, error: null })
+
+    const { status, body } = await parseJsonResponse<{ error: { code: string } }>(await review())
+    expect(status).toBe(400)
+    expect(body.error.code).toBe('SALARY_RUN_NOT_CALCULATED')
+    expect(getErrorMessage(body, { context: 'salary', statusCode: 400 })).toBe(
+      'Lönekörningen har belopp men inga anställda: beräkna om den innan den skickas till granskning.',
+    )
+    expect(db.rows('salary_runs')[0]?.status).toBe('draft')
   })
 
   it('names only the employees without a current calculation', async () => {

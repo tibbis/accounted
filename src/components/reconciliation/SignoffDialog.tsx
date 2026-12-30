@@ -12,6 +12,7 @@ import {
   DialogContent,
   DialogDescription,
   DialogFooter,
+  DialogFailure,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
@@ -19,6 +20,7 @@ import { InfoTooltip } from '@/components/ui/info-tooltip'
 import { formatCurrency, formatDate } from '@/lib/utils'
 import { roundOre, parseAmountInput } from '@/lib/money'
 import type { SignoffBankBalance, SignoffWarningCode } from '@/lib/reconciliation/signoff'
+import { AttnLine } from '@/components/ui/attn-line'
 
 /**
  * "Markera som avstämd": date, optional note, and (only when the engine
@@ -37,11 +39,11 @@ import type { SignoffBankBalance, SignoffWarningCode } from '@/lib/reconciliatio
  * Signera on a sign-off the server then refused.
  *
  * On a bank account the preview also carries the bank's own balance against
- * the books on the date, and the server's warning when they differ or the
- * bank has none for the date. The dialog shows it before Signera and never
- * blocks on it. A bank account no bank connection feeds may also take the
- * statement's balance, held against the booked balance on the date that the
- * preview reads, as a manual account's underlag is.
+ * the books on the date, and the server's warning when they differ, the
+ * bank has none for the date or it could not be read. The dialog shows it
+ * before Signera and never blocks on it. A bank account no bank connection
+ * feeds may also take the statement's balance, held against the booked balance
+ * on the date that the preview reads, as a manual account's underlag is.
  */
 export interface SignoffSubmitInput {
   through_date: string
@@ -174,8 +176,11 @@ export function SignoffDialog({
       : stated != null && askStatementBalance
         ? null
         : previewUnexplained
-  // A stated statement balance is the one the bank had none of.
-  const bank = stated != null && previewBank?.warning === 'NO_BANK_BALANCE' ? null : previewBank
+  // A stated statement balance stands in for the one the bank had none of, or that could not be read.
+  const bank =
+    stated != null && (previewBank?.warning === 'NO_BANK_BALANCE' || previewBank?.warning === 'BANK_BALANCE_UNREAD')
+      ? null
+      : previewBank
   // The parts of a difference, named as on the account page; they sum to it.
   const bankParts =
     bank?.warning === 'BANK_BALANCE_DIFFERS'
@@ -272,16 +277,18 @@ export function SignoffDialog({
                         booked: formatCurrency(bank.balance.booked_balance, currency),
                         difference: formatCurrency(bank.balance.difference, currency),
                       })
-                    : bank.balance.booked_balance !== null
-                      ? t('signoff_bank_balance_missing', {
-                          date: formatDate(bank.balance.as_of),
-                          account: accountNumber,
-                          booked: formatCurrency(bank.balance.booked_balance, currency),
-                        })
-                      : t('signoff_bank_balance_missing_short', {
-                          date: formatDate(bank.balance.as_of),
-                          account: accountNumber,
-                        })}
+                    : bank.warning === 'BANK_BALANCE_UNREAD'
+                      ? t('signoff_bank_balance_unread', { date: formatDate(bank.balance.as_of) })
+                      : bank.balance.booked_balance !== null
+                        ? t('signoff_bank_balance_missing', {
+                            date: formatDate(bank.balance.as_of),
+                            account: accountNumber,
+                            booked: formatCurrency(bank.balance.booked_balance, currency),
+                          })
+                        : t('signoff_bank_balance_missing_short', {
+                            date: formatDate(bank.balance.as_of),
+                            account: accountNumber,
+                          })}
               </p>
               {bankParts.length > 0 && (
                 <div className="flex items-center gap-1">
@@ -325,7 +332,7 @@ export function SignoffDialog({
             </div>
           )}
           {blocked === null && needsForce && (
-            <div className="space-y-2 rounded-lg bg-warning/10 px-3 py-2.5 text-[13px] text-foreground">
+            <AttnLine>
               <p>
                 {effectiveUnexplained == null
                   ? askExternalBalance
@@ -333,11 +340,11 @@ export function SignoffDialog({
                     : t('tile_unknown')
                   : t('signoff_unexplained_warning', { amount: formatCurrency(effectiveUnexplained, currency) })}
               </p>
-              <label className="flex items-center gap-2 text-[13px]">
+              <label className="mt-2 flex items-center gap-2 text-[13px] text-foreground">
                 <Checkbox checked={force} onCheckedChange={(v) => setForce(v === true)} />
                 {t('signoff_force')}
               </label>
-            </div>
+            </AttnLine>
           )}
           <div className="space-y-1.5">
             <Label htmlFor="signoff-note">{t('signoff_note')}</Label>
@@ -349,14 +356,10 @@ export function SignoffDialog({
               rows={3}
             />
           </div>
-          {(error ?? blocked) && (
-            <p role="alert" className="text-[13px] text-destructive">
-              {error ?? blocked}
-            </p>
-          )}
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)} disabled={busy}>
+          {(error ?? blocked) && <DialogFailure>{error ?? blocked}</DialogFailure>}
+          <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>
             {t('signoff_cancel')}
           </Button>
           <Button onClick={() => void submit()} disabled={!canSubmit} aria-busy={busy}>
