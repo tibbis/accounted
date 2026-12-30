@@ -313,7 +313,6 @@ jobs:
           cat >> .vercel/.env.production.local <<'ENV'
           NEXT_PUBLIC_TURNSTILE_SITE_KEY=0x4AAAAAAHJm2UJYYY2mgEto
           NEXT_PUBLIC_SELF_HOSTED_MFA=true
-          NEXT_PUBLIC_WEBAUTHN_MFA_ENABLED=true
           ENV
 
       - name: Build (prebuilt)
