@@ -12,20 +12,28 @@ const SaveSchema = z.object({
 })
 
 /** GET: the 2893 balance and the owner's saved private account, for Betala ut utlägg. */
-export const GET = withRouteContext('payments.owner_reimbursement', async (_request, ctx) => {
-  const outcome = await readOwnerReimbursementPrefill(ctx)
-  if (!outcome.ok) return sessionFailureResponse(outcome, ctx.log, ctx.requestId)
-  return NextResponse.json({ data: outcome.data })
-})
+export const GET = withRouteContext(
+  'payments.owner_reimbursement',
+  async (_request, { supabase, companyId, log, requestId }) => {
+    const outcome = await readOwnerReimbursementPrefill({ supabase, companyId })
+    if (!outcome.ok) return sessionFailureResponse(outcome, log, requestId)
+    if (outcome.dryRun) return NextResponse.json({ data: outcome.preview })
+    return NextResponse.json({ data: outcome.data })
+  },
+)
 
 /** PUT: remember the owner's private account for the next reimbursement. */
 export const PUT = withRouteContext(
   'payments.owner_reimbursement_save',
-  async (request, ctx) => {
+  async (request, { supabase, companyId, user, log, requestId }) => {
     const validation = await validateBody(request, SaveSchema)
     if (!validation.success) return validation.response
-    const outcome = await saveOwnerPayoutAccount(ctx, validation.data)
-    if (!outcome.ok) return sessionFailureResponse(outcome, ctx.log, ctx.requestId)
+    const outcome = await saveOwnerPayoutAccount(
+      { supabase, companyId, userId: user.id, log },
+      validation.data,
+    )
+    if (!outcome.ok) return sessionFailureResponse(outcome, log, requestId)
+    if (outcome.dryRun) return NextResponse.json({ data: outcome.preview })
     return NextResponse.json({ data: outcome.data })
   },
   { requireWrite: true },
