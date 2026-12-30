@@ -120,7 +120,7 @@ export function createEnableBankingPaymentsProvider(
   deps: EnableBankingPaymentsProviderDeps = {},
 ): PaymentInitiationProvider {
   const client = deps.client ?? createEnableBankingPaymentsClient()
-  const available = deps.available ?? hasSigningCredentials
+  const available = deps.available ?? enableBankingPaymentsSwitchedOn
 
   async function readState(providerPaymentId: string): Promise<ProviderPaymentState> {
     const payment = await client.getPayment(providerPaymentId)
@@ -318,9 +318,18 @@ export function findEnableBankingPaymentIdByState(state: string): string | null 
   return null
 }
 
+/**
+ * Off unless asked for. Enable Banking starts payments in production only for
+ * a company with a PISP licence, so credentials for the bank feed must not
+ * switch payments on.
+ */
+function enableBankingPaymentsSwitchedOn(): boolean {
+  return process.env.ENABLE_BANKING_PAYMENTS_ENABLED === 'true' && hasSigningCredentials()
+}
+
 export function registerEnableBankingPaymentsProvider(deps: EnableBankingPaymentsProviderDeps = {}): boolean {
   return registerPaymentInitiationProviderIfAbsent('enable_banking', () => {
-    const available = deps.available ?? hasSigningCredentials
+    const available = deps.available ?? enableBankingPaymentsSwitchedOn
     return available() ? createEnableBankingPaymentsProvider({ ...deps, available }) : null
   })
 }

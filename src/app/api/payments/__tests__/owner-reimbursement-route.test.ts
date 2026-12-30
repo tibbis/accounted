@@ -16,17 +16,17 @@ vi.mock('@/lib/auth/require-write', () => ({
 }))
 
 const readPrefill = vi.hoisted(() => vi.fn())
-const saveAccount = vi.hoisted(() => vi.fn())
+const createFile = vi.hoisted(() => vi.fn())
 vi.mock('@/lib/payments/orders/owner-reimbursement', () => ({
   readOwnerReimbursementPrefill: readPrefill,
-  saveOwnerPayoutAccount: saveAccount,
+  createOwnerReimbursementFile: createFile,
 }))
 
-import { GET, PUT } from '../owner-reimbursement/route'
+import { GET, POST } from '../owner-reimbursement/route'
 
 const none = { params: Promise.resolve({}) }
 const get = () => createMockRequest('/api/payments/owner-reimbursement')
-const put = (body: unknown) => createMockRequest('/api/payments/owner-reimbursement', { method: 'PUT', body })
+const post = (body: unknown) => createMockRequest('/api/payments/owner-reimbursement', { method: 'POST', body })
 
 const PREFILL = {
   counter_account: '2893',
@@ -37,7 +37,7 @@ const PREFILL = {
   message: 'Utlägg',
 }
 
-const SAVE = { name: 'Anna Andersson', clearing: '5000', account: '1234567' }
+const PAYOUT = { name: 'Anna Andersson', clearing: '5000', account: '1234567' }
 
 type ErrorBody = { error: { code: string; message: string } }
 
@@ -71,34 +71,41 @@ describe('GET /api/payments/owner-reimbursement', () => {
   })
 })
 
-describe('PUT /api/payments/owner-reimbursement', () => {
+describe('POST /api/payments/owner-reimbursement', () => {
   it('answers 401 without a session', async () => {
     mockSupabase.auth.getUser.mockResolvedValue({ data: { user: null } })
-    const response = await PUT(put(SAVE), none)
+    const response = await POST(post(PAYOUT), none)
     expect(response.status).toBe(401)
-    expect(saveAccount).not.toHaveBeenCalled()
+    expect(createFile).not.toHaveBeenCalled()
   })
 
   it('answers 400 for a missing name, a short clearing or a short account', async () => {
     for (const body of [
-      { ...SAVE, name: ' ' },
-      { ...SAVE, clearing: '12' },
-      { ...SAVE, account: '1' },
+      { ...PAYOUT, name: ' ' },
+      { ...PAYOUT, clearing: '12' },
+      { ...PAYOUT, account: '1' },
     ]) {
-      const response = await PUT(put(body), none)
+      const response = await POST(post(body), none)
       expect(response.status).toBe(400)
     }
-    expect(saveAccount).not.toHaveBeenCalled()
+    expect(createFile).not.toHaveBeenCalled()
   })
 
-  it('saves the owner payout account', async () => {
-    saveAccount.mockResolvedValue({ ok: true, data: { saved: true } })
-    const { status, body } = await parseJsonResponse<{ data: { saved: true } }>(await PUT(put(SAVE), none))
-    expect(status).toBe(200)
-    expect(body.data).toEqual({ saved: true })
-    expect(saveAccount).toHaveBeenCalledWith(
+  it('answers 404 when the company settings row is missing', async () => {
+    createFile.mockResolvedValue({ ok: false, code: 'NOT_FOUND' })
+    expect((await POST(post(PAYOUT), none)).status).toBe(404)
+  })
+
+  it('answers the payment file as a download', async () => {
+    createFile.mockResolvedValue({ ok: true, data: { xml: '<Document/>', filename: 'pain001_utlagg_2026-12-30.xml' } })
+    const response = await POST(post(PAYOUT), none)
+    expect(response.status).toBe(200)
+    expect(response.headers.get('Content-Type')).toContain('application/xml')
+    expect(response.headers.get('Content-Disposition')).toContain('pain001_utlagg_2026-12-30.xml')
+    expect(await response.text()).toBe('<Document/>')
+    expect(createFile).toHaveBeenCalledWith(
       expect.objectContaining({ companyId: 'company-1', userId: 'user-1' }),
-      SAVE,
+      PAYOUT,
     )
   })
 })

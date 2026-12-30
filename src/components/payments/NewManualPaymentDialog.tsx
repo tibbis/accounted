@@ -1,11 +1,11 @@
 'use client'
 
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslations } from 'next-intl'
 import { Input } from '@/components/ui/input'
 import AccountCombobox from '@/components/bookkeeping/AccountCombobox'
 import { todayIsoStockholm } from '@/lib/dates/iso'
-import { formatAmountInput, parseAmountInput } from '@/lib/money'
+import { parseAmountInput } from '@/lib/money'
 import { manualCounterAccountProblem } from '@/lib/payments/orders/manual-counter-account'
 import { earliestExecutionDateIso, latestExecutionDateIso } from '@/lib/payments/bank-days'
 import { GIRO_MESSAGE_MAX } from '@/lib/payments/supplier-payee'
@@ -32,25 +32,14 @@ const FIELD_INPUT = 'h-8 w-[220px] max-w-full'
  * and signed with BankID like every other. When the bank's debit arrives it
  * is booked against the chosen account.
  */
-export interface ManualPaymentPrefill {
-  name?: string | null
-  clearing?: string | null
-  account?: string | null
-  amount?: number | null
-  message?: string | null
-  counterAccount?: string | null
-}
-
 export default function NewManualPaymentDialog({
   open,
   onOpenChange,
   onCreated,
-  prefill,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
   onCreated: () => void
-  prefill?: ManualPaymentPrefill | null
 }) {
   const t = useTranslations('manual_payment')
   const tBank = useTranslations('bank_payments')
@@ -73,17 +62,6 @@ export default function NewManualPaymentDialog({
   const message = typedMessage.slice(0, messageMax)
   const [executionDate, setExecutionDate] = useState('')
   const [counterAccount, setCounterAccount] = useState('')
-
-  useEffect(() => {
-    if (!open || !prefill) return
-    setKind('bank_account')
-    if (prefill.name) setName(prefill.name)
-    if (prefill.clearing) setClearing(prefill.clearing)
-    if (prefill.account) setAccount(prefill.account)
-    if (prefill.amount && prefill.amount > 0) setAmountText(formatAmountInput(prefill.amount))
-    if (prefill.message) setMessage(prefill.message)
-    if (prefill.counterAccount) setCounterAccount(prefill.counterAccount)
-  }, [open, prefill])
 
   const today = todayIsoStockholm()
   const earliest = earliestExecutionDateIso(today)

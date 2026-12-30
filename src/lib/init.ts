@@ -120,9 +120,9 @@ export function ensureInitialized(): void {
   // Peppol Access Point adapters are registered from the environment here;
   // every reader goes through the async getters, which load this init first.
   registerConfiguredPeppolTransports()
-  // Bank payments: Enable Banking when this installation has its own
-  // application credentials, otherwise Accounted Connect when a connector key
-  // is set. With neither, every payments door answers unavailable.
+  // Bank payments: Enable Banking when ENABLE_BANKING_PAYMENTS_ENABLED=true and
+  // this installation has its own credentials, otherwise Accounted Connect when
+  // a connector key is set. With neither, every payments door answers unavailable.
   registerEnableBankingPaymentsProvider()
   registerConnectPaymentsProvider()
   loadExtensions()
