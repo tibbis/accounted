@@ -96,6 +96,7 @@ import { todayIsoStockholm } from '@/lib/dates/iso'
 
 // The bank payment dialog and the payments client it uses load when it opens.
 const PayExpensesViaBankDialog = dynamic(() => import('@/components/expenses/PayExpensesViaBankDialog'), { ssr: false })
+const PayOwnerExpensesDialog = dynamic(() => import('@/components/expenses/PayOwnerExpensesDialog'), { ssr: false })
 const LinkExpensePayoutDialog = dynamic(() => import('@/components/expenses/LinkExpensePayoutDialog'), { ssr: false })
 const UnlinkExpensePayoutDialog = dynamic(() => import('@/components/expenses/UnlinkExpensePayoutDialog'), { ssr: false })
 
@@ -263,6 +264,7 @@ export default function ExpenseClaimsPage() {
   const [step, setStep] = useState<1 | 2>(1)
   const [paying, setPaying] = useState(false)
   const [payingViaBank, setPayingViaBank] = useState(false)
+  const [payingOwner, setPayingOwner] = useState(false)
   /** Koppla till verifikat: the claims picked when it opened. */
   const [linkingClaims, setLinkingClaims] = useState<ExpenseClaim[] | null>(null)
   /** Koppla bort: the linked payout whose claims become unpaid again. */
@@ -457,6 +459,8 @@ export default function ExpenseClaimsPage() {
   // Only an owner or admin releases the claims of an executed bank payment (the route requires it too).
   const isAdmin = companyContext?.role === 'owner' || companyContext?.role === 'admin'
   const ownerLiability = isEntityType(entityType) ? ownerSettlementAccount(entityType, 'contribution') : '2893'
+  // A form that books withdrawals apart from contributions has no balance that says what is owed.
+  const ownerDebtIsOneAccount = isEntityType(entityType) && ownerSettlementAccount(entityType, 'withdrawal') === ownerLiability
   const liabilityAccount = claimant === OWNER_VALUE ? ownerLiability : '2820'
   const parsedAmount = parseFloat(amount) || 0
   const parsedVat = parseFloat(vatAmount) || 0
@@ -1281,8 +1285,8 @@ export default function ExpenseClaimsPage() {
         action={
           canWrite ? (
             <div className="flex flex-wrap gap-2">
-              {bankPaymentsAvailable && (
-                <Button size="toolbar" variant="outline" onClick={() => router.push('/payments?owner_expenses=1')}>
+              {ownerDebtIsOneAccount && (
+                <Button size="toolbar" variant="outline" onClick={() => setPayingOwner(true)}>
                   {t('pay_owner_expenses')}
                 </Button>
               )}
@@ -2582,6 +2586,7 @@ export default function ExpenseClaimsPage() {
         />
       )}
 
+      {payingOwner && <PayOwnerExpensesDialog counterAccount={ownerLiability} onClose={() => setPayingOwner(false)} />}
       {linkingClaims && (
         <LinkExpensePayoutDialog
           claimIds={linkingClaims.map((c) => c.id)}

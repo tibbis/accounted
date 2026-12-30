@@ -2,7 +2,7 @@
 
 Accounted can start Swedish domestic payments and Bankgiro payments with the same Enable Banking application that already reads the bank feed. The person clicks Pay, Accounted sends them to the bank, and they sign with BankID. SEB supports that redirect.
 
-This path is used when the installation has its own Enable Banking credentials. If those are missing and `GNUBOK_CONNECTOR_KEY` is set, payments still go through Accounted Connect.
+**Off by default.** Enable Banking starts payments in production only for a company that holds a PISP licence, so the bank feed's credentials alone do not switch this on. It is used when `ENABLE_BANKING_PAYMENTS_ENABLED=true` and the installation has its own Enable Banking credentials. Otherwise, if `GNUBOK_CONNECTOR_KEY` is set, payments still go through Accounted Connect.
 
 ## Enable Banking control panel
 
@@ -15,10 +15,11 @@ This path is used when the installation has its own Enable Banking credentials. 
 
 ## Environment
 
-Reuse the bank-feed variables. No new secret is required.
+Reuse the bank-feed variables and add the switch. No new secret is required.
 
 | Variable | Role |
 | --- | --- |
+| `ENABLE_BANKING_PAYMENTS_ENABLED` | `true` switches payments on. Anything else, or unset, leaves them off; the bank feed is not affected |
 | `ENABLE_BANKING_APP_ID` or `ENABLE_BANKING_APP_ID_PRODUCTION` | Application id, the JWT `kid` |
 | `ENABLE_BANKING_PRIVATE_KEY` or `ENABLE_BANKING_PRIVATE_KEY_PRODUCTION` | Base64-encoded PEM private key |
 | `ENABLE_BANKING_API_URL` or `ENABLE_BANKING_API_URL_PRODUCTION` | `https://api.enablebanking.com` in production |
@@ -34,8 +35,11 @@ Apply `supabase/migrations/20261230120000_enable_banking_payment_provider.sql` a
 ## What the owner does
 
 1. Confirm the SEB feed is connected for the paying company.
-2. On Utlägg, save the private clearing and account if they are not stored yet, then use **Betala ut utlägg**. The draft is the 2893 balance, booked against 2893, to that private account.
+2. Prepare a supplier invoice payment with Pay.
 3. Approve the draft under Betalningar and sign. The browser goes to SEB. After BankID it returns to Betalningar.
-4. Supplier invoices use the same Pay flow.
 
 Enable Banking signs one payment at a time. Several selected payments are signed one after another. An unsigned payment is not cancelled by Enable Banking's delete call; cancel it in the online bank if the bank still holds it.
+
+## Paying the owner's expenses
+
+**Betala ut utlägg** on Utlägg does not use Enable Banking. It downloads a pain.001 file that pays the 2893 balance to the owner's private account, which is saved for the next time. Upload and sign the file in the online bank. The file books nothing: when the bank row arrives and equals the owner's unpaid expenses, Accounted offers to book it as the repayment, debit 2893 and credit the bank account.

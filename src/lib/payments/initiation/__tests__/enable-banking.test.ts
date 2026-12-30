@@ -1,4 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('@/lib/connect/upstreams/enable-banking-jwt', async (original) => ({
+  ...(await original<typeof import('@/lib/connect/upstreams/enable-banking-jwt')>()),
+  hasSigningCredentials: () => true,
+}))
+
 import {
   PAYMENT_NOT_FOUND,
   PaymentProviderError,
@@ -167,6 +173,13 @@ describe('Enable Banking payments provider', () => {
   it('registers only when credentials are present', () => {
     expect(registerEnableBankingPaymentsProvider({ available: () => false })).toBe(false)
     expect(registerEnableBankingPaymentsProvider({ available: () => true })).toBe(true)
+  })
+
+  it('stays off with the bank feed credentials alone, and on with the switch', () => {
+    vi.stubEnv('ENABLE_BANKING_PAYMENTS_ENABLED', '')
+    expect(registerEnableBankingPaymentsProvider()).toBe(false)
+    vi.stubEnv('ENABLE_BANKING_PAYMENTS_ENABLED', 'true')
+    expect(registerEnableBankingPaymentsProvider()).toBe(true)
   })
 })
 

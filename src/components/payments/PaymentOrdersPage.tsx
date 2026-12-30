@@ -110,7 +110,6 @@ export function PaymentOrdersPage() {
   const [verificationBusy, setVerificationBusy] = useState(false)
   const [payingSkattekonto, setPayingSkattekonto] = useState(false)
   const [enteringPayment, setEnteringPayment] = useState(false)
-  const [ownerPrefill, setOwnerPrefill] = useState<import('./NewManualPaymentDialog').ManualPaymentPrefill | null>(null)
   const [orders, setOrders] = useState<PaymentOrder[] | null>(null)
   /** The last read of the orders failed: with none on screen the page says so in their place; orders on screen stay. */
   const [ordersFailed, setOrdersFailed] = useState(false)
@@ -213,25 +212,6 @@ export function PaymentOrdersPage() {
   // reopen the signing dialog at its poll for the batch's orders, once, and drop the
   // parameters. The URL carries a flag, never the outcome; the poll tells the truth.
   const searchParams = useSearchParams()
-  const ownerExpensesHandled = useRef(false)
-  useEffect(() => {
-    if (ownerExpensesHandled.current || searchParams.get('owner_expenses') !== '1') return
-    ownerExpensesHandled.current = true
-    void fetch('/api/payments/owner-reimbursement')
-      .then((res) => (res.ok ? res.json() : null))
-      .then((json) => {
-        const data = json?.data
-        setOwnerPrefill(data ? {
-          name: data.payee_name,
-          clearing: data.clearing,
-          account: data.account,
-          amount: data.amount,
-          message: data.message,
-          counterAccount: data.counter_account,
-        } : null)
-        setEnteringPayment(true)
-      })
-  }, [searchParams])
   const returnHandled = useRef(false)
   useEffect(() => {
     if (returnHandled.current || orders === null || availability === null) return
@@ -426,23 +406,7 @@ export function PaymentOrdersPage() {
           <SplitButton
             variant="outline"
             options={[
-              { key: 'payment', label: t('new_manual_payment'), icon: PlusIcon, onSelect: () => { setOwnerPrefill(null); setEnteringPayment(true) } },
-              { key: 'owner', label: t('pay_owner_expenses'), icon: PlusIcon, onSelect: () => {
-                void fetch('/api/payments/owner-reimbursement')
-                  .then((res) => (res.ok ? res.json() : null))
-                  .then((json) => {
-                    const data = json?.data
-                    setOwnerPrefill(data ? {
-                      name: data.payee_name,
-                      clearing: data.clearing,
-                      account: data.account,
-                      amount: data.amount,
-                      message: data.message,
-                      counterAccount: data.counter_account,
-                    } : null)
-                    setEnteringPayment(true)
-                  })
-              } },
+              { key: 'payment', label: t('new_manual_payment'), icon: PlusIcon, onSelect: () => setEnteringPayment(true) },
               { key: 'skattekonto', label: t('new_skattekonto_payment'), icon: PlusIcon, onSelect: () => setPayingSkattekonto(true) },
             ]}
           />
@@ -856,12 +820,8 @@ export function PaymentOrdersPage() {
       {enteringPayment && (
         <NewManualPaymentDialog
           open
-          prefill={ownerPrefill}
           onOpenChange={(open) => {
-            if (!open) {
-              setEnteringPayment(false)
-              setOwnerPrefill(null)
-            }
+            if (!open) setEnteringPayment(false)
           }}
           onCreated={refresh}
         />

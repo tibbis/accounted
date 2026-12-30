@@ -6,8 +6,8 @@
  * signing):
  *
  *   1. Does the installation serve bank payments at all? A registered payment
- *      initiation provider: Enable Banking when own application credentials
- *      are set (lib/payments/initiation/enable-banking.ts), otherwise the
+ *      initiation provider: Enable Banking when it is switched on with
+ *      ENABLE_BANKING_PAYMENTS_ENABLED (lib/payments/initiation/enable-banking.ts), otherwise the
  *      Connect adapter (lib/payments/initiation/connect.ts) when a connector
  *      key is configured.
  *   2. Is the company on a paid plan? Bank payments ride CAPABILITY.bank_sync,
