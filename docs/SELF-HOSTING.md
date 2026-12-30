@@ -26,7 +26,7 @@ In the Supabase dashboard under **Authentication > URL Configuration**:
 
 Accounted uses email + password authentication with magic link as a fallback. The default Supabase email auth settings work out of the box. For production, configure a custom SMTP provider under **Authentication > SMTP Settings** to avoid Supabase's built-in rate limits. Keep **Secure email change** enabled (Authentication > Settings, on by default): a login-email change also removes social logins tied to the old address, so the old mailbox must confirm the change before it can lose its access.
 
-MFA (two-factor authentication via TOTP) is **not enforced** for self-hosted deployments: the Docker image sets `NEXT_PUBLIC_SELF_HOSTED=true` by default, which disables MFA enforcement. Users can still optionally enable 2FA in Settings > Säkerhet if they wish. Idle and absolute session timeouts are also off by default for self-hosted installs; operators can opt in with the variables below.
+MFA (two-factor authentication via TOTP) is **not enforced** for self-hosted deployments: the Docker image sets `NEXT_PUBLIC_SELF_HOSTED=true` by default, which disables MFA enforcement. To offer it, build with `NEXT_PUBLIC_SELF_HOSTED_MFA=true`: users can then enable 2FA in Settings > Säkerhet, and whoever has enabled it must pass it at every sign-in. Security keys and passkeys also need `NEXT_PUBLIC_WEBAUTHN_MFA_ENABLED=true` and WebAuthn MFA enabled in the Supabase Auth settings. Idle and absolute session timeouts are also off by default for self-hosted installs; operators can opt in with the variables below.
 
 ## 3. Apply Database Migrations
 
@@ -761,7 +761,7 @@ portable base file alone.
 ### Notes
 
 - **`pg_cron`** is included in the `supabase/postgres` image, so the `pg_cron` migrations succeed.
-- **MFA**: as on the standard path, `NEXT_PUBLIC_SELF_HOSTED=true` disables enforcement; users may still enable TOTP voluntarily.
+- **MFA**: as on the standard path, `NEXT_PUBLIC_SELF_HOSTED=true` disables enforcement; `NEXT_PUBLIC_SELF_HOSTED_MFA=true` at build time lets users enable it.
 
 ## Troubleshooting
 

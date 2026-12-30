@@ -3,14 +3,15 @@
  *
  * On hosted, anyone with a verified factor is stepped up to AAL2; forcing
  * enrolment on users without one is what NEXT_PUBLIC_REQUIRE_MFA controls.
- * Self-hosted deployments have no MFA gates. Enforcement is application-side
- * (middleware + API routes), not RLS.
+ * Self-hosted deployments have no MFA gates unless the operator opts in
+ * (isMfaAvailable). Enforcement is application-side (middleware + API routes);
+ * the database refuses the same sessions on its own (pre_request_gate).
  */
 
-import { flagEnabled, isSelfHosted } from '@/lib/env/public-flags'
+import { flagEnabled, isMfaAvailable } from '@/lib/env/public-flags'
 
 export function isMfaRequired(): boolean {
-  if (isSelfHosted()) return false
+  if (!isMfaAvailable()) return false
   return flagEnabled(process.env.NEXT_PUBLIC_REQUIRE_MFA)
 }
 
@@ -56,10 +57,11 @@ export function isMfaExempt(user: { app_metadata?: Record<string, unknown> }): b
  * equal to "true"), and because the step-up used to hang on the flag, every
  * enrolled user was let in at AAL1 by anyone holding the password. The flag
  * now only decides whether users WITHOUT a factor must enrol one
- * (shouldEnforceMfa). Self-hosted keeps its own policy: no MFA gates.
+ * (shouldEnforceMfa). Self-hosted keeps its own policy: no MFA gates unless
+ * the operator opts in (isMfaAvailable).
  */
 export function mfaStepUpApplies(user: { app_metadata?: Record<string, unknown> }): boolean {
-  if (isSelfHosted()) return false
+  if (!isMfaAvailable()) return false
   return !isMfaExempt(user)
 }
 

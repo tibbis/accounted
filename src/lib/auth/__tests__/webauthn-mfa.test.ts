@@ -17,6 +17,15 @@ describe('isWebauthnMfaEnabled (crm#1448)', () => {
     vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true')
     expect(isWebauthnMfaEnabled()).toBe(false)
   })
+
+  it('is on for a self-hosted install that opted in to MFA', () => {
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true')
+    vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED_MFA', 'true')
+    vi.stubEnv('NEXT_PUBLIC_WEBAUTHN_MFA_ENABLED', 'true')
+    expect(isWebauthnMfaEnabled()).toBe(true)
+    vi.stubEnv('NEXT_PUBLIC_WEBAUTHN_MFA_ENABLED', '')
+    expect(isWebauthnMfaEnabled()).toBe(false)
+  })
 })
 
 describe('base64url codec', () => {

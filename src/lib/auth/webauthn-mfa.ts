@@ -10,10 +10,10 @@
  * reach AAL2, so switching the flag off never locks anyone out.
  */
 
-import { flagEnabled, isSelfHosted } from '@/lib/env/public-flags'
+import { flagEnabled, isMfaAvailable } from '@/lib/env/public-flags'
 
 export function isWebauthnMfaEnabled(): boolean {
-  if (isSelfHosted()) return false
+  if (!isMfaAvailable()) return false
   return flagEnabled(process.env.NEXT_PUBLIC_WEBAUTHN_MFA_ENABLED)
 }
 

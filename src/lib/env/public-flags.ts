@@ -63,3 +63,14 @@ export function flagEnabled(value: string | undefined): boolean {
 export function isSelfHosted(): boolean {
   return flagEnabled(process.env.NEXT_PUBLIC_SELF_HOSTED)
 }
+
+/**
+ * Whether two-step verification exists on this deployment: always on hosted,
+ * on self-hosted only when the operator opts in with
+ * NEXT_PUBLIC_SELF_HOSTED_MFA=true. Opting in shows the settings and steps up
+ * users who have a factor; NEXT_PUBLIC_REQUIRE_MFA still decides whether
+ * users without one must enrol.
+ */
+export function isMfaAvailable(): boolean {
+  return !isSelfHosted() || flagEnabled(process.env.NEXT_PUBLIC_SELF_HOSTED_MFA)
+}

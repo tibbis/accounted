@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest'
-import { isMfaExemptionActive, isMfaRequired, shouldEnforceMfa } from '../mfa'
+import { isMfaExemptionActive, isMfaRequired, mfaStepUpApplies, shouldEnforceMfa } from '../mfa'
 
 describe('mfa helpers', () => {
   afterEach(() => {
@@ -17,6 +17,22 @@ describe('mfa helpers', () => {
       vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'false')
       vi.stubEnv('NEXT_PUBLIC_REQUIRE_MFA', 'true')
       expect(isMfaRequired()).toBe(true)
+    })
+  })
+
+  describe('mfaStepUpApplies', () => {
+    it('has no gate on self-hosted by default', () => {
+      vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true')
+      vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED_MFA', '')
+      expect(mfaStepUpApplies({ app_metadata: {} })).toBe(false)
+    })
+
+    it('steps up on a self-hosted install that opted in, without forcing enrolment', () => {
+      vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED', 'true')
+      vi.stubEnv('NEXT_PUBLIC_SELF_HOSTED_MFA', 'true')
+      vi.stubEnv('NEXT_PUBLIC_REQUIRE_MFA', '')
+      expect(mfaStepUpApplies({ app_metadata: {} })).toBe(true)
+      expect(shouldEnforceMfa({ app_metadata: {} })).toBe(false)
     })
   })
 
