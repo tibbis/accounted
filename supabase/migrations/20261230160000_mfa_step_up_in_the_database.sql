@@ -17,7 +17,9 @@
 -- wrapper.
 --
 -- Storage and Realtime do not run the hook, so they get RESTRICTIVE policies:
--- on storage.objects, and for reads on the three published tables.
+-- on storage.objects for SELECT and INSERT (no client role may UPDATE or
+-- DELETE there: the archive is write-once, and no policy names those commands),
+-- and for reads on the three published tables.
 --
 -- A lost factor is recovered by deleting its auth.mfa_factors row (or the
 -- factor in the Supabase dashboard); the password alone then signs in again.
@@ -45,11 +47,16 @@ $$;
 REVOKE ALL ON FUNCTION public.pre_request_gate() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.pre_request_gate() TO anon, authenticated, service_role;
 
-CREATE POLICY objects_require_mfa ON storage.objects
+CREATE POLICY objects_select_requires_mfa ON storage.objects
   AS RESTRICTIVE
-  FOR ALL
+  FOR SELECT
   TO authenticated
-  USING ((SELECT public.session_is_mfa_assured()))
+  USING ((SELECT public.session_is_mfa_assured()));
+
+CREATE POLICY objects_insert_requires_mfa ON storage.objects
+  AS RESTRICTIVE
+  FOR INSERT
+  TO authenticated
   WITH CHECK ((SELECT public.session_is_mfa_assured()));
 
 CREATE POLICY transactions_select_requires_mfa ON public.transactions

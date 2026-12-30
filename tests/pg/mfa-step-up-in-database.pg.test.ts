@@ -105,7 +105,7 @@ describe('the doors that do not run the hook', () => {
   it('covers storage and every table Realtime publishes', async () => {
     const { rows } = await getPool().query<{ tbl: string }>(
       `SELECT schemaname || '.' || tablename AS tbl FROM pg_policies
-        WHERE permissive = 'RESTRICTIVE' AND cmd IN ('ALL', 'SELECT') AND qual LIKE '%session_is_mfa_assured%'`,
+        WHERE permissive = 'RESTRICTIVE' AND cmd = 'SELECT' AND qual LIKE '%session_is_mfa_assured%'`,
     )
     const covered = rows.map((row) => row.tbl)
     expect(covered).toContain('storage.objects')
@@ -113,5 +113,11 @@ describe('the doors that do not run the hook', () => {
       `SELECT schemaname || '.' || tablename AS tbl FROM pg_publication_tables WHERE pubname = 'supabase_realtime'`,
     )
     for (const { tbl } of published.rows) expect(covered).toContain(tbl)
+    const upload = await getPool().query(
+      `SELECT 1 FROM pg_policies
+        WHERE schemaname = 'storage' AND tablename = 'objects' AND permissive = 'RESTRICTIVE'
+          AND cmd = 'INSERT' AND with_check LIKE '%session_is_mfa_assured%'`,
+    )
+    expect(upload.rows).toHaveLength(1)
   })
 })
