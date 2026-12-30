@@ -309,7 +309,7 @@ describe('operation_number: the database\'s, never the writer\'s', () => {
 })
 
 describe('operation_number: RLS as it was, and a counter no API role reaches', () => {
-  it('leaves pending_operations with the three policies it had', async () => {
+  it('leaves pending_operations with the policies it had, plus the MFA one', async () => {
     const { rows } = await getPool().query<{ policyname: string; cmd: string }>(
       `SELECT policyname, cmd FROM pg_policies
         WHERE schemaname = 'public' AND tablename = 'pending_operations'
@@ -318,6 +318,8 @@ describe('operation_number: RLS as it was, and a counter no API role reaches', (
     expect(rows).toEqual([
       { policyname: 'pending_operations_chat_insert', cmd: 'INSERT' },
       { policyname: 'pending_operations_select', cmd: 'SELECT' },
+      // Restrictive, 20261230160000: only narrows the policy above.
+      { policyname: 'pending_operations_select_requires_mfa', cmd: 'SELECT' },
       { policyname: 'pending_operations_update', cmd: 'UPDATE' },
     ])
   })

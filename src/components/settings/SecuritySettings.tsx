@@ -15,7 +15,7 @@ import { useToast } from '@/components/ui/use-toast'
 import { ShieldCheckIcon, ShieldExclamationIcon, SpinnerIcon } from '@/components/icons'
 import { isMfaRequired } from '@/lib/auth/mfa'
 import { isBankIdEnabled } from '@/lib/auth/bankid-flags'
-import { isSelfHosted as readSelfHostedFlag } from '@/lib/env/public-flags'
+import { isMfaAvailable } from '@/lib/env/public-flags'
 import { AutoLogoutToggle } from '@/components/settings/AutoLogoutToggle'
 import { BankIdSettings } from '@/components/settings/BankIdSettings'
 import { SecurityKeySettings } from '@/components/settings/SecurityKeySettings'
@@ -32,7 +32,7 @@ import {
   SettingsRowNote,
 } from '@/components/settings/SettingsRows'
 
-const isSelfHosted = readSelfHostedFlag()
+const mfaAvailable = isMfaAvailable()
 const mfaRequired = isMfaRequired()
 const bankIdEnabled = isBankIdEnabled()
 
@@ -240,8 +240,8 @@ export function SecuritySettings() {
         </form>
       )}
 
-      {/* MFA: hidden for self-hosted */}
-      {!isSelfHosted && (
+      {/* MFA: hidden for self-hosted unless the operator opted in */}
+      {mfaAvailable && (
         <SettingsRow
           label={t('mfa_title')}
           help={
@@ -312,7 +312,7 @@ export function SecuritySettings() {
       )}
 
       {/* Security keys (crm#1448): renders nothing unless the WebAuthn MFA
-          flag is on, and never on self-hosted (the flag reads it). */}
+          flag is on and MFA is available (the flag reads both). */}
       <SecurityKeySettings />
 
       {/* Automatic logout: per-user opt-in, renders nothing on self-hosted */}
