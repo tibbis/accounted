@@ -36,7 +36,7 @@
     "files": []
   },
   "providerHosts": {
-    "count": 21,
+    "count": 22,
     "files": [
       "extensions/general/bolagsverket/lib/client.ts",
       "extensions/general/enable-banking/index.ts",
@@ -52,6 +52,7 @@
       "extensions/general/whatsapp-inbox/lib/graph-api.ts",
       "lib/connect/upstreams/enable-banking-jwt.ts",
       "lib/invoices/transports/qvalia.ts",
+      "lib/payments/initiation/enable-banking-client.ts",
       "lib/providers/bjornlunden/config.ts",
       "lib/providers/bjornlunden/oauth.ts",
       "lib/providers/bokio/client.ts",

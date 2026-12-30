@@ -461,6 +461,8 @@ ENABLE_BANKING_APP_ID=...                              # application id from the
 ENABLE_BANKING_PRIVATE_KEY=...                         # the application's private key as base64-encoded PEM (a bare base64 DER body also works; a raw PEM does not)
 # ENABLE_BANKING_API_URL=https://api.enablebanking.com # default; https://api.tilisy.com is the sandbox
 # ENABLE_BANKING_PSU_TYPE=business                     # default; enskild firma companies are sent as personal automatically
+# Payments: enable PIS on the same application and register
+# <NEXT_PUBLIC_APP_URL>/api/payments/enable-banking/return. See docs/ENABLE-BANKING-PAYMENTS.md.
 ```
 
 The `_PRODUCTION` variants (`ENABLE_BANKING_APP_ID_PRODUCTION`, `ENABLE_BANKING_PRIVATE_KEY_PRODUCTION`, `ENABLE_BANKING_API_URL_PRODUCTION`) win over the plain names when both are set. Setting any one of the four id/key variables switches the bank upstream out of connector mode, so always set the id and the key as a pair: a lone `ENABLE_BANKING_APP_ID` leaves you with neither the connector nor a working own client.

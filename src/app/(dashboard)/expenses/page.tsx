@@ -1280,10 +1280,17 @@ export default function ExpenseClaimsPage() {
         description={t('description')}
         action={
           canWrite ? (
-            <Button size="toolbar" onClick={() => setCreating(true)}>
-              <PlusIcon className="h-4 w-4" />
-              {t('new_claim')}
-            </Button>
+            <div className="flex flex-wrap gap-2">
+              {bankPaymentsAvailable && (
+                <Button size="toolbar" variant="outline" onClick={() => router.push('/payments?owner_expenses=1')}>
+                  {t('pay_owner_expenses')}
+                </Button>
+              )}
+              <Button size="toolbar" onClick={() => setCreating(true)}>
+                <PlusIcon className="h-4 w-4" />
+                {t('new_claim')}
+              </Button>
+            </div>
           ) : (
             <Button size="toolbar" disabled title={t('viewer_disabled_tooltip')}>
               <LockClosedIcon className="h-4 w-4" />

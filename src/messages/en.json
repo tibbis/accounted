@@ -21132,6 +21132,7 @@
     "payout_selection_invalid": "A payout can only cover one person",
     "payout_action": "Book payout · {total}",
     "pay_via_bank_action": "Pay via bank",
+    "pay_owner_expenses": "Pay out expenses",
     "payout_title": "Book payout",
     "payout_help": "{count, plural, =1 {One claim} other {# claims}} to {name}, {total} in total. One verifikat is booked: the liability account is debited and the cash account credited. Make the actual bank transfer for the same amount.",
     "payout_date": "Payout date",
@@ -24980,6 +24981,7 @@
   },
   "payments_page": {
     "new_manual_payment": "New payment",
+    "pay_owner_expenses": "Pay out expenses",
     "title": "Payments",
     "new_skattekonto_payment": "New payment to Skatteverket",
     "help_body": "Bank payments are prepared from Supplier invoices with Pay through the bank. Here you approve them, sign with BankID (several payments in one signature), follow what the bank answers and cancel what should not be paid. A payment is booked when the debit shows on the account and is matched to the invoice. Payment files for upload in the online bank are behind the link at the bottom.",

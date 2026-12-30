@@ -31,7 +31,7 @@ import { whenInitialized } from '@/lib/initialized'
 import { globalSingleton } from '@/lib/global-singleton'
 import { brandError, isBrandedInstance } from '@/lib/errors/brand'
 
-export type PaymentProviderId = 'open_payments'
+export type PaymentProviderId = 'enable_banking' | 'open_payments'
 
 /** Who is paying, from where, and the person who will sign. */
 export interface PaymentPartyContext {
@@ -373,6 +373,9 @@ export function registerPaymentInitiationProviderIfAbsent(
  */
 export async function getPaymentInitiationProvider(companyId: string): Promise<PaymentInitiationProvider | null> {
   await whenInitialized()
+  // Own Enable Banking credentials win over Accounted Connect when both exist.
+  const enableBanking = providers.get('enable_banking')
+  if (enableBanking?.isAvailableFor(companyId)) return enableBanking
   for (const provider of providers.values()) {
     if (provider.isAvailableFor(companyId)) return provider
   }
